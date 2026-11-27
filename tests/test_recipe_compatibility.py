@@ -130,7 +130,13 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'system RAM'):
             recipes.find('qwen3.8-flash-next', book, memory_gib=32)
         presets = [r for r in book if 'preset' in r.raw and r.spec != 'none']
-        self.assertEqual(len(presets), 20)
+        self.assertEqual(len(presets), 22)
+        for quant in ('ud-q4-k-m', 'ud-q8-k-xl'):
+            vision = recipes.find(f'inkling-2-mini:{quant}-vision', book)
+            text = recipes.find(f'inkling-2-mini:{quant}-dspark', book)
+            self.assertEqual(vision.raw['modalities'], ['text', 'image'])
+            self.assertEqual(vision.sources[0].include, [*text.sources[0].include, 'mmproj-BF16.gguf'])
+            self.assertEqual(vision.bytes - text.bytes, 641805760)
         for r in presets:
             self.assertTrue(r.defaults['mtp_prompt_lookup'] and r.defaults['mtp_tool_draft'], r.id)
             self.assertTrue(any(r.defaults.get(k) for k in ('dspark_adaptive', 'dflash_adaptive', 'mtp_adaptive')), r.id)
