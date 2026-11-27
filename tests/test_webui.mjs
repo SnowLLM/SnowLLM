@@ -355,3 +355,35 @@ test('inheriting a preset and explicitly choosing its draft method remain distin
     assert.equal(select.value, 'DFlash2@original');
   }
 });
+
+test('vision selection follows the draft and the resolved recipe is the load key', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const base = {id: 'b/ink:dspark', vision_head: 'none', vision_heads: {BF16: {}}};
+  const plain = {...base, id: 'b/ink:plain'};
+  const rows = [base, plain, ...[base, plain].map(row =>
+    ({id: row.id + ':vision=bf16', vision_head: 'BF16', vision_base: row.id}))];
+  class Option {
+    constructor(label, value) { Object.assign(this, {label, value, dataset: {}}); }
+  }
+  const context = vm.createContext({recipes: rows, Option, t: (key, value) => key.replace('{0}', value)});
+  vm.runInContext(app.slice(app.indexOf('function visionOptions('), app.indexOf('function renderMethodOptions(')), context);
+  vm.runInContext(app.slice(app.indexOf('function loadKey('), app.indexOf('function selectLoadModel(')), context);
+  const vision = {
+    replaceChildren() { this.options = []; this.value = ''; },
+    append(option) { this.options.push(option); },
+    get selectedOptions() { return this.options.filter(option => option.value === this.value); },
+  };
+  const method = {selectedOptions: [{dataset: {recipe: base.id}}]};
+  const card = {source: 'recipe', fields: {'vision-head': vision, 'spec-method': method}};
+  context.visionOptions(vision, method);
+  assert.equal(context.loadKey(card), base.id);
+  vision.value = 'BF16';
+  assert.equal(context.loadKey(card), base.id + ':vision=bf16');
+  method.selectedOptions[0].dataset.recipe = plain.id;
+  context.visionOptions(vision, method, vision.value);
+  assert.equal(context.loadKey(card), plain.id + ':vision=bf16');
+  method.selectedOptions[0].dataset.recipe = 'text-only';
+  context.visionOptions(vision, method, vision.value);
+  assert.equal(vision.options.length, 0);
+  assert.equal(context.loadKey(card), 'text-only');
+});

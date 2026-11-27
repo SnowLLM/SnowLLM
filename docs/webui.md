@@ -33,6 +33,10 @@ snowllm unload
 - **Chat:** each browser-local session keeps its model, draft and sampling settings. Switch, export or delete conversations in the sidebar. In smaller windows, open **History** in the chat header. Replies keep generating when you switch sessions and can be stopped individually. Retry from the last message after a failure or interruption. Regeneration keeps the previous answer until a replacement finishes. Use the **Thinking** dropdown below the message input to choose a mode supported by the model. Open **Settings** in the chat header for sampling and response metrics.
 - **Language:** English and Simplified Chinese follow the browser language; select manually in Settings.
 
+GGUF recipes with selectable projectors show a **Vision head** menu on the model card and in the load dialog. The card updates its download size and local availability for the selected head. Choose **Off** for text-only inference. Heads already on disk stay available, and switching heads reuses the target and draft weights in the same recipe directory.
+
+For example, run `snowllm pull b/inkling-2-mini:ud-q4-k-m-dspark:vision=bf16` to download the bundled recipe with its BF16 projector, then `snowllm load b/inkling-2-mini:ud-q4-k-m-dspark:vision=bf16` to load it.
+
 Conversations and UI preferences stay in the current browser. The UI needs no external frontend service; model downloads need network access unless configured locally.
 
 Deletion requires confirmation. Loaded models, their drafters and symlinks are protected; stop downloads before deleting files.

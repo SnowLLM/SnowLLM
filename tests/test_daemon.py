@@ -269,6 +269,10 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                 methods = {r['spec'] for r in rows if r.get('model_id') == preset['model_id'] and r.get('variant') == preset['variant']}
                 self.assertEqual(methods, {'mtp-adaptive', 'dflash2', 'dflash2-san-digital', 'dspark', 'none'})
             self.assertEqual(response.json()['load_defaults']['kv_cache_dtype'], 'bf16')
+            head = next(o for o in iq4['vision_options'] if o['vision_head'] == 'F16')
+            ref = head['id']
+            self.assertEqual(ref, iq4['id'] + ':vision=f16')
+            self.assertEqual(head['vision_file'], 'vision/mmproj-F16.gguf')
             with patch.object(self.manager, 'pull', return_value={}) as pull:
                 self.assertEqual((await client.post('/daemon/pull', json={'recipe': ref})).status_code, 200)
                 pull.assert_called_once_with(ref)

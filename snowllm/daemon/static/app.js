@@ -71,7 +71,8 @@ try {
     .filter(([, text]) => typeof text === 'string'));
 } catch {}
 function loadKey(card) {
-  return card.source === 'recipe' ? card.fields['spec-method'].selectedOptions[0]?.dataset.recipe || '' : card.fields['load-path'].value.trim();
+  if (card.source === 'path') return card.fields['load-path'].value.trim();
+  return card.fields['vision-head'].selectedOptions[0]?.dataset.recipe || card.fields['spec-method'].selectedOptions[0]?.dataset.recipe || '';
 }
 function selectLoadModel(card, spec) {
   card.restored = false;
@@ -81,7 +82,8 @@ function selectLoadModel(card, spec) {
   const modelName = card.fields['load-model'].value;
   if (model || (card.source === 'recipe' && modelName)) {
     const selection = {source: card.source, model: model || modelName, modelName, bundle: bundleCatalog,
-      preset: card.fields['load-recipe'].value, precision: card.fields['load-precision'].value, method: card.fields['spec-method'].value};
+      preset: card.fields['load-recipe'].value, precision: card.fields['load-precision'].value,
+      method: card.fields['spec-method'].value, vision: card.fields['vision-head'].value};
     try { localStorage.setItem('snowllm.load-selection', JSON.stringify(selection)); } catch {}
   }
   if (spec) renderLoadHints(card, spec);
@@ -148,7 +150,7 @@ function addLoadCard(selection = null) {
   const node = $('load-model-template').content.firstElementChild.cloneNode(true);
   const card = {node, source: selection?.source || 'recipe', fields: {}, restored: Boolean(selection),
     specInputs: {}, pendingModel: selection?.modelName || '', pendingPrecision: selection?.precision || '', pendingSpec: selection?.method ?? (selection?.preset && selection.model !== selection.preset ? selection.model : ''),
-    pendingRecipe: selection?.source === 'recipe' ? selection.preset || selection.model : ''};
+    pendingRecipe: selection?.source === 'recipe' ? selection.preset || selection.model : '', pendingVision: selection?.vision || ''};
   const prefix = `load-card-${++loadCardSequence}-`;
   node.querySelectorAll('[data-field]').forEach(field => {
     card.fields[field.dataset.field] = field;
@@ -169,7 +171,7 @@ function addLoadCard(selection = null) {
   fields['load-recipe'].addEventListener('change', () => {
     const previous = recipes.find(row => row.id === loadKey(card));
     const manual = fields['load-recipe'].value === manualPreset;
-    renderPrecisionOptions(card, manual ? weightPrecision(previous) : '', manual ? fields['spec-method'].value : '');
+    renderPrecisionOptions(card, manual ? weightPrecision(previous) : '', manual ? fields['spec-method'].value : '', manual ? fields['vision-head'].value : '');
     selectLoadModel(card);
     resetOverrides();
   });
@@ -184,10 +186,14 @@ function addLoadCard(selection = null) {
     if (block && (block.validity.rangeOverflow || block.validity.rangeUnderflow)) block.value = '';
   }
   fields['load-precision'].addEventListener('change', () => {
-    renderMethodOptions(card, fields['spec-method'].value);
+    renderMethodOptions(card, fields['spec-method'].value, fields['vision-head'].value);
     applyOverrides();
   });
-  fields['spec-method'].addEventListener('change', applyOverrides);
+  fields['spec-method'].addEventListener('change', () => {
+    visionOptions(fields['vision-head'], fields['spec-method'], fields['vision-head'].value);
+    applyOverrides();
+  });
+  fields['vision-head'].addEventListener('change', applyOverrides);
   fields['load-path'].addEventListener('change', () => selectLoadModel(card));
   fields['load-target'].addEventListener('change', () => updateTargetSettings(card));
   fields['local-model'].addEventListener('change', () => {
@@ -221,13 +227,13 @@ function addLoadCard(selection = null) {
   translatePage(); renderLoadCards();
   return card;
 }
-function configureModel(source, model, preset = model, method = '', precision = '') {
+function configureModel(source, model, preset = model, method = '', precision = '', vision = '') {
   const card = loadCards.find(item => item.restored || !loadKey(item)) || addLoadCard();
   chooseSource(card, source);
   if (source === 'recipe') {
     const recipe = recipes.find(row => row.id === model);
     card.fields['load-model'].value = recipe?.model || model;
-    renderPresetOptions(card, preset, method, precision);
+    renderPresetOptions(card, preset, method, precision, vision);
   } else card.fields['load-path'].value = model;
   selectLoadModel(card);
   openModelLoader(card.fields[source === 'recipe' ? 'load-recipe' : 'load-path']);
@@ -728,7 +734,8 @@ async function refreshCatalog(refresh, sourceChanged = false) {
     if (request !== catalogRequest) return;
     if (root !== JSON.stringify(status?.models_dirs || [status?.models_dir])) return;
     if (catalog.status === 'fulfilled') {
-      recipes = catalog.value.recipes;
+      recipes = catalog.value.recipes.flatMap(row => [row, ...(row.vision_options || []).map(option =>
+        ({...row, ...option, recommended: false, vision_base: row.id}))]);
       cliDefaults = catalog.value.load_defaults || {};
       recipeTypes = catalog.value.recipe_types || {};
       $('catalog-error').hidden = true;
@@ -763,6 +770,7 @@ function groupRecipes(rows) {
 function modelChoices(rows) {
   const models = new Map();
   for (const row of rows) {
+    if (row.vision_base) continue;
     const name = row.model || row.id;
     if (!models.has(name)) models.set(name, {name, family: row.family, type: row.type, choices: []});
     models.get(name).choices.push(row);
@@ -796,7 +804,7 @@ function presetSelect(select, choices, selected, forLoad = false) {
 }
 function precisionRows(preset) {
   if (!preset?.variant) return preset ? [preset] : [];
-  const rows = recipes.filter(row => row.model_id === preset.model_id && row.variant);
+  const rows = recipes.filter(row => row.model_id === preset.model_id && row.variant && !row.vision_base);
   const named = rows.filter(row => row.preset);
   const variants = new Set(named.map(row => row.variant));
   const precisions = new Set(named.map(weightPrecision));
@@ -865,23 +873,42 @@ function methodOptions(select, preset, selected = '', precision = '', manual = f
     if (selected === key) select.value = key;
   }
 }
-function renderMethodOptions(card, selected) {
+function visionOptions(select, method, selected = '') {
+  select.replaceChildren();
+  const baseId = method.selectedOptions[0]?.dataset.recipe;
+  const base = recipes.find(row => row.id === baseId);
+  if (!base?.vision_heads) return;
+  const choices = [base, ...recipes.filter(row => row.vision_base === baseId)];
+  const label = key => key === 'none' ? t('Off') : key;
+  const inherited = new Option(t('Default ({0})', label(base.vision_head)), '');
+  inherited.dataset.recipe = base.id;
+  select.append(inherited);
+  for (const row of choices) {
+    const key = row.vision_head;
+    const option = new Option(label(key), key);
+    option.dataset.recipe = row.id;
+    select.append(option);
+  }
+  select.value = choices.some(row => row.vision_head === selected) ? selected : '';
+}
+function renderMethodOptions(card, selected, vision) {
   const fields = card.fields;
   const selection = fields['load-recipe'].value;
   methodOptions(fields['spec-method'], selectionRow(selection, fields['load-model'].value), selected,
     fields['load-precision'].value, selection === manualPreset);
+  visionOptions(fields['vision-head'], fields['spec-method'], vision);
 }
-function renderPrecisionOptions(card, precision, method) {
+function renderPrecisionOptions(card, precision, method, vision) {
   const fields = card.fields;
   const selection = fields['load-recipe'].value;
   precisionOptions(fields['load-precision'], selectionRow(selection, fields['load-model'].value), precision, selection === manualPreset);
-  renderMethodOptions(card, method);
+  renderMethodOptions(card, method, vision);
 }
-function renderPresetOptions(card, selected = '', method = '', precision = '') {
+function renderPresetOptions(card, selected = '', method = '', precision = '', vision = '') {
   const name = card.fields['load-model'].value;
   const choices = modelChoices(recipes).find(model => model.name === name)?.choices || [];
   presetSelect(card.fields['load-recipe'], choices, selected, true);
-  renderPrecisionOptions(card, precision, method);
+  renderPrecisionOptions(card, precision, method, vision);
 }
 function renderRecipeOptions() {
   const models = modelChoices(recipes);
@@ -902,8 +929,9 @@ function renderRecipeOptions() {
       select.append(options);
     }
     select.value = models.some(model => model.name === name) ? name : '';
-    renderPresetOptions(card, selected, method || card.pendingSpec, card.fields['load-precision'].value || card.pendingPrecision);
-    if (select.value) { card.pendingModel = ''; card.pendingRecipe = ''; card.pendingSpec = ''; card.pendingPrecision = ''; }
+    renderPresetOptions(card, selected, method || card.pendingSpec, card.fields['load-precision'].value || card.pendingPrecision,
+      card.fields['vision-head'].value || card.pendingVision);
+    if (select.value) { card.pendingModel = ''; card.pendingRecipe = ''; card.pendingSpec = ''; card.pendingPrecision = ''; card.pendingVision = ''; }
     if (card.source === 'recipe' && loadKey(card) !== previousRef) restoreLoadSettings(card);
   }
 }
@@ -915,7 +943,7 @@ function renderRecipes() {
   for (const model of modelChoices(recipes)) {
     const variants = model.choices[0]?.variant;
     const rows = variants ? precisionRows(model.choices[0]) : model.choices;
-    const matches = rows.filter(row => (!$('installed-only').checked || row.loadable)
+    const matches = rows.filter(row => (!$('installed-only').checked || row.loadable || row.vision_options?.some(option => option.loadable))
       && [model.name, model.family, row.id, weightPrecision(row), row.type, recipeTypes[row.type]].join(' ').toLowerCase().includes(search));
     if (matches.length) visible.push(variants ? model : {...model, choices: matches});
   }
@@ -948,7 +976,8 @@ function modelCard(model) {
   overrides.append(legend);
   const precision = document.createElement('select');
   const method = document.createElement('select');
-  for (const [field, caption] of [[precision, 'Weight precision'], [method, 'Draft method']]) {
+  const vision = document.createElement('select');
+  for (const [field, caption] of [[precision, 'Weight precision'], [vision, 'Vision head'], [method, 'Draft method']]) {
     if (field === method) {
       method.id = 'library-method-' + encodeURIComponent(model.name);
       overrides.append(specCaption(caption, method.id), method);
@@ -965,20 +994,22 @@ function modelCard(model) {
     legend.textContent = t(manual ? 'Model settings' : 'Preset overrides');
     precisionOptions(precision, preset, saved?.precision, manual);
     methodOptions(method, preset, saved?.method, precision.value, manual);
+    visionOptions(vision, method, saved?.vision);
+    vision.parentElement.hidden = !vision.options.length;
     if (preset?.variant) card.append(overrides);
-    const recipe = recipes.find(row => row.id === method.selectedOptions[0]?.dataset.recipe);
+    const recipe = recipes.find(row => row.id === (vision.selectedOptions[0]?.dataset.recipe || method.selectedOptions[0]?.dataset.recipe));
     card.classList.toggle('local', Boolean(recipe?.loadable));
-    if (recipe) renderRecipeDetails(card, recipe, select.value, method.value, precision.value);
+    if (recipe) renderRecipeDetails(card, recipe, select.value, method.value, precision.value, vision.value);
   }
-  for (const field of [precision, method]) field.addEventListener('change', () => {
-    render({precision: precision.value, method: method.value});
-    libraryOverrides.set(model.name, {precision: precision.value, method: method.value});
+  for (const field of [precision, method, vision]) field.addEventListener('change', () => {
+    render({precision: precision.value, method: method.value, vision: vision.value});
+    libraryOverrides.set(model.name, {precision: precision.value, method: method.value, vision: vision.value});
     controls();
   });
   select.addEventListener('change', () => {
     libraryPresets.set(model.name, select.value);
     const previous = recipes.find(row => row.id === method.selectedOptions[0]?.dataset.recipe);
-    if (select.value === manualPreset) libraryOverrides.set(model.name, {precision: weightPrecision(previous), method: method.value});
+    if (select.value === manualPreset) libraryOverrides.set(model.name, {precision: weightPrecision(previous), method: method.value, vision: vision.value});
     else libraryOverrides.delete(model.name);
     render();
     controls();
@@ -995,7 +1026,7 @@ function effectiveDefaults(recipe, selection) {
   }
   return {...cliDefaults, ...recipe?.defaults};
 }
-function renderRecipeDetails(card, recipe, preset, method, precision) {
+function renderRecipeDetails(card, recipe, preset, method, precision, vision) {
   const top = element('div', 'recipe-card-top');
   const partial = recipe.partial ?? recipe.exists;
   const availability = element('span', `availability-badge ${recipe.loadable ? 'local' : partial ? 'partial' : 'remote'}`);
@@ -1023,7 +1054,7 @@ function renderRecipeDetails(card, recipe, preset, method, precision) {
   const buttons = element('div', 'download-actions');
   if (recipe.loadable && recipe.servable) {
     const use = element('button', 'button secondary', t("Configure & load")); use.dataset.use = recipe.id;
-    use.addEventListener('click', () => configureModel('recipe', recipe.id, preset, method, precision)); buttons.append(use);
+    use.addEventListener('click', () => configureModel('recipe', recipe.id, preset, method, precision, vision)); buttons.append(use);
   }
   if (recipe.repo === 'TBD') {
     footer.append(element('span', 'field-hint', t('Local weights only')), buttons);
@@ -1178,6 +1209,7 @@ function renderLoadHints(card, saved) {
   const manual = selection === manualPreset;
   const defaults = effectiveDefaults(recipe, selection);
   fields['precision-row'].hidden = !manual && !recipe?.variant;
+  fields['vision-row'].hidden = card.source !== 'recipe' || !fields['vision-head'].options.length;
   fields['override-title'].hidden = fields['precision-row'].hidden;
   fields['override-title'].dataset.i18n = manual ? 'Model settings' : 'Preset overrides';
   fields['override-title'].textContent = t(fields['override-title'].dataset.i18n);
