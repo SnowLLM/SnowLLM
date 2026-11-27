@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from .. import models, term
-from .._capi import SnowLLMError
+from .._capi import SnowLLMError, lib
 from .._platform import release_device_cache
 from ..capacity import placement_options
 from .reader import Reader
@@ -198,8 +198,6 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
         host_offload=host_offload, disk_offload=disk_offload,
         offload_ratio=(kv or {}).get('offload_ratio'), max_disk_bytes=(kv or {}).get('max_disk_bytes'),
         moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode)
-    if moe_cache_experts or disk_offload:
-        raise SnowLLMError('MoE LRU currently supports DeepSeek V4 Flash GGUF checkpoints')
     raw = json.loads((root / "config.json").read_text())
     cfg = raw.get("text_config", raw)
     arch = raw.get("architectures") or cfg.get("architectures")
@@ -243,22 +241,60 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
                 model.image_token_id = raw.get("image_token_id")
                 return model
 
-        from ..models import placement
-        eligibility = None
-        total, sizes, by = placement.measure_weights(build)
-        if (kv or {}).get('memory_auto'):
-            dmap, _, eligibility = _memory_device_map(cfg, kv, build, sizes, by, total)
-        else:
-            dmap = _device_map(device_map, cfg, kv, build, sizes, by,
-                               total_bytes=total, host_offload=host_offload)
-        if dmap is None:
-            dmap = placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
-        else:
-            dmap = dataclasses.replace(dmap, total_bytes=total)
-        model = _load_placed(build, cfg, kv, dmap, device_map,
-                             host_offload=host_offload, eligibility=eligibility)
+        model = _place_model(build, cfg, kv, device_map, host_offload, moe_cache_experts,
+                             moe_cache_mode, disk_offload)
     release_device_cache()
     return model
+
+
+def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, target):
+    from ..models import placement
+    from ..ops.disk_moe import Catalog, Store, building
+    catalog = Catalog()
+    requested = bool(count or target or (kv or {}).get('max_disk_bytes'))
+    with building(catalog if requested else None):
+        total, sizes, by = placement.measure_weights(materialize)
+    unspecified = object()
+
+    def build(dmap=None, *, offload=unspecified):
+        amount = target if offload is unspecified else offload
+        if not count and not amount:
+            return materialize(dmap)
+        from ..defaults import DEFAULT_PREFILL_CHUNK
+        chunk = (kv or {}).get('chunk', 'auto')
+        chunk = DEFAULT_PREFILL_CHUNK if chunk == 'auto' else int(chunk)
+        ctx = (kv or {}).get('ctx') or chunk
+        store = Store(catalog, dmap, cfg.get('num_experts_per_tok', 0), mode, count, amount,
+                      min(chunk, ctx))
+        try:
+            with building(store):
+                model = materialize(dmap)
+        except BaseException:
+            store.close()
+            raise
+        model.moe_offload_plan = store
+        return model
+
+    eligibility = None
+    if (kv or {}).get('memory_auto'):
+        dmap, target, eligibility = _memory_device_map(cfg, kv, build, sizes, by, total)
+    else:
+        dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
+                           host_offload=host_offload, moe_plan=catalog if requested else None)
+    if dmap is None:
+        dmap = placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
+    else:
+        dmap = dataclasses.replace(dmap, total_bytes=total)
+    if count or target:
+        from .. import ops
+        with ops.dry_load() as dry:
+            probe = build(dmap)
+            savings = total - dmap.host_bytes - dry.device
+            if target and savings < target:
+                raise SnowLLMError(f'disk placement saves {savings} bytes, requested {target}')
+            dmap = dataclasses.replace(dmap, disk_savings=savings)
+        del probe
+    return _load_placed(build, cfg, kv, dmap, device_map, host_offload=host_offload, eligibility=eligibility)
 
 
 def dry_need(build: "Callable[[], TargetModel]", cfg: dict, kv: dict | None,
@@ -366,7 +402,8 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
     for _ in range(8):
         host_room = max(0, placement.auto_budget() - int(kv.get('host_taken') or 0))
         host_budget = max(0, host_room - reserve) if allow_host else 0
-        planner = placement.plan_moe if cfg.get('model_type') == 'deepseek_v4' else placement.plan
+        planner = (placement.plan_moe if cfg.get('model_type') == 'deepseek_v4' or
+                   (disk_limit and cfg.get('num_experts_per_tok')) else placement.plan)
         dmap = planner(eligible, host_budget, needed, by)
         dmap = dataclasses.replace(dmap, sizes=sizes, per_layer=per_layer, total_bytes=total)
         padding = 0
@@ -390,8 +427,8 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             if report is not None:
                 report.shortfall(remaining)
             raise memory_shortage(remaining, host_help=host_help)
-        if cfg.get('model_type') != 'deepseek_v4':
-            raise SnowLLMError('this model does not have a disk expert cache backend')
+        if not cfg.get('num_experts_per_tok') and cfg.get('model_type') != 'deepseek_v4':
+            raise SnowLLMError('this model has no routed experts to offload')
         target = max(target, remaining)
         try:
             with ops.dry_load():
@@ -424,7 +461,7 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
     automatic = ((memory_auto and kv.get('host_offload_allowed', False)) or
                  (not memory_auto and host_offload is None and device_map.strip() == 'auto'
                   and bool(kv) and kv.get('offload_ratio') is None))
-    if enabled() or kv or dmap.host_bytes:
+    if enabled() or kv or dmap.host_bytes or dmap.disk_savings:
         from .._platform import gpu_mem_info
         from ..capacity import check_host
         with ops.dry_load() as planned:
@@ -500,8 +537,6 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             (GGUFReader(side) if side else contextlib.nullcontext()) as mtp_rd:
         raw = config(rd.gguf)
         cfg = raw.get("text_config", raw)
-        if (moe_cache_experts or disk_offload) and cfg.get('model_type') != 'deepseek_v4':
-            raise SnowLLMError('MoE LRU currently supports DeepSeek V4 Flash GGUF checkpoints')
         mod, load_weights = models.resolve(raw["architectures"])
         mod.validate_config(cfg)
         want = layers if layers is not None else range(cfg["num_hidden_layers"])
@@ -547,55 +582,67 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             return m
 
         from ..models import placement
-        memory_auto = bool((kv or {}).get('memory_auto'))
-        eligibility = None
-        if memory_auto:
-            total, sizes, by = placement.measure_weights(lambda dm: build(dm, offload=None))
-            hashed = tuple(i for i in range(cfg['num_hidden_layers']) if
-                           i < int(cfg.get('num_hash_layers', 0)) or
-                           f'blk.{i}.ffn_gate_tid2eid.weight' in rd.gguf)
-            dmap, disk_offload, eligibility = _memory_device_map(
-                cfg, kv, build, sizes, by, total, hash_layers=hashed)
+        import os
+        legacy = (cfg.get('model_type') == 'deepseek_v4' and
+                  (os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or
+                   0 < moe_cache_experts < cfg.get('num_experts_per_tok', 0) or
+                   not hasattr(lib, 'snowllm_moe_disk_execute')) and
+                  not any(name.endswith('ffn_exps_vq.blob') for name in rd.gguf.tensors))
+        if not legacy:
+            def resident(dmap):
+                return build(dmap, cache_experts=0, offload=None)
+            model = _place_model(resident, cfg, kv, device_map, host_offload, moe_cache_experts,
+                                 moe_cache_mode, disk_offload)
         else:
-            total, sizes, by = placement.measure_weights(
-                (lambda dm: build(dm, cache_experts=1, cache_mode='all', offload=None))
-                if moe_cache_experts or disk_offload else build)
-        moe_plan = None
-        if moe_cache_experts or disk_offload:
-            with ops.dry_load():
-                probe = build()
-                moe_plan = probe.moe_offload_plan
-            del probe
-        if not memory_auto:
-            dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
-                               moe_plan=moe_plan, host_offload=host_offload)
-        dmap = (placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
-                if dmap is None else dataclasses.replace(dmap, total_bytes=total))
-        if moe_plan is not None:
-            if device_map not in ('', 'auto', 'all', 'off', 'none', 'device') and any(
-                    group in dmap.host for group in ('shared', 'shared.gate_up', 'shared.down')):
-                raise SnowLLMError('shared experts must stay on GPU while MoE offload is enabled')
-            with ops.dry_load() as planned:
-                probe = build(dmap)
-                stage = probe.moe_offload_plan.host_staging_bytes
-                planned_device = planned.device
-            del probe
-            budget = max(0, placement.auto_budget() - int((kv or {}).get('host_taken') or 0) - stage)
-            if dmap.host_bytes > budget:
-                if device_map in ('auto', 'all') or host_offload is not None:
-                    dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
-                                       moe_plan=moe_plan, host_reserve=moe_plan.host_staging_bytes,
-                                       host_offload=host_offload)
-                    dmap = dataclasses.replace(dmap, total_bytes=total)
-                    with ops.dry_load() as planned:
-                        probe = build(dmap)
-                        planned_device = planned.device
-                    del probe
-                else:
-                    placement.check_budget(dmap, budget)
-            dmap = dataclasses.replace(dmap, disk_savings=total - dmap.host_bytes - planned_device)
-        model = _load_placed(build, cfg, kv, dmap, device_map,
-                             host_offload=host_offload, eligibility=eligibility)
+            memory_auto = bool((kv or {}).get('memory_auto'))
+            eligibility = None
+            if memory_auto:
+                total, sizes, by = placement.measure_weights(lambda dm: build(dm, offload=None))
+                hashed = tuple(i for i in range(cfg['num_hidden_layers']) if
+                               i < int(cfg.get('num_hash_layers', 0)) or
+                               f'blk.{i}.ffn_gate_tid2eid.weight' in rd.gguf)
+                dmap, disk_offload, eligibility = _memory_device_map(
+                    cfg, kv, build, sizes, by, total, hash_layers=hashed)
+            else:
+                total, sizes, by = placement.measure_weights(
+                    (lambda dm: build(dm, cache_experts=1, cache_mode='all', offload=None))
+                    if moe_cache_experts or disk_offload else build)
+            moe_plan = None
+            if moe_cache_experts or disk_offload:
+                with ops.dry_load():
+                    probe = build()
+                    moe_plan = probe.moe_offload_plan
+                del probe
+            if not memory_auto:
+                dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
+                                   moe_plan=moe_plan, host_offload=host_offload)
+            dmap = (placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
+                    if dmap is None else dataclasses.replace(dmap, total_bytes=total))
+            if moe_plan is not None:
+                if device_map not in ('', 'auto', 'all', 'off', 'none', 'device') and any(
+                        group in dmap.host for group in ('shared', 'shared.gate_up', 'shared.down')):
+                    raise SnowLLMError('shared experts must stay on GPU while MoE offload is enabled')
+                with ops.dry_load() as planned:
+                    probe = build(dmap)
+                    stage = probe.moe_offload_plan.host_staging_bytes
+                    planned_device = planned.device
+                del probe
+                budget = max(0, placement.auto_budget() - int((kv or {}).get('host_taken') or 0) - stage)
+                if dmap.host_bytes > budget:
+                    if device_map in ('auto', 'all') or host_offload is not None:
+                        dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
+                                           moe_plan=moe_plan, host_reserve=moe_plan.host_staging_bytes,
+                                           host_offload=host_offload)
+                        dmap = dataclasses.replace(dmap, total_bytes=total)
+                        with ops.dry_load() as planned:
+                            probe = build(dmap)
+                            planned_device = planned.device
+                        del probe
+                    else:
+                        placement.check_budget(dmap, budget)
+                dmap = dataclasses.replace(dmap, disk_savings=total - dmap.host_bytes - planned_device)
+            model = _load_placed(build, cfg, kv, dmap, device_map,
+                                 host_offload=host_offload, eligibility=eligibility)
     release_device_cache()
     return model
 

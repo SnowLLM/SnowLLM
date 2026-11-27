@@ -203,12 +203,11 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
          + (f", {gib:.1f} GiB off disk at {gib * (1 << 30) / dt / 1e9:.2f} GB/s" if gib else ""))
     store = getattr(model, 'moe_offload_plan', None)
     if store is not None:
-        mode = store.mode if store.active else 'host'
+        mode = store.mode if store.active else 'resident'
         selected = f'auto -> {mode}' if moe_cache_mode == 'auto' else mode
         _log(f'MoE offload ({selected}): {store.capacity if store.active else 0} routed experts on each of '
              f'{len(store.specs) if store.active else 0} disk-cached layers; {len(store.host_layers)} host layers; '
-             f'{len(store.resident_layers)} hash layers and shared experts stay on GPU; '
-             + ('target forwards run eager for cache transfers' if store.active else 'no disk cache transfers'))
+             + ('expert cache transfers enabled' if store.active else 'no disk cache transfers'))
         _log(f'MoE offload: net {store.saved_bytes} bytes ({store.saved_bytes / (1 << 30):.3f} GiB) '
              f'saved, host {store.host_bytes / (1 << 30):.3f} GiB + disk net '
              f'{store.disk_saved_bytes / (1 << 30):.3f} GiB' +
@@ -473,8 +472,7 @@ def parser() -> argparse.ArgumentParser:
                    help='Fraction of total weight bytes to offload; enable with --device-map auto.')
     moe_size = g.add_mutually_exclusive_group()
     moe_size.add_argument('--moe-cache-experts', type=int, default=0, metavar='N',
-                   help='DeepSeek V4 Flash: cache N routed experts per non-hash layer with LRU; '
-                        'shared experts stay on GPU, misses read from GGUF; 0 disables.')
+                   help='Cache N routed experts per eligible MoE layer on GPU. Use at least router top-k; 0 disables.')
     moe_size.add_argument('--max-disk-offload', dest='max_disk_mem_gib',
                    type=lambda x: _memory_limit(x, capacity_only=True)[1],
                    default=None, metavar='SIZE',

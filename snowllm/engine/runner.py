@@ -19,7 +19,7 @@ from ..ops._common import dry_alloc
 from ..models.geometry import DFlashGeometry, DSparkGeometry
 from ..trace import span
 from .host_io import SchedulerInputs
-from .graphs import CapturedGraph, GraphBudget, GraphInputs, capture_graph
+from .graphs import CapturedGraph, ExpertGraph, GraphBudget, GraphInputs, capture_graph
 from .inputs import prefill_batch
 from .resources import DraftWorkspace, ProbeGroup, draft_cache_policy, plan_activations
 from .forward_context import (
@@ -695,7 +695,8 @@ class GraphRunner(BaseRunner):
                 walk()
         cur.wait_stream(side)
         torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
+        store = getattr(self.model, "moe_offload_plan", None)
+        g = ExpertGraph(store) if store is not None and store.active else torch.cuda.CUDAGraph()
         with capture_graph(g, pool=self._graph_pool()):
             out = walk()
         torch.cuda.synchronize()
