@@ -160,6 +160,8 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase") -> "Proce
     tower = find_mmproj(root)
     if tower is not None:
         g = GGUF(tower)
+        if g.get("clip.vision.projector_type") == "inkling2v":
+            return tok
         if g.get("clip.projector_type") == "minicpmv4_7":
             from ..models.minicpmv.processing import processor
             return processor(tok, minicpmv.vision_config(g))
@@ -571,7 +573,11 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             if tower is not None:
                 from ..models.vision import VisionModel
                 with GGUFReader(tower) as vrd:
-                    if raw.get("model_type") == "minicpmv4_7":
+                    if raw.get("model_type") == "inkling2_loop":
+                        from ..models.inkling2.vision import InklingVision
+                        m.vision_config = vision_config(vrd.gguf)
+                        m.visual = InklingVision(vrd, m.vision_config)
+                    elif raw.get("model_type") == "minicpmv4_7":
                         from .gguf import minicpmv
                         from ..models.minicpmv.vision import MiniCPMVision
                         m.vision_config = minicpmv.vision_config(vrd.gguf)

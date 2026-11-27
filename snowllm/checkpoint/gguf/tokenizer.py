@@ -147,7 +147,8 @@ IMAGE_TOKEN = "<|image_pad|>"
 
 def image_token_id(g: GGUF) -> int | None:
     tokens = g.need("tokenizer.ggml.tokens")
-    return {t: i for i, t in enumerate(tokens)}.get(IMAGE_TOKEN)
+    marker = "<|unused_200054|>" if g.arch == "inkling2_loop" else IMAGE_TOKEN
+    return {t: i for i, t in enumerate(tokens)}.get(marker)
 
 
 def stop_token_ids(g: GGUF) -> tuple[int, ...]:

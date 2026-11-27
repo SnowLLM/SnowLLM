@@ -381,17 +381,21 @@ def _system_prefix_length(messages: list[dict], kwargs: dict, tools: list[dict] 
                 min(len(prompt), len(ids)))
 
 
-def _load_image(url: str) -> "Image.Image":
+def _load_image(url: str, preserve_mode: bool = False) -> "Image.Image":
     import base64
     import io
 
     from PIL import Image
 
+    def decode(data):
+        with Image.open(io.BytesIO(data)) as image:
+            return image.copy() if preserve_mode else image.convert("RGB")
+
     if url.startswith("data:"):
         import binascii
         _, _, payload = url.partition(",")
         try:
-            return Image.open(io.BytesIO(base64.b64decode(payload))).convert("RGB")
+            return decode(base64.b64decode(payload))
         except (binascii.Error, ValueError, OSError) as exc:
             raise HTTPException(400, "could not decode image data") from exc
     if not serving().allow_image_urls:
@@ -399,10 +403,10 @@ def _load_image(url: str) -> "Image.Image":
                                  "server with --allow-image-urls")
     import urllib.request
     with urllib.request.urlopen(url, timeout=10) as f:
-        return Image.open(io.BytesIO(f.read())).convert("RGB")
+        return decode(f.read())
 
 
-def _split_images(messages: list[dict]) -> tuple[list[dict], list]:
+def _split_images(messages: list[dict], preserve_mode: bool = False) -> tuple[list[dict], list]:
     out, images = [], []
     for m in messages:
         content = m.get("content")
@@ -412,7 +416,7 @@ def _split_images(messages: list[dict]) -> tuple[list[dict], list]:
         parts = []
         for part in content:
             if part.get("type") == "image_url":
-                images.append(_load_image(part["image_url"]["url"]))
+                images.append(_load_image(part["image_url"]["url"], preserve_mode))
                 parts.append({"type": "image"})
             else:
                 parts.append(part)
@@ -448,7 +452,7 @@ def prompt_with_images(messages: list[dict], kwargs: dict,
                                  f"--limit-mm-per-prompt ({st.limit_mm_per_prompt})")
     model_type = getattr(getattr(st, "model", None), "multimodal_config", {}).get("model_type")
     messages = _developer_as_system(messages, model_type)
-    msgs, images = _split_images(messages)
+    msgs, images = _split_images(messages, preserve_mode=model_type == "inkling2_loop")
     if not images:
         prompt = chat_prompt(msgs, kwargs, tools)
         system_len = _system_prefix_length(msgs, kwargs, tools, prompt)
@@ -459,7 +463,7 @@ def prompt_with_images(messages: list[dict], kwargs: dict,
                                      "images")
         try:
             mm = multimodal.prepare(st.model, st.processor, msgs, images, tools=tools, **kwargs)
-        except ValueError as exc:
+        except (ValueError, TemplateError) as exc:
             raise HTTPException(400, str(exc)) from exc
         prompt = mm.pop("prompt")
     engine = getattr(st.engine, 'engine', None)
