@@ -152,9 +152,9 @@ snowllm MODEL --max-gpu-mem 0.9 --max-disk-offload 80GB
 
 `80GB` is a ceiling: only the required amount is offloaded. It limits offloaded weights, not disk cache file size; GPU expert caches and read buffers still need runtime memory.
 
-By default, weights are read directly from the model files. Set `SNOWLLM_MOE_CACHE_DIRS` to use additional disk cache directories for preprocessed expert weights. Missing records are built on first use and reused afterward.
+Qwen MoE, MiniCPM-V 4.7, GLM, DeepSeek V4/V4.1, Inkling 2 and LFM2.5 can all offload routed experts. VQ reads from its GGUF. Other formats write process-private expert files during loading under `~/.cache/snowllm/experts`. Allow disk space for all experts of the selected projections. Shared experts stay resident. Disk offload also supports decode graph replay.
 
-Specify directories on multiple SSDs for parallel reads. Separate paths with `:` on Linux or `;` on Windows.
+Use `SNOWLLM_MOE_CACHE_DIRS` to choose cache locations. The general backend distributes layers across directories. DeepSeek V4 non-VQ also supports a persistent striped cache. Separate paths with `:` on Linux or `;` on Windows.
 
 ::: code-group
 

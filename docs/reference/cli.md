@@ -49,8 +49,8 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | `--offload-ratio` | Unset | Host-resident fraction of total final weight bytes, from 0 to 1. Enable offload with `--device-map auto`. Placement rounds to supported weight groups/layers. |
 | `--host-offload` | Unset | Move at least SIZE of model weights to host memory, e.g. `8GiB`, rounded to weight groups. Independent of disk savings; `0` disables host offload. Alternative to `--offload-ratio` or a fixed `--device-map`. |
 | `--max-disk-offload` | Unset | Maximum expert weights automatically offloaded to disk; does not limit cache file sizes. |
-| `--moe-cache-experts` | `0` | DeepSeek V4 Flash: keep N routed experts per non-hash layer in an LRU cache, 1–256. Hash layers and shared experts stay on GPU; misses read from GGUF. `0` disables caching. Target forwards run eager. |
-| `--moe-cache-mode` | `all` | `all` caches gate/up and down together. `down` keeps all routed gate/up on GPU and caches N down experts per non-hash layer, overlapping down I/O with gate/up computation. `auto` selects within an equivalent `all` GPU cache budget. Use with `--moe-cache-experts` or `--max-disk-offload`. |
+| `--moe-cache-experts` | `0` | Keep N routed expert slots in each eligible MoE layer. Use at least the router top-k. The native disk proxy supports decode graphs with dynamic expert routing. |
+| `--moe-cache-mode` | `all` | Cache gate/up and down together (`all`), only down (`down`), or select by GPU budget (`auto`). VQ stores all three matrices together and supports `all` and `auto`. |
 | `--prefix-memory-ratio` | `0.08` | Prefix snapshot memory budget as a fraction of base cache memory. |
 | `--num-kv-blocks` | Unset | Set the KV cache block count manually. |
 
@@ -69,15 +69,7 @@ Explicit command-line allocation/offload choices override conflicting recipe def
 snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 ```
 
-Planning includes expert cache weights, GPU staging and host pinned I/O buffers. Hash layers and shared experts stay on the GPU; other layers use uniform LRU capacity. The ceiling counts expert weight bytes in their actual layout, rather than net GPU savings or cache file sizes.
-`--moe-cache-mode` supports `all`, `down` and `auto`. A manual `--moe-cache-experts` count is mutually exclusive with the automatic disk ceiling.
-
-`--moe-cache-mode auto` interprets N as the equivalent `all` GPU budget for expert weights and I/O staging.
-When offloading more than zero and at most 1/16 of routed expert pairs, it prefers resident gate/up and computes
-how many down experts fit that same allocation budget; otherwise it uses `all`.
-For this IQ2_XXS checkpoint, N=250 selects `down=242`, while N=192 selects `all=192`.
-Startup logs show the selected mode and capacity. This is a heuristic from the DeepSeek V4 Flash
-dual-NVMe DIRECT I/O sweep, with no runtime profiling; optimality on other quantizations and storage has not been established.
+Each layer has its own GPU LRU. Planning accounts for expert slots in the actual weight layout and pinned host buffers. Choose either a manual slot count or the automatic disk ceiling. Where the requested budget allows it, `auto` keeps gate/up resident. The DeepSeek V4 non-VQ compatibility path retains its 1/16 threshold and supports fewer slots than top-k.
 
 Memory ceilings are limits, not allocation targets. Context defaults to 409600 tokens and prefill chunks to 8192 tokens; recipes may provide explicit defaults. The CLI does not calculate or replace context, utilization or an explicit offload ratio. Automatic placement uses GPU, then explicitly enabled host/disk budgets without changing the workload. See [memory management](../guides/memory-management.md).
 
@@ -148,6 +140,10 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\moe;E:\SnowLLM\moe'
 ```
 
 :::
+
+At load time, standard experts are written in kernel layout to process-private temporary files under `~/.cache/snowllm/experts` or the configured directories, distributed by layer. Allow disk space for all routed experts of each cached layer in the selected mode. VQ reads directly from the original GGUF, including split files. A persistent CPU thread reads cache misses into alternating pinned buffers and queues GPU transfers. Cache hits skip file reads.
+
+**DeepSeek V4 non-VQ persistent striped cache**. Setting the directories for this model selects the following compatibility path.
 
 Missing records are built from GGUF on first use. Later loads reuse the pre-shuffled quantized
 planes, skipping GPU weight shuffling while retaining the final copy into the LRU slot.
