@@ -287,6 +287,7 @@
   "Host memory limit": "主机内存上限",
   "GPU memory limit": "GPU 显存上限",
   "Disk offload limit": "磁盘卸载上限",
+  "e.g. 16GiB": "例如 16GiB",
   "SnowLLM {0} is available (installed: {1}).": "SnowLLM {0} 已发布（当前版本：{1}）。",
   "SnowLLM updates are available (installed: {0}).": "SnowLLM 有新版本可用（当前版本：{0}）。",
   "Stable": "稳定版",

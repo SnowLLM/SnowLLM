@@ -82,6 +82,8 @@ When unloading, wait for the model's requests to finish or interrupt them. If on
 
 GPU models share the memory limit set during the first load. New models use the remaining space; context length and other settings can be set separately. Select GPU for now; NPU is not yet available.
 
+Under **Inference settings → Disk offload limit**, enter a capacity such as `16GiB` to allow the loader to offload MoE expert weights as needed. Leave it blank to inherit the default. Models on the same GPU worker share this limit.
+
 ## Service addresses {#service-addresses}
 
 | Use | Default address |

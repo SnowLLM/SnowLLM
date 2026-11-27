@@ -34,6 +34,7 @@ let conversation = [];
 let sessions = [], sessionId = newSessionId(), loadSettings = {};
 let cliDefaults = {};
 const inferenceOptions = {'context-length': 'max-model-len', 'gpu-budget': 'max-gpu-mem',
+  'disk-budget': 'max-disk-offload',
   'max-num-seqs': 'max-num-seqs', 'max-num-batched-tokens': 'max-num-batched-tokens', 'kv-type': 'kv-cache-dtype'};
 const loadFieldIds = ['load-id', 'load-target', ...Object.keys(inferenceOptions), 'extra-options'];
 const specLabels = {num_spec: 'MTP depth', mtp_adaptive: 'Adaptive MTP', dflash: 'Draft checkpoint',
@@ -1226,6 +1227,7 @@ function renderLoadHints(card, saved) {
   fields['max-num-seqs'].placeholder = defaults.max_num_seqs ?? '';
   fields['max-num-batched-tokens'].placeholder = defaults.max_num_batched_tokens ?? '';
   fields['gpu-budget'].placeholder = defaults.max_gpu_mem_gib != null ? defaults.max_gpu_mem_gib + ' GiB' : defaults.max_gpu_mem_util ?? '';
+  fields['disk-budget'].placeholder = defaults.max_disk_mem_gib != null ? defaults.max_disk_mem_gib + ' GiB' : t('e.g. 16GiB');
   fields['kv-type'].options[0].textContent = t('Default ({0})', (defaults.kv_cache_dtype || 'auto').toUpperCase());
   renderSpecFields(card, recipe, defaults, saved);
   updateTargetSettings(card);

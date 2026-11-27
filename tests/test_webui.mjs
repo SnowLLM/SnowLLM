@@ -223,7 +223,7 @@ test('benchmark comparisons expose outdated, incomplete and mismatched measureme
 
 test('model load sends explicit spec overrides and inherits recipe defaults', async () => {
   const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
-  const fields = Object.fromEntries(['context-length', 'gpu-budget', 'kv-type', 'max-num-seqs',
+  const fields = Object.fromEntries(['context-length', 'gpu-budget', 'disk-budget', 'kv-type', 'max-num-seqs',
     'max-num-batched-tokens', 'load-target', 'load-id', 'extra-options'].map(id => [id, {value: ''}]));
   const specInputs = {mtp_prompt_lookup: {value: ''}, mtp_tool_draft: {value: ''}, dflash_block: {value: ''}};
   const context = vm.createContext({loadKey: () => 'model', parseOptions: () => []});
@@ -236,6 +236,12 @@ test('model load sends explicit spec overrides and inherits recipe defaults', as
   specInputs.dflash_block.value = '4';
   assert.deepEqual(options(), ['--no-mtp-prompt-lookup', '--mtp-tool-draft', '--dflash-block', '4']);
   for (const input of Object.values(specInputs)) input.disabled = true;
+  assert.deepEqual(options(), []);
+  for (const value of ['16GiB', '0']) {
+    fields['disk-budget'].value = value;
+    assert.deepEqual(options(), ['--max-disk-offload', value]);
+  }
+  fields['disk-budget'].disabled = true;
   assert.deepEqual(options(), []);
 });
 

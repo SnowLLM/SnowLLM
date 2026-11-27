@@ -287,6 +287,7 @@
   "Host memory limit": "Host memory limit",
   "GPU memory limit": "GPU memory limit",
   "Disk offload limit": "Disk offload limit",
+  "e.g. 16GiB": "e.g. 16GiB",
   "SnowLLM {0} is available (installed: {1}).": "SnowLLM {0} is available (installed: {1}).",
   "SnowLLM updates are available (installed: {0}).": "SnowLLM updates are available (installed: {0}).",
   "Stable": "Stable",
