@@ -49,8 +49,32 @@ def vq_moe_workspace_bytes(rows: int, weight: VQExpertWeight, topk: int) -> int:
     return need if rows else 0
 
 
-@operator
+class ResidentVQMoE:
+    @staticmethod
+    def chunk_rows(rows):
+        return rows
+
+    @staticmethod
+    def launch(config, args, book):
+        launch = lib.snowllm_vq_moe_normalized if book is not None else lib.snowllm_vq_moe
+        tail = (_p(book), _stream()) if book is not None else (_stream(),)
+        check(launch(ctypes.byref(config), *args, *tail), "vq_moe")
+
+
+resident_vq = ResidentVQMoE()
+
+
 def fused_moe_vq(hidden: torch.Tensor, router: torch.Tensor, bias: torch.Tensor | None,
+                 experts: VQExpertWeight, shared_gate: torch.Tensor, shared_up: torch.Tensor,
+                 shared_down: torch.Tensor, out: torch.Tensor, workspace: torch.Tensor,
+                 *, topk: int = 6, scale: float = 1.5, limit: float = 10.0,
+                 normalize: bool = True, cache=None) -> None:
+    execute_vq(cache or resident_vq, hidden, router, bias, experts, shared_gate, shared_up,
+               shared_down, out, workspace, topk=topk, scale=scale, limit=limit, normalize=normalize)
+
+
+@operator
+def execute_vq(backend, hidden: torch.Tensor, router: torch.Tensor, bias: torch.Tensor | None,
                  experts: VQExpertWeight, shared_gate: torch.Tensor, shared_up: torch.Tensor,
                  shared_down: torch.Tensor, out: torch.Tensor, workspace: torch.Tensor,
                  *, topk: int = 6, scale: float = 1.5, limit: float = 10.0,
@@ -84,9 +108,6 @@ def fused_moe_vq(hidden: torch.Tensor, router: torch.Tensor, bias: torch.Tensor 
     if rows == 0:
         return
     config = _Config(rows, g.hidden, g.intermediate, g.experts, topk, scale, limit, normalize)
-    normalized = experts.normalized_book is not None
-    launch = lib.snowllm_vq_moe_normalized if normalized else lib.snowllm_vq_moe
-    tail = (_p(experts.normalized_book), _stream()) if normalized else (_stream(),)
-    check(launch(ctypes.byref(config), _p(experts.blob), _p(router), _p(bias),
-                 _p(shared_gate), _p(shared_up), _p(shared_down), _p(hidden),
-                 _p(out), _p(workspace), workspace.nbytes, *tail), "vq_moe")
+    args = (_p(experts.blob), _p(router), _p(bias), _p(shared_gate), _p(shared_up), _p(shared_down),
+            _p(hidden), _p(out), _p(workspace), workspace.nbytes)
+    backend.launch(config, args, experts.normalized_book)

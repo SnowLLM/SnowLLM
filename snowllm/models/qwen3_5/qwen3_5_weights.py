@@ -360,6 +360,7 @@ def load_decoder_layer(w: "Weights", lp: str, stg: Staging, geo: ModelGeometry, 
         mlp = (load_moe_kquant(w, lp, stg, geo, dmap, lay) if kquant else
                load_moe_fp8(w, lp, stg, geo, dmap, lay) if fp8 else
                load_moe(w, lp, stg, geo, dmap, lay))
+        mlp.bind_disk(geo.num_layers if layer_idx == "mtp" else lay)
     return Qwen3_5DecoderLayer(
         attn=attn, mlp=mlp, input_layernorm=norms[0], post_attention_layernorm=norms[1],
         is_full=is_full, layer_idx=layer_idx)

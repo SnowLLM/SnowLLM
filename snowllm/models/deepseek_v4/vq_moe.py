@@ -7,33 +7,38 @@ import torch
 from ... import ops
 from ..._capi import SnowLLMError
 from ...checkpoint.vq import VQBlob
-from ...ops.vq_moe import VQExpertWeight, fused_moe_vq, normalized_supported, vq_moe_workspace_bytes
+from ...ops.vq_moe import VQExpertWeight, execute_vq, normalized_supported, resident_vq, vq_moe_workspace_bytes
 from .. import placement
 from ..geometry import V41_MOE_CHUNK
 
 
 class VQMoE(nn.Module):
     def __init__(self, router, bias, experts, shared_gate, shared_up, shared_down, norm,
-                 *, topk=6, scale=1.5, limit=10.0, normalize=True, chunk_size=0):
+                 *, topk=6, scale=1.5, limit=10.0, normalize=True, chunk_size=0, backend=resident_vq):
         super().__init__()
         self.router, self.bias, self.experts = router, bias, experts
         self.shared_gate, self.shared_up, self.shared_down = shared_gate, shared_up, shared_down
         self.norm = norm
         self.topk, self.scale, self.limit, self.normalize = topk, scale, limit, normalize
         self.chunk_size = chunk_size
+        self.backend = backend
+
+    @property
+    def cache(self):
+        return None if self.backend is resident_vq else self.backend
 
     def forward(self, ctx, folded):
         cur = self.norm(ctx, folded, folded)
         out = ctx.arena.new(cur.shape[0], self.experts.layout.hidden)
         if not cur.shape[0]:
             return out
-        chunk = self.chunk_size or cur.shape[0]
+        chunk = self.backend.chunk_rows(self.chunk_size or len(cur))
         for lo in range(0, cur.shape[0], chunk):
             hi = min(lo + chunk, cur.shape[0])
             with ctx.arena.frame():
                 workspace = ctx.arena.flat(
                     vq_moe_workspace_bytes(hi - lo, self.experts, self.topk), torch.uint8)
-                fused_moe_vq(cur[lo:hi], self.router, self.bias, self.experts, self.shared_gate,
+                execute_vq(self.backend, cur[lo:hi], self.router, self.bias, self.experts, self.shared_gate,
                              self.shared_up, self.shared_down, out[lo:hi], workspace, topk=self.topk,
                              scale=self.scale, limit=self.limit, normalize=self.normalize)
         return out
@@ -66,8 +71,8 @@ def load(rd, prefix, geo, norm, dmap=None, layer=None):
         return dst.copy_(rd.tensor(name, dtype).reshape(shape))
 
     with placement.place(dmap, "experts" if getattr(geo, "v41", False) else "experts.gate_up", layer):
-        blob = ops.empty_bytes(layout.nbytes)
-        rd.raw(name, out=blob)
+        from ...ops.disk_moe import vq_blob
+        blob, layout, cache = vq_blob(rd, name, layout, layer)
     normalized_book = None
     with placement.place(dmap, "dense", layer):
         if normalized_supported(layout):
@@ -86,4 +91,5 @@ def load(rd, prefix, geo, norm, dmap=None, layer=None):
     return VQMoE(router, bias, VQExpertWeight(blob, layout, normalized_book), gate, up, down, norm,
                  topk=geo.moe_topk, scale=geo.routed_scaling_factor,
                  limit=geo.swiglu_limit, normalize=geo.norm_topk_prob,
-                 chunk_size=V41_MOE_CHUNK if getattr(geo, "v41", False) else 0)
+                 chunk_size=V41_MOE_CHUNK if getattr(geo, "v41", False) else 0,
+                 backend=cache or resident_vq)
