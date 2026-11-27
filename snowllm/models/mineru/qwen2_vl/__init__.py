@@ -44,18 +44,7 @@ class BiasedProjection(Projection):
 
     def forward(self, ctx, x, out):
         with ctx.arena.frame():
-            if self.bias is None and ctx.M > 128 and not (
-                self.n <= 1024 and ctx.M <= 1024
-            ):
-                scratch = ctx.arena.workspace(ops.gemm_bf16_a_ws_bytes(ctx.M, self.k))
-                ops.gemm_bf16_a(x, self.dense, out, ctx.M, self.n, self.k, scratch)
-                return
-            scratch = ctx.arena.workspace(
-                ops.vision_gemm_workspace_bytes(ctx.M, self.n, self.k)
-            )
-            ops.vision_gemm_bias_act(
-                x, self.dense, scratch, out, self.bias, None, ctx.M, self.n, self.k, 0
-            )
+            ops.vision_projection(ctx.arena, x, self.dense, self.bias, out, ctx.M, self.n, self.k)
 
 
 class Qwen2VLForConditionalGeneration(nn.Module):

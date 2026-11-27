@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from functools import lru_cache
 
 import torch
 from torch import nn
 
-from ... import _capi, ops
+from ... import ops
 from ...ops import deepseek41 as native
+from ...ops.operation import geometry_cache
 from ..projection import pack_bf16, pack_kquant, project
 from .compression import mask_stride
 from .layers import Compressor, LMHead, RMSNorm, Rope, VocabEmbedding, _ws
@@ -20,9 +20,9 @@ def index_score_tile_rows(rows, stride_cap):
     return max(1, min(rows, _INDEX_SCORE_TILE_BYTES // (4 * stride_cap)))
 
 
-@lru_cache(None)
+@geometry_cache
 def output_projection_plan(rows, path, low_capacity):
-    path = ops.Path.DECODE if path == ops.Path.DECODE and rows <= 16 else ops.Path.PREFILL
+    path = native.projection_path(rows, path)
     need = ops.dsv4_o_proj_scratch_bytes(rows, path, low_capacity)
     reuse = need < ops.dsv4_o_proj_scratch_bytes(rows, path)
     return path, need, reuse
@@ -47,12 +47,8 @@ class Linear(nn.Module):
             if self.fp8:
                 x = a.copy(x)
                 native.fp8_quant(x)
-            if self.which is not None and not self.fp32 and ctx.path == ops.Path.DECODE and m <= 16:
-                ws = a.flat(ops.dsv4_proj_scratch_bytes(self.which, m), torch.uint8)
-                if self.quant:
-                    ops.dsv4_proj_kquant(self.which, x, self.quant, ws, out, ops.Path.DECODE)
-                else:
-                    ops.dsv4_proj_bf16(self.which, x, self.weight, ws, out, ops.Path.DECODE)
+            if self.which is not None and not self.fp32:
+                native.projection(a, self.which, x, self.weight, self.quant, out, self.k, ctx.path)
             else:
                 project(ctx, x, self.weight, out, self.n, self.k, self.quant)
         return out[:, :self.live] if self.live != self.n else out
@@ -358,7 +354,7 @@ def load(rd, geo, progress=None, device_map=None, *, target=None):
             progress(i + 1, geo.num_layers)
     if target is not None:
         embed = target.embed if isinstance(target.embed, VocabEmbedding) else target.embed.weight
-    elif rd.gguf["token_embd.weight"].quant.name == "Q4_K" and hasattr(_capi.lib, "snowllm_gather_embedding_q4_k"):
+    elif rd.gguf["token_embd.weight"].quant.name == "Q4_K":
         embed = VocabEmbedding(rd.raw("token_embd.weight").view(geo.vocab_size, geo.hidden // 256 * 144), 4)
     else:
         embed = rd.tensor("token_embd.weight").view(geo.vocab_size, geo.hidden)

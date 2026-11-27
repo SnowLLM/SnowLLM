@@ -44,6 +44,19 @@ def vision_gemm_workspace_bytes(M, N, K):
 
 
 @operator
+def vision_projection(arena, x, weight, bias, out, m, n, k):
+    from .operation import workspace_capacity
+    _chk(x, "projection input", torch.bfloat16, m, k)
+    _chk(out, "projection output", torch.bfloat16, m, n)
+    has_bias = bias is not None
+    need = workspace_capacity(("vision_projection", n, k, has_bias), m,
+                              lambda rows: lib.snowllm_vision_projection_workspace_bytes(rows, n, k, has_bias))
+    scratch = arena.workspace(need)
+    check(lib.snowllm_vision_projection(_p(x), _p(weight), _p(bias), _p(out), _p(scratch),
+                                        m, n, k, _stream()), "vision_projection")
+
+
+@operator
 def vision_bias_act(x, bias, residual, out, act=0):
     rows, columns = x.shape
     _chk(x, 'x', torch.float32, rows, columns)

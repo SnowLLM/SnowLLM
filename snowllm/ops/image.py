@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
+import ctypes
 import math
 
 import torch
@@ -31,16 +32,10 @@ def dense(value):
     if value.is_contiguous():
         return value
     out = empty(value.shape, dtype=value.dtype, device=value.device)
-    if (
-        value.device.type in ("cuda", "meta") and value.dtype == torch.float32
-        and value.ndim == 3
-        and 0 < value.shape[0] <= 65535
-        and 0 < value.shape[1] <= 2**31 - 1
-        and 0 < value.shape[2] <= 2**31 - 1
-        and value.stride(1) == 1 and value.stride(2) == value.shape[1]
-        and value.stride(0) >= value.shape[1] * value.shape[2]
-    ):
-        return transpose_f32(out, value)
+    if value.device.type in ("cuda", "meta") and value.dtype == torch.float32:
+        dims = ctypes.c_int64 * value.ndim
+        if lib.snowllm_auxiliary_transpose_preferred(dims(*value.shape), dims(*value.stride()), value.ndim):
+            return transpose_f32(out, value)
     return copy(out, value)
 
 
@@ -183,23 +178,13 @@ def convolution(
         spatial = tuple(n + p for n, p in zip(spatial, output_padding))
     channels = weight.shape[1] * groups if transpose else weight.shape[0]
     acts = {None: 0, "relu": 4, "silu": 5, "gelu": 2, "sigmoid": 9}
-    if (
-        x.dtype == torch.float32
-        and dilation == (1, 1)
-        and not transpose
-        and act in acts
-    ):
-        if groups == 1 and kernel == (1, 1) and stride == (1, 1) and padding == (0, 0):
-            return pointwise_f32(x, weight, bias, scale, shift, acts[act])
-        if (
-            groups == x.shape[1] == channels
-            and kernel[0] == kernel[1]
-            and kernel[0] in (3, 5)
-            and stride[0] == stride[1]
-            and stride[0] in (1, 2)
-            and padding == (kernel[0] // 2,) * 2
-        ):
-            return depthwise_conv(x, weight, bias, scale, shift, stride[0], acts[act])
+    path = lib.snowllm_auxiliary_convolution_path(
+        x.dtype == torch.float32, transpose, acts.get(act, -1), groups, x.shape[1], channels,
+        *kernel, *stride, *padding, *dilation)
+    if path == 1:
+        return pointwise_f32(x, weight, bias, scale, shift, acts[act])
+    if path == 2:
+        return depthwise_conv(x, weight, bias, scale, shift, stride[0], acts[act])
     out = empty((x.shape[0], channels, *spatial), dtype=x.dtype, device=x.device)
     from .miopen import convolution as plan_convolution
 
@@ -499,6 +484,10 @@ def grid_sample(x, grid):
     )
 
 
+def prefer_packed_linear_half(rows, weight):
+    return bool(lib.snowllm_auxiliary_gemm_half_preferred(rows, *weight.shape))
+
+
 @operator
 def linear_half(x, weight, bias=None):
     x = dense(x)
@@ -508,7 +497,7 @@ def linear_half(x, weight, bias=None):
     arena = active_arena()
     with arena.frame() if arena is not None else contextlib.nullcontext():
         workspace = empty(
-            (16 * rows * columns if columns <= 1024 else 0,),
+            (lib.snowllm_auxiliary_gemm_half_workspace_bytes(rows, columns, contraction),),
             dtype=torch.uint8,
             device=x.device,
         )
@@ -567,14 +556,11 @@ def prepare_input(x, dtype, admit=None):
 
 @operator
 def pointwise_f32(x, weight, bias=None, scale=None, shift=None, act=0, config=0):
-    if (
-        x.dtype == torch.float32 and x.ndim == 4 and x.shape[1] == 64
-        and weight.shape == (8, 64, 1, 1) and weight.is_contiguous()
-        and x.is_contiguous(memory_format=torch.channels_last)
-        and x.storage_offset() % 4 == 0 and weight.storage_offset() % 4 == 0
-        and scale is None and shift is None and act == 0 and config == 0
-        and (bias is None or bias.is_contiguous())
-    ):
+    if (x.dtype == torch.float32 and x.ndim == weight.ndim == 4
+            and lib.snowllm_auxiliary_pointwise_channels_last(
+                x.shape[1], *weight.shape, x.is_contiguous(memory_format=torch.channels_last),
+                weight.is_contiguous(), bias is None or bias.is_contiguous(), x.storage_offset(),
+                weight.storage_offset(), scale is not None or shift is not None, act, config)):
         return pointwise_64_8_f32(x, weight, bias)
     x = dense(x)
     out = empty(

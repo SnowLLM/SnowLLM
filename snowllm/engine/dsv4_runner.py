@@ -164,7 +164,7 @@ class Dsv4Runner(GraphRunner):
 
     @contextlib.contextmanager
     def _activation_scope(self, chunk):
-        widths = self.walker.plan_widths(self.max_num_seqs * self.T)
+        widths = self.walker.plan_widths(self.max_num_seqs * self.T, v41=self.geo.v41)
         with self._probe_cache(chunk, self.DECODE_PHASE_STEPS * sum(widths) + 1) as cache:
             yield ActivationReservation(self._activation_groups(cache, chunk, widths),
                                         extra_bytes=self._arena_after())

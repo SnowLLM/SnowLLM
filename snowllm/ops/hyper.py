@@ -233,8 +233,7 @@ def _hc_step(hc, rows, count, hidden, residual=None, inject=None, xn=None, lo=No
 
 @operator
 def hc_prepared_bytes(rows):
-    query = getattr(lib,'snowllm_hc_prepared_bytes',None)
-    return query(rows) if query is not None else 0
+    return lib.snowllm_hc_prepared_bytes(rows)
 
 
 @operator

@@ -306,7 +306,7 @@ from .trace import (
     tracing,
 )
 from .vision import (
-    vision_bias_act,
+    vision_bias_act, vision_projection,
     vision_attn,
     vision_attention, vision_attention_tile_map,
     vision_merge_norm,

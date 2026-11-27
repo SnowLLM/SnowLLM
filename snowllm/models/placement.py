@@ -28,6 +28,10 @@ GIB = 1 << 30
 _scope = None
 
 
+def current_placement():
+    return _scope
+
+
 @contextlib.contextmanager
 def capture_allocations():
     from ..ops._common import observe_allocations

@@ -97,6 +97,9 @@ class GGUFReader(FileReader):
         key = self.path, name
         if dry is not None and reads is not None and reads.recording:
             reads.requests.append((key, tuple(self.gguf.ranges(name))))
+        if out is None:
+            from ...ops.disk_moe import gguf_load_buffer
+            out = gguf_load_buffer(name, t.nbytes)
         if dry is not None and out is None:
             return dry.meta((t.nbytes,), torch.uint8)
         if out is None:

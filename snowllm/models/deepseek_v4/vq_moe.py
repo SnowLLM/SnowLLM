@@ -5,9 +5,9 @@ from torch import nn
 import torch
 
 from ... import ops
-from ..._capi import SnowLLMError, lib
+from ..._capi import SnowLLMError
 from ...checkpoint.vq import VQBlob
-from ...ops.vq_moe import VQExpertWeight, fused_moe_vq, vq_moe_workspace_bytes
+from ...ops.vq_moe import VQExpertWeight, fused_moe_vq, normalized_supported, vq_moe_workspace_bytes
 from .. import placement
 from ..geometry import V41_MOE_CHUNK
 
@@ -40,8 +40,6 @@ class VQMoE(nn.Module):
 
 
 def load(rd, prefix, geo, norm, dmap=None, layer=None):
-    if not hasattr(lib, "snowllm_vq_moe"):
-        raise SnowLLMError("this kernel library has no VQ MoE support; rebuild SnowLLM-Kernels")
     if geo.scoring_func not in ("sqrtsoftplus", "sqrt_softplus"):
         raise SnowLLMError("VQ MoE currently requires sqrt(softplus) routing")
     if geo.moe_num_shared != 1 or geo.is_hashed(layer or 0):
@@ -72,8 +70,7 @@ def load(rd, prefix, geo, norm, dmap=None, layer=None):
         rd.raw(name, out=blob)
     normalized_book = None
     with placement.place(dmap, "dense", layer):
-        if (hasattr(lib, "snowllm_vq_moe_normalized") and getattr(geo, "v41", False)
-                and (layout.hidden, layout.intermediate) == (5120, 2304)):
+        if normalized_supported(layout):
             book = layout.normalized_codebook(lambda offset, count: g.read(name, offset, count))
             if book is not None:
                 normalized_book = ops.empty_bytes(len(book))

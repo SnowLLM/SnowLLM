@@ -139,6 +139,7 @@ class DeepSeek41CacheTests(unittest.TestCase):
         runner.cache = None
         runner.walker = SimpleNamespace()
         runner.draft_geo, runner.max_num_seqs, runner.T = None, 1, 6
+        runner.draft_window = 0
         runner.max_prefill_tokens, runner.ctx_cap, runner.block_size = 64, position, page
         runner.prefix_memory_ratio = .08
         runner._cache_blocks = lambda: position // page

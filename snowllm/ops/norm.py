@@ -17,9 +17,8 @@ def rmsnorm_rows(x, gamma, out, eps, *, round_before_weight=False):
     width = x.shape[-1]
     if gamma is not None:
         _chk(gamma, "gamma", torch.bfloat16, width)
-    if round_before_weight and gamma is not None and x.dtype == torch.bfloat16 and (
-            lib.snowllm_rmsnorm_rows_rounded_supported(width, False)
-            if hasattr(lib, "snowllm_rmsnorm_rows_rounded_supported") else width == 896):
+    if (round_before_weight and gamma is not None and x.dtype == torch.bfloat16
+            and lib.snowllm_rmsnorm_rows_rounded_supported(width, False)):
         _chk_norm_x(x, torch.bfloat16)
         _chk(out, "out", torch.bfloat16)
         check(lib.snowllm_rmsnorm_rows_rounded(_p(x), _p(gamma), _p(out), width,
@@ -96,8 +95,7 @@ def rmsnorm_residual(x: torch.Tensor, residual: torch.Tensor, gamma: torch.Tenso
     _chk(gamma, "gamma", torch.bfloat16, H)
     _chk(out, "out", torch.bfloat16, M, H)
     if round_before_weight:
-        if (hasattr(lib, "snowllm_rmsnorm_residual_rounded")
-                and lib.snowllm_rmsnorm_rows_rounded_supported(H, True)):
+        if lib.snowllm_rmsnorm_rows_rounded_supported(H, True):
             check(lib.snowllm_rmsnorm_residual_rounded(_p(x), _p(residual), _p(gamma), _p(out),
                                                       H, M, eps, _stream()), "rmsnorm_residual_rounded")
         else:
