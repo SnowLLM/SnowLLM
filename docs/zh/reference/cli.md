@@ -108,6 +108,7 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--limit-mm-per-prompt` | `4` | 每个请求允许携带的图片数。 |
+| `--vision-head` | 配方选择或自动识别 | 加载模型目录中指定的 GGUF 视觉头。设为 `none` 可仅加载文本模型。 |
 | `--allow-image-urls` | 关闭 | 允许获取 HTTP(S) 图片；data URL 始终可用。 |
 
 ## 诊断 {#diagnostics}

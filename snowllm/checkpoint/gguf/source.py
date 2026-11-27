@@ -63,7 +63,12 @@ def find_dspark_gguf(root: str | pathlib.Path) -> pathlib.Path | None:
     return None
 
 
-def find_mmproj(root: str | pathlib.Path) -> pathlib.Path | None:
+def find_mmproj(root: str | pathlib.Path, selected: str | None = None) -> pathlib.Path | None:
+    if selected is not None:
+        path = pathlib.Path(root) / selected
+        if not path.is_file():
+            raise SnowLLMError(f"selected vision head is missing: {path}")
+        return path
     got = sorted(pathlib.Path(root).glob("mmproj-*.gguf"))
     return got[0] if got else None
 

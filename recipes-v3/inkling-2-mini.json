@@ -119,6 +119,22 @@
       ]
     }
   },
+  "vision_heads": {
+    "gguf": {
+      "BF16": {
+        "file": "mmproj-BF16.gguf",
+        "bytes": 641805760
+      },
+      "F16": {
+        "file": "mmproj-F16.gguf",
+        "bytes": 639348160
+      },
+      "F32": {
+        "file": "mmproj-F32.gguf",
+        "bytes": 1273048512
+      }
+    }
+  },
   "variants": {
     "ud-q4-k-m": {
       "precision": "UD-Q4_K_M",

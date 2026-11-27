@@ -21,6 +21,49 @@ def recipe(**updates):
 
 
 class RecipeCompatibilityTests(unittest.TestCase):
+    def test_vision_selection_reuses_weights_and_loads_exact_projector(self):
+        from snowllm import cli
+        book = recipes.catalogue(bundle=True)
+        ink = recipes.find('b/inkling-2-mini:ud-q4-k-m-dspark', book)
+        mini = recipes.find('b/minicpm-v-4.7-35b-a3b:q4-k-m-dspark', book)
+        for base, key, filename, delta in (
+            (ink, 'bf16', 'mmproj-BF16.gguf', 641805760),
+            (mini, 'f16-4x', 'mmproj-model-f16-4x.gguf', 910491648 - 1119575840),
+            (mini, 'none', None, -1119575840),
+        ):
+            with self.subTest(key=key):
+                ref = base.ref + ':vision=' + key
+                chosen = recipes.find(ref, book)
+                self.assertEqual(chosen.ref, ref)
+                self.assertEqual((chosen.dir, chosen.spec, chosen.defaults), (base.dir, base.spec, base.defaults))
+                self.assertEqual(chosen.bytes, base.bytes + delta)
+                self.assertEqual(chosen.sources[0].include, [p for p in base.sources[0].include if not p.startswith('mmproj-')])
+                self.assertEqual([vars(s) for s in chosen.sources[1:len(base.sources)]], [vars(s) for s in base.sources[1:]])
+                if filename:
+                    source = chosen.sources[-1]
+                    self.assertEqual((source.repo, source.revision, source.subdir, source.include),
+                                     (base.repo, base.revision, 'vision', [filename]))
+                self.assertEqual('image' in chosen.raw['modalities'], bool(filename))
+                with patch.object(recipes, 'locate', return_value=(Path('/example'), chosen)):
+                    _, args, _, _ = cli.prepare([ref])
+                    self.assertEqual(args.vision_head, 'vision/' + filename if filename else 'none')
+        with self.assertRaisesRegex(SnowLLMError, 'no vision head'):
+            recipes.find('b/qwen3.8-flash-next:q4-fast:none:vision=bf16', book)
+        alias = recipes.find('b/inkling-2-mini-ud-q4-k-m-dspark:vision=bf16', book)
+        self.assertEqual(alias.dir, ink.dir)
+        self.assertEqual(alias.raw['vision_file'], 'vision/mmproj-BF16.gguf')
+
+    def test_old_official_catalogue_inherits_heads_only_for_matching_sources(self):
+        model = json.loads((ROOT / 'recipes-v3/inkling-2-mini.json').read_text())
+        del model['vision_heads']
+        ref = 'inkling-2-mini:ud-q4-k-m-dspark:vision=f16'
+        book = recipes._catalogue({'models': [model]}, recipes.CATALOGUE_URL)
+        self.assertEqual(recipes.find(ref, book).raw['vision_file'], 'vision/mmproj-F16.gguf')
+        model['variants']['ud-q4-k-m']['revision'] = 'c' * 40
+        book = recipes._catalogue({'models': [model]}, recipes.CATALOGUE_URL)
+        with self.assertRaisesRegex(SnowLLMError, 'no vision head'):
+            recipes.find(ref, book)
+
     def test_dflash_block_accepts_integers_in_the_verification_range(self):
         from snowllm.hub.model_recipes import validate_parameter
         model = json.loads((ROOT / 'recipes-v3/qwen3.8-flash-next.json').read_text())
