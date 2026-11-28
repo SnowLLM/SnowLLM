@@ -70,6 +70,17 @@ class SingleModelPathTests(unittest.IsolatedAsyncioTestCase):
             await first.close()
             await second.close()
 
+    async def test_stream_can_start_after_the_request_finishes(self):
+        engine = async_engine_class().AsyncEngine(FakeEngine())
+        try:
+            first, second = (engine.submit([i], SimpleNamespace()) for i in (1, 2))
+            engine.start()
+            self.assertEqual([t async for t in engine.stream(first)], [42])
+            self.assertTrue(second.done)
+            self.assertEqual([t async for t in engine.stream(second)], [42])
+        finally:
+            await engine.close()
+
     async def test_standalone_keeps_serving_after_a_failed_step(self):
         module = async_engine_class()
         native = FakeEngine()

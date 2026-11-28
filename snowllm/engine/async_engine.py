@@ -161,6 +161,10 @@ class AsyncEngine:
         return r
 
     async def stream(self, r: Request) -> AsyncIterator[int]:
+        if r.done and id(r) not in self._queues:
+            for token in r.out:
+                yield token
+            return
         q = self._queues[id(r)]
         try:
             while True:
