@@ -101,7 +101,8 @@ def tokenizer_json(g: GGUF) -> dict:
         "model": {
             "type": "BPE", "dropout": None, "unk_token": None,
             "continuing_subword_prefix": "", "end_of_word_suffix": "",
-            "fuse_unk": False, "byte_fallback": False, "ignore_merges": pre == "inkling2",
+            "fuse_unk": False, "byte_fallback": False,
+            "ignore_merges": pre in ("inkling2", "lfm2") or (pre == "glm4" and g.arch == "glm5-next"),
             "vocab": vocab, "merges": list(g.need("tokenizer.ggml.merges")),
         },
     }
