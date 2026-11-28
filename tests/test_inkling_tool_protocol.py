@@ -48,6 +48,20 @@ class InklingToolProtocolTest(unittest.IsolatedAsyncioTestCase):
                          [(0, "write", args), (1, "read", {})])
         self.assertNotEqual(calls[0].call_id, calls[1].call_id)
 
+    async def test_repeated_thinking_frames_and_literal_tags(self):
+        frames = [(self.TEXT, "<think>literal</think>"), (self.THINKING, "plan one"),
+                  (self.THINKING, "plan two"), (self.TEXT, "answer")]
+        tokens = [t for channel, body in frames for t in (self.ROLE, channel, *map(ord, body), self.END)]
+        reasoning, content, *_ = await self.generate(tokens, None)
+        self.assertEqual(reasoning, "plan oneplan two")
+        self.assertEqual(content, "<think>literal</think>answer")
+
+    async def test_stop_across_adjacent_text_frames(self):
+        tokens = [self.ROLE, self.TEXT, *map(ord, "before E"), self.END,
+                  self.ROLE, self.TEXT, *map(ord, "ND after"), self.END]
+        _, content, _, request, _ = await self.generate(tokens, None, stop=["END"])
+        self.assertEqual((content, request.stop_sequence), ("before ", "END"))
+
     async def test_nonfinite_arguments_do_not_hide_the_next_call(self):
         good = self.frame("read", {"name": "read", "args": {"text": "NaN", "value": 1.25}})
         for number in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400"):

@@ -182,72 +182,74 @@ class Finish:
 
 async def _run(
     prompt: list[int], req: Common, mm: dict | None = None, *, native_tools: dict | None = None,
-) -> AsyncIterator[tuple[str, Request, tool_parser.ToolCall | None]]:
+) -> AsyncIterator[tuple[str | ContentDelta | ReasoningDelta, Request, tool_parser.ToolCall | None]]:
     eng = serving().engine
     tok = serving().tokenizer
     at = stops(req)
     channels = (getattr(getattr(serving(), "model", None), "chat_channels", None)
                 if not isinstance(req, CompletionRequest) else None)
     decode = partial(tok.decode, skip_special_tokens=True) if req.skip_special_tokens else tok.decode
-    committed = ""
     in_thinking = False
 
     r = eng.submit(prompt, params(req, max_new(req, len(prompt))),
                    rope_factor=resolve_alias(req.model)[1].factor, **(mm or {}))
     stop_ids = eng.engine.stop_token_ids
     out: list[int] = []
-    sent = cut = ""
-    seen = False
+    prefix = text = ""
+    sent = 0
+
+    def pending(final: bool):
+        nonlocal sent
+        if text.endswith("�"):
+            return "", False
+        cut, hit = _cut(text, at)
+        visible = cut if final or hit else tool_parser.holdback(cut, *at)[0]
+        delta = visible[sent:]
+        sent += len(delta)
+        if hit:
+            r.stop_sequence = next(s for s in at if s and text.find(s) == len(cut))
+            r.finish_reason = "stop"
+            eng.abort(r)
+        if channels and delta:
+            return (ReasoningDelta(delta) if in_thinking else ContentDelta(delta)), hit
+        return delta, hit
+
     stream = eng.stream(r)
     if native_tools is not None:
         stream = tool_parser.inkling_tool_frames(stream, channels, serving().model.tool_invoke_id,
                                                   decode, native_tools, at)
     async for t in stream:
-        if isinstance(t, tool_parser.ToolCall):
-            if len(cut) > len(sent):
-                yield cut[len(sent):], r, None
-            yield "", r, t
-            committed = cut = sent = ""
-            out.clear()
-            seen = True
+        call = isinstance(t, tool_parser.ToolCall)
+        if not call and t in stop_ids:
             continue
-        if t in stop_ids:
-            continue
-        if channels and t in channels:
-            committed += decode(out)
-            out.clear()
-            channel = channels[t]
-            if channel == "thinking" and not in_thinking:
-                committed += THINK_OPEN
-            elif in_thinking and channel in ("end", "text"):
-                committed += THINK_CLOSE
-            in_thinking = channel == "thinking"
-        else:
+        channel = channels.get(t) if channels and not call else None
+        boundary = call or channel is not None
+        if not boundary:
             out.append(t)
-        text = committed + decode(out)
-        if text.endswith("�"):
-            continue
-        cut, hit = _cut(text, at)
-        vis = cut if hit else tool_parser.holdback(cut, *at)[0]
-        if len(vis) > len(sent):
-            yield vis[len(sent):], r, None
-            seen = True
-            sent = vis
+            text = prefix + decode(out)
+        switch_channel = channel is not None and in_thinking != (channel == "thinking")
+        delta, hit = pending(final=call or switch_channel)
+        if delta or hit:
+            yield delta, r, None
         if hit:
-            r.stop_sequence = next(s for s in at if s and text.find(s) == len(cut))
-            r.finish_reason = "stop"
-            eng.abort(r)
-            break
-    if len(cut) > len(sent) or not seen:
-        yield cut[len(sent):], r, None
+            return
+        if boundary:
+            if call:
+                yield "", r, t
+            in_thinking = channel == "thinking"
+            out.clear()
+            # A stop string can straddle consecutive frames in the same channel.
+            prefix = text[sent:]
+            text, sent = prefix, 0
+    delta, _ = pending(final=True)
+    yield delta, r, None
 
 
 async def generate(prompt: list[int], req: Common, *, reasoning: bool,
                    types: dict | None, mm: dict | None = None) -> AsyncIterator[object]:
     model = getattr(serving(), "model", None)
     split = ReasoningSplitter(reasoning, detect_open=not isinstance(req, CompletionRequest)
-                              and (serving().think_open_id is not None or
-                                   getattr(model, "chat_channels", None)))
+                              and serving().think_open_id is not None)
     native_tools = types if getattr(model, "tool_invoke_id", None) is not None else None
     tp = tool_parser.StreamingToolParser(types) if types is not None and native_tools is None else None
     idx = 0
@@ -275,7 +277,10 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
             for event in emit((call,)):
                 yield event
             continue
-        rc, ct = split.push(text)
+        if isinstance(text, ReasoningDelta):
+            yield text
+            continue
+        rc, ct = ("", text.text) if isinstance(text, ContentDelta) else split.push(text)
         if rc:
             yield ReasoningDelta(rc)
         for ev in emit_content(ct):
