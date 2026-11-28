@@ -451,7 +451,8 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
     if report is not None:
         report.max_host_offload = placement.max_host_bytes(empty, (eligible, by))
     print('[planner] planning KV cache and workspace', flush=True)
-    needed = dry_need(lambda: build(empty, offload=None), cfg, kv, 0)
+    needed = max(dry_need(lambda: build(empty, offload=None), cfg, kv, 0),
+                 kv.get('minimum_host_savings', 0))
     fixed = kv.get('fixed_weight_map')
     disk_floor = kv.get('minimum_disk_savings', 0)
     if needed <= 0 and not fixed and not disk_floor:
@@ -568,6 +569,7 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
     if eligibility is not None:
         model._placement_eligibility = eligibility
     if automatic:
+        model._initial_host_bytes = dmap.host_bytes
         model._placement_allocations = tuple(allocations)
         plan = getattr(model, 'moe_offload_plan', None)
         # Allocated I/O staging is already reflected in MemAvailable.

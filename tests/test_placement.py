@@ -60,7 +60,7 @@ class PlacementTests(unittest.TestCase):
                                 disk_candidates=range(1, 6))
 
     def test_measured_startup_shortfall_uses_realized_disk_savings(self):
-        from snowllm.cli import _start_with_disk_retry
+        from snowllm.cli import _start_with_placement_retry
         from snowllm.errors import CapacityError
         kv = {'memory_auto': True, 'max_disk_bytes': 400}
         first = SimpleNamespace(config={'num_experts_per_tok': 2}, moe_offload_plan=Mock(disk_saved_bytes=160))
@@ -68,7 +68,7 @@ class PlacementTests(unittest.TestCase):
         load = Mock(side_effect=[first, second])
         start = Mock(side_effect=[CapacityError('GPU', gpu_shortfall=24), 'ready'])
         with patch('snowllm._platform.release_device_cache'):
-            self.assertEqual(_start_with_disk_retry(load, start, kv), (second, 'ready'))
+            self.assertEqual(_start_with_placement_retry(load, start, kv), (second, 'ready'))
         self.assertEqual(kv['minimum_disk_savings'], 184)
         first.moe_offload_plan.close.assert_called_once_with()
         second.moe_offload_plan.close.assert_not_called()
@@ -84,14 +84,14 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(build.call_args.kwargs, {'offload': 32})
 
     def test_measured_retry_respects_explicit_settings_and_disk_limit(self):
-        from snowllm.cli import _start_with_disk_retry
+        from snowllm.cli import _start_with_placement_retry
         from snowllm.errors import CapacityError
         model = SimpleNamespace(config={'num_experts_per_tok': 2}, moe_offload_plan=Mock(disk_saved_bytes=160))
         for auto, limit, shortage in ((False, 400, 24), (True, 180, 24), (True, 400, 0)):
             with self.subTest(auto=auto, limit=limit, shortage=shortage), self.assertRaises(CapacityError):
                 load = Mock(return_value=model)
                 try:
-                    _start_with_disk_retry(load, Mock(side_effect=CapacityError('GPU', gpu_shortfall=shortage)),
+                    _start_with_placement_retry(load, Mock(side_effect=CapacityError('GPU', gpu_shortfall=shortage)),
                                            {'memory_auto': auto, 'max_disk_bytes': limit})
                 finally:
                     load.assert_called_once()
@@ -188,6 +188,61 @@ class PlacementTests(unittest.TestCase):
         segments = [dict(device=0, stream=0, segment_type='small', blocks=parts)]
         self.assertEqual(_reusable_slab_bytes((160,), segments, 0, 0), 0)
         self.assertEqual(_reusable_slab_bytes((80, 80, 80), segments, 0, 0), 160)
+
+    def test_host_only_retry_replans_before_loading(self):
+        from snowllm.cli import _start_with_placement_retry
+        from snowllm.errors import CapacityError
+        model = SimpleNamespace(_automatic_placement=True, _initial_host_bytes=100,
+                                device_map=SimpleNamespace(host_bytes=120))
+        kv = {'memory_auto': True, 'host_offload_allowed': True}
+        start = Mock(side_effect=[CapacityError('GPU', gpu_shortfall=30), 'ready'])
+        with patch('snowllm.models.placement.host_budget', return_value=140), \
+             patch('snowllm._platform.release_device_cache'):
+            self.assertEqual(_start_with_placement_retry(lambda: model, start, kv), (model, 'ready'))
+        self.assertEqual(kv['minimum_host_savings'], 140)
+
+    def test_failed_device_buffer_replans_only_when_its_size_is_known(self):
+        import torch
+        from snowllm.cli import _start_with_placement_retry
+        model = SimpleNamespace(_automatic_placement=True, _initial_host_bytes=100,
+                                device_map=SimpleNamespace(host_bytes=100))
+        for size in (0, 24):
+            with self.subTest(size=size), patch('snowllm.models.placement.host_budget', return_value=140), \
+                 patch('snowllm._platform.release_device_cache'):
+                kv = {'memory_auto': True, 'host_offload_allowed': True}
+                error = torch.OutOfMemoryError('allocating device buffer')
+                error.requested_device_bytes = size
+                start = Mock(side_effect=[error, 'ready'])
+                if size:
+                    _start_with_placement_retry(lambda: model, start, kv)
+                    self.assertEqual(kv['minimum_host_savings'], 124)
+                else:
+                    with self.assertRaises(torch.OutOfMemoryError):
+                        _start_with_placement_retry(lambda: model, start, kv)
+                    start.assert_called_once()
+
+    def test_measured_initial_host_placement_survives_smaller_dry_estimate(self):
+        from snowllm.checkpoint import loader
+        kv = {'host_offload_allowed': True, 'minimum_host_savings': 16}
+        sizes = {'dense': 24}
+        with patch.object(loader, '_check_weight_capacity'), patch.object(loader, 'dry_need', return_value=0), \
+             patch.object(placement, 'auto_budget', return_value=18):
+            host, disk, _ = loader._memory_device_map({}, kv, Mock(), sizes,
+                                                     {'dense': {0: 8, 1: 8, 2: 8}}, 24)
+        self.assertEqual(host.host_bytes, 16)
+        self.assertIsNone(disk)
+
+    def test_repeated_host_shortage_stops_at_reachable_budget(self):
+        from snowllm.cli import _start_with_placement_retry
+        from snowllm.errors import CapacityError
+        model = SimpleNamespace(_automatic_placement=True, _initial_host_bytes=100,
+                                device_map=SimpleNamespace(host_bytes=100))
+        kv = {'memory_auto': True, 'host_offload_allowed': True}
+        load = Mock(return_value=model)
+        with patch('snowllm.models.placement.host_budget', return_value=120), \
+             patch('snowllm._platform.release_device_cache'), self.assertRaises(CapacityError):
+            _start_with_placement_retry(load, Mock(side_effect=CapacityError('GPU', gpu_shortfall=40)), kv)
+        self.assertEqual(load.call_count, 2)
 
     def test_pool_reuses_cached_tensor_blocks_without_offloading_more_weights(self):
         runner = object.__new__(BaseRunner)

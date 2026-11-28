@@ -96,13 +96,16 @@ def _log_mtp_tip(engine) -> None:
         _log('Adaptive MTP tip: consider enabling ' + ' and '.join(tips) + '.')
 
 
-def _start_with_disk_retry(load, start, kv):
+def _start_with_placement_retry(load, start, kv):
     import gc
     from ._platform import release_device_cache
     from .errors import CapacityError
     from .ops._common import capture_host_mappings, release_unused_host_mappings
 
-    if not kv.get('memory_auto') or not kv.get('max_disk_bytes'):
+    from .models.placement import host_budget
+    import torch
+
+    if not kv.get('memory_auto') or not (kv.get('host_offload_allowed') or kv.get('max_disk_bytes')):
         model = load()
         return model, start(model)
     while True:
@@ -110,17 +113,27 @@ def _start_with_disk_retry(load, start, kv):
             model = load()
             try:
                 return model, start(model)
-            except CapacityError as exc:
+            except (CapacityError, torch.OutOfMemoryError) as exc:
+                required = (exc.gpu_shortfall if isinstance(exc, CapacityError)
+                            else getattr(exc, 'requested_device_bytes', 0))
+                if required <= 0:
+                    raise
                 store = getattr(model, 'moe_offload_plan', None)
-                if exc.gpu_shortfall <= 0 or not getattr(model, 'config', {}).get('num_experts_per_tok'):
-                    raise
-                saved = store.disk_saved_bytes if store else 0
-                target = saved + exc.gpu_shortfall
-                if target > kv['max_disk_bytes'] or target <= kv.get('minimum_disk_savings', 0):
-                    raise
-                kv['minimum_disk_savings'] = target
-                _log(f'measured GPU shortfall {exc.gpu_shortfall} bytes; '
-                     f'replanning disk offload for at least {target} bytes of savings')
+                host = 0
+                if kv.get('host_offload_allowed') and getattr(model, '_automatic_placement', False):
+                    host = min(model.device_map.host_bytes + required, host_budget(model))
+                if host > max(kv.get('minimum_host_savings', 0), getattr(model, '_initial_host_bytes', 0)):
+                    kv['minimum_host_savings'] = host
+                    _log(f'replanning initial host placement for {host} bytes after GPU allocation pressure')
+                else:
+                    saved = store.disk_saved_bytes if store else 0
+                    target = saved + required
+                    if (not getattr(model, 'config', {}).get('num_experts_per_tok')
+                            or target > (kv.get('max_disk_bytes') or 0)
+                            or target <= kv.get('minimum_disk_savings', 0)):
+                        raise
+                    kv['minimum_disk_savings'] = target
+                    _log(f'replanning disk offload for at least {target} bytes of savings')
         if store is not None:
             store.close()
         del model, store
@@ -301,7 +314,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
             raise memory_shortage(total-free-limits.gpu_limit(total))
         return engine, free, total, t1
 
-    model, (engine, free, total, t1) = _start_with_disk_retry(load, start, kv)
+    model, (engine, free, total, t1) = _start_with_placement_retry(load, start, kv)
     store = getattr(model, 'moe_offload_plan', None)
     report = memory_report()
     if report is not None and report.values:
