@@ -429,7 +429,8 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
     print('[planner] planning KV cache and workspace', flush=True)
     needed = dry_need(lambda: build(empty, offload=None), cfg, kv, 0)
     fixed = kv.get('fixed_weight_map')
-    if needed <= 0 and not fixed:
+    disk_floor = kv.get('minimum_disk_savings', 0)
+    if needed <= 0 and not fixed and not disk_floor:
         return empty, None, (eligible, by)
     fixed_map = (placement.parse(fixed, sizes, per_layer=by if hash_layers else per_layer,
                                  disk_candidates=disk_candidates) if fixed else None)
@@ -461,7 +462,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             if not fixed and dmap.host_bytes + padding > host_room and padding > reserve:
                 reserve = padding
                 continue
-        if remaining <= 0:
+        if remaining <= 0 and not disk_floor:
             return dmap, None, (eligible, by)
         host_help = not fixed and planner(eligible, sum(eligible.values()), needed, by).host_bytes > dmap.host_bytes
         if disk_limit is None:
@@ -470,7 +471,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             raise memory_shortage(remaining, host_help=host_help)
         if not cfg.get('num_experts_per_tok') and cfg.get('model_type') != 'deepseek_v4':
             raise SnowLLMError('this model has no routed experts to offload')
-        target = max(target, remaining)
+        target = max(target, remaining, disk_floor)
         try:
             with ops.dry_load():
                 probe = build(dmap, offload=target)

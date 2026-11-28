@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 import torch
 
+from ..errors import CapacityError
 from ..defaults import DEFAULT_GPU_UTIL, DEFAULT_MAX_NUM_SEQS, MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK
 
 from .. import ops, term
@@ -26,10 +27,6 @@ from .forward_context import (
     Batch,
     DecodeShape,
 )
-
-
-class CapacityError(SnowLLMError):
-    pass
 
 
 if TYPE_CHECKING:
@@ -224,8 +221,8 @@ class BaseRunner:
                 short = required - self._allow
                 if current() is not None:
                     current().shortfall(short)
-                raise SnowLLMError(f'the runtime memory budget is short by {size(short)}; '
-                                   'reduce the context or offload more weights')
+                raise CapacityError(f'the runtime memory budget is short by {size(short)}; '
+                                    'reduce the context or offload more weights', gpu_shortfall=short)
             self._allow = self._allowance()
 
     def ensure_capacity(self, graph_bytes=0):
@@ -290,7 +287,8 @@ class BaseRunner:
                     lambda n:plan.bytes_for(n)+plan.snapshot_floor+plan.future_bytes<=room,floor-1)
             raise CapacityError(
                 f'{type(self).__name__}: '
-                f'{memory_shortage(missing, target="host" if enabled() else "GPU")}') from exc
+                f'{memory_shortage(missing, target="host" if enabled() else "GPU")}',
+                gpu_shortfall=0 if enabled() else missing) from exc
         future = plan.future_bytes + snapshots * plan.checkpoint_bytes
         prepare_gpu_commit(plan.bytes_for(units) + future)
         return units, snapshots

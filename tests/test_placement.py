@@ -3,7 +3,7 @@ import itertools
 import random
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from snowllm.models import placement
 from snowllm.engine.resources import PoolPlan
@@ -58,6 +58,43 @@ class PlacementTests(unittest.TestCase):
             with self.subTest(spec=spec), self.assertRaises(placement.SnowLLMError):
                 placement.parse(spec, {}, per_layer={'experts': dict.fromkeys(range(6), 10)},
                                 disk_candidates=range(1, 6))
+
+    def test_measured_startup_shortfall_uses_realized_disk_savings(self):
+        from snowllm.cli import _start_with_disk_retry
+        from snowllm.errors import CapacityError
+        kv = {'memory_auto': True, 'max_disk_bytes': 400}
+        first = SimpleNamespace(config={'num_experts_per_tok': 2}, moe_offload_plan=Mock(disk_saved_bytes=160))
+        second = SimpleNamespace(config=first.config, moe_offload_plan=Mock(disk_saved_bytes=256))
+        load = Mock(side_effect=[first, second])
+        start = Mock(side_effect=[CapacityError('GPU', gpu_shortfall=24), 'ready'])
+        with patch('snowllm._platform.release_device_cache'):
+            self.assertEqual(_start_with_disk_retry(load, start, kv), (second, 'ready'))
+        self.assertEqual(kv['minimum_disk_savings'], 184)
+        first.moe_offload_plan.close.assert_called_once_with()
+        second.moe_offload_plan.close.assert_not_called()
+
+    def test_measured_disk_floor_survives_a_smaller_static_estimate(self):
+        from snowllm.checkpoint import loader
+        kv = {'max_disk_bytes': 100, 'minimum_disk_savings': 32}
+        store = SimpleNamespace(host_staging_bytes=0, disk_weight_bytes=48, disk_saved_bytes=40)
+        build = Mock(return_value=SimpleNamespace(moe_offload_plan=store))
+        with patch.object(loader, 'dry_need', return_value=0), patch.object(placement, 'auto_budget', return_value=0):
+            _, target, _ = loader._memory_device_map({'num_experts_per_tok': 2}, kv, build, {}, {}, 0)
+        self.assertEqual(target, 32)
+        self.assertEqual(build.call_args.kwargs, {'offload': 32})
+
+    def test_measured_retry_respects_explicit_settings_and_disk_limit(self):
+        from snowllm.cli import _start_with_disk_retry
+        from snowllm.errors import CapacityError
+        model = SimpleNamespace(config={'num_experts_per_tok': 2}, moe_offload_plan=Mock(disk_saved_bytes=160))
+        for auto, limit, shortage in ((False, 400, 24), (True, 180, 24), (True, 400, 0)):
+            with self.subTest(auto=auto, limit=limit, shortage=shortage), self.assertRaises(CapacityError):
+                load = Mock(return_value=model)
+                try:
+                    _start_with_disk_retry(load, Mock(side_effect=CapacityError('GPU', gpu_shortfall=shortage)),
+                                           {'memory_auto': auto, 'max_disk_bytes': limit})
+                finally:
+                    load.assert_called_once()
 
     def test_maximum_host_offload_uses_eligibility_and_frozen_groups(self):
         sizes = {'experts': 24, 'dense': 6}

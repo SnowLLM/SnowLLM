@@ -96,6 +96,39 @@ def _log_mtp_tip(engine) -> None:
         _log('Adaptive MTP tip: consider enabling ' + ' and '.join(tips) + '.')
 
 
+def _start_with_disk_retry(load, start, kv):
+    import gc
+    from ._platform import release_device_cache
+    from .errors import CapacityError
+    from .ops._common import capture_host_mappings, release_unused_host_mappings
+
+    if not kv.get('memory_auto') or not kv.get('max_disk_bytes'):
+        model = load()
+        return model, start(model)
+    while True:
+        with capture_host_mappings() as mappings:
+            model = load()
+            try:
+                return model, start(model)
+            except CapacityError as exc:
+                store = getattr(model, 'moe_offload_plan', None)
+                if exc.gpu_shortfall <= 0 or not getattr(model, 'config', {}).get('num_experts_per_tok'):
+                    raise
+                saved = store.disk_saved_bytes if store else 0
+                target = saved + exc.gpu_shortfall
+                if target > kv['max_disk_bytes'] or target <= kv.get('minimum_disk_savings', 0):
+                    raise
+                kv['minimum_disk_savings'] = target
+                _log(f'measured GPU shortfall {exc.gpu_shortfall} bytes; '
+                     f'replanning disk offload for at least {target} bytes of savings')
+        if store is not None:
+            store.close()
+        del model, store
+        gc.collect()
+        release_unused_host_mappings(mappings)
+        release_device_cache()
+
+
 @startup_report
 def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks: int | None,
           default_max_tokens: int | None, seed: int | None, profile_dir: str | None,
@@ -193,74 +226,82 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
               host_offload_allowed=limits.host_offload_enabled,
               max_disk_bytes=limits.disk_limit(),
               **draft_kv)
-    model = loader.load(root, device_map=device_map, moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
-                        host_offload=host_offload,
-                        mtp=bool(num_spec) and not dflash, vision=vision_head != 'none',
-                        vision_head=vision_head if vision_head != 'none' else None,
-                        kv=kv)
-    dt = time.time() - t0
-    gib = read_bytes() / (1 << 30)
-    _log(f"loaded in {dt:.1f}s"
-         + (f", {gib:.1f} GiB off disk at {gib * (1 << 30) / dt / 1e9:.2f} GB/s" if gib else ""))
+
+    def load():
+        return loader.load(root, device_map=device_map, moe_cache_experts=moe_cache_experts,
+                           moe_cache_mode=moe_cache_mode, host_offload=host_offload,
+                           mtp=bool(num_spec) and not dflash, vision=vision_head != 'none',
+                           vision_head=vision_head if vision_head != 'none' else None, kv=kv)
+
+    def start(model):
+        nonlocal num_spec
+        dt = time.time() - t0
+        gib = read_bytes() / (1 << 30)
+        _log(f"loaded in {dt:.1f}s"
+             + (f", {gib:.1f} GiB off disk at {gib * (1 << 30) / dt / 1e9:.2f} GB/s" if gib else ""))
+        store = getattr(model, 'moe_offload_plan', None)
+        if store is not None:
+            mode = store.mode if store.active else 'resident'
+            selected = f'auto -> {mode}' if moe_cache_mode == 'auto' else mode
+            _log(f'MoE offload ({selected}): GPU cache holds up to {store.capacity if store.active else 0} routed experts on each of '
+                 f'{len(store.specs) if store.active else 0} disk-cached layers; {len(store.host_layers)} host layers; '
+                 + ('expert cache transfers enabled' if store.active else 'no disk cache transfers'))
+            _log(f'MoE offload: net {store.saved_bytes} bytes ({store.saved_bytes / (1 << 30):.3f} GiB) '
+                 f'saved, host {store.host_bytes / (1 << 30):.3f} GiB + disk net '
+                 f'{store.disk_saved_bytes / (1 << 30):.3f} GiB' +
+                 (f'; disk target {store.offload_target} bytes' if store.offload_target is not None else ''))
+            disk_cache = store.disk_cache if store.active else None
+            if disk_cache is not None:
+                _log('MoE prepacked cache: ' + ', '.join(map(str, disk_cache.directories)) +
+                     '; records are built on first use and striped across directories')
+
+        if dflash:
+            if num_spec:
+                _log(f"--num-spec {num_spec} ignored: --dflash proposes a whole block "
+                     f"in one forward instead of a chain of {num_spec}")
+            num_spec = 0
+        elif num_spec and model.mtp is None:
+            _log(f"--num-spec {num_spec} ignored: {root.name} carries no MTP head "
+                 f"(scripts/make-mtp-gguf.py builds one for a GGUF), decoding plainly")
+            num_spec = 0
+            kv['num_spec'] = 0
+
+        t1 = time.time()
+        engine = Engine(model, num_kv_blocks=num_kv_blocks, max_num_seqs=max_num_seqs,
+                max_model_len=max_model_len, stop_token_ids=eos, seed=seed,
+                enforce_eager=enforce_eager, num_spec=num_spec, kv_int8=kv_int8,
+                mtp_window=mtp_window, mtp_sinks=mtp_sinks, mtp_adaptive=mtp_adaptive,
+                mtp_prompt_lookup=mtp_prompt_lookup, mtp_tool_draft=mtp_tool_draft,
+                dflash_path=dflash, dflash_block=dflash_block,
+                dflash_p_min=(DEFAULT_DSPARK_P_MIN if dflash_p_min is None
+                              else dflash_p_min),
+                dspark_adaptive=dspark_adaptive, dflash_adaptive=dflash_adaptive,
+                prefill_chunk=prefill_chunk, batch_prefill=batch_prefill,
+                account=exact_stats or stats_interval > 0 or telemetry_enabled(), exact_stats=exact_stats,
+                gpu_memory_utilization=kv['util'],
+                prefix_memory_ratio=prefix_memory_ratio, draft_plan=draft,
+                defer_capture=getattr(scheduler, 'defer_capture', False))
+        _log_mtp_tip(engine)
+        from ._platform import device_mem_info
+        release_device_cache()
+        free, total = device_mem_info()
+        if dspark_adaptive and getattr(model.geo, "v41", False):
+            # V4.1 has no captured target graphs, so post-profile weight moves are safe.
+            from .models.placement import ensure_room
+            while total-free > limits.gpu_limit(total) and ensure_room(
+                    model, total-free-limits.gpu_limit(total)):
+                release_device_cache()
+                free, total = device_mem_info()
+        if total-free > limits.gpu_limit(total):
+            if memory_report() is not None:
+                memory_report().shortfall(total-free-limits.gpu_limit(total))
+            engine.runner._discard_pools()
+            from .capacity import memory_shortage
+            raise memory_shortage(total-free-limits.gpu_limit(total))
+        return engine, free, total, t1
+
+    model, (engine, free, total, t1) = _start_with_disk_retry(load, start, kv)
     store = getattr(model, 'moe_offload_plan', None)
-    if store is not None:
-        mode = store.mode if store.active else 'resident'
-        selected = f'auto -> {mode}' if moe_cache_mode == 'auto' else mode
-        _log(f'MoE offload ({selected}): GPU cache holds up to {store.capacity if store.active else 0} routed experts on each of '
-             f'{len(store.specs) if store.active else 0} disk-cached layers; {len(store.host_layers)} host layers; '
-             + ('expert cache transfers enabled' if store.active else 'no disk cache transfers'))
-        _log(f'MoE offload: net {store.saved_bytes} bytes ({store.saved_bytes / (1 << 30):.3f} GiB) '
-             f'saved, host {store.host_bytes / (1 << 30):.3f} GiB + disk net '
-             f'{store.disk_saved_bytes / (1 << 30):.3f} GiB' +
-             (f'; disk target {store.offload_target} bytes' if store.offload_target is not None else ''))
-        disk_cache = store.disk_cache if store.active else None
-        if disk_cache is not None:
-            _log('MoE prepacked cache: ' + ', '.join(map(str, disk_cache.directories)) +
-                 '; records are built on first use and striped across directories')
-
-    if dflash:
-        if num_spec:
-            _log(f"--num-spec {num_spec} ignored: --dflash proposes a whole block "
-                 f"in one forward instead of a chain of {num_spec}")
-        num_spec = 0
-    elif num_spec and model.mtp is None:
-        _log(f"--num-spec {num_spec} ignored: {root.name} carries no MTP head "
-             f"(scripts/make-mtp-gguf.py builds one for a GGUF), decoding plainly")
-        num_spec = 0
-        kv['num_spec'] = 0
-
-    t1 = time.time()
-    engine = Engine(model, num_kv_blocks=num_kv_blocks, max_num_seqs=max_num_seqs,
-            max_model_len=max_model_len, stop_token_ids=eos, seed=seed,
-            enforce_eager=enforce_eager, num_spec=num_spec, kv_int8=kv_int8,
-            mtp_window=mtp_window, mtp_sinks=mtp_sinks, mtp_adaptive=mtp_adaptive,
-            mtp_prompt_lookup=mtp_prompt_lookup, mtp_tool_draft=mtp_tool_draft,
-            dflash_path=dflash, dflash_block=dflash_block,
-            dflash_p_min=(DEFAULT_DSPARK_P_MIN if dflash_p_min is None
-                          else dflash_p_min),
-            dspark_adaptive=dspark_adaptive, dflash_adaptive=dflash_adaptive,
-            prefill_chunk=prefill_chunk, batch_prefill=batch_prefill,
-            account=exact_stats or stats_interval > 0 or telemetry_enabled(), exact_stats=exact_stats,
-            gpu_memory_utilization=kv['util'],
-            prefix_memory_ratio=prefix_memory_ratio, draft_plan=draft,
-            defer_capture=getattr(scheduler, 'defer_capture', False))
-    _log_mtp_tip(engine)
-    from ._platform import device_mem_info
-    release_device_cache()
-    free, total = device_mem_info()
-    if dspark_adaptive and getattr(model.geo, "v41", False):
-        # V4.1 has no captured target graphs, so post-profile weight moves are safe.
-        from .models.placement import ensure_room
-        while total-free > limits.gpu_limit(total) and ensure_room(
-                model, total-free-limits.gpu_limit(total)):
-            release_device_cache()
-            free, total = device_mem_info()
-    if total-free > limits.gpu_limit(total):
-        if memory_report() is not None:
-            memory_report().shortfall(total-free-limits.gpu_limit(total))
-        engine.runner._discard_pools()
-        from .capacity import memory_shortage
-        raise memory_shortage(total-free-limits.gpu_limit(total))
     report = memory_report()
     if report is not None and report.values:
         report.ready(weights=model.device_map.device_bytes + draft.device_bytes,

@@ -6,7 +6,7 @@ import threading
 from fractions import Fraction
 
 from .defaults import DEFAULT_GPU_UTIL
-from .errors import SnowLLMError
+from .errors import CapacityError, SnowLLMError
 
 
 def memory_bytes(value, *, option='memory size', allow_zero=False):
@@ -228,8 +228,8 @@ def memory_shortage(nbytes, *, host_help=False, disk_help=False, target='GPU'):
     constraint = 'GPU-bound with the current placement'
     if host_help:
         constraint = 'GPU shortfall; host offload is limited by available host budget/space'
-    return SnowLLMError(
+    return CapacityError(
         f'GPU memory budget is short by {missing} for the configured context/chunk/concurrency; '
         f'{constraint}; '
         'increase --max-gpu-mem if GPU memory is available, '
-        f'{offload}or reduce --max-model-len, --max-num-seqs or --max-num-batched-tokens')
+        f'{offload}or reduce --max-model-len, --max-num-seqs or --max-num-batched-tokens', gpu_shortfall=nbytes)
