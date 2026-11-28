@@ -4,7 +4,7 @@
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, TypeVar
@@ -253,26 +253,26 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
     idx = 0
     r: Request | None = None
 
-    def emit_split(vis: str, calls: Sequence[tool_parser.ToolCall]) -> Iterator[object]:
+    def emit(events: Iterable[str | tool_parser.ToolCall]) -> Iterator[ContentDelta | ToolCallDone]:
         nonlocal idx
-        if vis:
-            yield ContentDelta(vis)
-        for c in calls:
+        for event in events:
+            if isinstance(event, str):
+                if event:
+                    yield ContentDelta(event)
+                continue
             try:
-                arguments = json.dumps(c.arguments, ensure_ascii=False, allow_nan=False)
+                arguments = json.dumps(event.arguments, ensure_ascii=False, allow_nan=False)
             except (TypeError, ValueError, RecursionError):
                 continue
-            yield ToolCallDone(idx, new_id("call"), c.name, arguments)
+            yield ToolCallDone(idx, new_id("call"), event.name, arguments)
             idx += 1
 
-    def emit_content(ct: str) -> Iterator[object]:
-        if not ct:
-            return
-        yield from emit_split(*(tp.push(ct) if tp else (ct, ())))
+    def emit_content(text: str):
+        return emit(tp.events(text) if tp else (text,))
 
     async for text, r, call in _run(prompt, req, mm, native_tools=native_tools):
         if call is not None:
-            for event in emit_split("", [call]):
+            for event in emit((call,)):
                 yield event
             continue
         rc, ct = split.push(text)
@@ -286,7 +286,8 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
     for ev in emit_content(ct):
         yield ev
     if tp is not None:
-        for ev in emit_split(*tp.finish()):
+        tail, calls = tp.finish()
+        for ev in emit((tail, *calls)):
             yield ev
 
     fr = (r.finish_reason if r else "stop") or "stop"
