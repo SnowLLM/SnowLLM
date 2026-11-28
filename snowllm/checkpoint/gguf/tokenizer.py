@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from ...errors import SnowLLMError
 from . import GGUF
+from . import minicpmv
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerFast
@@ -55,7 +56,7 @@ def tokenizer_json(g: GGUF) -> dict:
         raise SnowLLMError(f"{g.path.name} uses the {model!r} tokenizer; SnowLLM's GGUF reader "
                            f"builds byte-level BPE ('gpt2') tokenizers only")
     pre = str(g.get("tokenizer.ggml.pre", ""))
-    rule = PRE_TOKENIZER.get(pre)
+    rule = PRE_TOKENIZER.get("qwen2" if pre == "qwen35" and minicpmv.is_model(g) else pre)
     if rule is None:
         raise SnowLLMError(
             f"{g.path.name} declares the {pre!r} pre-tokenizer, whose splitting rule SnowLLM does "
@@ -118,9 +119,8 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
         i = g.get(key)
         return None if i is None else tokens[int(i)]
 
-    from .minicpmv import is_model
     extras = {}
-    if is_model(g):
+    if minicpmv.is_model(g):
         from ...models.minicpmv.processing import SPECIAL_TOKENS
         extras["extra_special_tokens"] = SPECIAL_TOKENS
     cls = PreTrainedTokenizerFast

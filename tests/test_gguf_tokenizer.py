@@ -24,6 +24,13 @@ class GGUFTokenizerTests(unittest.TestCase):
             self.assertEqual(tokenizer(arch, pre).encode("xy").ids, [2])
         self.assertEqual(tokenizer("qwen35moe", "qwen35").encode("xy").ids, [0, 1])
 
+    def test_minicpm_splits_combining_marks(self):
+        word = "किताब"
+        mini = tokenizer("qwen35moe", "qwen35", "zyxt")
+        qwen = tokenizer("qwen35moe", "qwen35")
+        self.assertEqual([span for _, span in mini.pre_tokenizer.pre_tokenize_str(word)],
+                         [(0, 1), (1, 3), (3, 5)])
+        self.assertEqual([span for _, span in qwen.pre_tokenizer.pre_tokenize_str(word)], [(0, 5)])
 
 
 if __name__ == "__main__":
