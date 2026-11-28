@@ -22,6 +22,7 @@ let polling = false, catalogLoading = false, modelRoot = null, lastDownloadExit 
 let catalogRequest = 0;
 let logRequest = 0;
 let savedRoot;
+let savedOffloadDir;
 let aliases = [], currentChatModel = null;
 const activeChats = new Map();
 let skipChatDeleteConfirmation = false;
@@ -588,6 +589,12 @@ function renderStatus(next) {
     next.saved_models_dir ?? (modelOverride ? '' : next.models_dir);
   if (document.activeElement !== $('models-dir') && savedRoot !== saved) $('models-dir').value = saved;
   savedRoot = saved;
+  const offloadDir = next.disk_offload_dir || '';
+  if (savedOffloadDir !== offloadDir) $('offload-dir').value = offloadDir;
+  savedOffloadDir = offloadDir;
+  $('offload-override').hidden = !next.moe_cache_dirs_override;
+  $('offload-override').textContent = next.moe_cache_dirs_override
+    ? t('SNOWLLM_MOE_CACHE_DIRS sets the expert cache location to {0}', next.moe_cache_dirs_override) : '';
   const savedUrl = next.saved_recipes_url ?? (recipeOverride ? $('recipes-url').placeholder : next.recipes_url || '');
   const savedLib = next.saved_library_path || '';
   if (document.activeElement !== $('recipes-url') && savedRecipesUrl !== savedUrl) $('recipes-url').value = savedUrl;
@@ -1606,6 +1613,16 @@ $('download-logs-button').addEventListener('click', () => action($('download-log
 $('storage-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { const paths = storagePaths($('models-dir').value); const settings = paths.length > 1 ? { models_dirs: paths } : { models_dir: paths[0] || '' }; renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) })); await refreshCatalog(false); toast(['command-line', 'environment'].includes(status.models_dir_source) ? t("Directory saved to JSON. The startup override is still active.") : t("Model directory saved")); }); });
 $('recipes-settings-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ recipes_url: $('recipes-url').value.trim() || null }) })); await refreshCatalog(true); toast(status.recipes_url_source === 'environment' ? t("Catalogue saved. SNOWLLM_RECIPES_URL still overrides it.") : t("Catalogue saved")); }); });
 $('library-settings-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ library_path: $('library-path').value.trim() || null }) })); toast(status.library_path_source === 'environment' ? t("Library saved. SNOWLLM_LIB still overrides it.") : t("Library saved for the next model load")); }); });
+$('offload-dir-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  action(event.submitter, async () => {
+    const next = await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ disk_offload_dir: $('offload-dir').value.trim() || null }) });
+    renderStatus(next);
+    $('offload-dir').value = next.disk_offload_dir || '';
+    toast(t('Offload directory saved'));
+  });
+});
+$('browse-offload').addEventListener('click', () => openDirectory('offload-dir'));
 $('browse-storage').addEventListener('click', () => openDirectory('models-dir'));
 $('add-storage').addEventListener('click', () => openDirectory('models-dir-add'));
 $('close-directory').addEventListener('click', () => $('directory-dialog').close());

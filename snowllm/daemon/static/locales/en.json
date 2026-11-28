@@ -1,4 +1,10 @@
 {
+  "Disk offload": "Disk offload",
+  "Cache directory": "Cache directory",
+  "Default cache location": "Default cache location",
+  "Used for MoE expert files and streamed vision weights on the next model load. Clear to restore the default.": "Used for MoE expert files and streamed vision weights on the next model load. Clear to restore the default.",
+  "Offload directory saved": "Offload directory saved",
+  "SNOWLLM_MOE_CACHE_DIRS sets the expert cache location to {0}": "SNOWLLM_MOE_CACHE_DIRS sets the expert cache location to {0}",
   "Default ({0})": "Default ({0})",
   "Draft checkpoint · {0}": "Draft checkpoint · {0}",
   "Advanced settings": "Advanced settings",
