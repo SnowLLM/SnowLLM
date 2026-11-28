@@ -102,7 +102,7 @@ def activation(x, kind, scale=None, shift=None):
     if (
         x.dtype == torch.float16
         and kind in ("relu", "silu", "gelu", "sigmoid", "hardsigmoid")
-        and scale is None
+        and scale is None and shift is None
     ):
         if out.device.type != "meta":
             getattr(
@@ -119,9 +119,11 @@ def activation(x, kind, scale=None, shift=None):
     x = dense(x)
     batch, channels, inner = (
         (x.shape[0], x.shape[1], math.prod(x.shape[2:]))
-        if scale is not None
+        if scale is not None or shift is not None
         else (1, 1, x.numel())
     )
+    scale = dense(scale) if scale is not None else None
+    shift = dense(shift) if shift is not None else None
     check(
         lib.snowllm_auxiliary_affine_activation(
             _p(x),
