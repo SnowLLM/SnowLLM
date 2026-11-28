@@ -598,8 +598,14 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
         from .. import ops
         reads = WeightReads()
         vision_budgets = {}
+        vision_cache = None
+        if vrd and (raw.get('model_type') == 'glm5_next' or rd.gguf.get('{arch}.variant') == 'v41_flash'):
+            from .vision_cache import VisionWeightCache
+            vision_cache = VisionWeightCache(vrd.gguf, raw.get('model_type') == 'glm5_next')
 
         def build(dmap=None, **options):
+            if vision_cache is not None and ops.drying() is None:
+                vision_cache.prepare(vrd)
             if enabled() or disk_offload or moe_cache_experts or (dmap and dmap.host_bytes):
                 return materialize(dmap, **options)
             with reads.loading(ops.drying() is not None):
@@ -626,7 +632,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                 from ..models.vision import VisionModel
                 if raw.get("model_type") == "glm5_next" or rd.gguf.get("{arch}.variant") == "v41_flash":
                     from ..models.glm_deepseek_vision import VisionTower
-                    m.visual = VisionTower(vrd, raw["model_type"], budgets=vision_budgets,
+                    m.visual = VisionTower(vrd, raw["model_type"], weights=vision_cache, budgets=vision_budgets,
                                            max_images=(kv or {}).get("max_images", 4))
                     m.multimodal_type = "glm5_next" if m.visual.glm else "deepseek_v41"
                     if m.image_token_id is None:

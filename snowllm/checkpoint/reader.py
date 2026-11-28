@@ -132,6 +132,13 @@ class FileReader:
     def __exit__(self, *_):
         self.close()
 
+    def read_device(self, path, offset, out):
+        if not self._r or self._host_only or not out.is_cuda or not out.is_contiguous():
+            raise SnowLLMError('device reads require an open device reader and a contiguous GPU buffer')
+        check(lib.snowllm_file_reader_read(self._r, os.fsencode(path), offset, out.nbytes,
+                                           out.data_ptr(), torch.cuda.current_stream().cuda_stream),
+              'read packed device weights')
+
     def readv_host(self, path, offsets, sizes, destinations):
         from ..capacity import reserve_host, release_host
         count = len(offsets)

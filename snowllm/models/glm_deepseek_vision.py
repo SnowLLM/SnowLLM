@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 import torch
@@ -75,9 +76,10 @@ def norm_gelu(x, norm, intermediate, work, stat):
 
 
 class VisionTower:
-    def __init__(self, rd, model_type, *, max_images=4, budgets=None):
+    def __init__(self, rd, model_type, *, max_images=4, budgets=None, weights=None):
         g = rd.gguf
         self.glm = model_type == 'glm5_next'
+        self.streamed = weights is not None
         self.max_images = max_images
         self._budgets = {} if budgets is None else budgets
         if self.glm:
@@ -107,13 +109,18 @@ class VisionTower:
         self.theta = float(g.get('{arch}.vision.rope.freq_base', 10000.0))
 
         def linear(stem, weight=None):
+            if weights is not None:
+                return weights.linear(rd, stem)
             bias = rd.tensor(stem + '.bias') if stem + '.bias' in g else None
             return VisionLinear.pack(rd.tensor(stem + '.weight') if weight is None else weight, bias)
 
-        patch = rd.tensor('v.patch_embd.weight')
-        if self.glm:
-            patch = torch.stack((patch, rd.tensor('v.patch_embd.weight.1')), dim=2)
-        self.patch = linear('v.patch_embd', patch.flatten(1))
+        if weights is None:
+            patch = rd.tensor('v.patch_embd.weight')
+            if self.glm:
+                patch = torch.stack((patch, rd.tensor('v.patch_embd.weight.1')), dim=2)
+            self.patch = linear('v.patch_embd', patch.flatten(1))
+        else:
+            self.patch = linear('v.patch_embd')
         self.blocks = []
         for i in range(int(g.need('{arch}.vision.block_count'))):
             p = f'v.blk.{i}.'
@@ -121,9 +128,12 @@ class VisionTower:
                 gate, up = linear(p + 'ffn_gate'), linear(p + 'ffn_up')
                 norms = tuple(rd.tensor(p + 'attn_' + v + '_norm.weight') for v in ('q', 'k'))
             else:
-                fused = rd.tensor(p + 'ffn_gate_up.weight')
-                gate, up = (VisionLinear.pack(w, None) for w in fused.chunk(2))
-                del fused
+                if weights is None:
+                    fused = rd.tensor(p + 'ffn_gate_up.weight')
+                    gate, up = (VisionLinear.pack(w, None) for w in fused.chunk(2))
+                    del fused
+                else:
+                    gate, up = linear(p + 'ffn_gate'), linear(p + 'ffn_up')
                 norms = ()
             self.blocks.append(
                 Block(
@@ -139,8 +149,11 @@ class VisionTower:
             )
         self.post = rd.tensor('v.post_ln.weight' if self.glm else 'v.output_norm.weight')
         merger = 'mm.patch_merger' if self.glm else 'mm.0'
-        weight = rd.tensor(merger + '.weight').reshape(self.out_hidden, h, self.merge, self.merge)
-        self.merge_proj = linear(merger, weight.permute(0, 2, 3, 1).reshape(self.out_hidden, -1))
+        if weights is None:
+            weight = rd.tensor(merger + '.weight').reshape(self.out_hidden, h, self.merge, self.merge)
+            self.merge_proj = linear(merger, weight.permute(0, 2, 3, 1).reshape(self.out_hidden, -1))
+        else:
+            self.merge_proj = linear(merger)
         if self.glm:
             unit = (self.patch_size * self.merge) ** 2
             self.max_tokens = int(g.need('clip.vision.image_max_pixels')) // unit
@@ -190,47 +203,70 @@ class VisionTower:
 
     @torch.inference_mode()
     def encode(self, patches, h, w, out, *, estimate=False):
+        return self.encode_images([(patches, h, w, out)], estimate=estimate)
+
+    @torch.inference_mode()
+    def encode_images(self, images, *, estimate=False):
+        from ..checkpoint.reader import FileReader
         from .vision_layers import check_vision_room
 
         r, width = self.merge, self.hidden
-        gh, gw = -(-h // r), -(-w // r)
         device = 'meta' if estimate else 'cpu'
-        row, col = torch.meshgrid(
-            torch.arange(h, device=device), torch.arange(w, device=device), indexing='ij'
-        )
-        coords = torch.stack((row, col), dim=-1)
-        if self.glm:
-            coords = coords.reshape(gh, r, gw, r, 2).transpose(1, 2)
         inv = self.theta ** (-torch.arange(0, 32, 2, device=device).float() / 32)
-        angle = (coords.reshape(-1, 2, 1) * inv).reshape(h * w, 32).repeat(1, 2)
-        cos, sin = angle.cos(), angle.sin()
-        del angle, coords, row, col
-        offsets = torch.tensor([0, h * w], dtype=torch.int32, device=device)
+        offsets = [0]
+        tables = []
+        cells = 0
+        for patches, h, w, out in images:
+            row, col = torch.meshgrid(torch.arange(h, device=device), torch.arange(w, device=device), indexing='ij')
+            coords = torch.stack((row, col), dim=-1)
+            if self.glm:
+                coords = coords.reshape(h // r, r, w // r, r, 2).transpose(1, 2)
+            angle = (coords.reshape(-1, 2, 1) * inv).reshape(h * w, 32).repeat(1, 2)
+            tables.append((angle.cos(), angle.sin()))
+            del angle, coords, row, col
+            offsets.append(offsets[-1] + h * w)
+            cells += (-(-h // r)) * (-(-w // r))
+        boundaries = torch.tensor(offsets, dtype=torch.int32, device=device)
+        rows = offsets[-1]
         a = ops.Arena()
 
-        def upload(t):
-            return copy_into(a.like(t), t)
-
         def walk():
-            x = a.new(h * w, width)
+            x = a.new(rows, width)
             with a.frame():
-                px = a.new(h * w, self.patch.k)
+                px = a.new(rows, self.patch.k)
                 px.zero_()
-                ops.copy_tensor(px[:, : patches.shape[1]], upload(patches))
+                for i, (patches, h, w, _) in enumerate(images):
+                    with a.frame():
+                        src = copy_into(a.like(patches), patches)
+                        ops.copy_tensor(px[offsets[i]:offsets[i+1], :src.shape[1]], src)
                 self.patch.forward(px, x, None)
-            c, s, cu = upload(cos), upload(sin), upload(offsets)
+            c, s = (a.new(rows, 64, dtype=torch.float32) for _ in range(2))
+            for i, (cos, sin) in enumerate(tables):
+                copy_into(c[offsets[i]:offsets[i+1]], cos)
+                copy_into(s[offsets[i]:offsets[i+1]], sin)
+            cu = a.new(self.max_images + 1, dtype=torch.int32)[:len(offsets)]
+            copy_into(cu, boundaries)
             for block in self.blocks:
                 block.forward(a, x, c, s, cu, self.eps, self.limit)
             rmsnorm_rows(x, self.post, x, self.eps, round_before_weight=self.glm)
             if self.glm:
-                merged = x.view(gh * gw, -1)
+                merged = x.view(cells, -1)
             else:
-                padded = a.new(gh * r, gw * r, width)
-                padded.zero_()
-                copy_into(padded[:h, :w], x.view(h, w, width))
-                merged = a.dense(padded.view(gh, r, gw, r, width).transpose(1, 2)).view(gh * gw, -1)
-            y = a.new(gh * gw, self.out_hidden)
+                merged = a.new(cells, r*r*width)
+                merged.zero_()
+                at = 0
+                for i, (_, h, w, _) in enumerate(images):
+                    gh, gw = -(-h // r), -(-w // r)
+                    dst = merged[at:at+gh*gw].view(gh, gw, r, r, width)
+                    src = x[offsets[i]:offsets[i+1]].view(h, w, width)
+                    for dy in range(min(h, r)):
+                        for dx in range(min(w, r)):
+                            tile = src[dy::r, dx::r]
+                            copy_into(dst[:tile.shape[0], :tile.shape[1], dy, dx], tile)
+                    at += gh * gw
+            y = a.new(cells, self.out_hidden)
             self.merge_proj.forward(merged, y, None, act=0 if self.glm else 2)
+            features = a.like(y)
             if self.glm:
                 z = a.like(y)
                 self.proj.forward(y, z, None)
@@ -238,20 +274,35 @@ class VisionTower:
                     work = a.like(z, torch.float32)
                     stat = a.new(z.shape[0], 1, dtype=torch.float32)
                     norm_gelu(z, self.norm, y, work, stat)
-                gated_projection(a, z, self.gate, self.up, self.down, self.limit, out)
+                gated_projection(a, z, self.gate, self.up, self.down, self.limit, features)
             else:
-                features = a.like(y)
                 self.down.forward(y, features, None)
-                lines = out[1:-1].view(gh, gw + 1, self.out_hidden)
-                ops.copy_tensor(out[0], self.start)
-                ops.copy_tensor(lines[:, :gw], features.view(gh, gw, -1))
-                ops.copy_tensor(lines[:, gw], self.newline.expand(gh, -1))
-                ops.copy_tensor(out[-1], self.end)
+            at = 0
+            for _, h, w, out in images:
+                gh, gw = -(-h // r), -(-w // r)
+                image = features[at:at+gh*gw]
+                if self.glm:
+                    ops.copy_tensor(out, image)
+                else:
+                    lines = out[1:-1].view(gh, gw + 1, self.out_hidden)
+                    ops.copy_tensor(out[0], self.start)
+                    ops.copy_tensor(lines[:, :gw], image.view(gh, gw, -1))
+                    ops.copy_tensor(lines[:, gw], self.newline.expand(gh, -1))
+                    ops.copy_tensor(out[-1], self.end)
+                at += gh * gw
 
         if estimate:
-            a.plan(('vision',), h * w, walk, lifetimes='uses')
+            a.plan(('vision',), rows, walk, lifetimes='uses')
             return a.planner.high
-        a.execute(('vision',), h * w, walk, admit=check_vision_room)
+        from .._platform import release_device_cache
+        try:
+            with ExitStack() as resources:
+                if self.streamed:
+                    a.vision_reader = resources.enter_context(FileReader(1, 1 << 20, 2))
+                a.execute(('vision',), rows, walk, admit=check_vision_room)
+        finally:
+            a.release()
+            release_device_cache()
 
 
 def prepare(model, tokenizer, messages, images, **kwargs):
@@ -307,44 +358,59 @@ def prepare(model, tokenizer, messages, images, **kwargs):
     embeds = v.post.new_empty(total, v.out_hidden)
     offset = 0
 
-    for im, (h, w), count in zip(images, grids, sizes):
-        rows = h * w
-        rgb_bytes = rows * v.patch_size**2 * 3
-        if v.glm:
-            source_pixels = im.width * im.height
-            alpha = 'A' in im.getbands() or im.info.get('transparency') is not None
-            # PIL RGB(A) rasters and the packed RGB bytes used to construct the NumPy input.
-            convert = source_pixels * ((3 if alpha else 1) * 4 + 2 * 3)
-            resize = source_pixels * (3 + 4) + 4 * (w * v.patch_size) * im.height + rgb_bytes * 4
-            # Patchification and concatenation can hold both float32 temporal planes twice.
-            preprocessing = max(convert, resize, source_pixels * 3 + rgb_bytes * (1 + 2 * 2 * 4))
-            patch_bytes = rgb_bytes * 2 * 4
-        else:
-            # Pillow can hold a horizontal resize pass at source height before padding.
-            target_width = w * v.patch_size
-            converted = 0 if im.mode == 'RGB' else im.width * im.height * 4
-            resize = converted + 4 * target_width * im.height + 2 * h * v.patch_size * target_width * 4
-            preprocessing = max(resize, rgb_bytes * (1 + 1 + 4 + 2))
-            patch_bytes = rgb_bytes * 2
-        # The two-axis int64 coordinates coexist with FP32 angles, cosine and sine.
-        rope_bytes = (h + w) * 8 + rows * (2 * 8 + 3 * 64 * 4) + 16 * 4 + 2 * 4
-        host_bytes = max(preprocessing, patch_bytes + rope_bytes)
-        try:
-            reserve_host(host_bytes)
-        except SnowLLMError as exc:
-            raise ValueError(str(exc)) from exc
-        try:
+    batch = []
+    batch_tokens = 0
+    with ExitStack() as storage:
+        for im, (h, w), count in zip(images, grids, sizes):
+            if batch and batch_tokens + count > v.max_tokens:
+                v.encode_images(batch)
+                batch.clear()
+                storage.close()
+                batch_tokens = 0
+            rows = h * w
+            rgb_bytes = rows * v.patch_size**2 * 3
             if v.glm:
-                enc = processor(images=im, return_tensors='np')
-                if enc.image_grid_thw.tolist() != [[1, h, w]]:
-                    raise ValueError("GLM image processor and planned grid disagree")
-                pixels = torch.from_numpy(enc.pixel_values)
-                del enc
+                source_pixels = im.width * im.height
+                alpha = 'A' in im.getbands() or im.info.get('transparency') is not None
+                # PIL RGB(A) rasters and the packed RGB bytes used to construct the NumPy input.
+                convert = source_pixels * ((3 if alpha else 1) * 4 + 2 * 3)
+                resize = source_pixels * (3 + 4) + 4 * (w * v.patch_size) * im.height + rgb_bytes * 4
+                # Patchification and concatenation can hold both float32 temporal planes twice.
+                preprocessing = max(convert, resize, source_pixels * 3 + rgb_bytes * (1 + 2 * 2 * 4))
+                patch_bytes = rgb_bytes * 2 * 4
             else:
-                pixels = patches(im, h, w, v.patch_size)
-            v.encode(pixels, h, w, embeds[offset : offset + count])
-            del pixels
-        finally:
-            release_host(host_bytes)
-        offset += count
+                # Pillow can hold a horizontal resize pass at source height before padding.
+                target_width = w * v.patch_size
+                converted = 0 if im.mode == 'RGB' else im.width * im.height * 4
+                resize = converted + 4 * target_width * im.height + 2 * h * v.patch_size * target_width * 4
+                preprocessing = max(resize, rgb_bytes * (1 + 1 + 4 + 2))
+                patch_bytes = rgb_bytes * 2
+            # The two-axis int64 coordinates coexist with FP32 angles, cosine and sine.
+            rope_bytes = (h + w) * 8 + rows * (2 * 8 + 3 * 64 * 4) + 16 * 4 + 2 * 4
+            host_bytes = max(preprocessing, patch_bytes + rope_bytes)
+            try:
+                reserve_host(host_bytes)
+            except SnowLLMError as exc:
+                raise ValueError(str(exc)) from exc
+            try:
+                if v.glm:
+                    enc = processor(images=im, return_tensors='np')
+                    if enc.image_grid_thw.tolist() != [[1, h, w]]:
+                        raise ValueError("GLM image processor and planned grid disagree")
+                    pixels = torch.from_numpy(enc.pixel_values)
+                    del enc
+                else:
+                    pixels = patches(im, h, w, v.patch_size)
+                batch.append((pixels, h, w, embeds[offset : offset + count]))
+                del pixels
+            except BaseException:
+                release_host(host_bytes)
+                raise
+            retained = patch_bytes + rope_bytes
+            release_host(host_bytes - retained)
+            storage.callback(release_host, retained)
+            offset += count
+            batch_tokens += count
+        if batch:
+            v.encode_images(batch)
     return dict(prompt=prompt, embeds=embeds, embed_rows=indices)

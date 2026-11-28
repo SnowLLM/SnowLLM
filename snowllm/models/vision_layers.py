@@ -24,7 +24,7 @@ class VisionLinear(NamedTuple):
             padded = torch.zeros(np, kp, dtype=torch.bfloat16, device=weight.device)
             padded[:n, :k].copy_(weight)
             weight = padded
-        if np != n:
+        if np != n and bias is not None:
             padded = torch.zeros(np, dtype=torch.bfloat16, device=bias.device)
             padded[:n].copy_(bias)
             bias = padded
