@@ -20,12 +20,15 @@ class PackedVisionTests(unittest.TestCase):
         weights = {'v.blk.0.ffn_gate_up.weight': torch.randn(256, 128, dtype=torch.bfloat16),
                    'mm.0.weight': torch.randn(120, 9 * 128, dtype=torch.bfloat16),
                    'mm.0.bias': torch.randn(120, dtype=torch.bfloat16)}
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, SNOWLLM_CONFIG=str(Path(root, 'config.json'))):
             source = Path(root, 'vision.gguf')
             source.touch()
             g = SimpleNamespace(parts=[source], tensors=weights)
             rd = SimpleNamespace(gguf=weights, tensor=lambda name: weights[name].cuda())
+            config = Path(root, 'config.json')
+            config.write_text('{"disk_offload_dir": "offload"}')
             cache = VisionWeightCache(g, False)
+            self.assertEqual(cache.path.parent, Path(root, 'offload', 'vision'))
             cache.prepare(rd)
             self.assertEqual(cache.path.stat().st_size, cache.size)
             with patch.object(VisionWeightCache, '_pack', side_effect=AssertionError('repacked')):

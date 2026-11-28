@@ -10,6 +10,7 @@ import torch
 
 from .. import ops
 from .._capi import ABI_VERSION
+from ..config import disk_offload_directory
 from ..capacity import release_host, reserve_host
 from ..models.geometry import pad_gemm_n
 from ..models.vision_layers import VisionLinear, check_vision_room
@@ -23,8 +24,10 @@ def cache_path(parts, version):
         identity.append((str(part.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
     key = hashlib.sha256(repr((version, ABI_VERSION, arch, identity)).encode()).hexdigest()
-    root = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
-    return root / 'snowllm' / 'vision' / (key + '.bin')
+    root = disk_offload_directory()
+    if root is None:
+        root = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'snowllm'
+    return root / 'vision' / (key + '.bin')
 
 
 @dataclass(frozen=True)

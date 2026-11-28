@@ -15,6 +15,7 @@ import torch
 
 from .. import _hip_memory
 from .._capi import SnowLLMError, check, lib
+from ..checkpoint.expert_cache import expert_cache_directories
 from ..capacity import release_host, reserve_host
 from ._common import _p, _stream, drying, empty_bytes, host_memory, zero_bytes
 from .inference import _weights
@@ -339,6 +340,7 @@ class Store:
         self.resources = contextlib.ExitStack()
         self._close = weakref.finalize(self, self.resources.close)
         if self.active and not self.dry:
+            self.directories = expert_cache_directories() or (Path.home() / '.cache' / 'snowllm' / 'experts',)
             try:
                 self._open()
             except BaseException:
@@ -419,14 +421,7 @@ class Store:
     def _spool(self, layer, records, source, count):
         if self.dry:
             return
-        roots = os.environ.get('SNOWLLM_MOE_CACHE_DIRS')
-        if roots is None:
-            directory = Path.home() / '.cache' / 'snowllm' / 'experts'
-        else:
-            paths = roots.split(os.pathsep)
-            if any(not p.strip() for p in paths):
-                raise SnowLLMError('SNOWLLM_MOE_CACHE_DIRS contains an empty directory')
-            directory = Path(paths[layer % len(paths)]).expanduser()
+        directory = self.directories[layer % len(self.directories)]
         directory.mkdir(parents=True, exist_ok=True)
         records.file = self.resources.enter_context(tempfile.TemporaryFile(dir=directory, buffering=0))
         stream = torch.cuda.current_stream()
