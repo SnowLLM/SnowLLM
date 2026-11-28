@@ -16,7 +16,7 @@ class InklingToolProtocolTest(unittest.IsolatedAsyncioTestCase):
     def frame(self, tool, value):
         return [self.ROLE, *map(ord, tool), self.INVOKE, *map(ord, json.dumps(value)), self.END]
 
-    async def generate(self, tokens, tools, **options):
+    async def generate(self, tokens, tools, *, decode_text=None, **options):
         request = SimpleNamespace(finish_reason="stop")
 
         async def stream(_):
@@ -31,7 +31,7 @@ class InklingToolProtocolTest(unittest.IsolatedAsyncioTestCase):
                                  engine=SimpleNamespace(stop_token_ids=()))
         state = SimpleNamespace(model=model, model_name="m", aliases={"m": Alias(1, 4096)},
                                 think_open_id=None, sampling={}, default_max_tokens=128,
-                                engine=engine, tokenizer=SimpleNamespace(decode=decode))
+                                engine=engine, tokenizer=SimpleNamespace(decode=decode_text or decode))
         with patch.object(gen, "serving", return_value=state):
             return await gen.collect([1], gen.Common(**options), reasoning=False, types=tools)
 
@@ -61,6 +61,18 @@ class InklingToolProtocolTest(unittest.IsolatedAsyncioTestCase):
                   self.ROLE, self.TEXT, *map(ord, "ND after"), self.END]
         _, content, _, request, _ = await self.generate(tokens, None, stop=["END"])
         self.assertEqual((content, request.stop_sequence), ("before ", "END"))
+
+    async def test_final_replacement_character_and_split_utf8(self):
+        def decode(ids):
+            return bytes(ids).decode(errors="replace")
+
+        for text in ("A�", "A�B", "A中"):
+            tokens = list(text.encode())
+            _, content, *_ = await self.generate(tokens, None, decode_text=decode)
+            self.assertEqual(content, text)
+        _, content, _, request, _ = await self.generate(list("中�".encode()), None, decode_text=decode,
+                                                        stop=["�"])
+        self.assertEqual((content, request.stop_sequence), ("中", "�"))
 
     async def test_nonfinite_arguments_do_not_hide_the_next_call(self):
         good = self.frame("read", {"name": "read", "args": {"text": "NaN", "value": 1.25}})
