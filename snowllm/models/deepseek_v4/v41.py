@@ -147,15 +147,15 @@ class Attention(nn.Module):
         out = a.new(ctx.M, g.hidden)
         with a.frame():
             qr = self.q_norm(ctx, self.q_a(ctx, x))
-            q = self.q_b(ctx, qr).view(ctx.M, 64, 512)
-            rot = ctx.rot[bool(self.ratio)]
-            ops.dsv4_rope_tail(q, *rot)
             plan = b.plans[self.ratio] if self.ratio else None
             if not (b.ced_stage == "replay" and self.layer == max(g.kv_source_layers)):
                 self.write_kv(ctx, lp, x)
             compressed = plan is not None and plan.max_n_comp > 0
             if compressed and self.index_q is not None:
                 self._index(ctx, lp, x, qr, plan)
+            q = self.q_b(ctx, qr).view(ctx.M, 64, 512)
+            rot = ctx.rot[bool(self.ratio)]
+            ops.dsv4_rope_tail(q, *rot)
             attended = a.like(q)
             with a.frame():
                 scratch_bytes = (ops.dsv4_attention_scratch_bytes(b.total_q_blocks, False) if b.block_q else
