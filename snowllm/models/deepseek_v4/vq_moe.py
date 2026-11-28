@@ -33,19 +33,18 @@ class VQMoE(nn.Module):
         if not cur.shape[0]:
             return out
         chunk = self.backend.chunk_rows(self.chunk_size or len(cur))
-        for lo in range(0, cur.shape[0], chunk):
-            hi = min(lo + chunk, cur.shape[0])
-            runs = getattr(ctx, 'modality_runs', ()) or ((lo, hi, False),)
-            with ctx.arena.frame():
-                workspace = ctx.arena.flat(
-                    vq_moe_workspace_bytes(hi - lo, self.experts, self.topk), torch.uint8)
-                for start, end, image in runs:
-                    start, end = max(start, lo), min(end, hi)
-                    if start < end:
-                        bias = self.vision_bias if image else self.bias
-                        execute_vq(self.backend, cur[start:end], self.router, bias, self.experts, self.shared_gate,
-                                   self.shared_up, self.shared_down, out[start:end], workspace, topk=self.topk,
-                                   scale=self.scale, limit=self.limit, normalize=self.normalize)
+        runs = getattr(ctx, 'modality_runs', ()) or ((0, len(cur), False),)
+        parts = [(start, min(start + chunk, hi), image) for lo, hi, image in runs
+                 for start in range(lo, hi, chunk)]
+        widths = {end - start for start, end, _ in parts}
+        with ctx.arena.frame():
+            size = max(vq_moe_workspace_bytes(n, self.experts, self.topk) for n in widths)
+            workspace = ctx.arena.flat(size, torch.uint8)
+            for start, end, image in parts:
+                bias = self.vision_bias if image else self.bias
+                execute_vq(self.backend, cur[start:end], self.router, bias, self.experts, self.shared_gate,
+                           self.shared_up, self.shared_down, out[start:end], workspace, topk=self.topk,
+                           scale=self.scale, limit=self.limit, normalize=self.normalize)
         return out
 
 

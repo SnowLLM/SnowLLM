@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import operator
+from .operation import operator, workspace_capacity
 import ctypes
 import math
 
@@ -43,7 +43,9 @@ def vq_moe_workspace_bytes(rows: int, weight: VQExpertWeight, topk: int) -> int:
     query = (lib.snowllm_vq_moe_normalized_workspace_bytes
              if weight.normalized_book is not None
              else lib.snowllm_vq_moe_workspace_bytes)
-    need = query(max(1, rows), layout.hidden, layout.intermediate, layout.experts, topk)
+    shape = (layout.hidden, layout.intermediate, layout.experts, topk)
+    need = workspace_capacity(('vq_moe', weight.normalized_book is not None, *shape), max(1, rows),
+                              lambda width: query(width, *shape))
     if need == 0:
         raise SnowLLMError("unsupported VQ MoE shape or topk")
     return need if rows else 0
