@@ -120,6 +120,7 @@ class SpecTerminalTests(unittest.TestCase):
         decoder = object.__new__(DFlashDecoder)
         decoder.uniform_verification = decoder.adaptive = True
         decoder.width, decoder.block = 5, 4
+        decoder.verify_hist = [0] * decoder.width
         a, b = (Request([4, 8], SamplingParams(), out=[12], blocks=[0],
                         drafts=drafts, slot=i) for i, drafts in enumerate(([13], [23, 24, 25])))
         decoder.scheduler = Mock()
@@ -209,6 +210,32 @@ class SpecTerminalTests(unittest.TestCase):
                         self.assertEqual(decoder.verify_hist[2], 1)
                     if limit:
                         decoder.adaptive.observe.assert_called_once_with([req], 2, [accepted])
+
+    def test_ragged_verification_counts_offered_drafts_per_request(self):
+        from snowllm import _capi
+        from snowllm.engine.async_engine import AsyncEngine
+        from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
+
+        _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
+        decoder = DSparkDecoder.__new__(DSparkDecoder)
+        decoder.block = 3
+        decoder.init_adaptive(True, 0, True)
+        decoder.stage, decoder.tables = Staging(), TableMirror(2, 1)
+        decoder.slots = StateSlots(2, 1, 2)
+        decoder.sampler = Sampler((), seed=7)
+        decoder.sampler.reserve(6, 16)
+        requests = [Request([1], SamplingParams(temperature=0), out=[2], blocks=[i],
+                            drafts=drafts) for i, drafts in enumerate(([3], [5, 6, 7]))]
+        for req in requests:
+            decoder.slots.take(req)
+        target = torch.tensor([3, 4, 5, 9, 8, 8], device="cuda")
+        decoder.runner = SimpleNamespace(block_size=16, roll_forward=False,
+                                         forward=lambda b: torch.nn.functional.one_hot(target, 16).float())
+        _, kept = decoder.verify_prefixes(requests, [2, 4])
+        self.assertEqual(kept, [2, 2])
+        with patch("builtins.print") as log:
+            AsyncEngine._accept_line(SimpleNamespace(engine=SimpleNamespace(spec=decoder)))
+        self.assertIn("accepted 2/4 drafts (50.0%)", log.call_args.args[0])
 
     def test_native_adaptive_depth_uses_accepted_rows_and_context_limit(self):
         from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder

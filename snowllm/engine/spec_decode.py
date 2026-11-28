@@ -152,6 +152,7 @@ class DSparkScheduling:
         self.scheduler = PrefixScheduler(SPEC_MAX_STEP_ROWS)
         self.confidence = {}
         self.costs = {}
+        self.verify_hist = [0] * (self.block + 1)
 
     def decode_shapes(self, max_num_seqs: int) -> list[DecodeShape]:
         if not self.adaptive or self.uniform_verification:
@@ -229,6 +230,7 @@ class DSparkScheduling:
             if acc is None:
                 while accepted < lengths[i] and row[accepted-1] == r.drafts[accepted-1]:
                     accepted += 1
+            self.verify_hist[lengths[i] - 1] += 1
             kept.append(self._accept(r, row, accepted))
             r.drafts = []
         return b, kept
@@ -247,8 +249,7 @@ class SpecDecoder:
         self.tables, self.stage = tables, stage
         self.num_spec = num_spec
         self.adaptive = adaptive
-        if adaptive:
-            self.verify_hist = [0] * (num_spec + 1)
+        self.verify_hist = [0] * (num_spec + 1)
         self.window, self.sinks = window, sinks
         self.messages = HostArena()
 
@@ -365,8 +366,7 @@ class SpecDecoder:
 
     def _propose_verified(self, batch, pos, cu, total, k, tv, nacc, seq, states, draft_limit,
                           *, terminal=False):
-        if draft_limit is not None:
-            self.verify_hist[k] += len(batch)
+        self.verify_hist[k] += len(batch)
         if terminal:
             return 0, nacc.tolist()
         if draft_limit is None:
@@ -575,13 +575,9 @@ class DFlashDecoder(DSparkScheduling):
             self.inkling_policy = InklingVerifyPolicy(self.width)
             self.short_width = 2
             self.prefix_feedback = {}
-            self.verify_hist = [0] * self.width
-        elif self.block_history is not None:
-            self.verify_hist = [0] * self.width
-        elif dflash_adaptive and block > 2:
+        elif self.block_history is None and dflash_adaptive and block > 2:
             self.short_width = min(3, block - 1)
             self.prefix_feedback = {}
-            self.verify_hist = [0] * self.width
         self.runner.tap_at = {layer: j for j, layer in enumerate(self.geo.tap_layers)}
         if self.runner.taps.shape[1] != self.geo.num_taps * H:
             raise SnowLLMError(f"the runner was built for {self.runner.num_taps} taps, this draft "
@@ -774,8 +770,8 @@ class DFlashDecoder(DSparkScheduling):
         if roll:
             self.runner.linear_advance(i32(sidx), i32(keep), B, T)
 
+        self.verify_hist[T - 1] += B
         if self.adaptive_verification:
-            self.verify_hist[T - 1] += B
             for r, kept in zip(batch, keep):
                 if r.tool_state is not None and r.tool_state.suffix is r.drafts:
                     continue
