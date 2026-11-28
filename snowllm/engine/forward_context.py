@@ -83,6 +83,7 @@ class Batch:
     ced_keep: int = 0
     swa_start: int = 0
     v41_microbatches: int = 0
+    image_ranges: tuple = ()
 
     @property
     def batch_size(self) -> int:
@@ -250,6 +251,8 @@ class Glm5NextContext(ForwardContext):
         self.begin_plan(required=self.require_plan)
         self.embedded, self.sparse = prepare_embedding(
             self.batch,self.embedding_weight,self.max_pools,self.next_ids,self.arena)
+        if self.next_ids is None and self.batch.embeds is not None:
+            self.embedded.index_copy_(0, self.batch.embed_rows, self.batch.embeds)
 
     def workspace(self, n: int) -> None:
         if self.arena is None or not self.plan_workspace:
@@ -260,6 +263,7 @@ class Glm5NextContext(ForwardContext):
 
 @dataclass
 class Dsv4Context(ForwardContext):
+    modality_runs: tuple = ()
     cache: object = None
     geo: object = None
     decode_max_m: int = 1
@@ -300,12 +304,17 @@ class Dsv4Walker:
         if b.ced_stage == "encoder":
             b.ced_keep = cache.plan.ced.retained(b)
         path = (ops.Path.PREFILL if b.is_prefill else ops.Path.DECODE) if path is None else path
-        return Dsv4Context(
+        ctx = Dsv4Context(
             batch=b, M=b.input_ids.numel(), eps=stack.geo.eps,
             path=path,
             arena=self.arena, plan_key=self.plan_key(b, tag, embedded, geo=stack.geo, path=path),
             cache=cache, geo=stack.geo, decode_max_m=self.decode_max_m, embedded=embedded,
             pre_head=pre_head, taps=self.taps, tap_at=self.tap_at)
+        if b.image_ranges:
+            from ..models.deepseek_v4.image_processing import modality_runs
+            end = b.host_seq_lens[0]
+            ctx.modality_runs = modality_runs(b.image_ranges, end-ctx.M, end)
+        return ctx
 
     def bare_context(self, stack: object, rows: int) -> Dsv4Context:
         return Dsv4Context(batch=None, M=rows, eps=stack.geo.eps, path=ops.Path.DECODE,

@@ -4,7 +4,7 @@ import copy
 
 from transformers import PreTrainedTokenizerFast
 
-from .encoding_v41 import _encode_messages_text, merge_tool_messages, sort_tool_results_by_call_order
+from .encoding_v41 import IMAGE_PLACEHOLDER, _encode_messages_text, merge_tool_messages, sort_tool_results_by_call_order
 
 
 class DeepSeekV41Tokenizer(PreTrainedTokenizerFast):
@@ -23,17 +23,23 @@ class DeepSeekV41Tokenizer(PreTrainedTokenizerFast):
         if effort is not None and not (type(effort) is int and 1 <= effort <= 100
                                        or type(effort) is str and effort in ("low", "high", "max")):
             raise ValueError("DeepSeek V4.1 reasoning_effort must be 1–100, low, high, max or none")
+        vision = kwargs.get("vision_inputs", False)
         prompts = []
         for messages in conversations:
             messages = copy.deepcopy(messages)
             for message in messages:
                 content = message.get("content")
+                if isinstance(content, str) and IMAGE_PLACEHOLDER in content:
+                    raise ValueError("provide images as image content blocks")
                 if isinstance(content, list):
-                    if any(block.get("type") != "text" for block in content):
-                        raise ValueError("DeepSeek V4.1 currently accepts text content only")
-                    message["content"] = "\n\n".join(block.get("text", "") for block in content)
-                if "<｜deepseek_image｜>" in (message.get("content") or ""):
-                    raise ValueError("DeepSeek V4.1 vision is not supported yet")
+                    allowed = ("text", "image") if vision else ("text",)
+                    if any(block.get("type") not in allowed for block in content):
+                        raise ValueError(f"DeepSeek V4.1 accepts content blocks of type {allowed}")
+                    if any(IMAGE_PLACEHOLDER in (block.get("text") or "") for block in content):
+                        raise ValueError("provide images as image content blocks")
+                    message["content"] = "\n\n".join(
+                        IMAGE_PLACEHOLDER if block.get("type") == "image" else block.get("text", "")
+                        for block in content)
             if tools:
                 if not messages or messages[0]["role"] != "system":
                     messages.insert(0, {"role": "system", "content": ""})

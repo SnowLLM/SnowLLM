@@ -257,6 +257,8 @@ class DeepSeekV41ForCausalLM(nn.Module):
                 with a.frame():
                     hidden = a.new(ctx.M, g.hidden)
                     self.embed(b.input_ids, hidden)
+                    if b.embeds is not None:
+                        hidden.index_copy_(0, b.embed_rows, b.embeds)
                     ops.dsv4_hc_broadcast(hidden, streams)
             else:
                 ops.dsv4_hc_broadcast(ctx.embedded, streams)

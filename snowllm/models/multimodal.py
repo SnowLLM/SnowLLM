@@ -40,6 +40,9 @@ def prepare(model: object, processor: object, messages: list[dict], images: list
     if images and getattr(model, "multimodal_config", {}).get("model_type") == "inkling2_loop":
         from .inkling2.processing import prepare as inkling_prepare
         return inkling_prepare(model, processor, messages, images, **template_kwargs)
+    if images and getattr(model, "multimodal_type", None) in ("glm5_next", "deepseek_v41"):
+        from .glm_deepseek_vision import prepare as vision_prepare
+        return vision_prepare(model, processor, messages, images, **template_kwargs)
     if images and getattr(model, "multimodal_type", None) == "minicpmv4_7":
         from .minicpmv.processing import prepare as mini_prepare
         return mini_prepare(model, processor, messages, images, **template_kwargs)

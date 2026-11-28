@@ -6,7 +6,7 @@ import torch
 from ... import ops
 from ...errors import SnowLLMError
 from ...ops.allocation import copy_into
-from ..vision_layers import VisionBlock, VisionLinear
+from ..vision_layers import VisionBlock, VisionLinear, check_vision_room
 
 
 class InklingVision:
@@ -67,26 +67,8 @@ class InklingVision:
         self.fc1 = VisionLinear.pack(rd.tensor("mm.1.weight"), None)
         self.fc2 = VisionLinear.pack(rd.tensor("mm.2.weight"), None)
 
-    @staticmethod
-    def check_room(required):
-        from ... import capacity, host_alloc
-        from ..._platform import device_memory_snapshot, release_device_cache
-
-        def available():
-            if host_alloc.enabled():
-                return host_alloc.memory_info()[0]
-            memory = device_memory_snapshot()
-            return memory.allowance(capacity.budget.gpu_limit(memory.total))
-
-        room = available()
-        if required > room:
-            release_device_cache()
-            room = available()
-            if required > room:
-                raise ValueError(f"Inkling image encoding needs {required} bytes, with {max(0, room)} available")
-
     def allocate_output(self, rows):
-        self.check_room(rows * self.out_hidden * self.positions.element_size())
+        check_vision_room(rows * self.out_hidden * self.positions.element_size())
         return self.positions.new_empty((rows, self.out_hidden))
 
     @torch.inference_mode()
@@ -130,4 +112,4 @@ class InklingVision:
             self.fc1.forward(merged, ff, None, act=2)
             self.fc2.forward(ff, out, None)
 
-        arena.execute(("inkling_vision",), n + 1, encode, admit=self.check_room)
+        arena.execute(("inkling_vision",), n + 1, encode, admit=check_vision_room)

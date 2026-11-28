@@ -78,3 +78,21 @@ class VisionBlock:
         if arena is not None:ff = arena.new(m,self.fc1.n)
         self.fc1.forward(ln, ff, scratch, act=self.activation)
         self.fc2.forward(ff, x, scratch, residual=x)
+
+
+def check_vision_room(required):
+    from .. import capacity, host_alloc
+    from .._platform import device_memory_snapshot, release_device_cache
+
+    def available():
+        if host_alloc.enabled():
+            return host_alloc.memory_info()[0]
+        memory = device_memory_snapshot()
+        return memory.allowance(capacity.budget.gpu_limit(memory.total))
+
+    room = available()
+    if required > room:
+        release_device_cache()
+        room = available()
+        if required > room:
+            raise ValueError(f"image encoding needs {required} bytes, with {max(0, room)} available")

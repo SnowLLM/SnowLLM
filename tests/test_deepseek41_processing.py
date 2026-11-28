@@ -47,6 +47,16 @@ class V41ProcessingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tokenizer.apply_chat_template([{"role": "user", "content": [{"type": "image_url"}]}])
 
+    def test_interleaved_images_keep_official_block_separators(self):
+        tokenizer = self.tokenizer()
+        blocks = [{"type": "image"}, {"type": "text", "text": "compare"}, {"type": "image"}]
+        messages = [{"role": "user", "content": blocks}]
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, vision_inputs=True)
+        self.assertTrue(prompt.endswith("<｜deepseek_image｜>\n\ncompare\n\n<｜deepseek_image｜>"))
+        blocks[1]["text"] = "<｜deepseek_image｜>"
+        with self.assertRaisesRegex(ValueError, "image content blocks"):
+            tokenizer.apply_chat_template(messages, tokenize=False, vision_inputs=True)
+
     def test_new_and_old_dsml_streaming(self):
         for space, block in ((" ", " calls"), ("", "tool_calls")):
             text = ('Before\n<' + '｜DSML｜' + block + '>\n<' + '｜DSML｜' + space + 'invoke name="weather">\n'

@@ -148,8 +148,13 @@ IMAGE_TOKEN = "<|image_pad|>"
 
 def image_token_id(g: GGUF) -> int | None:
     tokens = g.need("tokenizer.ggml.tokens")
-    marker = "<|unused_200054|>" if g.arch == "inkling2_loop" else IMAGE_TOKEN
-    return {t: i for i, t in enumerate(tokens)}.get(marker)
+    marker = {"inkling2_loop": "<|unused_200054|>", "glm5-next": "<|image|>"}.get(g.arch, IMAGE_TOKEN)
+    if g.arch == "deepseek4" and g.get("{arch}.variant") == "v41_flash":
+        marker = "<｜deepseek_image｜>"
+    try:
+        return tokens.index(marker)
+    except ValueError:
+        return None
 
 
 def stop_token_ids(g: GGUF) -> tuple[int, ...]:

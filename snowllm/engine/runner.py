@@ -46,6 +46,7 @@ class ForwardResult(NamedTuple):
 
 
 class BaseRunner:
+    vision_bytes = 0
     host_messages = True
     text_only = False
     defer_model_end = False
@@ -70,6 +71,9 @@ class BaseRunner:
         self.block_size = self._pick_block_size(block_size)
         self.ctx_cap = max_blocks_per_seq * self.block_size
         self.context_capacity = context_capacity
+        image_budget = getattr(getattr(model, 'visual', None), 'request_bytes', None)
+        self.vision_bytes = (image_budget(context_capacity.per_request if context_capacity else self.ctx_cap,
+                                          max_num_seqs) if image_budget else 0)
         self.total_kv_blocks = (max_blocks_per_seq if context_capacity is None else
                                 ops.kv_blocks_for(context_capacity.tokens, self.block_size))
         if context_capacity is not None:
@@ -210,17 +214,18 @@ class BaseRunner:
     def _allowance(self, util: float | None = None) -> int:
         free, total = gpu_mem_info()
         return (int(total * (self.gpu_util if util is None else util)) - (total - free)
-                - self.reserve_bytes)
+                - self.reserve_bytes - self.vision_bytes)
 
     def _persistent_capacity(self, required):
         from ..models.placement import ensure_room
         while required > self._allow:
             if not ensure_room(self.model, required - self._allow):
-                from ..memory_report import current
+                from ..memory_report import current, size
+                short = required - self._allow
                 if current() is not None:
-                    current().shortfall(required - self._allow)
-                raise SnowLLMError(f'persistent state and workspace need {required/(1<<30):.2f} GiB; '
-                                   'lower --max-num-seqs/--num-spec or offload more weights')
+                    current().shortfall(short)
+                raise SnowLLMError(f'the runtime memory budget is short by {size(short)}; '
+                                   'reduce the context or offload more weights')
             self._allow = self._allowance()
 
     def ensure_capacity(self, graph_bytes=0):
@@ -370,7 +375,7 @@ class BaseRunner:
         if not self.load_peak_bytes:
             return 0
         return max(0, self._loading_cache_bytes(rows) + self.load_peak_bytes
-                   - self.reserve_bytes - self.fixed_bytes(rows))
+                   - self.reserve_bytes - self.vision_bytes - self.fixed_bytes(rows))
 
     def minimum_bytes(self, rows: int) -> int:
         return self.fixed_bytes(rows) + self._loading_extra(rows)

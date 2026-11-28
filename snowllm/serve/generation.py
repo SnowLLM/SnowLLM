@@ -460,7 +460,7 @@ def prompt_with_images(messages: list[dict], kwargs: dict,
                                  f"--limit-mm-per-prompt ({st.limit_mm_per_prompt})")
     model_type = getattr(getattr(st, "model", None), "multimodal_config", {}).get("model_type")
     messages = _developer_as_system(messages, model_type)
-    msgs, images = _split_images(messages, preserve_mode=model_type == "inkling2_loop")
+    msgs, images = _split_images(messages, preserve_mode=model_type in ("inkling2_loop", "glm5_next"))
     if not images:
         prompt = chat_prompt(msgs, kwargs, tools)
         system_len = _system_prefix_length(msgs, kwargs, tools, prompt)

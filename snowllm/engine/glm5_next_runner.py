@@ -20,7 +20,6 @@ from .forward_context import Glm5NextContext
 class Glm5NextRunner(GraphRunner):
     spec_decoder_type = Glm5NextSpecDecoder
     tunable_rope = False
-    text_only = True
     slots_per_request = 1
 
     def _configure(self):

@@ -161,7 +161,8 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
     tower = find_mmproj(root, vision_head)
     if tower is not None:
         g = GGUF(tower)
-        if g.get("clip.vision.projector_type") == "inkling2v":
+        if (g.get("clip.vision.projector_type") == "inkling2v" or g.get("clip.projector_type") == "glm5v"
+                or g.get("{arch}.sidecar") == "vision" and g.get("{arch}.variant") == "v41_flash"):
             return tok
         if g.get("clip.projector_type") == "minicpmv4_7":
             from ..models.minicpmv.processing import processor
@@ -538,8 +539,11 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
 
     side = find_mtp_gguf(root) if mtp else None
     tower = find_mmproj(root, vision_head) if vision else None
-    with GGUFReader(find_gguf(root)) as rd, \
-            (GGUFReader(side) if side else contextlib.nullcontext()) as mtp_rd:
+    with (
+        GGUFReader(find_gguf(root)) as rd,
+        GGUFReader(side) if side else contextlib.nullcontext() as mtp_rd,
+        GGUFReader(tower) if tower else contextlib.nullcontext() as vrd,
+    ):
         raw = config(rd.gguf)
         cfg = raw.get("text_config", raw)
         mod, load_weights = models.resolve(raw["architectures"])
@@ -573,25 +577,35 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             m.visual = None
             m.multimodal_config = raw
             m.image_token_id = image_token_id(rd.gguf)
-            if tower is not None:
+            if vrd is not None:
                 from ..models.vision import VisionModel
-                with GGUFReader(tower) as vrd:
-                    if raw.get("model_type") == "inkling2_loop":
-                        from ..models.inkling2.vision import InklingVision
-                        m.vision_config = vision_config(vrd.gguf)
-                        m.visual = InklingVision(vrd, m.vision_config)
-                    elif raw.get("model_type") == "minicpmv4_7":
-                        from .gguf import minicpmv
-                        from ..models.minicpmv.vision import MiniCPMVision
-                        m.vision_config = minicpmv.vision_config(vrd.gguf)
-                        m.visual = MiniCPMVision.from_gguf(vrd)
-                    else:
-                        m.vision_config = vision_config(vrd.gguf)
-                        m.visual = VisionModel.from_hf_state(vision_state(vrd), m.vision_config)
+                if raw.get("model_type") == "glm5_next" or rd.gguf.get("{arch}.variant") == "v41_flash":
+                    from ..models.glm_deepseek_vision import VisionTower
+                    m.visual = VisionTower(vrd, raw["model_type"], budgets=vision_budgets,
+                                           max_images=(kv or {}).get("max_images", 4))
+                    m.multimodal_type = "glm5_next" if m.visual.glm else "deepseek_v41"
+                    if m.image_token_id is None:
+                        raise SnowLLMError("the main GGUF tokenizer is missing its image marker")
+                    if not m.visual.glm:
+                        for i, layer in enumerate(m.layers):
+                            layer.moe.vision_bias = vrd.tensor(f"blk.{i}.exp_probs_b_vl.bias", torch.float32)
+                elif raw.get("model_type") == "inkling2_loop":
+                    from ..models.inkling2.vision import InklingVision
+                    m.vision_config = vision_config(vrd.gguf)
+                    m.visual = InklingVision(vrd, m.vision_config)
+                elif raw.get("model_type") == "minicpmv4_7":
+                    from .gguf import minicpmv
+                    from ..models.minicpmv.vision import MiniCPMVision
+                    m.vision_config = minicpmv.vision_config(vrd.gguf)
+                    m.visual = MiniCPMVision.from_gguf(vrd)
+                else:
+                    m.vision_config = vision_config(vrd.gguf)
+                    m.visual = VisionModel.from_hf_state(vision_state(vrd), m.vision_config)
             return m
 
         from ..models import placement
         import os
+        vision_budgets = {}
         legacy = (cfg.get('model_type') == 'deepseek_v4' and
                   (os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or
                    0 < moe_cache_experts < cfg.get('num_experts_per_tok', 0) or
