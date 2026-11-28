@@ -447,6 +447,14 @@ class Store:
                         if not wrote:
                             raise OSError('short write of disk expert')
                         view = view[wrote:]
+            if hasattr(os, 'POSIX_FADV_DONTNEED') and hasattr(os, 'fdatasync'):
+                # Release newly packed pages before writing the next layer.
+                fd = records.file.fileno()
+                os.fdatasync(fd)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
         except BaseException:
             stream.synchronize()
             raise
