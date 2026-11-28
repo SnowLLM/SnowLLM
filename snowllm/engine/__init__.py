@@ -807,7 +807,7 @@ class Engine:
             self._activate_rope(r.rope_factor)
             self._active_factor = r.rope_factor
         hit = (self.cache.lookup(r.prefill_src, r.prefill_len)
-               if self.cache is not None and use_cache and r.embeds is None else None)
+               if self.cache is not None and use_cache and r.cacheable_prefix else None)
         r.cached_tokens = len(hit.tokens) if hit is not None else 0
         ring, pools = self.cache.pages.covered(hit) if hit is not None else (0, 0)
         blocks = self._alloc_blocks(
@@ -945,7 +945,7 @@ class Engine:
         return True
 
     def _system_cache_end(self, r: Request) -> int:
-        if self.cache is None or r.embeds is not None:
+        if self.cache is None or not r.cacheable_prefix:
             return 0
         store = self.cache.store
         # Keep shifted MTP dependencies inside the shared system prefix.
@@ -956,7 +956,7 @@ class Engine:
         def chunk_end(lo: int, hi: int) -> int:
             if lo < system_end < hi:
                 hi = system_end
-            if self.cache is not None and r.embeds is None:
+            if self.cache is not None and r.cacheable_prefix:
                 hi = self.cache.store.prefill_end(lo, hi)
                 aligned = hi // self.cache.pages.align * self.cache.pages.align
                 if aligned > lo:
@@ -984,7 +984,7 @@ class Engine:
         marks, idx = [], []
         latest_end = 0
         backed = self.dflash is None or self._reserve_draft(r, hi - lo)
-        if self.cache is not None and backed and r.embeds is None:
+        if self.cache is not None and backed and r.cacheable_prefix:
             marks = self.cache.store.marks(lo, hi)
             keep = {entry for other in self.running if other is not r
                     for entry in (other.system_entry, other.prefix_entry) if entry is not None}

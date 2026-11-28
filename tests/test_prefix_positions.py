@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+import unittest
+
+import torch
+
+from snowllm.engine import Engine, Request, SamplingParams
+from snowllm.engine.block_manager import BlockAllocator, StateSlots
+from snowllm.engine.prefix_cache import BlockPages, NoResidue, PrefixCache, PrefixStore
+
+
+class PrefixPositionTests(unittest.TestCase):
+    def setUp(self):
+        e = self.engine = Engine.__new__(Engine)
+        e.runner = SimpleNamespace(block_size=2, prefetch_ple=False, admit=lambda *args: True,
+                                   forward=lambda batch: None)
+        e.blocks = BlockAllocator(8, 2)
+        e.slots = StateSlots(1, 1, 1)
+        e.cache = PrefixCache(PrefixStore(BlockPages(e.blocks, 2), NoResidue(), 4))
+        e.dflash = e.spec = None
+        e.running = []
+        e._active_factor = 1.
+        e.prefill_chunk = 4
+        e._prefill = lambda spans: SimpleNamespace(input_ids=torch.arange(spans[0][1], spans[0][2]),
+                                                 need_logits=False)
+
+    def prefill(self, mrope):
+        e = self.engine
+        r = Request([1, 2, 3, 4, 5], SamplingParams(), mrope=mrope, system_prefix_len=4)
+        self.assertTrue(e._admit(r))
+        e.running.append(r)
+        e._prefill_chunk(r)
+        e.blocks.release(r.blocks)
+        e.slots.give_back(r)
+        e.running.remove(r)
+        return r.cached_tokens
+
+    def test_positioned_prompt_does_not_read_or_publish_token_only_state(self):
+        positions = torch.tensor([[0, 1, 1, 2, 3]]).expand(3, -1)
+        self.assertEqual(self.prefill(positions), 0)
+        self.assertFalse(self.engine.cache.entries)
+        self.assertEqual(self.prefill(None), 0)
+        self.assertEqual(self.prefill(positions), 0)
+        self.assertEqual(self.prefill(None), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

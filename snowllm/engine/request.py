@@ -81,6 +81,10 @@ class Request:
     lookup_passages: tuple[list[int], ...] = field(default=(), repr=False)
 
     @property
+    def cacheable_prefix(self) -> bool:
+        return self.embeds is None and self.mrope is None and self.pos_delta == 0
+
+    @property
     def prefill_len(self) -> int:
         return self.replay or len(self.prompt)
 
