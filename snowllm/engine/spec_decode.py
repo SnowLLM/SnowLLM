@@ -722,7 +722,7 @@ class DFlashDecoder(DSparkScheduling):
             for r in batch:
                 r.drafts += [r.last] * (T - 1 - len(r.drafts))
 
-        roll = self.runner.roll_forward
+        roll = T > 1 and self.runner.roll_forward
         sidx = ([self.slots.name(r, 1)[0] for r in batch] if roll
                 else [s for r in batch for s in self.slots.name(r, T)])
         ids = [t for r in batch for t in [r.last] + r.drafts[:T - 1]]
@@ -741,15 +741,16 @@ class DFlashDecoder(DSparkScheduling):
             seq_lens=seq,
             is_prefill=False, num_tokens=B * T,
             state_indices=d_sidx,
-            num_accepted=ones,
-            cu_seqlens=cu, total_q_blocks=ops.prefill_q_plan([T] * B)[0] if self.runner.plan_query_tiles else 0,
-            chunk_decode=True,
+            num_accepted=ones if T > 1 else None,
+            cu_seqlens=cu if T > 1 else None,
+            total_q_blocks=ops.prefill_q_plan([T] * B)[0] if T > 1 and self.runner.plan_query_tiles else 0,
+            chunk_decode=T > 1,
             roll_forward=roll,
             prev_ids=self._ngram_context(batch, T),
             host_ids=ids, host_cu_seqlens=offsets if self.uniform_verification else None,
         )
         logits = self.runner.forward(b)
-        if self.uniform_verification and T == 1:
+        if T == 1:
             tv = self.sampler.sample(logits, batch).view(B, 1)
             nacc = ones
         elif self.sampling is not None:

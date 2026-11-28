@@ -65,6 +65,31 @@ class SpecTerminalTests(unittest.TestCase):
                 self.assertEqual(live.out, [3, 4])
                 self.assertEqual(cache[6].tolist(), [3, 4])
 
+    def test_single_row_dflash_uses_committed_recurrent_state(self):
+        from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
+
+        decoder = DFlashDecoder.__new__(DFlashDecoder)
+        decoder.adaptive = decoder.uniform_verification = False
+        decoder.block = decoder.width = 1
+        decoder.verify_hist = [0]
+        decoder.runner = Mock(block_size=4, prev_context=0, roll_forward=True, plan_query_tiles=False)
+        decoder.sampler = Sampler((), seed=7)
+        decoder.sampler.reserve(1, 16)
+        decoder.sampling = None
+        decoder.propose = Mock()
+        decoder.stage, decoder.tables = Staging(), TableMirror(1, 1)
+        decoder.slots = StateSlots(1, 1, 1)
+        req = Request([1], SamplingParams(temperature=0), out=[2], blocks=[0])
+        decoder.slots.take(req)
+        decoder.runner.forward.return_value = torch.arange(16, device="cuda").float().view(1, -1)
+        decoder.verify_step([req], 1)
+        batch = decoder.runner.forward.call_args.args[0]
+        self.assertFalse(batch.roll_forward)
+        self.assertFalse(batch.chunk_decode)
+        self.assertIsNone(batch.num_accepted)
+        decoder.runner.linear_advance.assert_not_called()
+        self.assertEqual(req.out, [2, 15])
+
     def test_dflash_verification_width_is_shared_and_uses_prior_acceptance(self):
         decoder = object.__new__(DFlashDecoder)
         decoder.width, decoder.short_width = 4, 3
