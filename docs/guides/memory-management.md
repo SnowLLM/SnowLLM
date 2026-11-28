@@ -208,15 +208,15 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 
 Use `--vision-placement disk` to keep large visual projections in the packed disk cache. Image encoding reads the tensors used by the current batch. Measured cache sizes for Inkling 2 Mini BF16, MiniCPM-V 4.7 F16, Qwen3.6-27B BF16 and MinerU-4.1 BF16 were 606.5, 1060.4, 883.7 and 1261.9 MiB respectively. Text-only requests skip these reads. Keeping the head on GPU with `--vision-placement gpu` avoids the per-batch reads.
 
-On a Radeon 8060S configured with 96 GiB of GPU memory, the following single-request configurations served HTTP requests with `--device-map auto --max-host-mem 16GiB`. The health endpoint reported `disk_offloaded_weight_bytes=0` for all three. The two models with vision enabled identified the colors in both one-image and two-image requests.
+On a Radeon 8060S configured with 96 GiB of GPU memory, the following single-request configurations served HTTP requests with `--max-host-mem 16GiB`. The health endpoint reported `disk_offloaded_weight_bytes=0` for all three. The two models with vision enabled identified the colors in both one-image and two-image requests.
 
 | Model | Context / prefill chunk | Host weights | Device use at readiness | GPU budget |
 | --- | ---: | ---: | ---: | ---: |
 | DeepSeek V4 Flash 0731 IQ2_XXS + adaptive DSpark (text) | 409600 / 8192 | 2.15 GiB | 91.02 GiB | 95% |
 | GLM-5.3-Flash UD-IQ2_XXS + adaptive MTP 2, F16 projector | 227328 / 8192 | 13.78 GiB | 89.26 GiB | 95% |
-| DeepSeek V4.1 Flash 1017 VQ/Q4_K + adaptive DSpark, BF16 projector | 226304 / 1024 | 14.84 GiB | 95.21 GiB | 95.5 GiB |
+| DeepSeek V4.1 Flash 1017 VQ/Q4_K + adaptive DSpark, BF16 projector | 226304 / 8192 | 15.83 GiB | 95.46 GiB | 96 GiB |
 
-For the last row use `snowllm b/deepseek-v4.1-flash-1017:vq-q4-k-dspark:vision=bf16 --max-host-mem 16GiB --max-gpu-mem 95.5GiB --max-model-len 226304 --max-num-batched-tokens 1024`. Its Engram tables still require a local SSD. The same context with an 8192-token chunk triggered the host pressure guard during loading. The host weight column excludes temporary loading buffers and the HTTP client.
+For the last row use `snowllm b/deepseek-v4.1-flash-1017:vq-q4-k-dspark:vision=bf16 --max-host-mem 16GiB --host-offload 16210MiB --max-gpu-mem 96GiB --max-model-len 226304 --max-num-batched-tokens 8192`. This places the requested weight groups in host memory during loading. The other two rows use automatic placement. V4.1 reads its Engram tables from local SSD. The host weight column excludes temporary loading buffers and the HTTP client.
 
 DeepSeek-V4.1 and GLM-5.3-Flash stream the selected vision head from a local packed cache. In the following runs, both models answered text, single-image and two-image requests with a 16 GiB host ceiling, a 768-token context, one concurrent request, eager execution and prefix caching disabled. Each text request read zero vision cache bytes. Two 112 × 112 images fit in one group and required the same number of vision cache bytes as a single image.
 
