@@ -206,7 +206,18 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 
 #### Measured memory with image inputs
 
-Both manual placements served single-image and two-image requests in eager mode with a 768-token context, one concurrent request, `--prefix-memory-ratio 0`, a 4 GiB host ceiling, and a 32 GiB disk offload ceiling. Each disk-backed layer kept 240 expert slots on GPU.
+DeepSeek-V4.1 and GLM-5.3-Flash stream the selected vision head from a local packed cache. In the following runs, both models answered text, single-image and two-image requests with a 16 GiB host ceiling, a 768-token context, one concurrent request, eager execution and prefix caching disabled. Each text request read zero vision cache bytes. Two 112 × 112 images fit in one group and required the same number of vision cache bytes as a single image.
+
+| Model | Vision weights resident on GPU | Vision cache read per image group | Text expert placement | Device memory used at readiness / GPU ceiling |
+| --- | ---: | ---: | --- | ---: |
+| GLM-5.3-Flash UD-IQ2_XXS + MTP 2, F16 head | 754 KiB | 1,074.5 MiB | Automatic, 6.07 GiB of host weights, no disk experts | 91.71 / 92 GiB |
+| DeepSeek-V4.1-Flash-1017 VQ/Q4_K + adaptive DSpark, BF16 head | 498 KiB | 925.25 MiB | 316 of 384 experts cached on GPU per layer, 40 disk-backed layers | 92.00 / 94 GiB |
+
+The DeepSeek resident figure includes its image routing biases. The startup budget for image activations, streamed projections and output embeddings was 144.1 MiB for DeepSeek (prefill chunk 128) and 133.9 MiB for GLM (prefill chunk 32). Device memory at readiness includes the text model, allocator and driver. The 16 GiB host ceiling alone did not guarantee a disk-free DeepSeek startup at the 94 GiB GPU ceiling.
+
+On the test machine, encoding one 112 × 112 image took 206 ms with streaming and 123 ms with resident projections for DeepSeek, and 169 ms and 52 ms respectively for GLM. These are medians of three synchronized encoder calls after one warmup with the packed cache already built. Image preprocessing and text generation are outside the timing window.
+
+The following measurements used the earlier GPU-resident vision heads. Both manual placements served single-image and two-image requests in eager mode with a 768-token context, one concurrent request, `--prefix-memory-ratio 0`, a 4 GiB host ceiling, and a 32 GiB disk offload ceiling. Each disk-backed layer kept 240 expert slots on GPU.
 
 | Model and vision head | Host layer | Disk layers | Prefill chunk | Device memory used at readiness / GPU ceiling |
 | --- | --- | --- | ---: | ---: |

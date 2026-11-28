@@ -22,9 +22,11 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 | LFM2.5-8B-A1B | 必须开启 thinking，关闭时 API 返回 HTTP 400。 |
 | MinerU | `mineru-vlm` 仅提供 VLM；`mineru` 提供整套模型，见 [MinerU 接入](../integrations/mineru)。 |
 
-DeepSeek V4.1 和 GLM 需要支持 64 维视觉注意力的 SnowLLM-Kernels。图像输入与磁盘卸载同时使用时，同一份内核库还需包含磁盘专家算子。GLM 的图像预处理依赖 Transformers 的 `Glm5NextImageProcessorPil`。
+DeepSeek V4.1 和 GLM 需要支持 64 维视觉注意力的 SnowLLM-Kernels。若文本 MoE 专家也卸载到磁盘，同一份内核库还需包含磁盘专家算子。GLM 的图像预处理依赖 Transformers 的 `Glm5NextImageProcessorPil`。
 
-可在 WebUI 选择视觉头，也可以在下载和启动时都使用带 `:vision=bf16` 的配方，例如 `b/glm-5.3-flash:ud-iq2-xxs-mtp:vision=bf16` 和 `b/deepseek-v4.1-flash-1017:vq-q4-k-none:vision=bf16`。图像 token 与文本共用上下文，启动时会为上下文能容纳的最大单图规划编码工作区，并按每个请求最多 `--limit-mm-per-prompt` 张图计算图像特征预算。编码每张图前还会检查实际工作区和可用主机内存。减少图片张数上限可降低特征预算，缩短上下文也可能降低单图的最大尺寸。
+这两个模型首次加载选定的视觉头时，会将视觉投影按计算布局打包到 `$XDG_CACHE_HOME/snowllm/vision`（默认 `~/.cache/snowllm/vision`）。DeepSeek BF16 头需要约 925 MiB 的额外磁盘空间，GLM F16 头约 1.05 GiB。后续加载复用缓存。纯文本请求不读取这些投影；图片编码时按投影读取，使用临时显存，编码结束即释放。小型归一化、偏置等参数常驻。此功能随视觉头自动启用，无需开启文本专家磁盘卸载。
+
+可在 WebUI 选择视觉头，也可以在下载和启动时都使用带 `:vision=bf16` 的配方，例如 `b/glm-5.3-flash:ud-iq2-xxs-mtp:vision=bf16` 和 `b/deepseek-v4.1-flash-1017:vq-q4-k-none:vision=bf16`。图像 token 与文本共用上下文，启动时会为上下文能容纳的最大单图规划编码工作区，并按每个请求最多 `--limit-mm-per-prompt` 张图计算图像特征预算。同一请求内的图片按视觉 token 预算分批，每批只读取一遍投影，编码时检查实际工作区及主机内存。减少图片张数上限可降低特征预算，缩短上下文也可能降低单图的最大尺寸。
 
 使用 `snowllm pull b/inkling-2-mini:ud-q4-k-m-vision` 下载带 DSpark 的 Q4 视觉配方，Q8 对应 `b/inkling-2-mini:ud-q8-k-xl-vision`。已有文本 GGUF 时，也可以只将视觉权重（612 MiB）放到主 GGUF 所在目录，再用支持 Inkling 视觉的 SnowLLM 和内核库重启服务。[下载 Unsloth 的 mmproj-BF16.gguf](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/mmproj-BF16.gguf)
 
