@@ -153,7 +153,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
           offload_ratio: float | None = None, host_alloc: bool = False, scheduler=None,
           mtp_adaptive: bool | None = None,
           mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
-          dflash_adaptive: bool = False, vision_head: str | None = None) -> "ServerState":
+          dflash_adaptive: bool = False, vision_head: str | None = None, vision_placement: str = "auto") -> "ServerState":
     from .capacity import MemoryBudget, configure, placement_options
     limits = MemoryBudget(max_gpu_mem_util, max_host_mem_util, max_host_mem_gib,
                           max_gpu_mem_gib=max_gpu_mem_gib, max_disk_mem_gib=max_disk_mem_gib)
@@ -231,7 +231,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         return loader.load(root, device_map=device_map, moe_cache_experts=moe_cache_experts,
                            moe_cache_mode=moe_cache_mode, host_offload=host_offload,
                            mtp=bool(num_spec) and not dflash, vision=vision_head != 'none',
-                           vision_head=vision_head if vision_head != 'none' else None, kv=kv)
+                           vision_head=vision_head if vision_head != 'none' else None, kv=kv,
+                           vision_placement=vision_placement)
 
     def start(model):
         nonlocal num_spec
@@ -325,6 +326,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
     engine.runtime_config = dict(model_path=str(root.resolve()), moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
                                  device_map=device_map or 'auto',
+                                 vision_placement=(('disk' if getattr(model.visual, 'streamed', False) else 'gpu')
+                                                   if model.visual is not None else None),
                                  disk_offload_gpu_cache_experts=store.capacity if store and store.active else 0,
                                  gpu_arch=gpu.gcnArchName.split(":", 1)[0], gpu_name=gpu.name,
                                  host_total_bytes=host_total(), version=__version__,
@@ -561,6 +564,8 @@ def parser() -> argparse.ArgumentParser:
                    help='Leading tokens retained with --mtp-window.')
 
     g = p.add_argument_group("multimodal")
+    g.add_argument("--vision-placement", choices=("auto", "gpu", "disk"), default="auto",
+                   help="Place vision projections on GPU or stream them from a local disk cache.")
     g.add_argument("--vision-head", metavar="FILE|none",
                    help="load this GGUF vision head (relative to the model directory), or disable image input")
     g.add_argument("--limit-mm-per-prompt", type=int, default=4, metavar="N",
@@ -794,7 +799,7 @@ def _build_prepared(a, model, recipe, scheduler=None):
               max_disk_mem_gib=a.max_disk_mem_gib,
               serve_as=(recipe.serve_as if recipe else None),
               prefix_memory_ratio=a.prefix_memory_ratio,
-              limit_mm_per_prompt=a.limit_mm_per_prompt, vision_head=a.vision_head, scheduler=scheduler)
+              limit_mm_per_prompt=a.limit_mm_per_prompt, vision_head=a.vision_head, vision_placement=a.vision_placement, scheduler=scheduler)
 
 
 def main() -> None:

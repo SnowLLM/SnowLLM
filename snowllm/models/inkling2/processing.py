@@ -43,6 +43,10 @@ def prepare(model, tokenizer, messages, images, **kwargs):
         else:
             prompt.append(token)
     embeds = tower.allocate_output(count)
+    if getattr(tower, 'streamed', False):
+        tower.forward_images([(patches(im, h, w, tower.patch_size, tower.merge), h, w)
+                              for im, (h, w) in zip(images, grids)], embeds)
+        return dict(prompt=prompt, embeds=embeds, embed_rows=embed_rows)
     offset = 0
     for image, (h, w) in zip(images, grids):
         features = patches(image, h, w, tower.patch_size, tower.merge)

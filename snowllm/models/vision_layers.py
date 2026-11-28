@@ -96,3 +96,33 @@ def check_vision_room(required):
         room = available()
         if required > room:
             raise ValueError(f"image encoding needs {required} bytes, with {max(0, room)} available")
+
+
+class ResidentVisionWeights:
+    @staticmethod
+    def linear(read, bias, *, pad=True):
+        return VisionLinear.pack(read(), bias, pad=pad)
+
+    @staticmethod
+    def table(read):
+        return read()
+
+
+RESIDENT_VISION = ResidentVisionWeights()
+
+
+def position_weights(table, arena):
+    return table if isinstance(table, torch.Tensor) else table.materialize(arena)
+
+
+def execute_vision(arena, key, rows, walk, streamed, admit=check_vision_room):
+    if not streamed:
+        return arena.execute(key, rows, walk, admit=admit)
+    from ..checkpoint.reader import FileReader
+    from .._platform import release_device_cache
+    try:
+        with FileReader(1, 1 << 20, 2) as arena.vision_reader:
+            return arena.execute(key, rows, walk, admit=admit)
+    finally:
+        arena.release()
+        release_device_cache()

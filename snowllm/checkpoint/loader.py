@@ -16,7 +16,7 @@ from .._capi import SnowLLMError, lib
 from .._platform import release_device_cache
 from ..capacity import placement_options
 from ..weight_map import WeightMap
-from .reader import Reader
+from .reader import Reader, TensorMapping
 from .tokenizer import is_gguf, load_tokenizer
 
 if TYPE_CHECKING:
@@ -119,7 +119,7 @@ def yarn_rope_table(cfg: dict, factor: float, orig_max_pos: int | None = None,
 
 VISUAL_PREFIX = "model.visual."
 
-def load_vision(w: WeightSource, vision_config: dict | None) -> "VisionModel | None":
+def load_vision(w: WeightSource, vision_config: dict | None, **options) -> "VisionModel | None":
     keys = w.visual_keys()
     if not keys:
         return None
@@ -127,8 +127,8 @@ def load_vision(w: WeightSource, vision_config: dict | None) -> "VisionModel | N
         raise SnowLLMError("the checkpoint carries model.visual.* weights but no vision_config in "
                            "config.json, so there is nothing to read the tower's shape from")
     from ..models.vision import VisionModel
-    return VisionModel.from_hf_state({k: w.read_dequant(k) for k in keys}, vision_config,
-                                     prefix=VISUAL_PREFIX)
+    return VisionModel.from_hf_state(TensorMapping(keys, w.read_dequant), vision_config,
+                                     prefix=VISUAL_PREFIX, **options)
 
 
 def sampling_defaults(root: pathlib.Path) -> dict[str, float | int]:
@@ -214,12 +214,14 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
          mtp: bool = True, vision: bool = True, device_map: str = "",
          kv: dict | None = None, moe_cache_experts: int = 0,
          moe_cache_mode: str = 'all', disk_offload: int | str | None = None,
-         host_offload: int | str | None = None, vision_head: str | None = None) -> "TargetModel":
+         host_offload: int | str | None = None, vision_head: str | None = None,
+         vision_placement: str = "auto") -> "TargetModel":
     root = pathlib.Path(path)
     if is_gguf(root):
         return load_gguf(root, layers=layers, mtp=mtp, vision=vision, device_map=device_map,
                          kv=kv, moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
-                         disk_offload=disk_offload, host_offload=host_offload, vision_head=vision_head)
+                         disk_offload=disk_offload, host_offload=host_offload, vision_head=vision_head,
+                         vision_placement=vision_placement)
     if vision_head is not None:
         raise SnowLLMError("an external vision head requires a GGUF model")
     from ..host_alloc import enabled
@@ -248,27 +250,49 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
 
     if shard_cache is None:
         shard_cache = 6 if fp8 else 0
+    from .. import ops
     with Reader(root, shard_cache=shard_cache) as rd:
         w = WeightSource(rd)
+        from ..models.vision_layers import RESIDENT_VISION
+        vc = raw.get("vision_config")
+        model_type = raw.get("model_type")
+        if vc and model_type == "minicpmv4_7":
+            vc = {**vc, "downsample_mode": raw.get("downsample_mode", "16x"),
+                  "insert_layer_id": raw.get("insert_layer_id", 6), "out_hidden_size": cfg["hidden_size"],
+                  "scale_resolution": 448, "max_slice_nums": 9}
+        def visual(weights):
+            if model_type == "qwen2_vl":
+                from ..models.mineru.qwen2_vl.vision import Qwen2Vision
+                return Qwen2Vision(w, vc, weights)
+            if model_type == "minicpmv4_7":
+                from ..models.minicpmv.vision import MiniCPMVision
+                return MiniCPMVision(TensorMapping(rd.keys(), w.read_dequant), vc, weights)
+            return load_vision(w, vc, weights=weights)
+
+        cache = None
+        if vision and vc and (vision_placement == "disk" or
+                              (vision_placement == "auto" and model_type != "qwen2_vl")):
+            from .vision_cache import TowerWeightCache
+            prefixes = {"qwen2_vl": ("visual.",), "minicpmv4_7": ("model.vision_tower.", "model.merger.")}
+            keys = [k for k in rd.keys() if k.startswith(prefixes.get(model_type, (VISUAL_PREFIX,)))]
+            if keys:
+                files = sorted({root / rd.weight_map[k] for k in keys})
+                files.append(root / "config.json")
+                index = root / "model.safetensors.index.json"
+                if index.exists():
+                    files.append(index)
+                def streamed_visual(weights):
+                    with rd.individual_tensors():
+                        return visual(weights)
+                cache = TowerWeightCache(files, model_type, streamed_visual)
         def build(dmap=None, *, offload=None):
+            if cache is not None and ops.drying() is None:
+                cache.prepare()
             with rd.loading():
                 model = load_weights(w, cfg, want, fp8, mtp, device_map=dmap)
                 model.multimodal_config = raw
-                model.vision_config = raw.get("vision_config")
-                if raw.get("model_type") == "qwen2_vl" and vision:
-                    from ..models.mineru.qwen2_vl.vision import Qwen2Vision
-                    model.visual = Qwen2Vision(w, model.vision_config)
-                elif raw.get("model_type") == "minicpmv4_7" and vision:
-                    from ..models.minicpmv.vision import MiniCPMVision
-                    vc = {**model.vision_config, "downsample_mode": raw.get("downsample_mode", "16x"),
-                          "insert_layer_id": raw.get("insert_layer_id", 6), "out_hidden_size": cfg["hidden_size"],
-                          "scale_resolution": 448, "max_slice_nums": 9}
-                    sd = {k: w.read_dequant(k) for k in rd.keys()
-                          if k.startswith(("model.vision_tower.", "model.merger."))}
-                    model.vision_config = vc
-                    model.visual = MiniCPMVision(sd, vc)
-                else:
-                    model.visual = load_vision(w, model.vision_config) if vision else None
+                model.vision_config = vc
+                model.visual = (cache.tower() if cache else visual(RESIDENT_VISION)) if vision else None
                 model.image_token_id = raw.get("image_token_id")
                 return model
 
@@ -562,7 +586,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
               vision: bool = True, device_map: str = "",
               kv: dict | None = None, moe_cache_experts: int = 0,
               moe_cache_mode: str = 'all', disk_offload: int | str | None = None,
-              host_offload: int | str | None = None, vision_head: str | None = None) -> "TargetModel":
+              host_offload: int | str | None = None, vision_head: str | None = None,
+         vision_placement: str = "auto") -> "TargetModel":
     from ..host_alloc import enabled
     host_offload, disk_offload = placement_options(host_alloc=enabled(), device_map=device_map,
         host_offload=host_offload, disk_offload=disk_offload,
@@ -598,14 +623,38 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
         from .. import ops
         reads = WeightReads()
         vision_budgets = {}
-        vision_cache = None
-        if vrd and (raw.get('model_type') == 'glm5_next' or rd.gguf.get('{arch}.variant') == 'v41_flash'):
-            from .vision_cache import VisionWeightCache
-            vision_cache = VisionWeightCache(vrd.gguf, raw.get('model_type') == 'glm5_next')
+        special_head = raw.get('model_type') == 'glm5_next' or rd.gguf.get('{arch}.variant') == 'v41_flash'
+        from ..models.vision_layers import RESIDENT_VISION
+        def visual(weights):
+            if raw.get("model_type") == "inkling2_loop":
+                from ..models.inkling2.vision import InklingVision
+                return InklingVision(vrd, vc, weights)
+            if raw.get("model_type") == "minicpmv4_7":
+                from ..models.minicpmv.vision import MiniCPMVision
+                return MiniCPMVision.from_gguf(vrd, weights)
+            from ..models.vision import VisionModel
+            return VisionModel.from_hf_state(vision_state(vrd), vc, weights=weights)
+
+        vision_cache = tower_cache = vc = None
+        if vrd is not None:
+            if special_head:
+                if vision_placement != 'gpu':
+                    from .vision_cache import VisionWeightCache
+                    vision_cache = VisionWeightCache(vrd.gguf, raw.get('model_type') == 'glm5_next')
+            else:
+                from .gguf import minicpmv
+                vc = (minicpmv.vision_config if raw.get('model_type') == 'minicpmv4_7'
+                      else vision_config)(vrd.gguf)
+                if vision_placement != 'gpu':
+                    from .vision_cache import TowerWeightCache
+                    tower_cache = TowerWeightCache(vrd.gguf.parts, raw.get('model_type'), visual)
 
         def build(dmap=None, **options):
-            if vision_cache is not None and ops.drying() is None:
-                vision_cache.prepare(vrd)
+            if ops.drying() is None:
+                if vision_cache is not None:
+                    vision_cache.prepare(vrd)
+                if tower_cache is not None:
+                    tower_cache.prepare()
             if enabled() or disk_offload or moe_cache_experts or (dmap and dmap.host_bytes):
                 return materialize(dmap, **options)
             with reads.loading(ops.drying() is not None):
@@ -629,8 +678,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             m.multimodal_config = raw
             m.image_token_id = image_token_id(rd.gguf)
             if vrd is not None:
-                from ..models.vision import VisionModel
-                if raw.get("model_type") == "glm5_next" or rd.gguf.get("{arch}.variant") == "v41_flash":
+                if special_head:
                     from ..models.glm_deepseek_vision import VisionTower
                     m.visual = VisionTower(vrd, raw["model_type"], weights=vision_cache, budgets=vision_budgets,
                                            max_images=(kv or {}).get("max_images", 4))
@@ -640,18 +688,9 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                     if not m.visual.glm:
                         for i, layer in enumerate(m.layers):
                             layer.moe.vision_bias = vrd.tensor(f"blk.{i}.exp_probs_b_vl.bias", torch.float32)
-                elif raw.get("model_type") == "inkling2_loop":
-                    from ..models.inkling2.vision import InklingVision
-                    m.vision_config = vision_config(vrd.gguf)
-                    m.visual = InklingVision(vrd, m.vision_config)
-                elif raw.get("model_type") == "minicpmv4_7":
-                    from .gguf import minicpmv
-                    from ..models.minicpmv.vision import MiniCPMVision
-                    m.vision_config = minicpmv.vision_config(vrd.gguf)
-                    m.visual = MiniCPMVision.from_gguf(vrd)
                 else:
-                    m.vision_config = vision_config(vrd.gguf)
-                    m.visual = VisionModel.from_hf_state(vision_state(vrd), m.vision_config)
+                    m.vision_config = vc
+                    m.visual = tower_cache.tower() if tower_cache else visual(RESIDENT_VISION)
             return m
 
         from ..models import placement

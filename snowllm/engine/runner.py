@@ -68,9 +68,10 @@ class BaseRunner:
         self.block_size = self._pick_block_size(block_size)
         self.ctx_cap = max_blocks_per_seq * self.block_size
         self.context_capacity = context_capacity
-        image_budget = getattr(getattr(model, 'visual', None), 'request_bytes', None)
+        visual = getattr(model, 'visual', None)
+        image_budget = getattr(visual, 'request_bytes', None)
         self.vision_bytes = (image_budget(context_capacity.per_request if context_capacity else self.ctx_cap,
-                                          max_num_seqs) if image_budget else 0)
+                                          max_num_seqs) if image_budget else getattr(visual, 'streamed_weight_bytes', 0))
         self.total_kv_blocks = (max_blocks_per_seq if context_capacity is None else
                                 ops.kv_blocks_for(context_capacity.tokens, self.block_size))
         if context_capacity is not None:

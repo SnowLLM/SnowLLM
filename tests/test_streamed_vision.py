@@ -9,7 +9,7 @@ from unittest.mock import patch
 import torch
 
 from snowllm.checkpoint.reader import FileReader
-from snowllm.checkpoint.vision_cache import VisionWeightCache
+from snowllm.checkpoint.vision_cache import TowerWeightCache, VisionWeightCache
 from snowllm.models.glm_deepseek_vision import Block, VisionTower
 from snowllm.models.vision_layers import VisionLinear
 from snowllm.ops.arena import Arena
@@ -61,6 +61,32 @@ class PackedVisionTests(unittest.TestCase):
             for ref, got in zip(refs, actual):
                 torch.testing.assert_close(got, ref, rtol=0, atol=0)
             self.assertFalse(any(isinstance(t, torch.Tensor) for layer in layers for t in vars(layer).values()))
+
+    def test_tower_cache_warm_load_skips_matrices_and_position_table(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
+            part = Path(root, 'model.safetensors')
+            part.touch()
+            def matrix():
+                return torch.ones(80, 96, device='cuda', dtype=torch.bfloat16)
+            def table():
+                return torch.ones(16, 80, device='cuda', dtype=torch.bfloat16)
+            reads = [matrix, table]
+            def build(weights):
+                bias = torch.ones(80, device='cuda', dtype=torch.bfloat16)
+                return SimpleNamespace(proj=weights.linear(reads[0], bias), positions=weights.table(reads[1]))
+            cache = TowerWeightCache([part], 'test', build)
+            cache.prepare()
+            warm = TowerWeightCache([part], 'test', build)
+            def unexpected():
+                self.fail('read large checkpoint tensor on warm load')
+            reads[:] = [unexpected, unexpected]
+            warm.prepare()
+            model = warm.tower()
+            self.assertEqual(warm.size, warm.path.stat().st_size)
+            self.assertEqual(model.proj.n * model.proj.k * 2, model.streamed_weight_bytes)
+            self.assertEqual(model.positions.offset, model.streamed_weight_bytes)
+            self.assertTrue(model.proj.bias[:80].eq(1).all())
+            self.assertFalse(model.proj.bias[80:].count_nonzero())
 
     def test_unequal_grids_share_one_read_per_projection(self):
         torch.manual_seed(19)
