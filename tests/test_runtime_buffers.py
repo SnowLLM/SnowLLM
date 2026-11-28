@@ -11,6 +11,13 @@ from snowllm.errors import SnowLLMError
 
 
 class RuntimeBufferTests(unittest.TestCase):
+    def test_sampling_seeds_across_engines(self):
+        def draws(seed):
+            return Sampler((), seed)._uniform(16).cpu()
+
+        self.assertTrue(torch.equal(draws(0), draws(0)))
+        self.assertFalse(torch.equal(draws(None), draws(None)))
+
     def test_scheduler_messages_are_reserved_before_first_batch(self):
         from snowllm import _capi, capacity
         from snowllm.engine.runner import BaseRunner

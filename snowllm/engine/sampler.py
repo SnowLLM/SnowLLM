@@ -26,7 +26,9 @@ class Sampler:
 
     def _init_rng(self, seed):
         self.rng = torch.Generator(device="cuda")
-        if seed is not None:
+        if seed is None:
+            self.rng.seed()
+        else:
             self.rng.manual_seed(seed)
 
     def _uniform(self, n):
