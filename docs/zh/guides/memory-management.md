@@ -152,6 +152,8 @@ snowllm MODEL --max-gpu-mem 0.9 --max-disk-offload 80GB
 
 `80GB` 是上限，实际需要多少就卸载多少。它限制的是卸载的权重，不是磁盘缓存文件大小；运行时仍需为 GPU 专家缓存和读取缓冲留出空间。
 
+使用自动放置和磁盘上限时，如果引擎初始化期间测得显存缺口，SnowLLM 会记录缺少的字节数，释放本次加载的权重，并缩小每层 GPU 专家缓存后重新加载。每次重试仍遵守主机和磁盘上限。显式设置每层专家槽位数会固定缓存大小。
+
 Qwen MoE、MiniCPM-V 4.7、GLM、DeepSeek V4/V4.1、Inkling 2 和 LFM2.5 都可卸载 routed expert。VQ 直接读取 GGUF，其他格式在加载时按层写入进程专用的临时文件，默认位于 `~/.cache/snowllm/experts`。请为所选投影的全部专家记录留足磁盘空间。共享专家保持常驻，磁盘卸载也支持 decode graph 回放。
 
 可用 `SNOWLLM_MOE_CACHE_DIRS` 指定缓存位置。通用后端按层分配目录；DeepSeek V4 非 VQ 支持跨目录的持久化分条缓存。Linux 用 `:` 分隔路径，Windows 用 `;`。
@@ -204,7 +206,7 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 
 #### 视觉模型的实测内存
 
-下列配置都通过了单图和双图请求。测试使用 eager 模式、768 token 上下文、并发 1、`--prefix-memory-ratio 0`，主机上限 4 GiB、磁盘卸载上限 32 GiB。每个磁盘层在 GPU 保留 240 个专家缓存槽位。
+下列手动放置配置都通过了单图和双图请求。测试使用 eager 模式、768 token 上下文、并发 1、`--prefix-memory-ratio 0`，主机上限 4 GiB、磁盘卸载上限 32 GiB。每个磁盘层在 GPU 保留 240 个专家缓存槽位。
 
 | 模型和视觉头 | 主机层号 | 磁盘层号 | Prefill 分块 | 就绪时设备已用显存 / 显存上限 |
 | --- | --- | --- | ---: | ---: |
@@ -212,6 +214,15 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 | DeepSeek-V4.1-Flash-1017 VQ/Q4_K，BF16 视觉头，DSpark | 12 | 14–30 | 128 | 92.53 / 94 GiB |
 
 DeepSeek 在该配置下只剩 1.47 GiB 显存余量。增大上下文、并发数或单请求图片上限后，应以新配置的启动规划为准。
+
+相同模型、视觉头、上下文和 prefill 分块使用 `--device-map auto --max-disk-offload 32GiB` 时，可由规划器选择每个磁盘层的 GPU 专家槽位。两种自动配置均通过单图和双图请求。下表记录就绪时的设备用量。
+
+| 模型 | GPU 槽位 / 每层专家数 | 磁盘层数 | 主机权重 / 主机上限 | 设备已用显存 / 显存上限 |
+| --- | ---: | ---: | ---: | ---: |
+| GLM-5.3-Flash + MTP 2 | 261 / 288 | 43 | 0.80 / 1 GiB | 90.78 / 92 GiB |
+| DeepSeek-V4.1 + adaptive DSpark，block 5 | 333 / 384 | 39 | 3.79 / 4 GiB | 93.84 / 94 GiB |
+
+DeepSeek 首次选择每层 335 个槽位。两次启动检查分别测得约 140 MiB 和 147 MiB 显存缺口，规划器依次减到 334 和 333 个槽位。
 
 #### 仅指定主机分组的简写
 

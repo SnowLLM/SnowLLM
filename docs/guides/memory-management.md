@@ -152,6 +152,8 @@ snowllm MODEL --max-gpu-mem 0.9 --max-disk-offload 80GB
 
 `80GB` is a ceiling: only the required amount is offloaded. It limits offloaded weights, not disk cache file size; GPU expert caches and read buffers still need runtime memory.
 
+With automatic placement and a disk ceiling, a measured GPU shortfall during engine startup triggers a reload. SnowLLM logs the missing bytes, releases the previous weights and reduces the per-layer GPU expert cache within the host and disk ceilings. An explicit expert slot count keeps the cache size fixed.
+
 Qwen MoE, MiniCPM-V 4.7, GLM, DeepSeek V4/V4.1, Inkling 2 and LFM2.5 can all offload routed experts. VQ reads from its GGUF. Other formats write process-private expert files during loading under `~/.cache/snowllm/experts`. Allow disk space for all experts of the selected projections. Shared experts stay resident. Disk offload also supports decode graph replay.
 
 Use `SNOWLLM_MOE_CACHE_DIRS` to choose cache locations. The general backend distributes layers across directories. DeepSeek V4 non-VQ also supports a persistent striped cache. Separate paths with `:` on Linux or `;` on Windows.
@@ -204,7 +206,7 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 
 #### Measured memory with image inputs
 
-Both configurations served single-image and two-image requests in eager mode with a 768-token context, one concurrent request, `--prefix-memory-ratio 0`, a 4 GiB host ceiling, and a 32 GiB disk offload ceiling. Each disk-backed layer kept 240 expert slots on GPU.
+Both manual placements served single-image and two-image requests in eager mode with a 768-token context, one concurrent request, `--prefix-memory-ratio 0`, a 4 GiB host ceiling, and a 32 GiB disk offload ceiling. Each disk-backed layer kept 240 expert slots on GPU.
 
 | Model and vision head | Host layer | Disk layers | Prefill chunk | Device memory used at readiness / GPU ceiling |
 | --- | --- | --- | ---: | ---: |
@@ -212,6 +214,15 @@ Both configurations served single-image and two-image requests in eager mode wit
 | DeepSeek-V4.1-Flash-1017 VQ/Q4_K, BF16 vision, DSpark | 12 | 14–30 | 128 | 92.53 / 94 GiB |
 
 DeepSeek had 1.47 GiB of headroom in this configuration. Check the startup plan again when increasing context, concurrency, or the per-request image limit.
+
+With the same models, vision heads, context and prefill chunks, `--device-map auto --max-disk-offload 32GiB` lets the planner choose the per-layer GPU expert cache. Both automatic placements served single-image and two-image requests. Device memory use was measured at readiness.
+
+| Model | GPU slots / experts per layer | Disk-backed layers | Host weights / host ceiling | Device memory used / GPU ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| GLM-5.3-Flash + MTP 2 | 261 / 288 | 43 | 0.80 / 1 GiB | 90.78 / 92 GiB |
+| DeepSeek-V4.1 + adaptive DSpark, block 5 | 333 / 384 | 39 | 3.79 / 4 GiB | 93.84 / 94 GiB |
+
+DeepSeek initially selected 335 slots per layer. Startup checks measured GPU shortfalls of about 140 MiB and 147 MiB. The planner reduced the slot count to 334 and then to 333.
 
 #### Host-only shorthand
 
