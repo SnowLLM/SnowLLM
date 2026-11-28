@@ -96,6 +96,8 @@ class DeveloperRoleTest(unittest.TestCase):
         system = {"role": "system", "content": "system instructions"}
         for family, expected in (
                 ("inkling2_loop", [system, dict(dev, role="system"), user]),
+                ("glm5_next", [system, dict(dev, role="system"), user]),
+                ("deepseek_v4", [system, dict(dev, role="system"), user]),
                 ("minicpmv4_7", [{"role": "system", "content": "system instructions\n\ndeveloper instructions"}, user]),
                 ("qwen4_exp", [system, dev, user])):
             with self.subTest(family=family):
