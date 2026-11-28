@@ -6,7 +6,6 @@ import torch
 
 from ... import ops
 from ..._capi import SnowLLMError
-from ...checkpoint.vq import VQBlob
 from ...ops.vq_moe import VQExpertWeight, execute_vq, normalized_supported, resident_vq, vq_moe_workspace_bytes
 from .. import placement
 from ..geometry import V41_MOE_CHUNK
@@ -65,7 +64,7 @@ def load(rd, prefix, geo, norm, dmap=None, layer=None):
     g = rd.gguf
     if g[name].quant.name != "VQ":
         raise SnowLLMError(f"{name} is not stored as a VQ blob")
-    layout = VQBlob.read(lambda offset, count: g.read(name, offset, count), g[name].nbytes)
+    layout = g.vq_layout(name)
     if (layout.hidden, layout.intermediate, layout.experts) != (
             geo.hidden, geo.moe_inter, geo.moe_num_experts):
         raise SnowLLMError(f"{name} dimensions disagree with the model configuration")
