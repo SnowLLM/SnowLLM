@@ -200,7 +200,7 @@ async def _run(
 
     def pending(final: bool):
         nonlocal sent
-        if not final and text.endswith("�"):
+        if not final and text.endswith("\uFFFD"):
             return "", False
         cut, hit = _cut(text, at)
         visible = cut if final or hit else tool_parser.holdback(cut, *at)[0]
