@@ -34,7 +34,7 @@ let conversation = [];
 let sessions = [], sessionId = newSessionId(), loadSettings = {};
 let cliDefaults = {};
 const inferenceOptions = {'context-length': 'max-model-len', 'gpu-budget': 'max-gpu-mem',
-  'host-budget': 'max-host-mem', 'disk-budget': 'max-disk-offload',
+  'vision-placement': 'vision-placement', 'host-budget': 'max-host-mem', 'disk-budget': 'max-disk-offload',
   'weight-map': 'device-map', 'disk-expert-slots': 'disk-offload-gpu-cache-experts',
   'max-num-seqs': 'max-num-seqs', 'max-num-batched-tokens': 'max-num-batched-tokens', 'kv-type': 'kv-cache-dtype'};
 const loadFieldIds = ['load-id', 'load-target', ...Object.keys(inferenceOptions), 'extra-options'];
@@ -112,6 +112,7 @@ function updateTargetSettings(card) {
   const npu = card.fields['load-target'].value === 'npu';
   card.fields['npu-load-hint'].hidden = !npu;
   for (const id of Object.keys(inferenceOptions)) card.fields[id].disabled = npu;
+  card.fields['vision-placement'].disabled = npu || card.fields['vision-placement-row'].hidden;
   for (const input of Object.values(card.specInputs)) input.disabled = npu;
   for (const button of card.fields['spec-fields'].querySelectorAll('.input-action button')) button.disabled = npu;
   card.fields['spec-method'].disabled = npu || !card.fields['spec-method'].options.length;
@@ -1214,6 +1215,8 @@ function renderLoadHints(card, saved) {
   const defaults = effectiveDefaults(recipe, selection);
   fields['precision-row'].hidden = !manual && !recipe?.variant;
   fields['vision-row'].hidden = card.source !== 'recipe' || !fields['vision-head'].options.length;
+  fields['vision-placement-row'].hidden = card.source === 'recipe' && !recipe?.modalities?.includes('vision') &&
+    !recipe?.modalities?.includes('image') && (!recipe?.vision_head || recipe.vision_head === 'none');
   fields['override-title'].hidden = fields['precision-row'].hidden;
   fields['override-title'].dataset.i18n = manual ? 'Model settings' : 'Preset overrides';
   fields['override-title'].textContent = t(fields['override-title'].dataset.i18n);
