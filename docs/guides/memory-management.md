@@ -176,7 +176,44 @@ snowllm MODEL --max-disk-offload 80GB
 Manual placement requires an understanding of weight groups, memory use and offload behavior. Incorrect settings can cause memory shortages or lower performance. Automatic placement is generally recommended.
 :::
 
-Use `--device-map` to select weights for host memory. Other weights remain on the GPU, where computation still runs.
+Normally the three memory limits are sufficient. Automatic placement keeps weights on GPU first, then uses the permitted host budget, then streams eligible routed experts from disk. To override destinations, use a weight map.
+
+```bash
+snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
+snowllm MODEL --device-map '*=gpu,head=host,experts=disk' --max-host-mem 16GiB --max-disk-offload 32GiB
+```
+
+Unlisted weights stay on GPU. `head=host` places the output head in host RAM. `experts=disk` allows routed experts to be streamed from disk. With a disk ceiling, the planner sizes the GPU cache for the measured shortfall. An explicit disk assignment alone uses the router top-k as the per-layer GPU cache size. Set `--disk-offload-gpu-cache-experts N` to fix the number of experts cached per layer on GPU. Configured ceilings still apply.
+
+### Place weights by layer {#layer-placement}
+
+Write each rule as `group-selector=destination`. The destination can be `gpu`, `host`, or `disk`. Disk placement supports the routed expert group `experts`. The same layer selectors work for each destination.
+
+| Selection | Host RAM | Disk |
+| --- | --- | --- |
+| All eligible expert layers | `experts=host` | `experts=disk` |
+| Zero-based layer 12 | `experts[12]=host` | `experts[12]=disk` |
+| Layers 14 through 40, inclusive | `experts[14-40]=host` | `experts[14-40]=disk` |
+| Up to two eligible layers | `experts:2=host` | `experts:2=disk` |
+
+A group can span several destinations. The loader assigns exact IDs and ranges first, then applies `:N` rules in input order. Each count selects from the remaining eligible layers by descending group weight size, breaking ties by ascending layer index. A whole-group rule receives the remaining eligible layers. Overlapping explicit ranges and explicit IDs unavailable at the destination raise an error.
+
+```bash
+snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
+```
+
+#### Measured memory with image inputs
+
+Both configurations served single-image and two-image requests in eager mode with a 768-token context, one concurrent request, `--prefix-memory-ratio 0`, a 4 GiB host ceiling, and a 32 GiB disk offload ceiling. Each disk-backed layer kept 240 expert slots on GPU.
+
+| Model and vision head | Host layer | Disk layers | Prefill chunk | Device memory used at readiness / GPU ceiling |
+| --- | --- | --- | ---: | ---: |
+| GLM-5.3-Flash UD-IQ2_XXS, F16 vision, MTP 2 | 12 | 14–40 | 32 | 87.48 / 92 GiB |
+| DeepSeek-V4.1-Flash-1017 VQ/Q4_K, BF16 vision, DSpark | 12 | 14–30 | 128 | 92.53 / 94 GiB |
+
+DeepSeek had 1.47 GiB of headroom in this configuration. Check the startup plan again when increasing context, concurrency, or the per-request image limit.
+
+#### Host-only shorthand
 
 For example, place one layer's expert down projections in host memory:
 
@@ -193,4 +230,4 @@ snowllm MODEL --device-map experts.down:1 --max-host-mem 32GB
 
 The number after `:` is a layer count, not a layer index. SnowLLM selects layers from largest to smallest by the weight size of that group. `--max-host-mem` still limits host memory use; loading fails if the selected weights do not fit.
 
-A fixed-group `--device-map` cannot be combined with `--host-alloc` or `--max-disk-offload`.
+The legacy host-only group shorthand cannot be combined with `--host-alloc` or `--max-disk-offload`.

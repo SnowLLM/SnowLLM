@@ -15,6 +15,7 @@ from .. import models, term
 from .._capi import SnowLLMError, lib
 from .._platform import release_device_cache
 from ..capacity import placement_options
+from ..weight_map import WeightMap
 from .reader import Reader
 from .tokenizer import is_gguf, load_tokenizer
 
@@ -187,6 +188,28 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
         tokenizer=tok, chat_template=getattr(tok, "chat_template", None))
 
 
+def _resolve_weight_map(device_map, cfg, kv, count, target, host_offload):
+    explicit = WeightMap.parse(device_map)
+    if explicit is None:
+        if (count and device_map in ('', 'auto') and host_offload is None and kv
+                and 'host_offload_allowed' in kv and kv.get('offload_ratio') is None):
+            device_map = 'auto' if kv['host_offload_allowed'] else 'none'
+        if host_offload == 0 and (kv or {}).get('max_disk_bytes') is not None and not count:
+            kv = dict(kv, fixed_weight_map='none', memory_auto=True)
+        return device_map, kv, count
+    kv = dict(kv or {}, fixed_weight_map=device_map, memory_auto=False)
+    if explicit.disk_experts:
+        topk = cfg.get('num_experts_per_tok', 0)
+        if not topk:
+            raise SnowLLMError('experts=disk requires a model with routed experts')
+        if not count and not target:
+            if kv.get('max_disk_bytes') is None:
+                count = topk
+            else:
+                kv['memory_auto'] = True
+    return device_map, kv, count
+
+
 def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int | None = None,
          mtp: bool = True, vision: bool = True, device_map: str = "",
          kv: dict | None = None, moe_cache_experts: int = 0,
@@ -206,6 +229,8 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
         moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode)
     raw = json.loads((root / "config.json").read_text())
     cfg = raw.get("text_config", raw)
+    device_map, kv, moe_cache_experts = _resolve_weight_map(
+        device_map, cfg, kv, moe_cache_experts, disk_offload, host_offload)
     arch = raw.get("architectures") or cfg.get("architectures")
     if not arch:
         raise SnowLLMError(f"{root}/config.json names no architectures")
@@ -257,7 +282,8 @@ def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, ta
     from ..models import placement
     from ..ops.disk_moe import Catalog, Store, building
     catalog = Catalog()
-    requested = bool(count or target or (kv or {}).get('max_disk_bytes'))
+    explicit = WeightMap.parse(device_map)
+    requested = bool(count or target or (kv or {}).get('max_disk_bytes') or (explicit and explicit.disk_experts))
     with building(catalog if requested else None):
         total, sizes, by = placement.measure_weights(materialize)
     unspecified = object()
@@ -283,10 +309,11 @@ def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, ta
 
     eligibility = None
     if (kv or {}).get('memory_auto'):
-        dmap, target, eligibility = _memory_device_map(cfg, kv, build, sizes, by, total)
+        dmap, target, eligibility = _memory_device_map(
+            cfg, kv, build, sizes, by, total, disk_candidates=catalog.layers)
     else:
         dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
-                           host_offload=host_offload, moe_plan=catalog if requested else None)
+                           host_offload=host_offload, disk_candidates=catalog.layers if requested else None)
     if dmap is None:
         dmap = placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
     else:
@@ -347,19 +374,19 @@ def _check_weight_capacity(total, kv, movable):
 def _device_map(spec: str, cfg: dict, kv: dict | None,
                 build: "Callable[[], TargetModel]", sizes: dict[str, int],
                 per_layer: dict[str, dict[int, int]], *, total_bytes=None,
-                moe_plan=None, host_reserve=0, host_offload=None) -> "DeviceMap | None":
+                disk_candidates=None, host_reserve=0, host_offload=None) -> "DeviceMap | None":
     if not spec and host_offload is None:
         return None
     from ..models import placement
     budget = max(0, placement.auto_budget() - int((kv or {}).get("host_taken") or 0) - host_reserve)
     if host_offload is not None:
-        planner = placement.plan_moe if moe_plan is not None else placement.plan
+        planner = placement.plan_moe if disk_candidates is not None else placement.plan
         dmap = placement.check_budget(planner(sizes, budget, host_offload, per_layer), budget)
         if dmap.short:
             raise SnowLLMError('--host-offload exceeds movable weights or available host memory')
         print(f'{term.stamp()} {dmap.describe()}', flush=True)
         return dmap
-    if moe_plan is not None and spec == 'all':
+    if disk_candidates is not None and spec == 'all':
         dmap = placement.plan_moe(sizes, budget, budget, per_layer)
         dmap = dataclasses.replace(dmap, short=0)
         print(f'{term.stamp()} {dmap.describe()}', flush=True)
@@ -374,14 +401,15 @@ def _device_map(spec: str, cfg: dict, kv: dict | None,
         return dmap
     need = dry_need(build, cfg, kv, budget) if spec in ('auto', 'all') else 0
     dmap = (placement.plan_moe(sizes, budget, need, per_layer)
-            if moe_plan is not None and spec == 'auto' else
-            placement.parse(spec, sizes, budget=budget, need=need, per_layer=per_layer))
+            if disk_candidates is not None and spec == 'auto' else
+            placement.parse(spec, sizes, budget=budget, need=need, per_layer=per_layer,
+                            disk_candidates=disk_candidates))
     dmap = placement.check_budget(dmap, budget)
     print(f"{term.stamp()} {dmap.describe()}", flush=True)
     return dmap
 
 
-def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=()):
+def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(), disk_candidates=None):
     from .. import ops
     from ..capacity import check_host, memory_shortage
     from ..models import placement
@@ -400,8 +428,11 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
         report.max_host_offload = placement.max_host_bytes(empty, (eligible, by))
     print('[planner] planning KV cache and workspace', flush=True)
     needed = dry_need(lambda: build(empty, offload=None), cfg, kv, 0)
-    if needed <= 0:
+    fixed = kv.get('fixed_weight_map')
+    if needed <= 0 and not fixed:
         return empty, None, (eligible, by)
+    fixed_map = (placement.parse(fixed, sizes, per_layer=by if hash_layers else per_layer,
+                                 disk_candidates=disk_candidates) if fixed else None)
     allow_host = kv.get('host_offload_allowed', False)
     disk_limit = kv.get('max_disk_bytes')
     reserve, target = 0, 0
@@ -410,7 +441,10 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
         host_budget = max(0, host_room - reserve) if allow_host else 0
         planner = (placement.plan_moe if cfg.get('model_type') == 'deepseek_v4' or
                    (disk_limit and cfg.get('num_experts_per_tok')) else placement.plan)
-        dmap = planner(eligible, host_budget, needed, by)
+        if fixed_map is not None:
+            dmap = placement.check_budget(fixed_map, host_room)
+        else:
+            dmap = planner(eligible, host_budget, needed, by)
         dmap = dataclasses.replace(dmap, sizes=sizes, per_layer=per_layer, total_bytes=total)
         padding = 0
         def placed_build():
@@ -422,13 +456,14 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
         print('[planner] checking host placement and workspace', flush=True)
         remaining = dry_need(placed_build, cfg, kv, 0)
         if dmap.host_bytes:
-            if dmap.host_bytes + padding > host_room and padding > reserve:
+            if fixed and dmap.host_bytes + padding > host_room:
+                check_host(dmap.host_bytes + padding + int(kv.get('host_taken') or 0), ops.host_pinned_bytes())
+            if not fixed and dmap.host_bytes + padding > host_room and padding > reserve:
                 reserve = padding
                 continue
         if remaining <= 0:
             return dmap, None, (eligible, by)
-        expanded = planner(eligible, sum(eligible.values()), needed, by)
-        host_help = expanded.host_bytes > dmap.host_bytes
+        host_help = not fixed and planner(eligible, sum(eligible.values()), needed, by).host_bytes > dmap.host_bytes
         if disk_limit is None:
             if report is not None:
                 report.shortfall(remaining)
@@ -441,6 +476,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
                 probe = build(dmap, offload=target)
                 store = probe.moe_offload_plan
                 stage, weights = store.host_staging_bytes, store.disk_weight_bytes
+                saved = store.disk_saved_bytes
             del probe
         except SnowLLMError as exc:
             raise SnowLLMError(f'{memory_shortage(remaining)}; {exc}') from exc
@@ -448,14 +484,15 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             raise SnowLLMError(f'--max-disk-offload permits {disk_limit} bytes of offloaded expert '
                                f'weights, but this layout needs {weights} bytes; '
                                f'{memory_shortage(remaining, host_help=host_help, disk_help=True)}')
-        if dmap.host_bytes + padding + stage > host_room and allow_host and padding + stage > reserve:
+        if not fixed and dmap.host_bytes + padding + stage > host_room and allow_host and padding + stage > reserve:
             reserve = padding + stage
             continue
         check_host(dmap.host_bytes + padding + stage + int(kv.get('host_taken') or 0), ops.host_pinned_bytes())
         shortage = dry_need(lambda: build(dmap, offload=target), cfg, kv, 0)
         if shortage <= 0:
             return dmap, target, (eligible, by)
-        target += shortage
+        # Expert slots are discrete. Advance beyond the savings of the current layout.
+        target = max(target, saved) + shortage
     raise memory_shortage(max(needed, target))
 
 
@@ -464,7 +501,7 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
     from ..host_alloc import enabled
     from ..models import placement
     memory_auto = bool((kv or {}).get('memory_auto'))
-    automatic = ((memory_auto and kv.get('host_offload_allowed', False)) or
+    automatic = not (kv or {}).get('fixed_weight_map') and ((memory_auto and kv.get('host_offload_allowed', False)) or
                  (not memory_auto and host_offload is None and device_map.strip() == 'auto'
                   and bool(kv) and kv.get('offload_ratio') is None))
     if enabled() or kv or dmap.host_bytes or dmap.disk_savings:
@@ -474,10 +511,14 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
             probe = build(dmap)
             peak = planned.peak_device
             host = planned.host + planned.mapped_host_bytes - sum(planned.placed_bytes().values())
-            host += getattr(getattr(probe, "moe_offload_plan", None), "host_staging_bytes", 0)
+            store = getattr(probe, 'moe_offload_plan', None)
+            host += getattr(store, 'host_staging_bytes', 0)
+            disk_limit = (kv or {}).get('max_disk_bytes')
+            if store is not None and disk_limit is not None and store.disk_weight_bytes > disk_limit:
+                raise SnowLLMError(f'expert placement needs {store.disk_weight_bytes} bytes on disk, '
+                                   f'over --max-disk-offload {disk_limit}')
             from ..memory_report import current
             if current() is not None and kv:
-                store = getattr(probe, 'moe_offload_plan', None)
                 frozen = ('experts', 'experts.gate_up', 'experts.down') if store is not None else ()
                 current().max_host_offload = placement.max_host_bytes(dmap, eligibility, frozen=frozen)
                 from ..engine import carve_out_need
@@ -546,6 +587,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
     ):
         raw = config(rd.gguf)
         cfg = raw.get("text_config", raw)
+        device_map, kv, moe_cache_experts = _resolve_weight_map(
+            device_map, cfg, kv, moe_cache_experts, disk_offload, host_offload)
         mod, load_weights = models.resolve(raw["architectures"])
         mod.validate_config(cfg)
         want = layers if layers is not None else range(cfg["num_hidden_layers"])
@@ -553,6 +596,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
         from .gguf.sequential import WeightReads
         from .. import ops
         reads = WeightReads()
+        vision_budgets = {}
 
         def build(dmap=None, **options):
             if enabled() or disk_offload or moe_cache_experts or (dmap and dmap.host_bytes):
@@ -605,7 +649,6 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
 
         from ..models import placement
         import os
-        vision_budgets = {}
         legacy = (cfg.get('model_type') == 'deepseek_v4' and
                   (os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or
                    0 < moe_cache_experts < cfg.get('num_experts_per_tok', 0) or
@@ -625,7 +668,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                                i < int(cfg.get('num_hash_layers', 0)) or
                                f'blk.{i}.ffn_gate_tid2eid.weight' in rd.gguf)
                 dmap, disk_offload, eligibility = _memory_device_map(
-                    cfg, kv, build, sizes, by, total, hash_layers=hashed)
+                    cfg, kv, build, sizes, by, total, hash_layers=hashed, disk_candidates=set(want) - set(hashed))
             else:
                 total, sizes, by = placement.measure_weights(
                     (lambda dm: build(dm, cache_experts=1, cache_mode='all', offload=None))
@@ -638,7 +681,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                 del probe
             if not memory_auto:
                 dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
-                                   moe_plan=moe_plan, host_offload=host_offload)
+                                   disk_candidates=moe_plan.specs if moe_plan is not None else None,
+                                   host_offload=host_offload)
             dmap = (placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
                     if dmap is None else dataclasses.replace(dmap, total_bytes=total))
             if moe_plan is not None:
@@ -654,7 +698,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                 if dmap.host_bytes > budget:
                     if device_map in ('auto', 'all') or host_offload is not None:
                         dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
-                                           moe_plan=moe_plan, host_reserve=moe_plan.host_staging_bytes,
+                                           disk_candidates=moe_plan.specs, host_reserve=moe_plan.host_staging_bytes,
                                            host_offload=host_offload)
                         dmap = dataclasses.replace(dmap, total_bytes=total)
                         with ops.dry_load() as planned:

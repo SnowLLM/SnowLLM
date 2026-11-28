@@ -146,6 +146,10 @@ class Recipe:
         self.files = raw.get("files") or []
         self.defaults = dict(raw.get("defaults") or {})
         if not self.stale:
+            if 'disk_offload_gpu_cache_experts' in self.defaults:
+                count = self.defaults.pop('disk_offload_gpu_cache_experts')
+                if self.defaults.setdefault('moe_cache_experts', count) != count:
+                    raise SnowLLMError(f"recipe {self.id!r} sets conflicting GPU expert cache sizes")
             if "gpu_memory_utilization" in self.defaults:
                 previous = self.defaults.pop("gpu_memory_utilization")
                 if "max_gpu_mem_util" in self.defaults and self.defaults["max_gpu_mem_util"] != previous:

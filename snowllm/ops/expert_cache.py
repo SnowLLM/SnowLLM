@@ -101,17 +101,19 @@ class ExpertStore:
         if mode not in ('all', 'down', 'auto'):
             raise SnowLLMError('moe_cache_mode must be all, down or auto')
         specs = _specs(rd, geo)
-        self.resident_layers = tuple(i for i in range(geo.num_layers) if i not in specs)
         def on_host(role, layer):
             return device_map is not None and device_map.on_host('experts.' + role, layer)
         self.host_layers = tuple(i for i in specs if on_host('gate_up', i) or on_host('down', i))
         self.host_bytes = sum(sum(_sizes(fmt, geo.moe_num_experts, role))
                               for i, (gu, dn, _) in specs.items()
                               for role, fmt in (('gate_up', gu), ('down', dn)) if on_host(role, i))
+        self.specs = {i: spec for i, spec in specs.items() if i not in self.host_layers
+                      and (device_map is None or device_map.on_disk(i))}
+        self.resident_layers = tuple(i for i in range(geo.num_layers)
+                                     if i not in self.specs and i not in self.host_layers)
         self.fixed_bytes = sum(sum(_sizes(fmt, geo.moe_num_experts, role))
-                               for i in self.host_layers for role, fmt in
+                               for i in specs if i not in self.specs for role, fmt in
                                (('gate_up', specs[i][0]), ('down', specs[i][1])) if not on_host(role, i))
-        self.specs = {i: spec for i, spec in specs.items() if i not in self.host_layers}
         self.experts, self.topk = geo.moe_num_experts, geo.moe_topk
         self.disk_cache = ExpertDiskCache.from_env()
         self.buffers = {m: _buffers(self.specs, m, self.disk_cache is not None)

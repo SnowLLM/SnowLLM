@@ -206,7 +206,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     if store is not None:
         mode = store.mode if store.active else 'resident'
         selected = f'auto -> {mode}' if moe_cache_mode == 'auto' else mode
-        _log(f'MoE offload ({selected}): {store.capacity if store.active else 0} routed experts on each of '
+        _log(f'MoE offload ({selected}): GPU cache holds up to {store.capacity if store.active else 0} routed experts on each of '
              f'{len(store.specs) if store.active else 0} disk-cached layers; {len(store.host_layers)} host layers; '
              + ('expert cache transfers enabled' if store.active else 'no disk cache transfers'))
         _log(f'MoE offload: net {store.saved_bytes} bytes ({store.saved_bytes / (1 << 30):.3f} GiB) '
@@ -283,6 +283,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     import torch
     gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
     engine.runtime_config = dict(model_path=str(root.resolve()), moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
+                                 device_map=device_map or 'auto',
+                                 disk_offload_gpu_cache_experts=store.capacity if store and store.active else 0,
                                  gpu_arch=gpu.gcnArchName.split(":", 1)[0], gpu_name=gpu.name,
                                  host_total_bytes=host_total(), version=__version__,
                                  max_disk_mem_gib=limits.max_disk_mem_gib,
@@ -462,19 +464,18 @@ def parser() -> argparse.ArgumentParser:
                         default=argparse.SUPPRESS, metavar='LIMIT',
                         help='Host buffer ceiling: fraction (0.5) or capacity (20GB, 20GiB); enables automatic host weight offload.')
     g.add_argument("--device-map", type=str, default="", metavar="SPEC",
-                   help='Offload weights: off, auto, all, or groups such as experts.down:1.')
+                   help='Default auto: GPU, then host, then disk within the configured limits. Manual example: *=gpu,experts[12]=host,experts[14-40]=disk.')
     g.add_argument('--host-alloc', action=argparse.BooleanOptionalAction, default=False,
                    help='Allocate GPU tensors in mapped host RAM using hipHostMalloc; excludes all offload modes.')
     host_size = g.add_mutually_exclusive_group()
     host_size.add_argument('--host-offload', type=lambda x: _offload_size(x, '--host-offload'),
                    default=None, metavar='SIZE',
-                   help='Move at least SIZE of model weights to host memory, e.g. 8GiB; independent of disk offload.')
+                   help=argparse.SUPPRESS)
     host_size.add_argument('--offload-ratio', type=float, default=None, metavar='F',
                    help='Fraction of total weight bytes to offload; enable with --device-map auto.')
-    moe_size = g.add_mutually_exclusive_group()
-    moe_size.add_argument('--moe-cache-experts', type=int, default=0, metavar='N',
-                   help='Cache N routed experts per eligible MoE layer on GPU. Use at least router top-k; 0 disables.')
-    moe_size.add_argument('--max-disk-offload', dest='max_disk_mem_gib',
+    g.add_argument('--disk-offload-gpu-cache-experts', '--moe-cache-experts', dest='moe_cache_experts', type=int, default=0, metavar='N',
+                   help='Disk offload: keep up to N routed experts per eligible layer on GPU. Zero leaves cache sizing to the planner.')
+    g.add_argument('--max-disk-offload', dest='max_disk_mem_gib',
                    type=lambda x: _memory_limit(x, capacity_only=True)[1],
                    default=None, metavar='SIZE',
                    help='Maximum expert weights offloaded to disk when GPU/host budgets cannot fit; no cache file quota.')
@@ -600,6 +601,7 @@ def prepare(argv, *, managed=False):
         from .targets import NPU_UNAVAILABLE
         p.error(NPU_UNAVAILABLE)
     from .capacity import MemoryBudget, placement_options
+    from .weight_map import WeightMap
     from .errors import SnowLLMError
     def check_allocation(*, complete=True):
         try:
@@ -652,16 +654,22 @@ def prepare(argv, *, managed=False):
             for key in ('mtp_adaptive', 'mtp_prompt_lookup', 'mtp_tool_draft'):
                 used.pop(key, None)
         for group in (('max_gpu_mem_util', 'max_gpu_mem_gib'),
-                      ('max_host_mem_util', 'max_host_mem_gib'),
-                      ('moe_cache_experts', 'max_disk_mem_gib')):
+                      ('max_host_mem_util', 'max_host_mem_gib')):
             if any(getattr(given, key) is not unset for key in group):
                 for key in group:
                     used.pop(key, None)
+        if given.max_disk_mem_gib is not unset:
+            used.pop('moe_cache_experts', None)
         if given.host_offload is not unset:
             used.pop('offload_ratio', None)
             used.pop('device_map', None)
         if given.offload_ratio is not unset or given.device_map is not unset:
             used.pop('host_offload', None)
+        if given.device_map is not unset and (explicit := WeightMap.parse(given.device_map)):
+            used.pop('offload_ratio', None)
+            if not explicit.disk_experts:
+                used.pop('moe_cache_experts', None)
+                used.pop('moe_cache_mode', None)
         if given.host_alloc is not unset and a.host_alloc:
             for key in ('device_map', 'host_offload', 'offload_ratio',
                         'moe_cache_experts', 'moe_cache_mode', 'max_disk_mem_gib'):
@@ -690,7 +698,11 @@ def build_prepared(a, model, recipe, scheduler=None):
     mineru = None
     owns_scheduler = False
     if recipe and getattr(recipe, 'runtime', 'llm') == 'mineru':
-        if a.host_alloc or a.host_offload or a.offload_ratio or a.device_map not in ('', 'off'):
+        from .weight_map import WeightMap
+        explicit = WeightMap.parse(a.device_map)
+        gpu_only = (all(r.tier == 'gpu' for r in explicit.rules) if explicit
+                    else a.device_map in ('', 'auto', 'none', 'off', 'device'))
+        if a.host_alloc or a.host_offload or a.offload_ratio or a.moe_cache_experts or not gpu_only:
             raise ValueError('MinerU recipe uses GPU memory for all models')
         from .mineru.runtime import MinerURuntime
         from .capacity import MemoryBudget

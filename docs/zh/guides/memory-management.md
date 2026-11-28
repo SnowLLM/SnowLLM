@@ -176,7 +176,44 @@ snowllm MODEL --max-disk-offload 80GB
 手动放置需要充分理解模型的权重分组、内存占用和卸载机制。配置不当可能导致内存不足或性能下降，通常建议使用自动内存放置。
 :::
 
-可以通过 `--device-map` 指定哪些权重放到主机内存，其余权重保留在 GPU，计算仍由 GPU 执行。
+通常只需设置三个上限。自动规划优先在 GPU 驻留权重，显存不足时先使用允许的主机预算，再将可卸载的路由专家放到磁盘。手动放置可以用同一张映射指定三个位置。
+
+```bash
+snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
+snowllm MODEL --device-map '*=gpu,head=host,experts=disk' --max-host-mem 16GiB --max-disk-offload 32GiB
+```
+
+未指定的权重默认在 GPU。`head=host` 将输出层放到主机，`experts=disk` 允许从磁盘按需换入路由专家。给出磁盘上限时按实际缺口计算 GPU 缓存槽位；单独将专家显式映射到磁盘时，默认每层保留路由 top-k 个 GPU 槽位。可用 `--disk-offload-gpu-cache-experts N` 固定每层 GPU 缓存数量。所有已配置的容量上限仍生效。
+
+### 按层放置权重 {#layer-placement}
+
+每条规则写成 `权重组选择器=位置`。位置可以是 `gpu`、`host` 或 `disk`。disk 仅接受路由专家组 `experts`。下面两列使用相同的层选择规则。
+
+| 选择范围 | 主机内存 | 磁盘 |
+| --- | --- | --- |
+| 全部符合条件的专家层 | `experts=host` | `experts=disk` |
+| 指定层号 12（从 0 编号） | `experts[12]=host` | `experts[12]=disk` |
+| 层号 14 到 40，含两端 | `experts[14-40]=host` | `experts[14-40]=disk` |
+| 选取至多两个符合条件的层 | `experts:2=host` | `experts:2=disk` |
+
+一组权重可以分配给多个位置。加载器先分配明确指定的层号和范围，再按规则的书写顺序处理 `:N`。每条数量规则从余下符合条件的层中按该组权重大小降序选取，同大小时优先选层号小的。整组规则接收剩余符合条件的层。显式范围重叠或某个明确指定的层不支持目标位置时，加载器会报错。
+
+```bash
+snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
+```
+
+#### 视觉模型的实测内存
+
+下列配置都通过了单图和双图请求。测试使用 eager 模式、768 token 上下文、并发 1、`--prefix-memory-ratio 0`，主机上限 4 GiB、磁盘卸载上限 32 GiB。每个磁盘层在 GPU 保留 240 个专家缓存槽位。
+
+| 模型和视觉头 | 主机层号 | 磁盘层号 | Prefill 分块 | 就绪时设备已用显存 / 显存上限 |
+| --- | --- | --- | ---: | ---: |
+| GLM-5.3-Flash UD-IQ2_XXS，F16 视觉头，MTP 2 | 12 | 14–40 | 32 | 87.48 / 92 GiB |
+| DeepSeek-V4.1-Flash-1017 VQ/Q4_K，BF16 视觉头，DSpark | 12 | 14–30 | 128 | 92.53 / 94 GiB |
+
+DeepSeek 在该配置下只剩 1.47 GiB 显存余量。增大上下文、并发数或单请求图片上限后，应以新配置的启动规划为准。
+
+#### 仅指定主机分组的简写
 
 例如，将一层专家的 down 投影权重放到主机内存：
 
@@ -195,4 +232,4 @@ snowllm MODEL --device-map experts.down:1 --max-host-mem 32GB
 
 冒号后的数字是层数，不是层号；SnowLLM 按该分组的权重大小，从大到小选择层。`--max-host-mem` 仍限制主机内存使用，指定的权重放不下时会报错。
 
-固定分组的 `--device-map` 与 `--host-alloc`、`--max-disk-offload` 互斥。
+旧式主机分组简写与 `--host-alloc`、`--max-disk-offload` 互斥。

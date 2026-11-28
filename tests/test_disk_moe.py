@@ -26,6 +26,40 @@ class DiskExpertTests(unittest.TestCase):
             with self.assertRaisesRegex(SnowLLMError, 'maximum 12'):
                 Store(self.catalog, None, 2, 'all', 0, 13)
 
+    def test_only_selected_layers_share_disk_cache_and_budget(self):
+        from snowllm.models import placement
+        from snowllm.ops.disk_moe import binding
+        for i in range(4):
+            self.catalog.add(i, Layout(4, (), (Plane(256),)))
+        dmap = placement.parse('experts[0]=host,experts[2-3]=disk', {'experts': 4096},
+                               per_layer={'experts': dict.fromkeys(range(4), 1024)})
+        with ops.dry_load():
+            store = Store(self.catalog, dmap, 2, 'all', 0, 1024)
+            self.assertEqual((store.host_layers, set(store.specs)), ([0], {2, 3}))
+            with building(store):
+                self.assertIsNone(binding(0))
+                self.assertIsNone(binding(1))
+                self.assertIs(binding(2), store)
+            self.assertEqual(store.disk_saved_bytes, 1024)
+            with self.assertRaisesRegex(SnowLLMError, 'maximum 1024'):
+                Store(self.catalog, dmap, 2, 'all', 0, 1025)
+
+    def test_legacy_store_counts_resident_layers_in_gpu_budget(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from snowllm.models import placement
+        from snowllm.ops import expert_cache
+        specs = dict.fromkeys(range(4), (('kquant', 2), ('kquant', 2), ()))
+        dmap = placement.parse('experts[0]=host,experts[2-3]=disk', {'experts': 16384},
+                               per_layer={'experts': dict.fromkeys(range(4), 4096)})
+        geo = SimpleNamespace(num_layers=4, moe_num_experts=4, moe_topk=2, moe_num_shared=1)
+        with ops.dry_load(), patch.object(expert_cache, '_specs', return_value=specs), \
+             patch.object(expert_cache, '_sizes', side_effect=lambda fmt, n, role: (512*n,)), \
+             patch.object(expert_cache.ExpertDiskCache, 'from_env', return_value=None):
+            store = expert_cache.ExpertStore(None, geo, capacity=2, device_map=dmap)
+            self.assertEqual((store.resident_layers, store.host_layers, set(store.specs)), ((1,), (0,), {2, 3}))
+            self.assertEqual((store.fixed_bytes, store.host_bytes, store.disk_saved_bytes), (4096, 4096, 3584))
+
     @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_submit'), 'requires the native disk proxy')
     def test_proxy_eviction_short_read_and_stream_handoff(self):
         with tempfile.TemporaryFile() as file:

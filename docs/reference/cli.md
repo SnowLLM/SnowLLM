@@ -45,11 +45,11 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | `--max-gpu-mem` | `0.9` | GPU memory ceiling: fraction (`0.9`) or capacity (`20GB`, `20GiB`). |
 | `--max-host-mem` | Unset; no automatic host weight offload | Host buffer ceiling: fraction or capacity; explicitly enables automatic host weight offload. Without a configured ceiling, host buffers are constrained by available RAM and platform mapping limits. |
 | `--host-alloc` | Disabled | Allocate GPU tensors with mapped `hipHostMalloc` memory. Weights, KV, workspace and temporary tensors use host RAM; excludes host/disk offload. |
-| `--device-map` | No offload | Offload model weights to host RAM: `off`, `auto`, `all` or groups such as `experts:20`. |
+| `--device-map` | `auto` | Use GPU, host and disk budgets in priority order. Override destinations by group, for example `*=gpu,experts[12]=host,experts[14-40]=disk`. [Layer selectors](../guides/memory-management#layer-placement) |
 | `--offload-ratio` | Unset | Host-resident fraction of total final weight bytes, from 0 to 1. Enable offload with `--device-map auto`. Placement rounds to supported weight groups/layers. |
-| `--host-offload` | Unset | Move at least SIZE of model weights to host memory, e.g. `8GiB`, rounded to weight groups. Independent of disk savings; `0` disables host offload. Alternative to `--offload-ratio` or a fixed `--device-map`. |
+| `--host-offload` | Legacy | Move at least SIZE of model weights to host memory, e.g. `8GiB`, rounded to weight groups. Independent of disk savings; `0` disables host offload. Alternative to `--offload-ratio` or a fixed `--device-map`. |
 | `--max-disk-offload` | Unset | Maximum expert weights automatically offloaded to disk; does not limit cache file sizes. |
-| `--moe-cache-experts` | `0` | Keep N routed expert slots in each eligible MoE layer. Use at least the router top-k. The native disk proxy supports decode graphs with dynamic expert routing. |
+| `--disk-offload-gpu-cache-experts` | `0` | Keep N routed expert slots in each eligible MoE layer. Use at least the router top-k. The native disk proxy supports decode graphs with dynamic expert routing. |
 | `--moe-cache-mode` | `all` | Cache gate/up and down together (`all`), only down (`down`), or select by GPU budget (`auto`). VQ stores all three matrices together and supports `all` and `auto`. |
 | `--prefix-memory-ratio` | `0.08` | Prefix snapshot memory budget as a fraction of base cache memory. |
 | `--num-kv-blocks` | Unset | Set the KV cache block count manually. |
@@ -69,7 +69,7 @@ Explicit command-line allocation/offload choices override conflicting recipe def
 snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 ```
 
-Each layer has its own GPU LRU. Planning accounts for expert slots in the actual weight layout and pinned host buffers. Choose either a manual slot count or the automatic disk ceiling. Where the requested budget allows it, `auto` keeps gate/up resident. The DeepSeek V4 non-VQ compatibility path retains its 1/16 threshold and supports fewer slots than top-k.
+Each layer has its own GPU LRU. Planning accounts for expert slots in the actual weight layout and pinned host buffers. A fixed slot count must also fit any configured disk ceiling. The previous spelling `--moe-cache-experts` remains available. Where the requested budget allows it, `auto` keeps gate/up resident. The DeepSeek V4 non-VQ compatibility path retains its 1/16 threshold and supports fewer slots than top-k.
 
 Memory ceilings are limits, not allocation targets. Context defaults to 409600 tokens and prefill chunks to 8192 tokens; recipes may provide explicit defaults. The CLI does not calculate or replace context, utilization or an explicit offload ratio. Automatic placement uses GPU, then explicitly enabled host/disk budgets without changing the workload. See [memory management](../guides/memory-management.md).
 
@@ -128,7 +128,7 @@ also enable profiling endpoints. See the [curl profiling example](../integration
 ## Expert disk cache
 
 Set `SNOWLLM_MOE_CACHE_DIRS` to one or more directories when using
-`--moe-cache-experts` or `--max-disk-offload`. Separate directories with `:` on Linux or `;` on Windows:
+`--disk-offload-gpu-cache-experts` or `--max-disk-offload`. Separate directories with `:` on Linux or `;` on Windows:
 
 ::: code-group
 

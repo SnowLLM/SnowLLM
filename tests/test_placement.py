@@ -11,6 +11,54 @@ from snowllm.engine.runner import BaseRunner, CapacityError
 
 
 class PlacementTests(unittest.TestCase):
+    def test_weight_map_preserves_explicit_groups_when_gpu_has_room(self):
+        from snowllm.checkpoint import loader
+        rule = '*=gpu,dense=gpu,head=host,experts=disk'
+        host, kv, count = loader._resolve_weight_map(rule, {'num_experts_per_tok': 2},
+            {'max_disk_bytes': 100}, 0, None, None)
+        self.assertEqual((host, count, kv['fixed_weight_map'], kv['memory_auto']), (rule, 0, rule, True))
+        with patch.object(loader, 'dry_need', return_value=0), patch.object(placement, 'auto_budget', return_value=100):
+            dmap, target, _ = loader._memory_device_map({}, kv, None, {'head': 16}, {}, 16)
+        self.assertEqual((dmap.host_bytes, target), (16, None))
+
+    def test_explicit_disk_cache_without_budget_and_legacy_zero_host(self):
+        from snowllm.checkpoint import loader
+        cfg = {'num_experts_per_tok': 4}
+        host, kv, count = loader._resolve_weight_map('experts=disk', cfg, {}, 0, None, None)
+        self.assertEqual((host, count, kv['memory_auto']), ('experts=disk', 4, False))
+        _, kv, _ = loader._resolve_weight_map('auto', cfg, {'max_disk_bytes': 1024}, 0, None, 0)
+        self.assertEqual(kv['fixed_weight_map'], 'none')
+        self.assertTrue(kv['memory_auto'])
+
+    def test_explicit_selectors_apply_to_each_tier(self):
+        by = {'experts.down': {0: 8, 1: 10, 2: 10, 3: 20, 4: 30}}
+        sizes = {'experts.down': 78}
+        for selector, expected in ((':2', {4, 3}), ('[2]', {2}), ('[1-3]', {1, 2, 3})):
+            for tier in ('host', 'disk', 'gpu'):
+                default = 'host' if tier == 'gpu' else 'gpu'
+                with self.subTest(selector=selector, tier=tier):
+                    dmap = placement.parse(f'experts={default},experts{selector}={tier}', sizes, per_layer=by)
+                    host = {i for i in range(5) if dmap.on_host('experts.down', i)}
+                    self.assertEqual(host, (set(range(5)) - expected if tier == 'gpu' else
+                                            expected if tier == 'host' else set()))
+                    self.assertEqual(dmap.disk_layers, expected if tier == 'disk' else set())
+
+    def test_counts_use_remaining_eligible_layers_in_order(self):
+        by = {'experts': {i: (10 if i else 20) for i in range(6)}}
+        dmap = placement.parse('experts=host,experts:2=disk,experts:1=gpu,experts[1]=host',
+                               {'experts': 70}, per_layer=by, disk_candidates=range(1, 6))
+        self.assertEqual(dmap.disk_layers, {2, 3})
+        self.assertEqual(dmap.layers['experts'], {1, 4, 5})
+        self.assertEqual(dmap.host_bytes, 30)
+
+    def test_invalid_selectors_and_ineligible_disk_layers(self):
+        for spec in ('experts[1-3]=host,experts[3-4]=disk', 'experts[4-2]=disk',
+                     'experts[0]=disk', 'experts[8]=host', 'head[1]=gpu', 'dense:1=disk',
+                     'experts=host,experts=disk'):
+            with self.subTest(spec=spec), self.assertRaises(placement.SnowLLMError):
+                placement.parse(spec, {}, per_layer={'experts': dict.fromkeys(range(6), 10)},
+                                disk_candidates=range(1, 6))
+
     def test_maximum_host_offload_uses_eligibility_and_frozen_groups(self):
         sizes = {'experts': 24, 'dense': 6}
         by = {'experts': {0: 8, 1: 8, 2: 8}, 'dense': {0: 6}}

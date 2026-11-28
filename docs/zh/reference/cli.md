@@ -45,11 +45,11 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | `--max-gpu-mem` | `0.9` | GPU 内存上限：比例（`0.9`）或容量（`20GB`、`20GiB`）。 |
 | `--max-host-mem` | 未设置，不自动 host 卸载 | host 缓冲上限：比例或容量；显式设置后允许自动 host 权重卸载。未设置上限时，主机缓冲受可用 RAM 和平台映射限制约束。 |
 | `--host-alloc` | 关闭 | 通过映射的 `hipHostMalloc` 分配 GPU Tensor：权重、KV、workspace 和临时 Tensor 均使用主机 RAM；与 host/disk offload 互斥。 |
-| `--device-map` | 不卸载 | 将模型权重卸载到主机内存：`off`、`auto`、`all` 或 `experts:20` 等分组。 |
+| `--device-map` | `auto` | 默认依次用 GPU、主机和磁盘预算。可按权重组指定位置，例如 `*=gpu,experts[12]=host,experts[14-40]=disk`。 [层选择语法](../guides/memory-management#layer-placement) |
 | `--offload-ratio` | 未设置 | 最终权重总字节数中驻留主机内存的比例，取值 0–1。通过 `--device-map auto` 开启卸载，实际比例按可放置的权重分组和层取整。 |
-| `--host-offload` | 未设置 | 将至少指定大小的模型权重放到主机内存，例如 `8GiB`，按权重分组取整；与 disk 目标独立，`0` 禁用 host 卸载。与 `--offload-ratio`、固定分组的 `--device-map` 互斥。 |
+| `--host-offload` | 兼容参数 | 将至少指定大小的模型权重放到主机内存，例如 `8GiB`，按权重分组取整；与 disk 目标独立，`0` 禁用 host 卸载。与 `--offload-ratio`、固定分组的 `--device-map` 互斥。 |
 | `--max-disk-offload` | 未设置 | 自动磁盘卸载的专家权重上限；不限制 cache 文件大小。 |
-| `--moe-cache-experts` | `0` | 每个可卸载的 MoE 层保留 N 个 routed expert 槽位。通常 N 至少为路由 top-k。原生 disk proxy 支持 decode graph 回放，并按每一步的实际路由换入专家。 |
+| `--disk-offload-gpu-cache-experts` | `0` | 每个可卸载的 MoE 层保留 N 个 routed expert 槽位。通常 N 至少为路由 top-k。原生 disk proxy 支持 decode graph 回放，并按每一步的实际路由换入专家。 |
 | `--moe-cache-mode` | `all` | `all` 换入 gate/up 和 down，`down` 仅换入 down，`auto` 按显存预算选择。VQ 的三组矩阵共用一个记录，使用 `all` 或 `auto`。 |
 | `--prefix-memory-ratio` | `0.08` | 前缀快照内存预算与基础缓存内存的比例。 |
 | `--num-kv-blocks` | 未设置 | 手动设置 KV 缓存块数。 |
@@ -69,7 +69,7 @@ decode graph 和异步推理 worker 同样使用 host 分配池。host 分配器
 snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 ```
 
-每层使用独立的 GPU LRU。规划按实际权重布局计算专家槽位和主机 pinned 缓冲。手动指定槽位与自动磁盘上限互斥。`auto` 优先在目标预算内保留 gate/up，其余情况缓存全部投影。DeepSeek V4 非 VQ 的兼容路径沿用原有的 1/16 阈值，并支持少于 top-k 个槽位。
+每层使用独立的 GPU LRU。规划按实际权重布局计算专家槽位和主机 pinned 缓冲。固定槽位数和磁盘上限可同时设置；布局超出上限时，加载会报错。旧名 `--moe-cache-experts` 仍可用。`auto` 优先在目标预算内保留 gate/up，其余情况缓存全部投影。DeepSeek V4 非 VQ 的兼容路径沿用原有的 1/16 阈值，并支持少于 top-k 个槽位。
 
 内存参数只设置上限，不是需要占满的目标。context 默认 409600 tokens，prefill chunk 默认 8192 tokens；recipe 可以提供明确的默认值。CLI 不再反推或替换 context、util 或显式 offload 比例。配置 host 或 disk 上限后，自动按 GPU → host → disk 放置；未配置下一层预算时不会自动卸载。详见[内存管理](../guides/memory-management.md)。
 
@@ -127,7 +127,7 @@ profiling 端点。完整流程见 [curl profiling 示例](../integrations/http-
 
 ## 专家磁盘缓存
 
-启用 `--moe-cache-experts` 或 `--max-disk-offload` 后，可以用 `SNOWLLM_MOE_CACHE_DIRS` 指定一个或多个目录。Linux 用 `:` 分隔，Windows 用 `;` 分隔：
+启用 `--disk-offload-gpu-cache-experts` 或 `--max-disk-offload` 后，可以用 `SNOWLLM_MOE_CACHE_DIRS` 指定一个或多个目录。Linux 用 `:` 分隔，Windows 用 `;` 分隔：
 
 ::: code-group
 

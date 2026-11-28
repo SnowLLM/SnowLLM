@@ -242,7 +242,8 @@ class Store:
     def __init__(self, catalog, dmap, topk, mode, count, target, batch_limit=None):
         self.host_layers = [i for i in catalog.layers if dmap and any(
             dmap.on_host(g, i) for g in ('experts.gate_up', 'experts.down'))]
-        self.specs = {i: layout for i, layout in catalog.layers.items() if i not in self.host_layers}
+        self.specs = {i: layout for i, layout in catalog.layers.items()
+                      if i not in self.host_layers and (dmap is None or dmap.on_disk(i))}
         self.active = bool(self.specs)
         self.host_bytes = dmap.host_bytes if dmap else 0
         self.offload_target = target
