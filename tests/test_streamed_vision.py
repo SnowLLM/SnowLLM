@@ -10,6 +10,7 @@ import torch
 
 from snowllm.checkpoint.reader import FileReader
 from snowllm.checkpoint.vision_cache import VisionWeightCache
+from snowllm.models.glm_deepseek_vision import Block, VisionTower
 from snowllm.models.vision_layers import VisionLinear
 from snowllm.ops.arena import Arena
 
@@ -60,6 +61,47 @@ class PackedVisionTests(unittest.TestCase):
             for ref, got in zip(refs, actual):
                 torch.testing.assert_close(got, ref, rtol=0, atol=0)
             self.assertFalse(any(isinstance(t, torch.Tensor) for layer in layers for t in vars(layer).values()))
+
+    def test_unequal_grids_share_one_read_per_projection(self):
+        torch.manual_seed(19)
+        shapes = {'v.patch_embd': (1024, 48), 'v.qkv': (3072, 1024), 'v.proj': (1024, 1024),
+                  'v.ffn_gate_up': (256, 1024), 'v.down': (1024, 128),
+                  'mm.0': (128, 9 * 1024), 'mm.1': (128, 128)}
+        weights = {name + '.weight': torch.randn(shape, dtype=torch.bfloat16) * .02
+                   for name, shape in shapes.items()}
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
+            source = Path(root, 'head.gguf')
+            source.touch()
+            rd = SimpleNamespace(gguf=weights, tensor=lambda name: weights[name].cuda())
+            cache = VisionWeightCache(SimpleNamespace(parts=[source], tensors=weights), False)
+            cache.prepare(rd)
+            def linear(stem):
+                return cache.linear(rd, stem)
+            tower = object.__new__(VisionTower)
+            tower.glm, tower.streamed = False, True
+            tower.hidden, tower.out_hidden = 1024, 128
+            tower.merge, tower.max_images, tower.theta = 3, 2, 10000.
+            tower.eps, tower.limit = 1e-6, 0.
+            tower.post = torch.ones(tower.hidden, device='cuda', dtype=torch.bfloat16)
+            tower.start, tower.newline, tower.end = [torch.randn_like(tower.post[:tower.out_hidden]) for _ in range(3)]
+            tower.patch, tower.merge_proj, tower.down = map(linear, ('v.patch_embd', 'mm.0', 'mm.1'))
+            tower.blocks = [Block(tower.post, linear('v.qkv'), linear('v.proj'), (), tower.post,
+                                  linear('v.ffn_gate'), linear('v.ffn_up'), linear('v.down'))]
+            images, refs = [], []
+            for h, w in ((4, 5), (7, 6)):
+                rows = -(-h // 3) * (-(-w // 3) + 1) + 2
+                pixels = torch.randn(h * w, 48, dtype=torch.bfloat16)
+                ref = tower.post.new_empty(rows, 128)
+                tower.encode(pixels, h, w, ref)
+                refs.append(ref)
+                images.append((pixels, h, w, torch.empty_like(ref)))
+            with patch.object(FileReader, 'read_device', autospec=True,
+                              side_effect=FileReader.read_device) as reads:
+                tower.encode_images(images)
+            self.assertCountEqual([call.args[2] for call in reads.call_args_list],
+                                  [record[0] for record in cache.records.values()])
+            for ref, (_, _, _, out) in zip(refs, images):
+                torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
     def test_failed_build_leaves_no_partial_cache(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root):
