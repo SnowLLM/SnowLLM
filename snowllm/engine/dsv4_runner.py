@@ -103,7 +103,7 @@ class Dsv4Runner(GraphRunner):
             requested=self._cache_blocks()*self.block_size,
             checkpoint_bytes=(self.resources.checkpoint_bytes() + self._draft_checkpoint_bytes()
                               if self.prefix_memory_ratio else 0),
-            future_bytes=graph_bytes, minimum_snapshots=2*self.max_num_seqs)
+            future_bytes=graph_bytes, minimum_snapshots=2*self.max_num_seqs, slab_sizes=self.resources.cache.slab_sizes)
 
     def _allocate_pools(self, tokens):
         self.tokens = tokens

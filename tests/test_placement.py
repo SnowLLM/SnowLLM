@@ -181,15 +181,24 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(plan.host, frozenset(('experts',)))
         self.assertEqual(plan.host_bytes, 16)
 
+    def test_fragmented_cache_cannot_back_a_contiguous_slab(self):
+        from snowllm.engine.runner import _reusable_slab_bytes
+        parts = [dict(size=80, state='inactive'), dict(size=80, state='inactive'),
+                 dict(size=160, state='active_awaiting_free')]
+        segments = [dict(device=0, stream=0, segment_type='small', blocks=parts)]
+        self.assertEqual(_reusable_slab_bytes((160,), segments, 0, 0), 0)
+        self.assertEqual(_reusable_slab_bytes((80, 80, 80), segments, 0, 0), 160)
+
     def test_pool_reuses_cached_tensor_blocks_without_offloading_more_weights(self):
         runner = object.__new__(BaseRunner)
         runner.model, runner.ctx_cap = object(), 160
         runner._allowance = lambda: 100
-        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=20)
-        snapshot = [dict(device=0, stream=0, segment_pool_id=(0, 0), total_size=1000, active_size=900),
-                    dict(device=0, stream=0, segment_pool_id=(1, 0), total_size=1000, active_size=0),
-                    dict(device=1, stream=0, segment_pool_id=(0, 0), total_size=1000, active_size=0),
-                    dict(device=0, stream=1, segment_pool_id=(0, 0), total_size=1000, active_size=0)]
+        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=20,
+                        slab_sizes=lambda n: (96, 64))
+        snapshot = [dict(device=0, stream=0, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=100, state='inactive')]),
+                    dict(device=0, stream=0, segment_pool_id=(1, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')]),
+                    dict(device=1, stream=0, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')]),
+                    dict(device=0, stream=1, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')])]
         with patch('snowllm.engine.runner.torch.cuda.empty_cache'), \
              patch('snowllm.engine.runner.retain_device_cache', return_value=False), \
              patch('snowllm.engine.runner.torch.cuda.current_device', return_value=0), \
@@ -205,7 +214,8 @@ class PlacementTests(unittest.TestCase):
         runner = object.__new__(BaseRunner)
         runner.model, runner.ctx_cap = object(), 160
         runner._allowance = lambda: 0
-        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=1)
+        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=1,
+                        slab_sizes=lambda n: (160,))
         for host, future in ((False, 1), (True, 0)):
             plan.future_bytes = future
             with self.subTest(host=host), \
@@ -214,7 +224,7 @@ class PlacementTests(unittest.TestCase):
                  patch('snowllm.engine.runner.torch.cuda.current_device', return_value=0), \
                  patch('snowllm.engine.runner.torch.cuda.current_stream', return_value=SimpleNamespace(cuda_stream=0)), \
                  patch('snowllm.engine.runner.torch.cuda.memory_snapshot', return_value=[
-                     dict(device=0, stream=0, segment_pool_id=(0, 0), total_size=1000, active_size=0)]), \
+                     dict(device=0, stream=0, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')])]), \
                  patch('snowllm.host_alloc.enabled', return_value=host), \
                  patch.object(placement, 'ensure_room', return_value=False):
                 with self.assertRaises(CapacityError):
@@ -224,10 +234,11 @@ class PlacementTests(unittest.TestCase):
         runner = object.__new__(BaseRunner)
         runner.model, runner.ctx_cap = object(), 160
         runner._allowance = lambda: 100
-        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=20)
+        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=20,
+                        slab_sizes=lambda n: (96, 64))
         for device, stream, pool in ((1, 0, (0, 0)), (0, 1, (0, 0)), (0, 0, (1, 0))):
             snapshot = [dict(device=device, stream=stream, segment_pool_id=pool,
-                             total_size=1000, active_size=0)]
+                             segment_type='small', blocks=[dict(size=1000, state='inactive')])]
             with self.subTest(device=device, stream=stream, pool=pool), \
                  patch('snowllm.engine.runner.torch.cuda.empty_cache'), \
                  patch('snowllm.engine.runner.retain_device_cache', return_value=False), \
