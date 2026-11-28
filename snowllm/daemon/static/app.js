@@ -34,7 +34,8 @@ let conversation = [];
 let sessions = [], sessionId = newSessionId(), loadSettings = {};
 let cliDefaults = {};
 const inferenceOptions = {'context-length': 'max-model-len', 'gpu-budget': 'max-gpu-mem',
-  'disk-budget': 'max-disk-offload',
+  'host-budget': 'max-host-mem', 'disk-budget': 'max-disk-offload',
+  'weight-map': 'device-map', 'disk-expert-slots': 'disk-offload-gpu-cache-experts',
   'max-num-seqs': 'max-num-seqs', 'max-num-batched-tokens': 'max-num-batched-tokens', 'kv-type': 'kv-cache-dtype'};
 const loadFieldIds = ['load-id', 'load-target', ...Object.keys(inferenceOptions), 'extra-options'];
 const specLabels = {num_spec: 'MTP depth', mtp_adaptive: 'Adaptive MTP', dflash: 'Draft checkpoint',
@@ -345,6 +346,8 @@ function renderEffectiveSettings(container, config) {
     if (typeof config[key] === 'boolean') entries.push([label, t(config[key] ? 'On' : 'Off')]);
   }
   if (Number.isFinite(config.max_gpu_mem_bytes)) entries.push(['GPU memory limit', bytes(config.max_gpu_mem_bytes)]);
+  if (config.device_map) entries.push(['Weight placement', config.device_map]);
+  if (config.disk_offload_gpu_cache_experts > 0) entries.push(['GPU-cached experts per disk-offloaded layer', config.disk_offload_gpu_cache_experts]);
   if (Number.isFinite(config.max_disk_mem_gib)) entries.push(['Disk offload limit', bytes(config.max_disk_mem_gib * 2 ** 30)]);
   if (Number.isFinite(config.max_host_mem_bytes)) entries.push(['Host memory limit', bytes(config.max_host_mem_bytes)]);
   for (const [label, value] of entries) { const row = element('div'); row.append(element('dt', '', t(label)), element('dd', '', String(value ?? '—'))); container.append(row); }
@@ -1227,6 +1230,9 @@ function renderLoadHints(card, saved) {
   fields['max-num-seqs'].placeholder = defaults.max_num_seqs ?? '';
   fields['max-num-batched-tokens'].placeholder = defaults.max_num_batched_tokens ?? '';
   fields['gpu-budget'].placeholder = defaults.max_gpu_mem_gib != null ? defaults.max_gpu_mem_gib + ' GiB' : defaults.max_gpu_mem_util ?? '';
+  fields['host-budget'].placeholder = defaults.max_host_mem_gib != null ? defaults.max_host_mem_gib + ' GiB' : defaults.max_host_mem_util ?? '';
+  fields['weight-map'].placeholder = defaults.device_map || 'auto';
+  fields['disk-expert-slots'].placeholder = defaults.moe_cache_experts || '';
   fields['disk-budget'].placeholder = defaults.max_disk_mem_gib != null ? defaults.max_disk_mem_gib + ' GiB' : t('e.g. 16GiB');
   fields['kv-type'].options[0].textContent = t('Default ({0})', (defaults.kv_cache_dtype || 'auto').toUpperCase());
   renderSpecFields(card, recipe, defaults, saved);

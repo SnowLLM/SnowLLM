@@ -78,6 +78,8 @@ snowllm unload --all          # 等待全部请求完成，卸载全部模型
 
 在「推理设置 → 磁盘卸载上限」输入容量（例如 `16GiB`），加载器会在该上限内按需卸载 MoE 专家权重。留空沿用默认设置。同一 GPU worker 上的模型共用这个上限。
 
+在 **高级设置 → 权重放置** 输入与 CLI 相同的映射，例如 `*=gpu,experts[12]=host,experts[14-40]=disk`。输入框中直接填写映射，无需 shell 引号。**磁盘卸载时，每层 GPU 最多缓存的专家数** 可固定每个磁盘层在 GPU 保留的槽位数。留空沿用配方和规划器设置。[按层放置权重](./guides/memory-management#layer-placement)
+
 ## 服务地址 {#service-addresses}
 
 | 用途 | 默认地址 |

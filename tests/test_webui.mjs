@@ -223,7 +223,7 @@ test('benchmark comparisons expose outdated, incomplete and mismatched measureme
 
 test('model load sends explicit spec overrides and inherits recipe defaults', async () => {
   const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
-  const fields = Object.fromEntries(['context-length', 'gpu-budget', 'disk-budget', 'kv-type', 'max-num-seqs',
+  const fields = Object.fromEntries(['context-length', 'gpu-budget', 'host-budget', 'disk-budget', 'weight-map', 'disk-expert-slots', 'kv-type', 'max-num-seqs',
     'max-num-batched-tokens', 'load-target', 'load-id', 'extra-options'].map(id => [id, {value: ''}]));
   const specInputs = {mtp_prompt_lookup: {value: ''}, mtp_tool_draft: {value: ''}, dflash_block: {value: ''}};
   const context = vm.createContext({loadKey: () => 'model', parseOptions: () => []});
@@ -243,6 +243,11 @@ test('model load sends explicit spec overrides and inherits recipe defaults', as
   }
   fields['disk-budget'].disabled = true;
   assert.deepEqual(options(), []);
+  fields['host-budget'].value = '4GiB';
+  fields['weight-map'].value = '*=gpu,experts[2]=host,experts[3-5]=disk';
+  fields['disk-expert-slots'].value = '316';
+  assert.deepEqual(options(), ['--max-host-mem', '4GiB', '--device-map', '*=gpu,experts[2]=host,experts[3-5]=disk',
+    '--disk-offload-gpu-cache-experts', '316']);
 });
 
 test('model library shows only ordered recommendation candidates for v3 models', async () => {

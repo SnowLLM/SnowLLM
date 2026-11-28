@@ -286,6 +286,8 @@
   "Offload ratio": "卸载比例",
   "Host memory limit": "主机内存上限",
   "GPU memory limit": "GPU 显存上限",
+  "Weight placement": "权重放置",
+  "GPU-cached experts per disk-offloaded layer": "磁盘卸载时，每层 GPU 最多缓存的专家数",
   "Disk offload limit": "磁盘卸载上限",
   "e.g. 16GiB": "例如 16GiB",
   "SnowLLM {0} is available (installed: {1}).": "SnowLLM {0} 已发布（当前版本：{1}）。",

@@ -84,6 +84,8 @@ GPU models share the memory limit set during the first load. New models use the 
 
 Under **Inference settings → Disk offload limit**, enter a capacity such as `16GiB` to allow the loader to offload MoE expert weights as needed. Leave it blank to inherit the default. Models on the same GPU worker share this limit.
 
+Under **Advanced settings → Weight placement**, enter the same map as the CLI, for example `*=gpu,experts[12]=host,experts[14-40]=disk`. Enter it without shell quotes. **GPU-cached experts per disk-offloaded layer** fixes how many expert slots each disk-backed layer keeps on GPU. Leave the fields blank to inherit the recipe and planner settings. [Place weights by layer](./guides/memory-management#layer-placement)
+
 ## Service addresses {#service-addresses}
 
 | Use | Default address |

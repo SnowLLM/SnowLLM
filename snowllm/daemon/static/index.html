@@ -119,6 +119,7 @@
               <div><label data-for="max-num-batched-tokens" data-i18n="Prefill chunk size">Prefill chunk size</label><input data-field="max-num-batched-tokens"></div>
               <div><label data-for="kv-type" data-i18n="KV cache precision">KV cache precision</label><select data-field="kv-type"><option value=""></option><option value="bf16">BF16</option><option value="int8">INT8</option><option value="auto">Auto</option></select></div>
               <div><label data-for="gpu-budget" data-i18n="GPU memory limit">GPU memory limit</label><input data-field="gpu-budget"></div>
+              <div><label data-for="host-budget" data-i18n="Host memory limit">Host memory limit</label><input data-field="host-budget"></div>
               <div><label data-for="disk-budget" data-i18n="Disk offload limit">Disk offload limit</label><input data-field="disk-budget"></div>
             </div>
           </details>
@@ -127,6 +128,10 @@
             <div class="load-advanced-fields">
               <label data-for="load-id" data-i18n="Model ID (optional)">Model ID (optional)</label>
               <input data-field="load-id" maxlength="256" placeholder="Defaults to the model name" data-i18n-placeholder="Defaults to the model name">
+              <label data-for="weight-map" data-i18n="Weight placement">Weight placement</label>
+              <input data-field="weight-map" placeholder="auto">
+              <label data-for="disk-expert-slots" data-i18n="GPU-cached experts per disk-offloaded layer">GPU-cached experts per disk-offloaded layer</label>
+              <input data-field="disk-expert-slots" type="number" min="0" step="1">
               <label data-for="extra-options" data-i18n="Additional options">Additional options</label>
               <textarea data-field="extra-options" rows="2" placeholder='--device-map auto --dflash "/path/to/drafter"'></textarea>
               <p class="field-hint" data-i18n="GPU memory limits and allocation mode are shared by models targeting GPU.">GPU memory limits and allocation mode are shared by models targeting GPU.</p>
