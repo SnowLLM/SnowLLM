@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 import torch
@@ -32,6 +34,29 @@ class ShapeDispatchTests(unittest.TestCase):
             batch.host_seq_lens = [rows+1]
             self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
         self.assertEqual(mtp_tail.supported_rows(model, 2, False), 0)
+
+    def test_hc_activation_uses_one_bf16_buffer(self):
+        _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
+        for enabled in (False, True):
+            for phase in (ops.Path.PREFILL, ops.Path.DECODE):
+                for rows in (1, 127, 128, 129):
+                    with self.subTest(enabled=enabled, phase=phase, rows=rows), patch.dict(
+                            os.environ, SNOWLLM_HC_PREPARED=str(int(enabled))):
+                        arena = ops.Arena()
+                        with patch.object(arena, "new", wraps=arena.new) as allocate:
+                            activation = ops.HcActivation.allocate(arena, rows, 2560, phase)
+                        allocate.assert_called_once()
+                        storage, path = activation
+                        self.assertEqual(storage.dtype, torch.bfloat16)
+                        if enabled and phase == ops.Path.PREFILL and rows >= 128:
+                            self.assertNotEqual(path, phase)
+                            self.assertGreaterEqual(storage.shape[0], rows)
+                            if rows == 129:
+                                self.assertGreater(storage.shape[0], rows)
+                        else:
+                            self.assertEqual(path, phase)
+                            self.assertEqual(storage.shape, (rows, 2560))
+                        self.assertEqual(storage[:rows].data_ptr(), storage.data_ptr())
 
     def test_deepseek_decode_boundary(self):
         ops.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)

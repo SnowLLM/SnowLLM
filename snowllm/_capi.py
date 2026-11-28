@@ -174,7 +174,7 @@ except OSError as exc:
     raise SnowLLMError(f"cannot load kernel library {_lib_path}: {exc}") from exc
 _lib_path = lib._name
 
-ABI_VERSION = 91
+ABI_VERSION = 94
 
 
 def _check_abi() -> int:
@@ -935,11 +935,11 @@ if hasattr(lib, 'snowllm_hc_combine_mix'):
         ('snowllm_hc_output_project_workspace_bytes', c_int64, [P,c_int,c_int]),
         ('snowllm_hc_output_project', c_int, [P,P,P,c_int64]+[P]*4+[c_int,P,P,c_int64,c_int,c_int,S]),
         ('snowllm_hc_linear_step_workspace_bytes', c_int64, [P,c_int64,c_int,c_int]),
-        ('snowllm_hc_linear_step', c_int, [P,P,c_int64]+_linear_args),
+        ('snowllm_hc_linear_step', c_int, [P,P,c_int64,c_int64]+_linear_args),
     ))
 _SIGS.extend((
-    ('snowllm_hc_prepared_bytes', c_int64, [c_int64]),
-    ('snowllm_hc_prepared_qkv', c_int, [P,P,c_int64,P,P,c_int64,P,P,S]),
+    ('snowllm_hc_activation_plan', c_int, [c_int64,c_int64,c_int,P]),
+    ('snowllm_hc_mixed_qkv', c_int, [P,P,c_int64,P,P,c_int64,c_int,P,P,S]),
 ))
 if hasattr(lib, 'snowllm_kquant_supported'):
     _SIGS.append(('snowllm_kquant_supported', c_int, [c_int]))

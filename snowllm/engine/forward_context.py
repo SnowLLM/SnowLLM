@@ -201,7 +201,6 @@ class Qwen4ExpContext(ForwardContext):
     qsa_job_row: torch.Tensor | None = None
     qsa: QsaStep | None = None
     hc_xn: torch.Tensor | None = None
-    hc_prepared: torch.Tensor | None = None
     xn_live: bool = False
 
     def open(self) -> None:

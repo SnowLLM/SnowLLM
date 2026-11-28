@@ -82,7 +82,7 @@ def tail_prefill(model, ctx, streams):
         tail_ctx = replace(ctx, batch=tail_b, M=B, path=ops.Path.DECODE,
             residual=tail_streams, blk=a.new(B, E), qsa=qsa,
             qsa_seq_of_row=seq, qsa_cu_seqlens=cu, qsa_lens=None,
-            hc_xn=None, hc_prepared=None, xn_live=False)
+            hc_xn=None, xn_live=False)
         q_tail = ops.gather_rows(q, last)
         index_tail = ops.gather_rows(index_q, last)
         proj_tail = ops.attention_projection_rows(proj, last)
