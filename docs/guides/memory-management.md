@@ -214,9 +214,9 @@ On a Radeon 8060S configured with 96 GiB of GPU memory, the following single-req
 | --- | ---: | ---: | ---: | ---: |
 | DeepSeek V4 Flash 0731 IQ2_XXS + adaptive DSpark (text) | 409600 / 8192 | 2.15 GiB | 91.02 GiB | 95% |
 | GLM-5.3-Flash UD-IQ2_XXS + adaptive MTP 2, F16 projector | 227328 / 8192 | 13.78 GiB | 89.26 GiB | 95% |
-| DeepSeek V4.1 Flash 1017 VQ/Q4_K + adaptive DSpark, BF16 projector | 226304 / 8192 | 15.83 GiB | 95.46 GiB | 96 GiB |
+| DeepSeek V4.1 Flash 1017 VQ/Q4_K + adaptive DSpark, BF16 projector | 226304 / 8192 | 15.70 GiB | 95.66 GiB | 96 GiB |
 
-For the last row use `snowllm b/deepseek-v4.1-flash-1017:vq-q4-k-dspark:vision=bf16 --max-host-mem 16GiB --host-offload 16210MiB --max-gpu-mem 96GiB --max-model-len 226304 --max-num-batched-tokens 8192`. This places the requested weight groups in host memory during loading. The other two rows use automatic placement. V4.1 reads its Engram tables from local SSD. The host weight column excludes temporary loading buffers and the HTTP client.
+For the last row use `snowllm b/deepseek-v4.1-flash-1017:vq-q4-k-dspark:vision=bf16 --max-host-mem 16GiB --device-map auto --max-gpu-mem 96GiB --max-model-len 226304 --max-num-batched-tokens 8192`. All three rows use automatic weight placement. V4.1 processed 16384 uncached input tokens in two prefill steps and read its Engram tables from local SSD. The host weight column excludes temporary loading buffers and the HTTP client.
 
 DeepSeek-V4.1 and GLM-5.3-Flash stream the selected vision head from a local packed cache. In the following runs, both models answered text, single-image and two-image requests with a 16 GiB host ceiling, a 768-token context, one concurrent request, eager execution and prefix caching disabled. Each text request read zero vision cache bytes. Two 112 × 112 images fit in one group and required the same number of vision cache bytes as a single image.
 

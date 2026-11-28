@@ -214,9 +214,9 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 | --- | ---: | ---: | ---: | ---: |
 | DeepSeek V4 Flash 0731 IQ2_XXS + adaptive DSpark（文本） | 409600 / 8192 | 2.15 GiB | 91.02 GiB | 95% |
 | GLM-5.3-Flash UD-IQ2_XXS + adaptive MTP 2，F16 视觉头 | 227328 / 8192 | 13.78 GiB | 89.26 GiB | 95% |
-| DeepSeek V4.1 Flash 1017 VQ/Q4_K + adaptive DSpark，BF16 视觉头 | 226304 / 8192 | 15.83 GiB | 95.46 GiB | 96 GiB |
+| DeepSeek V4.1 Flash 1017 VQ/Q4_K + adaptive DSpark，BF16 视觉头 | 226304 / 8192 | 15.70 GiB | 95.66 GiB | 96 GiB |
 
-最后一行的启动命令为 `snowllm b/deepseek-v4.1-flash-1017:vq-q4-k-dspark:vision=bf16 --max-host-mem 16GiB --host-offload 16210MiB --max-gpu-mem 96GiB --max-model-len 226304 --max-num-batched-tokens 8192`。该配置在加载时将指定总量的权重放到主机，前两行使用自动放置。V4.1 的 Engram 查表使用本地 SSD。主机权重列不含加载临时缓冲和 HTTP 客户端。
+最后一行的启动命令为 `snowllm b/deepseek-v4.1-flash-1017:vq-q4-k-dspark:vision=bf16 --max-host-mem 16GiB --device-map auto --max-gpu-mem 96GiB --max-model-len 226304 --max-num-batched-tokens 8192`。三行都使用自动权重放置。V4.1 实测用两步处理了 16384 个未缓存输入 token，Engram 查表使用本地 SSD。主机权重列不含加载临时缓冲和 HTTP 客户端。
 
 DeepSeek-V4.1 和 GLM-5.3-Flash 从本地缓存流式读取选定的视觉头。下表使用 16 GiB 主机上限、768 token 上下文、并发 1、eager 模式，并关闭前缀缓存。两种模型都通过了纯文本、单图和双图请求。纯文本请求读取视觉缓存 0 字节。两张 112 × 112 图片可在同一批编码，视觉权重读取量与单图相同。
 
