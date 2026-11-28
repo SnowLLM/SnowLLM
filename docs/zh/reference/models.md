@@ -15,11 +15,16 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 | 模型 | 需要注意 |
 | --- | --- |
 | Qwen3.8-Flash-Next | PLE 查找表按需从磁盘读取，请保留在本地 SSD。 |
-| DeepSeek V4 / V4.1 | 目前仅支持文本；匹配的 Engram 文件需保留在本地 SSD。 |
+| DeepSeek V4 / V4.1 | V4 支持文本。V4.1 Flash 1017 可选用随配方下载的 BF16 视觉头接收图片，匹配的 Engram 表需保留在本地 SSD。 |
+| GLM-5.3-Flash | 配方默认加载文本模型，选择 BF16 或 F16 视觉头后可接收图片。 |
 | Inkling-2-Mini（GGUF） | Q4 和 Q8 视觉配方支持在聊天请求中用 `image_url` 传入一张或多张图片。文本推理使用 BF16 KV，支持多请求批处理。Q4_K_M 和 Q8_K_XL 的 DSpark 配方均搭配 Q8_0 草稿，默认启用提示词查找。单请求贪心解码时，草稿先筛选候选词表块，目标模型自适应选择验证宽度，每轮含锚点最多验证 8 个位置。采样草稿使用全词表打分和拒绝采样。需要降低显存占用时可用 `--no-dflash-adaptive --dflash-block 4`。 |
 | MiniCPM-V 4.7 | 支持单图、多图和高分辨率切片；暂不支持视频和 LES 专家流式加载。 |
 | LFM2.5-8B-A1B | 必须开启 thinking，关闭时 API 返回 HTTP 400。 |
 | MinerU | `mineru-vlm` 仅提供 VLM；`mineru` 提供整套模型，见 [MinerU 接入](../integrations/mineru)。 |
+
+DeepSeek V4.1 和 GLM 需要支持 64 维视觉注意力的 SnowLLM-Kernels。图像输入与磁盘卸载同时使用时，同一份内核库还需包含磁盘专家算子。GLM 的图像预处理依赖 Transformers 的 `Glm5NextImageProcessorPil`。
+
+可在 WebUI 选择视觉头，也可以在下载和启动时都使用带 `:vision=bf16` 的配方，例如 `b/glm-5.3-flash:ud-iq2-xxs-mtp:vision=bf16` 和 `b/deepseek-v4.1-flash-1017:vq-q4-k-none:vision=bf16`。图像 token 与文本共用上下文，启动时会为上下文能容纳的最大单图规划编码工作区，并按每个请求最多 `--limit-mm-per-prompt` 张图计算图像特征预算。编码每张图前还会检查实际工作区和可用主机内存。减少图片张数上限可降低特征预算，缩短上下文也可能降低单图的最大尺寸。
 
 使用 `snowllm pull b/inkling-2-mini:ud-q4-k-m-vision` 下载带 DSpark 的 Q4 视觉配方，Q8 对应 `b/inkling-2-mini:ud-q8-k-xl-vision`。已有文本 GGUF 时，也可以只将视觉权重（612 MiB）放到主 GGUF 所在目录，再用支持 Inkling 视觉的 SnowLLM 和内核库重启服务。[下载 Unsloth 的 mmproj-BF16.gguf](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/mmproj-BF16.gguf)
 

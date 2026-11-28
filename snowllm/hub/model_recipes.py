@@ -99,9 +99,14 @@ def expand(model):
         if heads:
             for key, head in heads.items():
                 if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', key) or key.casefold() == 'none'
-                        or not re.fullmatch(r'mmproj-[\w.-]+\.gguf', head['file']) or head['bytes'] <= 0):
+                        or not re.fullmatch(r'(?:mmproj-[\w.-]+|[\w.-]+\.vision)\.gguf', head['file']) or head['bytes'] <= 0):
                     raise ValueError(f"{variant} has an invalid vision head {key!r}")
             selected = [key for key, head in heads.items() if head['file'] in raw['include']]
+            if 'default_vision_head' in v:
+                default = v['default_vision_head']
+                if default != 'none' and default not in selected:
+                    raise ValueError(f"{variant} must download its default vision head {default!r}")
+                selected = [] if default == 'none' else [default]
             if len(selected) != int('image' in v['modalities']):
                 raise ValueError(f"{variant} must include its declared default vision head")
             raw['vision_head'] = selected[0] if selected else 'none'

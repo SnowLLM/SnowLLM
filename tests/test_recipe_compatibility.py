@@ -26,7 +26,10 @@ class RecipeCompatibilityTests(unittest.TestCase):
         book = recipes.catalogue(bundle=True)
         ink = recipes.find('b/inkling-2-mini:ud-q4-k-m-dspark', book)
         mini = recipes.find('b/minicpm-v-4.7-35b-a3b:q4-k-m-dspark', book)
+        glm = recipes.find('b/glm-5.3-flash:ud-iq2-xxs-mtp', book)
         for base, key, filename, delta in (
+            (glm, 'bf16', 'mmproj-BF16.gguf', 1164010176),
+            (glm, 'f16', 'mmproj-F16.gguf', 1128047296),
             (ink, 'bf16', 'mmproj-BF16.gguf', 641805760),
             (mini, 'f16-4x', 'mmproj-model-f16-4x.gguf', 910491648 - 1119575840),
             (mini, 'none', None, -1119575840),
@@ -47,6 +50,12 @@ class RecipeCompatibilityTests(unittest.TestCase):
                 with patch.object(recipes, 'locate', return_value=(Path('/example'), chosen)):
                     _, args, _, _ = cli.prepare([ref])
                     self.assertEqual(args.vision_head, 'vision/' + filename if filename else 'none')
+        ds = recipes.find('b/deepseek-v4.1-flash-1017:vq-q4-k-dspark', book)
+        self.assertEqual(ds.raw['vision_file'], 'none')
+        vision = recipes.find(ds.ref + ':vision=bf16', book)
+        self.assertEqual(vision.raw['vision_file'], 'DeepSeek-V4.1-Flash.vision.gguf')
+        self.assertEqual(vision.bytes, ds.bytes)
+        self.assertEqual(recipes.source_digest(vision), recipes.source_digest(ds))
         with self.assertRaisesRegex(SnowLLMError, 'no vision head'):
             recipes.find('b/qwen3.8-flash-next:q4-fast:none:vision=bf16', book)
         alias = recipes.find('b/inkling-2-mini-ud-q4-k-m-dspark:vision=bf16', book)

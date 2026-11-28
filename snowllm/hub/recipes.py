@@ -354,8 +354,7 @@ def _catalogue(raw: dict, url: str, *, bundle: bool = False) -> list[Recipe]:
         # The initial official v3 feed listed only the preset's block size for DFlash.
         fixed_blocks = {r.id: r for r in out if url == CATALOGUE_URL and r.spec in ('dflash', 'dflash2')
                         and r.raw.get('parameters', {}).get('dflash_block') in ({'values': [0]}, {'values': [4]})}
-        older_feed = url == CATALOGUE_URL and not any('vision_heads' in model for model in raw['models'])
-        missing_heads = {r.id: r for r in out if older_feed and 'vision_head' not in r.raw}
+        missing_heads = {r.id: r for r in out if url == CATALOGUE_URL and 'vision_head' not in r.raw}
         if missing or fixed_blocks or missing_heads:
             try:
                 packaged = _bundled_entries()
@@ -390,10 +389,13 @@ def with_vision(recipe: Recipe, choice: str) -> Recipe:
     include = [name for name in raw['include'] if name != old.get('file')]
     sources = list(raw.get('sources', []))
     path = 'none'
-    if new:
+    included = new.get('file') in include
+    if included:
+        path = new['file']
+    elif new:
         path = 'vision/' + new['file']
         sources.append(dict(repo=recipe.repo, revision=recipe.revision, subdir='vision', include=[new['file']]))
-    size = recipe.bytes + new.get('bytes', 0) - old.get('bytes', 0) if recipe.bytes else 0
+    size = recipe.bytes + (0 if included else new.get('bytes', 0)) - old.get('bytes', 0) if recipe.bytes else 0
     return Recipe({**raw, 'id': recipe.id + ':vision=' + selected.lower(),
                    'vision_base': recipe.id, 'vision_head': selected, 'vision_file': path,
                    'include': include, 'sources': sources, 'bytes': size,
