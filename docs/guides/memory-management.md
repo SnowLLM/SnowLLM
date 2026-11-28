@@ -206,6 +206,8 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 
 #### Measured memory with image inputs
 
+Use `--vision-placement disk` to keep large visual projections in the packed disk cache. Image encoding reads the tensors used by the current batch. Measured cache sizes for Inkling 2 Mini BF16, MiniCPM-V 4.7 F16, Qwen3.6-27B BF16 and MinerU-4.1 BF16 were 606.5, 1060.4, 883.7 and 1261.9 MiB respectively. Text-only requests skip these reads. Keeping the head on GPU with `--vision-placement gpu` avoids the per-batch reads.
+
 DeepSeek-V4.1 and GLM-5.3-Flash stream the selected vision head from a local packed cache. In the following runs, both models answered text, single-image and two-image requests with a 16 GiB host ceiling, a 768-token context, one concurrent request, eager execution and prefix caching disabled. Each text request read zero vision cache bytes. Two 112 × 112 images fit in one group and required the same number of vision cache bytes as a single image.
 
 | Model | Vision weights resident on GPU | Vision cache read per image group | Text expert placement | Device memory used at readiness / GPU ceiling |

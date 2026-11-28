@@ -35,6 +35,8 @@ snowllm unload
 
 GGUF recipes with selectable projectors show a **Vision head** menu on the model card and in the load dialog. The card updates its download size and local availability for the selected head. Choose **Off** for text-only inference. Heads already on disk stay available, and switching heads reuses the target and draft weights in the same recipe directory.
 
+The **Vision weight placement** menu in the load dialog controls the selected encoder. Choose **Stream from disk** to release its projection buffers between image requests, or **Keep on GPU** to reuse resident weights across requests. **Model default** streams chat encoders and keeps the MinerU VLM encoder on the GPU. The equivalent option is `--vision-placement auto|disk|gpu`.
+
 For example, run `snowllm pull b/inkling-2-mini:ud-q4-k-m-dspark:vision=bf16` to download the bundled recipe with its BF16 projector, then `snowllm load b/inkling-2-mini:ud-q4-k-m-dspark:vision=bf16` to load it.
 
 Conversations and UI preferences stay in the current browser. The UI needs no external frontend service; model downloads need network access unless configured locally.

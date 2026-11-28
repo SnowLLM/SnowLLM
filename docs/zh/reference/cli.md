@@ -109,6 +109,7 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | --- | --- | --- |
 | `--limit-mm-per-prompt` | `4` | 每个请求允许携带的图片数。 |
 | `--vision-head` | 配方选择或自动识别 | 加载模型目录中指定的 GGUF 视觉头。设为 `none` 可仅加载文本模型。 |
+| `--vision-placement {auto,gpu,disk}` | `auto` | 选择视觉权重常驻 GPU 或在编码图片时从磁盘读取。自动模式对聊天模型使用磁盘，对 MinerU 使用 GPU。 |
 | `--allow-image-urls` | 关闭 | 允许获取 HTTP(S) 图片；data URL 始终可用。 |
 
 ## 诊断 {#diagnostics}

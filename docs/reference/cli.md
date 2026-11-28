@@ -109,6 +109,7 @@ These are planning ceilings, not OS-enforced allocation quotas. Allocator and gr
 | --- | --- | --- |
 | `--limit-mm-per-prompt` | `4` | Images one request may carry. |
 | `--vision-head` | Recipe selection or automatic | Load a specific GGUF projector from the model directory, or use `none` for text-only inference. |
+| `--vision-placement {auto,gpu,disk}` | `auto` | Place the selected visual encoder on the GPU or stream its packed weights from disk during image encoding. Auto streams chat projectors and keeps the MinerU encoder on the GPU. |
 | `--allow-image-urls` | Off | Allow fetching HTTP(S) images; data URLs always work. |
 
 ## Diagnostics
