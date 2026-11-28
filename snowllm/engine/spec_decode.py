@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 from collections import deque
+from dataclasses import replace
 from time import perf_counter
 from typing import TYPE_CHECKING
 
@@ -490,11 +491,20 @@ class SpecDecoder:
         for r,drafts in zip(batch,self.d_drafts[:B,:k].tolist()):
             r.drafts = drafts
 
+    def after_decode(self, requests: list[Request], target: Batch) -> None:
+        if all(r.done for r in requests):
+            return
+        table, lengths = self._window(target.block_tables, target.seq_lens)
+        with self.messages.reading(reuse=True):
+            next_ids = [r.last for r in requests]
+            ids = self.messages.tensor("mtp_next", next_ids)
+            batch = replace(target, input_ids=ids, host_ids=next_ids, block_tables=table, seq_lens=lengths,
+                            need_logits=False)
+            self.runner.mtp_draft(self.runner.last_hidden, ids, batch)
+
     def propose_after_prefill(self, r: Request, b: Batch, lo: int, hi: int, M: int,
                               sampled: int | None = None
                               ) -> tuple[torch.Tensor, torch.Tensor]:
-        from dataclasses import replace
-
         nxt = r.tokens[lo + 1:hi] + [sampled] if sampled is not None else r.tokens[lo + 1:hi + 1]
         ids_next=i64(nxt+[0]*(M-len(nxt)))
         return self.runner.mtp_draft(self.runner.last_hidden, ids_next,

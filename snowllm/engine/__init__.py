@@ -1186,8 +1186,8 @@ class Engine:
         self.sampler.emit(self.runner.forward(b), batch)
         if self.dflash:
             self.dflash.after_decode(batch, p)
-        elif self.spec and hasattr(self.spec,"after_decode"):
-            self.spec.after_decode(batch,p)
+        elif self.spec:
+            self.spec.after_decode(batch, b)
         for r in batch:
             r.drafts.clear()
         return len(batch)

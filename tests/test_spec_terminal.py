@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -15,6 +16,55 @@ from snowllm.engine.spec_decode import DFlashDecoder, SpecDecoder
 
 
 class SpecTerminalTests(unittest.TestCase):
+    def test_plain_decode_fallback_writes_shifted_mtp_cache_for_surviving_request(self):
+        from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
+        from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder
+
+        for cls in (SpecDecoder, Qwen4ExpSpecDecoder, Glm5NextSpecDecoder):
+            with self.subTest(decoder=cls.__name__):
+                engine = Engine.__new__(Engine)
+                engine.max_model_len = 8
+                engine.mtp_adaptive = False
+                engine.dflash = None
+                engine.slots = StateSlots(2, 3, 6)
+                engine.stage, engine.tables = Staging(), TableMirror(2, 2)
+                runner = engine.runner = SimpleNamespace(block_size=4, prev_context=0, max_num_seqs=2)
+                runner.gather_hidden = lambda hidden, rows: hidden[rows]
+                engine.sampler = Sampler((), seed=31)
+                engine.sampler.reserve(2, 16)
+                engine.spec = object.__new__(cls)
+                SpecDecoder.__init__(engine.spec, runner, engine.sampler, engine.slots, engine.tables,
+                                     engine.stage, num_spec=2)
+                near = Request([1] * 6, SamplingParams(max_new_tokens=2, temperature=0),
+                               out=[2], blocks=[2, 3], num_prefilled=6)
+                live = Request([1, 2], SamplingParams(max_new_tokens=5, temperature=0),
+                               out=[3], blocks=[1], num_prefilled=2)
+                for r in (near, live):
+                    engine.slots.take(r)
+                engine.running = [near, live]
+                engine._decodable_batch = lambda rows: list(engine.running)
+                engine._retire_finished = lambda: engine.running.remove(near)
+                cache = torch.full((16, 2), -1, device="cuda", dtype=torch.long)
+
+                def forward(b):
+                    runner.last_hidden = b.input_ids.clone()
+                    return torch.nn.functional.one_hot(b.input_ids + 1, 16).float()
+
+                def mtp(hidden, next_ids, b):
+                    cache[b.slot_mapping.long()] = torch.stack((hidden, next_ids), dim=1)
+                    if cls is Glm5NextSpecDecoder:
+                        self.assertEqual(b.positions[0].tolist(), [2])
+                        self.assertEqual(b.state_indices.tolist(), [live.slot])
+                    else:
+                        self.assertEqual(b.positions[0].tolist(), [6, 2])
+                        self.assertEqual(b.state_indices.tolist(), [near.state_head, live.state_head])
+
+                runner.forward, runner.mtp_draft = forward, mtp
+                self.assertEqual(engine._decode_or_verify(2), (2, 2))
+                self.assertEqual(engine.running, [live])
+                self.assertEqual(live.out, [3, 4])
+                self.assertEqual(cache[6].tolist(), [3, 4])
+
     def test_dflash_verification_width_is_shared_and_uses_prior_acceptance(self):
         decoder = object.__new__(DFlashDecoder)
         decoder.width, decoder.short_width = 4, 3
