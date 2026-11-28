@@ -463,9 +463,11 @@ def _device_bytes(allocate: Callable, n: int) -> torch.Tensor:
     try:
         return _observe(allocate(int(n), dtype=torch.uint8, device="cuda"))
     except torch.OutOfMemoryError as exc:
-        exc.requested_device_bytes = int(n)
         if WINDOWS:
-            exc.args = (f"{exc}\n{WINDOWS_PAGEFILE_HINT}",)
+            error = torch.OutOfMemoryError(f"{exc}\n{WINDOWS_PAGEFILE_HINT}")
+            error.requested_device_bytes = int(n)
+            raise error from exc
+        exc.requested_device_bytes = int(n)
         raise
 
 
