@@ -54,7 +54,7 @@ include = ["snowllm*"]
 build_py = "snowllm._build.BundleRecipes"
 
 [tool.setuptools.package-data]
-"snowllm.models.deepseek_v4" = ["LICENSE-DeepSeek.txt"]
+"snowllm.checkpoint.tokenizer" = ["LICENSE-DeepSeek.txt"]
 "snowllm.daemon" = ["static/*.html", "static/*.css", "static/*.js", "static/*.svg", "static/locales/*.json"]
 
 "snowllm.benchmark" = ["data/*.txt"]

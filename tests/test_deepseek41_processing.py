@@ -6,7 +6,7 @@ import unittest
 
 from tokenizers import Tokenizer, models
 
-from snowllm.models.deepseek_v4.processing import DeepSeekV41Tokenizer
+from snowllm.checkpoint.tokenizer.deepseek_v41 import DeepSeekV41Tokenizer
 from snowllm.serve.thinking import thinking_capabilities
 from snowllm.serve.tool_parser import parse_tool_calls, StreamingToolParser
 

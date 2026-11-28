@@ -124,7 +124,7 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
         extras["extra_special_tokens"] = minicpmv.SPECIAL_TOKENS
     cls = PreTrainedTokenizerFast
     if g.get("{arch}.variant") == "v41_flash":
-        from ...models.deepseek_v4.processing import DeepSeekV41Tokenizer
+        from ..tokenizer.deepseek_v41 import DeepSeekV41Tokenizer
         cls = DeepSeekV41Tokenizer
     return cls(
         tokenizer_object=Tokenizer.from_str(json.dumps(tokenizer_json(g))),
