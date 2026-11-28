@@ -208,6 +208,16 @@ snowllm MODEL --device-map '*=gpu,experts[12]=host,experts[14-40]=disk'
 
 使用 `--vision-placement disk` 时，大型视觉投影保存在打包的磁盘缓存中。图片编码时读取当前批次所需的张量。实测 Inkling 2 Mini BF16、MiniCPM-V 4.7 F16、Qwen3.6-27B BF16 和 MinerU-4.1 BF16 的缓存大小分别为 606.5、1060.4、883.7 和 1261.9 MiB。纯文本请求跳过这些读取。选择 `--vision-placement gpu` 可让权重常驻显存，省去每批读取的耗时。
 
+在配置了 96 GiB 显存的 Radeon 8060S 上，下列三种配置均以 `--device-map auto --max-host-mem 16GiB` 跑通了单并发 HTTP 推理，健康接口均报告 `disk_offloaded_weight_bytes=0`。启用视觉的两个模型都正确识别了单图和双图中的颜色。
+
+| 模型 | 上下文 / prefill 分块 | 主机权重 | 就绪时设备用量 | 显存上限 |
+| --- | ---: | ---: | ---: | ---: |
+| DeepSeek V4 Flash 0731 IQ2_XXS + adaptive DSpark（文本） | 409600 / 8192 | 2.15 GiB | 91.02 GiB | 95% |
+| GLM-5.3-Flash UD-IQ2_XXS + adaptive MTP 2，F16 视觉头 | 227328 / 8192 | 13.78 GiB | 89.26 GiB | 95% |
+| DeepSeek V4.1 Flash 1017 VQ/Q4_K + adaptive DSpark，BF16 视觉头 | 226304 / 1024 | 14.84 GiB | 95.21 GiB | 95.5 GiB |
+
+最后一行的启动命令为 `snowllm b/deepseek-v4.1-flash-1017:vq-q4-k-dspark:vision=bf16 --max-host-mem 16GiB --max-gpu-mem 95.5GiB --max-model-len 226304 --max-num-batched-tokens 1024`。Engram 查表仍使用本地 SSD。同一上下文使用 8192 分块时，加载过程中触发了主机内存压力保护。主机权重列不含加载临时缓冲和 HTTP 客户端。
+
 DeepSeek-V4.1 和 GLM-5.3-Flash 从本地缓存流式读取选定的视觉头。下表使用 16 GiB 主机上限、768 token 上下文、并发 1、eager 模式，并关闭前缀缓存。两种模型都通过了纯文本、单图和双图请求。纯文本请求读取视觉缓存 0 字节。两张 112 × 112 图片可在同一批编码，视觉权重读取量与单图相同。
 
 | 模型 | GPU 常驻视觉权重 | 每批图片读取视觉缓存 | 文本专家放置 | 就绪时设备已用显存 / 显存上限 |
