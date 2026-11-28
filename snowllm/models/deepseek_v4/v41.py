@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import math
 
 import torch
@@ -206,12 +207,18 @@ class Layer(nn.Module):
         for i, (mix, body) in enumerate(((self.hc_attn, lambda x: self.attn(ctx, lp, self.attn_norm(ctx, x))),
                                          (self.hc_ffn, lambda x: self.moe(ctx, x)))):
             next_mix = ctx.mixes[i]
-            dest = ctx.banks[1] if streams is ctx.banks[0] else ctx.banks[0]
-            with ctx.arena.frame():
+            # Planned encoder outputs can reuse attention scratch after the branch finishes.
+            spare = ctx.banks[1]
+            with contextlib.nullcontext() if spare is None else ctx.arena.frame():
                 mix(ctx, streams, next_mix)
                 folded = ctx.arena.new(ctx.M, ctx.geo.hidden)
                 ops.dsv4_hc_weighted_sum(streams, ctx.pre_mix, folded)
-                ops.dsv4_hc_expand(body(folded), streams, next_mix[:, 4:8], next_mix[:, 8:], dest)
+                update = body(folded)
+                if spare is None:
+                    dest = ctx.arena.like(streams)
+                else:
+                    dest = spare if streams is ctx.banks[0] else ctx.banks[0]
+                ops.dsv4_hc_expand(update, streams, next_mix[:, 4:8], next_mix[:, 8:], dest)
             ctx.pre_mix, streams = next_mix[:, :4], dest
         return streams
 

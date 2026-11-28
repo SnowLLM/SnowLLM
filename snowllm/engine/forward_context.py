@@ -270,13 +270,16 @@ class Dsv4Context(ForwardContext):
     pre_head: torch.Tensor | None = None
     rot: dict | None = None
 
-    banks: tuple[torch.Tensor, torch.Tensor] | None = None
+    banks: tuple[torch.Tensor, torch.Tensor | None] | None = None
     hidden: torch.Tensor | None = None
 
     def open(self) -> None:
         self.begin_plan()
         a, t, g = self.arena, self.M, self.geo
-        self.banks = (a.new(t, g.hc_mult, g.hidden), a.new(t, g.hc_mult, g.hidden))
+        trace = ops.tracing()
+        plan = trace if trace is not None else a.planner.active
+        transient = self.batch.ced_stage == "encoder" and getattr(plan, "lifetimes", None) == "uses"
+        self.banks = (a.new(t, g.hc_mult, g.hidden), None if transient else a.new(t, g.hc_mult, g.hidden))
         self.hidden = (None if self.batch.ced_stage == "replay" or getattr(g, "v41", False) else
                        self.embedded if self.embedded is not None else a.new(t, g.hidden))
 
