@@ -113,7 +113,12 @@ def thinking_open(ids: list[int]) -> bool:
     o, c = st.think_open_id, st.think_close_id
     if o is None or c is None:
         return False
-    return next((t == o for t in reversed(ids) if t in (o, c)), False)
+    for token in reversed(ids):
+        if token == o:
+            return True
+        if token == c or not st.tokenizer.decode([token]).isspace():
+            break
+    return False
 
 
 class ReasoningSplitter:

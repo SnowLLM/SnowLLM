@@ -1,11 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from snowllm.serve.generation import ReasoningSplitter
+from snowllm.serve.generation import ReasoningSplitter, thinking_open
 
 
 class ReasoningSplitterTests(unittest.TestCase):
+    def test_reasoning_starts_at_the_assistant_prompt(self):
+        pieces = ["<think>", "</think>", "user", "<|im_end|>", "assistant", "\n", " "]
+        tokenizer = SimpleNamespace(decode=lambda ids, **_: "".join(pieces[i] for i in ids))
+        state = SimpleNamespace(tokenizer=tokenizer, think_open_id=0, think_close_id=1)
+        with patch("snowllm.serve.generation.serving", return_value=state):
+            # The user ends their message with a literal <think>.
+            prompt = [2, 0, 3, 4, 5]
+            self.assertFalse(thinking_open(prompt))
+            for suffix in ([0], [0, 5], [0, 5, 6]):
+                self.assertTrue(thinking_open(prompt + suffix))
+            self.assertFalse(thinking_open(prompt + [0, 5, 1, 5]))
+
     def check_chunks(self, text, expected, **kwargs):
         chunks = [list(text), [text]] + [[text[:i], text[i:]] for i in range(len(text)+1)]
         for parts in chunks:
