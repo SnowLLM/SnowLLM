@@ -69,7 +69,7 @@ decode graph 和异步推理 worker 同样使用 host 分配池。host 分配器
 snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 ```
 
-每层使用独立的 GPU LRU。规划按实际权重布局计算专家槽位和主机 pinned 缓冲。固定槽位数和磁盘上限可同时设置；布局超出上限时，加载会报错。旧名 `--moe-cache-experts` 仍可用。`auto` 优先在目标预算内保留 gate/up，其余情况缓存全部投影。DeepSeek V4 非 VQ 的兼容路径沿用原有的 1/16 阈值，并支持少于 top-k 个槽位。
+固定槽位数也须满足磁盘上限。旧参数名 `--moe-cache-experts` 仍可使用。DeepSeek V4 非 VQ 支持少于 top-k 个槽位。
 
 内存参数只设置上限，不是需要占满的目标。context 默认 409600 tokens，prefill chunk 默认 8192 tokens；recipe 可以提供明确的默认值。CLI 不再反推或替换 context、util 或显式 offload 比例。配置 host 或 disk 上限后，自动按 GPU → host → disk 放置；未配置下一层预算时不会自动卸载。详见[内存管理](../guides/memory-management.md)。
 
@@ -142,7 +142,7 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\moe;E:\SnowLLM\moe'
 
 :::
 
-通用路径在加载时将内核所需的专家布局写入进程专用的临时文件。默认目录是 `~/.cache/snowllm/experts`，指定多个目录时按层轮换。所需磁盘空间包含每个卸载层全部 routed expert 在所选模式下的数据。VQ 直接读取原始 GGUF，包括分片文件。常驻 CPU 线程读取未命中记录，两块 pinned 缓冲轮换传给 GPU。命中时跳过文件读取。
+通用路径在加载时将专家权重写入进程专用的临时文件。默认目录是 `~/.cache/snowllm/experts`，指定多个目录时按层轮换。所需磁盘空间包含每个卸载层全部 routed expert 在所选模式下的数据。VQ 直接读取原始 GGUF，包括分片文件。
 
 **DeepSeek V4 非 VQ 的持久化分条缓存**。为此模型设置上述目录会选用以下兼容路径。
 

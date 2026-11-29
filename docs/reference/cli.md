@@ -69,7 +69,7 @@ Explicit command-line allocation/offload choices override conflicting recipe def
 snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 ```
 
-Each layer has its own GPU LRU. Planning accounts for expert slots in the actual weight layout and pinned host buffers. A fixed slot count must also fit any configured disk ceiling. The previous spelling `--moe-cache-experts` remains available. Where the requested budget allows it, `auto` keeps gate/up resident. The DeepSeek V4 non-VQ compatibility path retains its 1/16 threshold and supports fewer slots than top-k.
+A fixed slot count must also fit any configured disk ceiling. The previous spelling `--moe-cache-experts` remains available. Where the requested budget allows it, `auto` keeps gate/up resident. DeepSeek V4 non-VQ also accepts fewer slots than top-k.
 
 Memory ceilings are limits, not allocation targets. Context defaults to 409600 tokens and prefill chunks to 8192 tokens; recipes may provide explicit defaults. The CLI does not calculate or replace context, utilization or an explicit offload ratio. Automatic placement uses GPU, then explicitly enabled host/disk budgets without changing the workload. See [memory management](../guides/memory-management.md).
 
@@ -143,7 +143,7 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\moe;E:\SnowLLM\moe'
 
 :::
 
-At load time, standard experts are written in kernel layout to process-private temporary files under `~/.cache/snowllm/experts` or the configured directories, distributed by layer. Allow disk space for all routed experts of each cached layer in the selected mode. VQ reads directly from the original GGUF, including split files. A persistent CPU thread reads cache misses into alternating pinned buffers and queues GPU transfers. Cache hits skip file reads.
+At load time, standard experts are written to process-private temporary files under `~/.cache/snowllm/experts` or the configured directories, distributed by layer. Allow disk space for all routed experts of each cached layer in the selected mode. VQ reads directly from the original GGUF, including split files.
 
 **DeepSeek V4 non-VQ persistent striped cache**. Setting the directories for this model selects the following compatibility path.
 
