@@ -6,6 +6,7 @@ from torch import nn
 
 from ..moe import StandardMoE
 from ... import ops
+from ...ops.allocation import add_into
 from ...engine.cache import RequestState, tensor as _cache
 from ..geometry import Glm5NextGeometry
 from ...ops.glm5_next import (kda, sparse_produce, sparse_attention, sparse_workspace_bytes,
@@ -36,8 +37,7 @@ def gather_rows(x, rows, ctx=None, *, out=None):
 
 def add(x, y, ctx=None):
     out = _activation(x,*x.shape,ctx=ctx)
-    torch.add(x, y, out=out)
-    return out
+    return add_into(out, x, y)
 
 
 class Projection(nn.Module):

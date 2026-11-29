@@ -7,7 +7,8 @@ import torch
 
 from torch.utils._pytree import tree_leaves
 
-from .allocation import empty, active_arena
+from .allocation import add_into, empty, active_arena
+from .metadata import index_copy as index_copy
 from .operation import operator
 from .._capi import check, lib
 from ._common import _p, _stream, drying
@@ -57,13 +58,8 @@ def copy(out, value):
 
 
 def add(x, y):
-    return evaluate(
-        torch.add,
-        torch.broadcast_shapes(x.shape, y.shape)
-        if isinstance(y, torch.Tensor)
-        else x.shape,
-        (x, y),
-    )
+    shape = torch.broadcast_shapes(x.shape, y.shape) if isinstance(y, torch.Tensor) else x.shape
+    return add_into(empty(shape, dtype=x.dtype, device=x.device), x, y)
 
 
 def multiply(x, y):
@@ -319,6 +315,11 @@ def pool(x, kernel, stride=None, *, padding=0, ceil=False, average=False):
     return out
 
 
+def batch_norm_affine(weight, bias, mean, variance, eps):
+    scale = weight * torch.rsqrt(variance + eps)
+    return scale, bias - mean * scale
+
+
 def adaptive_pool(x, size=(1, 1)):
     if pair(size) == (1, 1):
         return evaluate(
@@ -333,7 +334,9 @@ def adaptive_pool(x, size=(1, 1)):
 
 @operator
 def matmul(x, y):
-    batch = tuple(torch.broadcast_shapes(x.shape[:-2], y.shape[:-2]))
+    batch, other = x.shape[:-2], y.shape[:-2]
+    if batch != other:
+        batch = torch.broadcast_shapes(batch, other)
     shape = (*batch, x.shape[-2], y.shape[-1])
     out = empty(shape, dtype=x.dtype, device=x.device)
     if not batch:
@@ -520,15 +523,9 @@ def linear_half(x, weight, bias=None):
     return out
 
 
-@operator
-def index_copy(out, dim, indices, value):
-    if (
-        out.device.type != "meta"
-        and value.device.type != "meta"
-        and indices.device.type != "meta"
-    ):
-        out.index_copy_(dim, indices, value)
-    return out
+def scaled_attention(q, k, v):
+    scores = multiply(matmul(q, k.transpose(-1, -2)), q.shape[-1] ** -0.5)
+    return matmul(softmax(scores), v)
 
 
 def attention_half(q, k, v, mask=None):

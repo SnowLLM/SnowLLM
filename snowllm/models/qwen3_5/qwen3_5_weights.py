@@ -412,8 +412,7 @@ def load_lm_head(w: "Weights", dmap: placement.DeviceMap | None = None) -> LMHea
 def inv_freq(cfg: dict) -> torch.Tensor:
     rp = cfg["rope_parameters"]
     dr = int(cfg["head_dim"] * rp["partial_rotary_factor"])
-    i = torch.arange(0, dr, 2, dtype=torch.float32)
-    return (1.0 / (rp["rope_theta"] ** (i / dr))).cuda()
+    return ops.base_inv_freq(rp["rope_theta"], dr).cuda()
 
 
 BAKED = ("hidden", "num_heads", "num_kv_heads", "head_size", "vocab_size", "qkv_proj_n",

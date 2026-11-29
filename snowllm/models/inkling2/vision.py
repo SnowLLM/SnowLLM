@@ -90,9 +90,9 @@ class InklingVision:
         dim = self.hidden // self.heads
         inv = 10000 ** (-torch.arange(0, dim // 2, 2).float() / (dim // 2))
         lengths = [patches.shape[0] for patches, _, _ in images]
-        angles = (positions.flip(-1).unsqueeze(-1) * inv).flatten(1).repeat(1, 2)
-        angles = torch.cat([torch.nn.functional.pad(part, (0, 0, 1, 0)) for part in angles.split(lengths)])
-        cos, sin = angles.cos(), angles.sin()
+        tables = [ops.vision_rope_table(pos.flip(-1), inv, cls_token=True)
+                  for pos in positions.split(lengths)]
+        cos, sin = tables[0] if len(tables) == 1 else (torch.cat(parts) for parts in zip(*tables))
         arena = ops.Arena()
         n = sum(lengths)
         offsets = [0]

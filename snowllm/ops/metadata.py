@@ -61,6 +61,13 @@ class _RowCopy(ctypes.Structure):
         (n,ctypes.c_int) for n in ('src_type','dst_type','index_type','fields')]
 
 
+@operator
+def index_copy(out, dim, indices, value):
+    if not (out.is_meta or indices.is_meta or value.is_meta):
+        out.index_copy_(dim, indices, value)
+    return out
+
+
 def _matrix(t):
     if not t.ndim:raise SnowLLMError('row copy needs a row axis')
     if t.ndim==1:return t.as_strided((t.numel(),1),(t.stride(0),1))

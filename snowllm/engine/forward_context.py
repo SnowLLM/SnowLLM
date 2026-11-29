@@ -251,7 +251,7 @@ class Glm5NextContext(ForwardContext):
         self.embedded, self.sparse = prepare_embedding(
             self.batch,self.embedding_weight,self.max_pools,self.next_ids,self.arena)
         if self.next_ids is None and self.batch.embeds is not None:
-            self.embedded.index_copy_(0, self.batch.embed_rows, self.batch.embeds)
+            ops.index_copy(self.embedded, 0, self.batch.embed_rows, self.batch.embeds)
 
     def workspace(self, n: int) -> None:
         if self.arena is None or not self.plan_workspace:

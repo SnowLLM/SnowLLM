@@ -38,7 +38,7 @@ class Qwen4ExpModel(nn.Module):
                 hidden = ctx.arena.new(ctx.M, self.geo.hidden)
                 self.embed_tokens(b.input_ids, hidden)
                 if b.embeds is not None:
-                    hidden[b.embed_rows] = b.embeds
+                    ops.index_copy(hidden, 0, b.embed_rows, b.embeds)
                 ops.dsv4_hc_broadcast(hidden, streams)
                 ops.rope_cos_sin(b.positions, self.inv_freq, ctx.cos, ctx.sin, mrope=True,
                                  mscale=ctx.mscale)

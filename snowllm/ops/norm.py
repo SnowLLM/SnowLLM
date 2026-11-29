@@ -35,16 +35,23 @@ def rmsnorm_rows(x, gamma, out, eps, *, round_before_weight=False):
 def layernorm_rows(x, gamma, bias, out, eps):
     if x.ndim < 2:
         raise SnowLLMError("LayerNorm needs rows")
-    width = x.shape[-1]
+    shape = x.shape
+    width = shape[-1]
     from .vision import SUPPORTED_LN_HIDDEN
     if width not in (128, *SUPPORTED_LN_HIDDEN):
         raise SnowLLMError(f"LayerNorm has no compiled width {width}")
+    _layernorm(x, gamma, bias, out, shape, x.numel() // width, width, eps)
+
+
+def _layernorm(x, gamma, bias, out, shape, rows, width, eps):
     _chk(x, "LayerNorm input", torch.bfloat16)
     _chk(gamma, "LayerNorm gamma", torch.bfloat16, width)
     _chk(bias, "LayerNorm bias", torch.bfloat16, width)
-    _chk(out, "LayerNorm output", torch.bfloat16, *x.shape)
+    _chk(out, "LayerNorm output", torch.bfloat16)
+    if out.shape != shape:
+        raise SnowLLMError("LayerNorm output must match the input shape")
     check(lib.snowllm_layernorm_rows(_p(x), _p(gamma), _p(bias), _p(out),
-                                   x.numel() // width, width, eps, _stream()), "layernorm_rows")
+                                   rows, width, eps, _stream()), "layernorm_rows")
 
 
 @operator

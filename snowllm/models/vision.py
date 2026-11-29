@@ -97,11 +97,10 @@ def _position_ids(grid_thw: torch.Tensor, merge: int) -> torch.Tensor:
 def _rope_cos_sin(grid_thw: torch.Tensor, device: torch.device | str,
                   g: VisionGeometry) -> tuple[torch.Tensor, torch.Tensor]:
     dim = g.head_dim // 2
-    inv_freq = 1.0 / (ROPE_THETA ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+    inv_freq = ops.base_inv_freq(ROPE_THETA, dim)
     pos = _position_ids(grid_thw, g.spatial_merge).to(torch.float32)
-    freqs = (pos.unsqueeze(-1) * inv_freq).flatten(1)
-    emb = torch.cat((freqs, freqs), dim=-1)
-    return emb.cos().to(device).contiguous(), emb.sin().to(device).contiguous()
+    cos, sin = ops.vision_rope_table(pos, inv_freq)
+    return cos.to(device).contiguous(), sin.to(device).contiguous()
 
 
 def _bilinear_pos_inputs(grid_thw: torch.Tensor, side: int,
