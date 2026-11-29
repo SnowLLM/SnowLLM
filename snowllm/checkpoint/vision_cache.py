@@ -48,8 +48,8 @@ class StreamedLinear:
 
 
 class VisionWeightCache:
-    def __init__(self, g, glm):
-        self.glm = glm
+    def __init__(self, g, tower_cls):
+        self.tower_cls = tower_cls
         self.records = {}
         self.size = 0
         self.path = cache_path(g.parts, 1)
@@ -61,15 +61,16 @@ class VisionWeightCache:
                 continue
             n, *dims = tensor.shape
             k = math.prod(dims)
-            if glm and stem == 'v.patch_embd':
-                k *= 2
-            names = (stem,)
-            if stem.endswith('.ffn_gate_up'):
-                names = (stem.removesuffix('_up'), stem.removesuffix('gate_up') + 'up')
-                n //= 2
+            if stem == 'v.patch_embd':
+                k *= tower_cls.temporal_planes
+            names = tower_cls.projection_names(stem)
+            part_rows, remainder = divmod(n, len(names))
+            if remainder:
+                raise ValueError(f'{name} cannot be split evenly into {names}')
+            rows, cols = pad_gemm_n(part_rows), pad_gemm_n(k)
             for part, logical in enumerate(names):
-                rows, cols = pad_gemm_n(n), pad_gemm_n(k)
-                self.records[logical] = (self.size, rows, cols, name, part)
+                section = slice(part * part_rows, (part + 1) * part_rows)
+                self.records[logical] = (self.size, rows, cols, stem, section)
                 self.size += 2 * rows * cols
 
     def linear(self, rd, stem):
@@ -82,19 +83,11 @@ class VisionWeightCache:
         return StreamedLinear(self.path, offset, n, k, bias)
 
     def _pack(self, rd, record):
-        _, n, k, name, part = record
-        weight = rd.tensor(name)
-        if name.endswith('.ffn_gate_up.weight'):
-            weight = weight.chunk(2)[part]
-        elif self.glm and name == 'v.patch_embd.weight':
-            weight = torch.stack((weight, rd.tensor(name + '.1')), dim=2)
-        elif name in ('mm.patch_merger.weight', 'mm.0.weight'):
-            r = 2 if self.glm else 3
-            weight = weight.reshape(weight.shape[0], -1, r, r).permute(0, 2, 3, 1)
-        weight = weight.reshape(weight.shape[0], -1)
+        _, n, k, stem, section = record
+        weight = self.tower_cls.read_projection(rd, stem)[section]
         packed = VisionLinear.pack(weight, None)
         if (packed.n, packed.k) != (n, k):
-            raise ValueError(f'inconsistent packed vision weight shape for {name}')
+            raise ValueError(f'inconsistent packed vision weight shape for {stem}')
         return packed.weight
 
     def prepare(self, rd):

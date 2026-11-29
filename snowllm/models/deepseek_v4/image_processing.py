@@ -5,12 +5,16 @@ import torch
 from PIL import ImageOps
 
 
+def image_token_count(rows, columns):
+    return rows * (columns + 1) + 2
+
+
 def image_grid(width, height, patch, merge, min_pixels, max_tokens):
     if width * height < min_pixels:
         scale = math.sqrt(min_pixels / (width * height))
         width, height = max(1, int(width * scale)), max(1, int(height * scale))
     h, w = math.ceil(height / patch), math.ceil(width / patch)
-    if math.ceil(h / merge) * (math.ceil(w / merge) + 1) + 2 > max_tokens:
+    if image_token_count(math.ceil(h / merge), math.ceil(w / merge)) > max_tokens:
         ratio = height / width
         cols = math.sqrt((max_tokens - 2) / ratio + 0.25) - 0.5
         rows = cols * ratio

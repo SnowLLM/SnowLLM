@@ -10,7 +10,8 @@ import torch
 
 from snowllm.checkpoint.reader import FileReader
 from snowllm.checkpoint.vision_cache import TowerWeightCache, VisionWeightCache
-from snowllm.models.glm_deepseek_vision import Block, VisionTower
+from snowllm.models.deepseek_v4.vision import DeepSeekV41Vision
+from snowllm.models.gated_vision import GatedVisionBlock
 from snowllm.models.vision_layers import VisionLinear
 from snowllm.ops.arena import Arena
 
@@ -27,17 +28,17 @@ class PackedVisionTests(unittest.TestCase):
             rd = SimpleNamespace(gguf=weights, tensor=lambda name: weights[name].cuda())
             config = Path(root, 'config.json')
             config.write_text('{"disk_offload_dir": "offload"}')
-            cache = VisionWeightCache(g, False)
+            cache = VisionWeightCache(g, DeepSeekV41Vision)
             self.assertEqual(cache.path.parent, Path(root, 'offload', 'vision'))
             cache.prepare(rd)
             self.assertEqual(cache.path.stat().st_size, cache.size)
             with patch.object(VisionWeightCache, '_pack', side_effect=AssertionError('repacked')):
-                VisionWeightCache(g, False).prepare(rd)
+                VisionWeightCache(g, DeepSeekV41Vision).prepare(rd)
             bias = cache.linear(rd, 'mm.0').bias.cpu()
             torch.testing.assert_close(bias[:120], weights['mm.0.bias'])
             self.assertFalse(bias[120:].count_nonzero())
             source.write_bytes(b'updated checkpoint')
-            self.assertNotEqual(VisionWeightCache(g, False).path, cache.path)
+            self.assertNotEqual(VisionWeightCache(g, DeepSeekV41Vision).path, cache.path)
             offsets = []
             native_read = FileReader.read_device
             def read(reader, path, offset, out):
@@ -102,20 +103,22 @@ class PackedVisionTests(unittest.TestCase):
             source = Path(root, 'head.gguf')
             source.touch()
             rd = SimpleNamespace(gguf=weights, tensor=lambda name: weights[name].cuda())
-            cache = VisionWeightCache(SimpleNamespace(parts=[source], tensors=weights), False)
+            cache = VisionWeightCache(SimpleNamespace(parts=[source], tensors=weights), DeepSeekV41Vision)
             cache.prepare(rd)
             def linear(stem):
                 return cache.linear(rd, stem)
-            tower = object.__new__(VisionTower)
-            tower.glm, tower.streamed = False, True
+            tower = object.__new__(DeepSeekV41Vision)
+            tower.streamed = True
             tower.hidden, tower.out_hidden = 1024, 128
-            tower.merge, tower.max_images, tower.theta = 3, 2, 10000.
+            tower.max_images, tower.theta = 2, 10000.
             tower.eps, tower.limit = 1e-6, 0.
             tower.post = torch.ones(tower.hidden, device='cuda', dtype=torch.bfloat16)
             tower.start, tower.newline, tower.end = [torch.randn_like(tower.post[:tower.out_hidden]) for _ in range(3)]
             tower.patch, tower.merge_proj, tower.down = map(linear, ('v.patch_embd', 'mm.0', 'mm.1'))
-            tower.blocks = [Block(tower.post, linear('v.qkv'), linear('v.proj'), (), tower.post,
-                                  linear('v.ffn_gate'), linear('v.ffn_up'), linear('v.down'))]
+            tower.blocks = [GatedVisionBlock(
+                tower.post, linear('v.qkv'), linear('v.proj'), (), tower.post,
+                linear('v.ffn_gate'), linear('v.ffn_up'), linear('v.down'),
+            )]
             images, refs = [], []
             for h, w in ((4, 5), (7, 6)):
                 rows = -(-h // 3) * (-(-w // 3) + 1) + 2
@@ -137,7 +140,7 @@ class PackedVisionTests(unittest.TestCase):
             source = Path(root, 'head.gguf')
             source.touch()
             g = SimpleNamespace(parts=[source], tensors={'mm.1.weight': torch.empty(128, 128)})
-            cache = VisionWeightCache(g, False)
+            cache = VisionWeightCache(g, DeepSeekV41Vision)
             dummy = torch.empty(128*128, device='meta', dtype=torch.bfloat16)
             with patch.object(cache, '_pack', side_effect=[dummy, OSError('read interrupted')]):
                 with self.assertRaisesRegex(OSError, 'read interrupted'):

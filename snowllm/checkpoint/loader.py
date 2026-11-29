@@ -627,7 +627,6 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
         from .. import ops
         reads = WeightReads()
         vision_budgets = {}
-        special_head = raw.get('model_type') == 'glm5_next' or rd.gguf.get('{arch}.variant') == 'v41_flash'
         from ..models.vision_layers import RESIDENT_VISION
         def visual(weights):
             if raw.get("model_type") == "inkling2_loop":
@@ -640,11 +639,18 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             return VisionModel.from_hf_state(vision_state(vrd), vc, weights=weights)
 
         vision_cache = tower_cache = vc = None
+        vision_cls = None
         if vrd is not None:
-            if special_head:
+            if raw.get('model_type') == 'glm5_next':
+                from ..models.glm5_next.vision import Glm5NextVision
+                vision_cls = Glm5NextVision
+            elif rd.gguf.get('{arch}.variant') == 'v41_flash':
+                from ..models.deepseek_v4.vision import DeepSeekV41Vision
+                vision_cls = DeepSeekV41Vision
+            if vision_cls is not None:
                 if vision_placement != 'gpu':
                     from .vision_cache import VisionWeightCache
-                    vision_cache = VisionWeightCache(vrd.gguf, raw.get('model_type') == 'glm5_next')
+                    vision_cache = VisionWeightCache(vrd.gguf, vision_cls)
             else:
                 from .gguf import minicpmv
                 vc = (minicpmv.vision_config if raw.get('model_type') == 'minicpmv4_7'
@@ -682,16 +688,11 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             m.multimodal_config = raw
             m.image_token_id = image_token_id(rd.gguf)
             if vrd is not None:
-                if special_head:
-                    from ..models.glm_deepseek_vision import VisionTower
-                    m.visual = VisionTower(vrd, raw["model_type"], weights=vision_cache, budgets=vision_budgets,
-                                           max_images=(kv or {}).get("max_images", 4))
-                    m.multimodal_type = "glm5_next" if m.visual.glm else "deepseek_v41"
+                if vision_cls is not None:
                     if m.image_token_id is None:
                         raise SnowLLMError("the main GGUF tokenizer is missing its image marker")
-                    if not m.visual.glm:
-                        for i, layer in enumerate(m.layers):
-                            layer.moe.vision_bias = vrd.tensor(f"blk.{i}.exp_probs_b_vl.bias", torch.float32)
+                    vision_cls.attach(m, vrd, weights=vision_cache, budgets=vision_budgets,
+                                      max_images=(kv or {}).get("max_images", 4))
                 else:
                     m.vision_config = vc
                     m.visual = tower_cache.tower() if tower_cache else visual(RESIDENT_VISION)
