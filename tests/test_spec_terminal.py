@@ -16,6 +16,27 @@ from snowllm.engine.spec_decode import DFlashDecoder, SpecDecoder
 
 
 class SpecTerminalTests(unittest.TestCase):
+    def test_qwen_state_only_mtp_skips_vocab_projection(self):
+        from snowllm.engine.qwen_runner import QwenRunner
+
+        runner = Mock()
+        head, state = runner._draft_hidden.return_value = (object(), object())
+        for need, tracing in ((False, None), (True, None), (False, object())):
+            with self.subTest(need=need, tracing=tracing is not None):
+                runner.reset_mock()
+                ctx = SimpleNamespace(batch=SimpleNamespace(need_logits=need))
+                hidden, ids = object(), object()
+                with patch.object(ops, 'tracing', return_value=tracing):
+                    logits, updated = QwenRunner._execute_draft(runner, ctx, hidden, ids)
+                runner._draft_hidden.assert_called_once_with(ctx, hidden, ids)
+                self.assertIs(updated, state)
+                if need or tracing is not None:
+                    runner.model.lm_head.assert_called_once_with(head, runner.draft_logits)
+                    self.assertIs(logits, runner.model.lm_head.return_value)
+                else:
+                    runner.model.lm_head.assert_not_called()
+                    self.assertIsNone(logits)
+
     def test_plain_decode_fallback_writes_shifted_mtp_cache_for_surviving_request(self):
         from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
         from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder

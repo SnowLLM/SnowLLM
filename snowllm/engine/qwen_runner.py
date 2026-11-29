@@ -209,6 +209,8 @@ class QwenRunner(GraphRunner):
     def _execute_draft(self, ctx, hidden, next_ids):
         self._plan_attn(ctx)
         head, state = self._draft_hidden(ctx, hidden, next_ids)
+        if not ctx.batch.need_logits and ops.tracing() is None:
+            return None, state
         with span("mtp lm_head"):
             return self.model.lm_head(head, self.draft_logits), state
 
