@@ -687,6 +687,11 @@ class Engine:
         if p.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         rope_factor = self.default_rope_factor if rope_factor is None else rope_factor
+        if rope_factor != 1.0 and not self.runner.tunable_rope:
+            raise SnowLLMError(
+                f"rope_factor {rope_factor} was asked for and this model's context cannot be "
+                f"extended that way: {type(self.runner.model).__name__} builds its rope tables "
+                f"at load and the engine has no handle on them. Serve it without a =FACTOR.")
         cap = min(self.max_model_len, int(rope_factor * self._rope_orig_max))
         if len(prompt) + p.max_new_tokens > cap:
             raise SnowLLMError(f"prompt {len(prompt)} + {p.max_new_tokens} new > {cap} "
@@ -926,11 +931,6 @@ class Engine:
 
     def _activate_rope(self, factor: float) -> None:
         if not self.runner.tunable_rope:
-            if factor != 1.0:
-                raise SnowLLMError(
-                    f"rope_factor {factor} was asked for and this model's context cannot be "
-                    f"extended that way: {type(self.runner.model).__name__} builds its rope tables "
-                    f"at load and the engine has no handle on them. Serve it without a =FACTOR.")
             return
         self.runner.set_rope(*self._rope_table(factor))
         if self._loaded_rope_factor != factor and self.cache is not None:
