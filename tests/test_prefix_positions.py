@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -42,6 +43,35 @@ class PrefixPositionTests(unittest.TestCase):
         self.assertEqual(self.prefill(None), 0)
         self.assertEqual(self.prefill(positions), 0)
         self.assertEqual(self.prefill(None), 4)
+
+    def test_failed_prefill_releases_unpublished_checkpoints(self):
+        e = self.engine
+        r = Request([1, 2, 3, 4, 5], SamplingParams())
+        self.assertTrue(e._admit(r))
+        e.running.append(r)
+        for phase in ("forward", "publish"):
+            with self.subTest(phase=phase):
+                r.num_prefilled = 0
+                with patch("snowllm.engine.prefix_cache.CKPT_EVERY", 2):
+                    if phase == "forward":
+                        failure = patch.object(e.runner, "forward", side_effect=RuntimeError("forward"))
+                    else:
+                        def save(i, slot, mark, request):
+                            if mark == 4:
+                                raise RuntimeError("publish")
+                            return True
+                        failure = patch.object(e.cache.store.residue, "save", save)
+                    with failure, self.assertRaisesRegex(RuntimeError, phase):
+                        e._step()
+                published = [entry.ckpt for entry in e.cache.entries]
+                self.assertEqual(sorted(e.cache.store.free + published),
+                                 list(range(e.cache.store.capacity)))
+                self.assertEqual([entry.tokens for entry in e.cache.entries],
+                                 [] if phase == "forward" else [[1, 2]])
+        self.assertEqual(e.cache.lookup(r.prompt, len(r.prompt)).tokens, [1, 2])
+        r.num_prefilled = 0
+        e._step()
+        self.assertEqual(e.cache.lookup(r.prompt, len(r.prompt)).tokens, [1, 2, 3, 4])
 
     def test_preemption_keeps_the_original_prompt_cache_usage(self):
         from collections import deque

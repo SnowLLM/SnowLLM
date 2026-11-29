@@ -759,7 +759,12 @@ class Engine:
             self._prefill_turn = False
             before = pending.num_prefilled
             started = time.perf_counter()
-            self._prefill_chunk(pending)
+            try:
+                self._prefill_chunk(pending)
+            except BaseException:
+                if self.cache is not None:
+                    self.cache.reclaim_unpublished()
+                raise
             pending.timing.add("prefill", pending.num_prefilled - before,
                                time.perf_counter() - started)
             return "prefill", pending.num_prefilled - before, 0
