@@ -828,22 +828,30 @@ class Engine:
         if blocks is None:
             return False
         self.slots.take(r)
-        if not self._reserve_pools(r, pools, hit):
-            self.slots.give_back(r)
-            self.blocks.release(blocks)
-            return self._admit(r, use_cache=False) if hit is not None else False
-        r.blocks = self.cache.pages.own(self.blocks, hit.blocks, blocks, r) \
-            if hit is not None else blocks
-        if hit is not None:
-            r.num_prefilled = len(hit.tokens)
-        if self.dflash is not None and not self._reserve_draft(
-                r, r.prefill_len - r.num_prefilled, hit):
-            self.blocks.release(r.blocks)
-            self.dflash.release(r)
-            self.runner.release(r.slot)
-            self.slots.give_back(r)
-            r.blocks, r.num_prefilled = [], 0
-            return False
+        r.blocks = blocks
+        admitted = False
+        try:
+            pooled = self._reserve_pools(r, pools, hit)
+            if pooled and hit is not None:
+                r.blocks = self.cache.pages.own(self.blocks, hit.blocks, blocks, r)
+                r.num_prefilled = len(hit.tokens)
+            ready = pooled and (self.dflash is None or
+                                self._reserve_draft(r, r.prefill_len - r.num_prefilled, hit))
+            if ready and hit is not None:
+                self.cache.store.residue.load(hit.ckpt, self.slots.name(r, 1)[0], r.blocks,
+                                              self.cache.pages.target(hit.blocks))
+            admitted = ready
+        finally:
+            if not admitted:
+                self.blocks.release(r.blocks)
+                if self.dflash is not None and r.draft_blocks:
+                    self.dflash.release(r)
+                self.runner.release(r.slot)
+                self.slots.give_back(r)
+                r.blocks, r.num_prefilled = [], 0
+                r.slot = r.state_head = -1
+        if not admitted:
+            return self._admit(r, use_cache=False) if not pooled and hit is not None else False
         if r.prefill_start < 0:
             r.cached_tokens = r.num_prefilled
         r.prefill_start = r.num_prefilled
@@ -855,9 +863,6 @@ class Engine:
             if r.system_entry is not None:
                 r.system_entry.priority = True
             r.prefix_entry = hit if hit is not None and not hit.priority else None
-        if hit is not None:
-            self.cache.store.residue.load(hit.ckpt, self.slots.name(r, 1)[0], r.blocks,
-                                         self.cache.pages.target(hit.blocks))
         return True
 
     def _retire_finished(self) -> None:

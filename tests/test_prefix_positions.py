@@ -73,6 +73,49 @@ class PrefixPositionTests(unittest.TestCase):
         e._step()
         self.assertEqual(e.cache.lookup(r.prompt, len(r.prompt)).tokens, [1, 2, 3, 4])
 
+    def test_failed_restore_releases_the_admission_for_the_next_request(self):
+        e = self.engine
+        self.prefill(None)
+        e.runner.release = lambda slot: None
+        available = set(e.blocks.free)
+        refs = list(e.blocks.ref)
+        r = Request([1, 2, 3, 4, 6], SamplingParams())
+        with patch.object(e.cache.store.residue, "load", side_effect=RuntimeError("restore")):
+            with self.assertRaisesRegex(RuntimeError, "restore"):
+                e._admit(r)
+        self.assertEqual((set(e.blocks.free), e.blocks.ref, e.slots.free), (available, refs, [0]))
+        self.assertEqual((r.blocks, r.slot, r.state_head, r.num_prefilled), ([], -1, -1, 0))
+        self.assertEqual((r.prefill_start, r.cached_tokens, e.cache.hits), (-1, 0, 0))
+        self.assertTrue(e._admit(r))
+        self.assertEqual((r.cached_tokens, r.slot, e.cache.hits), (4, 0, 1))
+
+    def test_refused_cached_pool_can_retry_cold_in_the_same_slot(self):
+        e = self.engine
+        self.prefill(None)
+        e.runner.admit = lambda slot, length, covered: not covered
+        e.runner.release = lambda slot: None
+        r = Request([1, 2, 3, 4, 6], SamplingParams())
+        self.assertTrue(e._admit(r))
+        self.assertEqual((r.slot, r.num_prefilled, r.cached_tokens), (0, 0, 0))
+        self.assertEqual((e.cache.hits, sum(e.blocks.ref)), (0, 5))
+
+    def test_draft_pages_are_released_if_admission_raises(self):
+        e = self.engine
+        draft = BlockAllocator(2, 2)
+        def grow(r, rows):
+            r.draft_blocks = draft.alloc(1)
+            raise RuntimeError("draft")
+        def release(r):
+            draft.release(r.draft_blocks)
+            r.draft_blocks = []
+        e.dflash = SimpleNamespace(grow=grow, release=release)
+        e.runner.release = lambda slot: None
+        r = Request([1, 2, 3], SamplingParams())
+        with self.assertRaisesRegex(RuntimeError, "draft"):
+            e._admit(r)
+        self.assertEqual((sum(e.blocks.ref), sum(draft.ref), e.slots.free), (0, 0, [0]))
+        self.assertEqual((r.blocks, r.draft_blocks, r.slot), ([], [], -1))
+
     def test_preemption_keeps_the_original_prompt_cache_usage(self):
         from collections import deque
         from snowllm.serve.generation import usage
