@@ -427,7 +427,11 @@ def _split_images(messages: list[dict], preserve_mode: bool = False) -> tuple[li
         parts = []
         for part in content:
             if part.get("type") == "image_url":
-                images.append(_load_image(part["image_url"]["url"], preserve_mode))
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else None
+                if not isinstance(url, str) or not url:
+                    raise HTTPException(400, "image_url.url must be a nonempty string")
+                images.append(_load_image(url, preserve_mode))
                 parts.append({"type": "image"})
             else:
                 parts.append(part)
