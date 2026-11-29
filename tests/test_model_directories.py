@@ -145,12 +145,19 @@ class ModelDirectoryLookupTests(unittest.TestCase):
         (dest / 'model.gguf').touch()
         self.assertTrue(recipes.loadable(dest))
         self.assertTrue(is_gguf(dest))
-        for name in ('model.safetensors', 'model.safetensors.index.json'):
-            with self.subTest(name=name):
-                path = dest / name
-                path.touch()
-                self.assertFalse(is_gguf(dest))
-                path.unlink()
+        single = dest / 'model.safetensors'
+        single.touch()
+        self.assertFalse(is_gguf(dest))
+        single.unlink()
+        (dest / 'model.safetensors.index.json').write_text(
+            json.dumps({'weight_map': {'a': 'weights/part1.safetensors', 'b': 'weights/part2.safetensors'}}))
+        (dest / 'weights').mkdir()
+        for i in (1, 2):
+            self.assertTrue(is_gguf(dest))
+            self.assertTrue(recipes.loadable(dest))
+            (dest / 'weights' / f'part{i}.safetensors').touch()
+        self.assertFalse(is_gguf(dest))
+        self.assertTrue(recipes.loadable(dest))
 
     def test_missing_safetensors_shard_does_not_shadow_complete_copy(self):
         recipe = recipes.Recipe({**self.recipe.raw, 'include': ['*.safetensors', 'config.json']})

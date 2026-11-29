@@ -672,16 +672,7 @@ def loadable(path: pathlib.Path, recipe: Recipe | None = None) -> bool:
     if not path.is_dir():
         return False
     from ..checkpoint import has_safetensors
-    if has_safetensors(path):
-        index = path / "model.safetensors.index.json"
-        if index.is_file():
-            try:
-                shards = set(json.loads(index.read_text())["weight_map"].values())
-                if not shards or not all((path / shard).is_file() for shard in shards):
-                    return False
-            except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                return False
-    else:
+    if not has_safetensors(path):
         from ..checkpoint.gguf import split_parts
         from ..checkpoint.gguf.files import find_gguf
         try:
