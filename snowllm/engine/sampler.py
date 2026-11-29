@@ -87,7 +87,8 @@ class Sampler:
 
     def _resolve_greedy_rows(self, logits, rows, ids, values=None):
         for i, request in enumerate(rows):
-            if request.params.temperature <= 0:
+            # Softmax can round distinct logits to a tie before top-k selection.
+            if request.params.kernel_top_k() == 1:
                 ops.argmax(logits[i:i + 1], out=ids[i, :1])
                 if values is not None:
                     values[i, :1].fill_(1.)
