@@ -43,6 +43,21 @@ class PrefixPositionTests(unittest.TestCase):
         self.assertEqual(self.prefill(positions), 0)
         self.assertEqual(self.prefill(None), 4)
 
+    def test_replay_restores_decode_positions_across_the_prompt_boundary(self):
+        from snowllm.engine.inputs import prefill_batch
+        from snowllm.engine.host_io import SchedulerInputs
+
+        r = Request([1, 2, 3], SamplingParams(), out=[4, 5, 6, 7], pos_delta=9,
+                    blocks=[0, 1, 2], replay=6)
+        self.engine.slots.take(r)
+        for inputs in (None, SchedulerInputs(1, 3)):
+            for lo, hi in ((0, 2), (2, 5), (5, 6)):
+                with self.subTest(staged=inputs is not None, lo=lo):
+                    b = prefill_batch([(r, lo, hi)], self.engine.slots, 2, inputs,
+                                      plan_query_tiles=False)
+                    self.assertEqual(b.positions.tolist(), [[0, 1, 2, 12, 13, 14][lo:hi]]*3)
+                    self.assertEqual(b.slot_mapping.tolist(), list(range(lo, hi)))
+
 
 if __name__ == "__main__":
     unittest.main()

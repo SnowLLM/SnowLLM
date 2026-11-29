@@ -116,7 +116,10 @@ class Request:
 
     def prefill_positions(self, lo: int, hi: int) -> torch.Tensor:
         if self.mrope is None:
-            return torch.arange(lo, hi, dtype=torch.int64).view(1, -1).expand(3, -1)
+            positions = torch.arange(lo, hi, dtype=torch.int64)
+            if self.pos_delta and hi > len(self.prompt):
+                positions[max(0, len(self.prompt) - lo):] += self.pos_delta
+            return positions.view(1, -1).expand(3, -1)
         n = self.mrope.shape[1]
         if hi <= n:
             return self.mrope[:, lo:hi]
