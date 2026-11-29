@@ -13,6 +13,20 @@ from snowllm.serve.protocol import ResponsesRequest
 
 
 class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_failure_keeps_engine_details_in_server_log(self):
+        async def generate(*args, **kwargs):
+            yield gen.ContentDelta('partial')
+            raise RuntimeError('backend-only detail')
+
+        req = ResponsesRequest(input='Hi', stream=True)
+        with patch.object(gen, 'generate', generate), patch.object(gen, 'serving',
+                return_value=SimpleNamespace(sampling={})), self.assertLogs(responses.log) as logs:
+            events = [event async for event in responses._response_events(
+                [1], req, req, False, None, 'id', 0, 'local', None)]
+        self.assertEqual(events[-1]['type'], 'response.failed')
+        self.assertNotIn('backend-only detail', json.dumps(events))
+        self.assertIn('backend-only detail', '\n'.join(logs.output))
+
     def test_sampling_defaults_overrides_and_tool_choice(self):
         state = SimpleNamespace(sampling={"temperature": 0.7, "top_p": 0.9})
         with patch.object(gen, "serving", return_value=state):

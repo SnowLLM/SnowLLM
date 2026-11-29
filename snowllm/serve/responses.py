@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 import json
+import logging
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterator
@@ -18,6 +19,7 @@ from ..engine.request import Request
 from .state import serving
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 
 def _validate(req: ResponsesRequest) -> None:
@@ -346,12 +348,13 @@ async def _response_events(prompt: list[int], common: Common, req: ResponsesRequ
                 r, fr = e.request, e.finish_reason
         if r is None or fr == "error":
             raise HTTPException(500, "the engine failed this request; see the server log")
-    except Exception as exc:
+    except Exception:
         if not req.stream:
             raise
+        log.exception("Response stream failed")
         for event in close_item():
             yield event
-        error = {"code": "server_error", "message": str(exc)}
+        error = {"code": "server_error", "message": "The request failed. See the server log."}
         yield emit("response.failed", response={**base, "status": "failed", "error": error})
         return
 
