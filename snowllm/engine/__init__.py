@@ -605,7 +605,7 @@ class Engine:
 
     def _retake_draft(self, blocks: int) -> None:
         self._draft_pool.allocate(blocks)
-        self.dflash.blocks.widen(blocks)
+        self.dflash.blocks = BlockAllocator(blocks, self.runner.block_size)
 
     def _draft_n(self) -> int:
         return draft_num_spec(self.dflash_geo, self.dflash_block)

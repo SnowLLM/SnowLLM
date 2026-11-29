@@ -52,6 +52,22 @@ class DSparkWorkspaceTests(unittest.TestCase):
         self.assertEqual(events, ['warmup', 'placement', 'capture', 'profile'])
         runner.resources.close()
 
+    def test_final_draft_allocator_matches_reallocated_pool(self):
+        from snowllm.engine.block_manager import BlockAllocator
+
+        for blocks in (3, 8, 12):
+            with self.subTest(blocks=blocks):
+                engine = object.__new__(Engine)
+                engine.runner = SimpleNamespace(block_size=16)
+                engine._draft_pool = Mock()
+                engine.dflash = SimpleNamespace(blocks=BlockAllocator(8, 16))
+                engine._retake_draft(blocks)
+                engine._draft_pool.allocate.assert_called_once_with(blocks)
+                allocator = engine.dflash.blocks
+                self.assertEqual(allocator.total, blocks)
+                self.assertEqual(sorted(allocator.alloc(blocks)), list(range(blocks)))
+                self.assertIsNone(allocator.alloc(1))
+
     def test_profile_drafts_follow_the_committed_anchor_on_owned_pages(self):
         from snowllm.engine.block_manager import BlockAllocator, TableMirror
         from snowllm.engine.dspark_profile import profile
