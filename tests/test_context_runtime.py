@@ -98,6 +98,7 @@ class ContextRuntimeTests(unittest.TestCase):
             runner.max_num_seqs, runner.prefix_memory_ratio = 1, 0.
             runner.plan_activations = True
             runner._cache_bytes = lambda n: n*16
+            runner.resources = SimpleNamespace(cache=SimpleNamespace(slab_sizes=lambda n: (n*16,)))
             plan = runner._pool_plan(0)
             expected = 128 if cls is Dsv4Runner else 8
             self.assertEqual(plan.choose(1 << 20, 0)[0], expected)
