@@ -144,7 +144,11 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 await scheduler.run(lambda: step(name))
 
         try:
-            await asyncio.gather(producer('a'), producer('b'))
+            async with scheduler._lock:
+                jobs = [asyncio.create_task(producer(name)) for name in ('a', 'b')]
+                await asyncio.sleep(0)
+                self.assertEqual(scheduler.waiting, 2)
+            await asyncio.gather(*jobs)
             self.assertEqual(events, ['a', 'b'] * 4)
             self.assertEqual(len(threads), 1)
         finally:
