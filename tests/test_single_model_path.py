@@ -81,6 +81,60 @@ class SingleModelPathTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await engine.close()
 
+    async def test_close_completes_a_waiting_stream(self):
+        engine = async_engine_class().AsyncEngine(FakeEngine())
+        request = engine.submit([1], SimpleNamespace())
+
+        async def collect():
+            return [t async for t in engine.stream(request)]
+
+        stream = asyncio.create_task(collect())
+        await asyncio.sleep(0)
+        await engine.close()
+        self.assertEqual(await asyncio.wait_for(stream, 1), [])
+        self.assertEqual(request.finish_reason, "error")
+        late = engine.submit([2], SimpleNamespace())
+        self.assertEqual([t async for t in engine.stream(late)], [])
+        self.assertEqual(late.finish_reason, "abort")
+
+    async def test_start_twice_owns_one_run_loop(self):
+        engine = async_engine_class().AsyncEngine(FakeEngine())
+        engine.start()
+        task = engine._task
+        try:
+            engine.start()
+            self.assertIs(engine._task, task)
+        finally:
+            await engine.close()
+        self.assertTrue(task.done())
+
+    async def test_failed_admission_is_removed_before_the_next_step(self):
+        module = async_engine_class()
+        native = FakeEngine()
+        engine = module.AsyncEngine(native)
+        bad = engine.submit([1], SimpleNamespace())
+        attempts = []
+        step = native.step
+
+        def reject():
+            if bad in native.waiting:
+                attempts.append(bad)
+                if len(attempts) < 3:
+                    raise ValueError("cannot admit test request")
+            step()
+
+        native.step = reject
+        try:
+            with patch.object(module.traceback, "print_exc", Mock()):
+                engine.start()
+                self.assertEqual([t async for t in engine.stream(bad)], [])
+                good = engine.submit([2], SimpleNamespace())
+                self.assertEqual([t async for t in engine.stream(good)], [42])
+            self.assertEqual(bad.finish_reason, "error")
+            self.assertEqual(len(attempts), 1)
+        finally:
+            await engine.close()
+
     async def test_standalone_keeps_serving_after_a_failed_step(self):
         module = async_engine_class()
         native = FakeEngine()
