@@ -3,6 +3,7 @@
 
 import json
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, HTTPException
@@ -133,11 +134,54 @@ def _input_to_messages(inp: str | list[dict], instructions: str | None) -> list[
     return msgs
 
 
-def _usage(prompt_len: int, r: Request) -> dict:
-    out = len(r.out)
+def _reasoning_tokens(tokens: list[int], reasoning: bool) -> int:
+    st = serving()
+    stop_ids = st.engine.engine.stop_token_ids
+    channels = getattr(st.model, "chat_channels", None)
+    if channels:
+        count = 0
+        in_thinking = False
+        for token in tokens:
+            if token in stop_ids:
+                continue
+            if token in channels:
+                in_thinking = channels[token] == "thinking"
+            elif in_thinking:
+                count += 1
+        return count
+
+    if not reasoning and st.think_open_id is None:
+        return 0
+    ids = [t for t in tokens if t not in stop_ids]
+    decode = st.tokenizer.decode
+    text = decode(ids)
+    start = 0
+    if not reasoning:
+        head = text.lstrip()
+        if not head.startswith(gen.THINK_OPEN):
+            return 0
+        start = len(text) - len(head) + len(gen.THINK_OPEN)
+    close = text.find(gen.THINK_CLOSE, start)
+    end = len(text) if close < 0 else close
+    if end == start:
+        return 0
+
+    # A token can straddle a delimiter. Count IDs overlapping the reasoning span.
+    prefixes = range(1, len(ids) + 1)
+    first = bisect_right(prefixes, start, key=lambda n: len(decode(ids[:n]))) if start else 0
+    suffix_length = len(text) - end
+    last = len(ids) if close < 0 else 1 + bisect_left(
+        prefixes, True, key=lambda n: len(decode(ids[n:])) <= suffix_length)
+    return last - first
+
+
+def _usage(prompt_len: int, r: Request, reasoning: bool) -> dict:
+    tokens = r.out.copy()
+    out = len(tokens)
     return {"input_tokens": prompt_len,
             "input_tokens_details": {"cached_tokens": r.cached_tokens},
-            "output_tokens": out, "output_tokens_details": {"reasoning_tokens": 0},
+            "output_tokens": out,
+            "output_tokens_details": {"reasoning_tokens": _reasoning_tokens(tokens, reasoning)},
             "total_tokens": prompt_len + out}
 
 
@@ -215,7 +259,7 @@ async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingRespons
         prompt, common, reasoning=reasoning, types=types, mm=mm))
     status, incomplete = _status(fr)
     return _response_obj(rid, created, model, req, _output_items(rc_text, ct_text, calls),
-                         _usage(len(prompt), r), status, incomplete)
+                         _usage(len(prompt), r, reasoning), status, incomplete)
 
 
 async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoning: bool,
@@ -320,6 +364,6 @@ async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoni
         for line in open_item("message") + close_item():
             yield line
     status, incomplete = _status(fr)
-    usage = _usage(len(prompt), r) if r else None
+    usage = _usage(len(prompt), r, reasoning) if r else None
     final = _response_obj(rid, created, model, req, output, usage, status, incomplete)
     yield emit(f"response.{status}", response=final)
