@@ -152,6 +152,23 @@ class ModelDirectoryLookupTests(unittest.TestCase):
                 self.assertFalse(is_gguf(dest))
                 path.unlink()
 
+    def test_missing_safetensors_shard_does_not_shadow_complete_copy(self):
+        recipe = recipes.Recipe({**self.recipe.raw, 'include': ['*.safetensors', 'config.json']})
+        shard_map = {'weight_map': {'a': 'part1.safetensors', 'b': 'part2.safetensors'}}
+        fast, archive = (recipe.path(root) for root in self.roots)
+        for dest in (fast, archive):
+            dest.mkdir()
+            (dest / 'config.json').write_text('{}')
+            (dest / 'model.safetensors.index.json').write_text(json.dumps(shard_map))
+            (dest / 'part1.safetensors').touch()
+        (archive / 'part2.safetensors').touch()
+        self.assertFalse(recipes.loadable(fast))
+        self.assertEqual(recipes.installed(recipe, self.roots), archive)
+        (fast / 'part2.safetensors').touch()
+        self.assertEqual(recipes.installed(recipe, self.roots), fast)
+        (fast / 'model.safetensors.index.json').write_text('{')
+        self.assertFalse(recipes.loadable(fast))
+
     def test_nested_gguf_requires_all_main_shards(self):
         dest = self.recipe.path(self.roots[0])
         quant = dest / 'Q4'
