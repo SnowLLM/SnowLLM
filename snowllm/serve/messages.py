@@ -135,7 +135,7 @@ def _messages(req: MessagesRequest) -> list[dict]:
     return messages
 
 
-def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common, dict | None]:
+async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common, dict | None]:
     gen.check_unsupported(req)
     if req.stop is not None:
         _invalid("Use stop_sequences rather than stop")
@@ -169,7 +169,8 @@ def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common, dict
         if req.thinking.get("display") not in (None, "summarized"):
             _invalid("Custom thinking display modes are unsupported")
         kwargs["enable_thinking"] = kwargs["thinking"] = kind != "disabled"
-    prompt, mm = gen.prompt_with_images(_messages(req), kwargs, tools)
+    messages = _messages(req)
+    prompt, mm = await gen.prepare_prompt(lambda: gen.prompt_with_images(messages, kwargs, tools), messages)
     common = Common(**{k: getattr(req, k) for k in Common.model_fields
                        if k in req.model_fields_set and k != "stop"},
                     stop=req.stop_sequences)
@@ -197,13 +198,13 @@ def _message(rid: str, model: str, content: list[dict], usage: dict, **stop: obj
 
 @router.post("/v1/messages/count_tokens")
 async def count_tokens(req: CountTokensRequest) -> dict:
-    prompt, _, _, _ = await gen.prepare_prompt(lambda: _prepare(req), req.messages)
+    prompt, _, _, _ = await _prepare(req)
     return {"input_tokens": len(prompt)}
 
 
 @router.post("/v1/messages", response_model=None)
 async def messages(req: MessagesRequest, raw: HTTPRequest) -> StreamingResponse | dict:
-    prompt, mm, common, types = await gen.prepare_prompt(lambda: _prepare(req), req.messages)
+    prompt, mm, common, types = await _prepare(req)
     gen.max_new(common, len(prompt))
     rid, model = new_id("msg"), gen.resolve_alias(req.model)[0]
     reasoning = gen.thinking_open(prompt)

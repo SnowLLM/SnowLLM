@@ -6,7 +6,7 @@ import contextlib
 import sys
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import _harness
 
@@ -127,6 +127,22 @@ async def main() -> int:
             check("base64 image converted", msgs[1]["content"][0]["image_url"]["url"] ==
                   "data:image/png;base64,aGVsbG8=")
             check("thinking disabled", kwargs["thinking"] is False)
+            tool_image = [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call_a", "name": "screenshot", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_a", "content": [image]}]},
+            ]
+            for mode, scheduler in (("standalone", None), ("shared", object())):
+                worker = AsyncMock(side_effect=asyncio.to_thread)
+                with patch.object(state, "processor", object(), create=True), patch.object(
+                        state, "engine", SimpleNamespace(scheduler=scheduler, call=worker), create=True):
+                    await client.messages.create(model="local", max_tokens=8, messages=tool_image)
+                    await client.messages.count_tokens(model="local", messages=tool_image)
+                    check(f"{mode}: tool result images use the model worker for generation and counting",
+                          worker.await_count == 2 and inputs[-1][0][-1]["content"][0]["type"] == "image_url")
+                    await client.messages.count_tokens(model="local", messages=args["messages"])
+                    check(f"{mode}: text counting stays off the model worker", worker.await_count == 2)
             events = [RuntimeError("must not generate")]
             count = await client.messages.count_tokens(model="local", messages=args["messages"])
             check("count_tokens skips generation", count.input_tokens == 8)

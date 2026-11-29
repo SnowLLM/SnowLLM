@@ -29,7 +29,7 @@ async def prepare_prompt(function, messages):
     contents = [message.get('content') if isinstance(message, dict) else message.content for message in messages]
     images = any(part.get('type') in ('image', 'image_url')
                  for content in contents if isinstance(content, list) for part in content if isinstance(part, dict))
-    if images and getattr(state, 'processor', None) is not None and state.engine.scheduler is not None:
+    if images and getattr(state, 'processor', None) is not None:
         if (runtime := getattr(state.engine, 'mineru', None)) is not None:
             return await state.engine.call(lambda: runtime.gpu_call(function))
         return await state.engine.call(function)
