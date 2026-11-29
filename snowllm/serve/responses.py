@@ -155,8 +155,8 @@ def _response_obj(rid: str, created: int, model: str, req: ResponsesRequest,
             "incomplete_details": incomplete, "error": None,
             "instructions": req.instructions, "max_output_tokens": req.max_output_tokens,
             "parallel_tool_calls": req.parallel_tool_calls,
-            "temperature": req.temperature, "top_p": req.top_p,
-            "tool_choice": req.tool_choice if req.tool_choice != "none" else "auto",
+            "temperature": gen.sampling_value(req, "temperature"), "top_p": gen.sampling_value(req, "top_p"),
+            "tool_choice": req.tool_choice,
             "tools": req.tools or [], "metadata": req.metadata or {}}
 
 
@@ -322,4 +322,4 @@ async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoni
     status, incomplete = _status(fr)
     usage = _usage(len(prompt), r) if r else None
     final = _response_obj(rid, created, model, req, output, usage, status, incomplete)
-    yield emit("response.completed", response=final)
+    yield emit(f"response.{status}", response=final)

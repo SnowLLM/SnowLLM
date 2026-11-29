@@ -60,7 +60,7 @@ def max_new(req: Common, prompt_len: int) -> int:
     return min(st.default_max_tokens, room) if st.default_max_tokens else room
 
 
-def _sampling(req: Common, name: str) -> float | int:
+def sampling_value(req: Common, name: str) -> float | int:
     if name in req.model_fields_set:
         return getattr(req, name)
     try:
@@ -71,11 +71,11 @@ def _sampling(req: Common, name: str) -> float | int:
 
 
 def params(req: Common, want: int) -> SamplingParams:
-    top_p = _sampling(req, "top_p")
+    top_p = sampling_value(req, "top_p")
     return SamplingParams(
-        temperature=_sampling(req, "temperature") if top_p else 0.0,
+        temperature=sampling_value(req, "temperature") if top_p else 0.0,
         top_p=top_p if 0.0 < top_p <= 1.0 else 1.0,
-        top_k=_sampling(req, "top_k"),
+        top_k=sampling_value(req, "top_k"),
         max_new_tokens=want,
         stop_token_ids=(),
         presence_penalty=req.presence_penalty,
