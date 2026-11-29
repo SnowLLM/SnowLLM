@@ -77,3 +77,7 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(usage["output_tokens_details"]["reasoning_tokens"], expected)
                             self.assertEqual(usage["output_tokens"], len(output))
                             self.assertEqual(usage["total_tokens"], len(prompt) + len(output))
+                            if channel_map:
+                                items = [(item["type"], item["content"][0]["text"]) for item in body["output"]]
+                                self.assertEqual(items, [("reasoning", "work"), ("message", "answer"),
+                                                         ("reasoning", "!")])
