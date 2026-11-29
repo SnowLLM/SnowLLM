@@ -56,6 +56,7 @@ class Request:
 
     num_prefilled: int = 0
     cached_tokens: int = 0
+    prefill_start: int = field(default=-1, init=False)
     system_prefix_len: int = 0
     system_entry: object = field(default=None, repr=False)
     prefix_entry: object = field(default=None, repr=False)

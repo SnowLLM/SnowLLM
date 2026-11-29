@@ -43,6 +43,33 @@ class PrefixPositionTests(unittest.TestCase):
         self.assertEqual(self.prefill(positions), 0)
         self.assertEqual(self.prefill(None), 4)
 
+    def test_preemption_keeps_the_original_prompt_cache_usage(self):
+        from collections import deque
+        from snowllm.serve.generation import usage
+
+        e = self.engine
+        self.prefill(None)
+        e.runner.release = lambda slot: None
+        e.mtp_prompt_lookup = False
+        e.waiting, e.n_preemptions = deque(), 0
+        for prompt, out, initial, restored in (([1, 2], [3, 4, 5, 6], 0, 4),
+                                              ([1, 2, 3, 4, 5], [6, 7], 4, 0)):
+            with self.subTest(initial=initial, restored=restored):
+                r = Request(prompt, SamplingParams())
+                self.assertTrue(e._admit(r))
+                self.assertEqual(r.cached_tokens, initial)
+                r.num_prefilled, r.out = len(prompt), out
+                e.running = [Request([9], SamplingParams()), r]
+                self.assertIs(e._preempt(), r)
+                if restored == 0:
+                    while e.cache.evict():
+                        pass
+                self.assertTrue(e._admit(e.waiting.popleft()))
+                self.assertEqual(r.num_prefilled, restored)
+                e.blocks.release(r.blocks)
+                e.slots.give_back(r)
+                self.assertEqual(usage(prompt, r)["prompt_tokens_details"]["cached_tokens"], initial)
+
     def test_replay_restores_decode_positions_across_the_prompt_boundary(self):
         from snowllm.engine.inputs import prefill_batch
         from snowllm.engine.host_io import SchedulerInputs

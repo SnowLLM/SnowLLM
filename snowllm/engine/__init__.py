@@ -816,7 +816,6 @@ class Engine:
             self._active_factor = r.rope_factor
         hit = (self.cache.lookup(r.prefill_src, r.prefill_len)
                if self.cache is not None and use_cache and r.cacheable_prefix else None)
-        r.cached_tokens = len(hit.tokens) if hit is not None else 0
         ring, pools = self.cache.pages.covered(hit) if hit is not None else (0, 0)
         blocks = self._alloc_blocks(
             ops.kv_blocks_for(r.prefill_len, self.runner.block_size)
@@ -838,8 +837,11 @@ class Engine:
             self.dflash.release(r)
             self.runner.release(r.slot)
             self.slots.give_back(r)
-            r.blocks, r.num_prefilled, r.cached_tokens = [], 0, 0
+            r.blocks, r.num_prefilled = [], 0
             return False
+        if r.prefill_start < 0:
+            r.cached_tokens = r.num_prefilled
+        r.prefill_start = r.num_prefilled
         if self.cache is not None and use_cache:
             self.cache.took(hit)
             system_end = self._system_cache_end(r)
@@ -975,7 +977,7 @@ class Engine:
 
         # Front-load the remainder only if both chunks survive checkpoint alignment intact.
         split = end - size
-        if lo == r.cached_tokens and MIN_PLE_FIRST_CHUNK <= split - lo < size:
+        if lo == r.prefill_start and MIN_PLE_FIRST_CHUNK <= split - lo < size:
             if chunk_end(lo, split) == split and chunk_end(split, end) == end:
                 return split, end
         return hi, chunk_end(hi, min(hi + size, end))
