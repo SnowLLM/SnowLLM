@@ -126,4 +126,4 @@ def profile(decoder, *, warmup=False):
         decoder.scheduler.reset()
         decoder.tables.forget()
         decoder.draft_tables.forget()
-        runner.n_eager_forwards = runner.n_graph_replays = 0
+        runner._init_stats()

@@ -72,6 +72,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
         from snowllm.engine.block_manager import BlockAllocator, TableMirror
         from snowllm.engine.dspark_profile import profile
         from snowllm.engine.spec_decode import DFlashDecoder
+        from snowllm.engine.qwen_runner import QwenRunner
 
         decoder = object.__new__(DFlashDecoder)
         page, block = 4, 4
@@ -83,12 +84,16 @@ class DSparkWorkspaceTests(unittest.TestCase):
         decoder.local_table = None
         decoder.scheduler = Mock()
         decoder.decode_shapes = lambda n: []
-        decoder.runner = Mock(block_size=page, max_prefill_tokens=8, max_num_seqs=2,
-                              num_kv_blocks=6, roll_forward=True)
+        runner = decoder.runner = object.__new__(QwenRunner)
+        runner.block_size, runner.max_num_seqs = page, 2
+        runner.roll_forward = True
+        runner._init_stats()
         decoder._write_ctx = Mock()
         batches = []
 
         def draft(requests):
+            runner.n_draft_replays += 1
+            runner.n_draft_eager += 1
             batches.append(len(requests))
             pages = set()
             for i, r in enumerate(requests):
@@ -126,6 +131,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
                 profile(decoder, warmup=True)
                 self.assertEqual(batches, list(range(1, len(prefixes) + 1)))
                 self.assertFalse(any(decoder.blocks.ref))
+                self.assertEqual((runner.n_draft_replays, runner.n_draft_eager), (0, 0))
 
     def test_draft_host_plan_tracks_allocation_lifetimes_and_reader_buffers(self):
         from snowllm.ops._common import _host_buffer_size
