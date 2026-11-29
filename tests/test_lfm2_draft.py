@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 import unittest
+from dataclasses import replace
 
 import torch
 
@@ -11,7 +12,7 @@ from snowllm.models.qwen3_5.dflash_draft import NeoXSource
 
 
 class LfmDraftTests(unittest.TestCase):
-    def geometry(self):
+    def geometry(self, **overrides):
         return DFlashGeometry.from_config(dict(
             architectures=['Lfm2DSparkDraftModel'], hidden_size=2048,
             num_hidden_layers=5, num_attention_heads=32, num_key_value_heads=8,
@@ -19,7 +20,7 @@ class LfmDraftTests(unittest.TestCase):
             rms_norm_eps=1e-5, rope_theta=5000000, rope_is_neox_style=False,
             markov_rank=256, markov_head_type='vanilla', block_size=9,
             dflash_config=dict(mask_token_id=125017, target_layer_ids=[2,6,10,14,18],
-                               num_target_layers=24)))
+                               num_target_layers=24), **overrides))
 
     def test_official_metadata_and_block(self):
         g=self.geometry()
@@ -34,9 +35,28 @@ class LfmDraftTests(unittest.TestCase):
             draft_block(g,15)
 
     def test_other_target_families_are_rejected(self):
-        with self.assertRaisesRegex(SnowLLMError,'matching LFM2-MoE'):
+        with self.assertRaisesRegex(SnowLLMError,'lfm2_moe'):
             _check_dflash_target(SimpleNamespace(geo=None,config={'model_type':'qwen3_5_moe'}),
                                  self.geometry())
+
+    def test_declared_target_depth_still_requires_valid_tap_layers(self):
+        draft = self.geometry()
+        model = SimpleNamespace(geo=SimpleNamespace(num_layers=24, hidden=2048),
+                                config={'model_type': 'lfm2_moe', 'vocab_size': draft.vocab_size})
+        for depth in (0, 24):
+            with self.subTest(depth=depth):
+                _check_dflash_target(model, replace(draft, num_target_layers=depth))
+                for layer in (-1, 24, draft.tap_layers[0]):
+                    with self.assertRaisesRegex(SnowLLMError, 'tap'):
+                        _check_dflash_target(model, replace(draft, num_target_layers=depth,
+                                                           tap_layers=(*draft.tap_layers[:-1], layer)))
+
+    def test_interleaved_attention_uses_the_configured_layer_order(self):
+        types = ['full_attention', 'sliding_attention', 'full_attention', 'sliding_attention', 'full_attention']
+        g = self.geometry(sliding_window=32, layer_types=types)
+        self.assertEqual(g.num_sliding_layers, 2)
+        self.assertEqual([i for i in range(5) if g.sliding(i)], [1, 3])
+        self.assertEqual([i for i in range(5) if g.causal(i)], [1, 3])
 
     def test_safetensors_permutation_preserves_rotary_attention(self):
         gen=torch.Generator(device='cpu').manual_seed(181)

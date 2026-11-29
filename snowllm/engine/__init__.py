@@ -111,13 +111,14 @@ def _draft_geometry(path: str) -> DFlashGeometry:
     from ..checkpoint.gguf import GGUF
     from ..checkpoint.gguf import dflash as dflash_gguf
     from ..checkpoint.gguf import dspark as dspark_gguf
+    from ..checkpoint.gguf.files import is_gguf_file
     from ..checkpoint.gguf.source import find_dspark_gguf
     from ..models.geometry import DSparkGeometry
 
     p = pathlib.Path(path).expanduser()
     if not p.exists():
         raise SnowLLMError(f'draft model path does not exist: {p}. Download the complete recipe, including its draft weights.')
-    gguf = find_dspark_gguf(p) if p.is_dir() else (p if p.suffix == ".gguf" else None)
+    gguf = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
     if gguf is None and p.is_dir():
         gguf = dflash_gguf.find_gguf(p)
     if gguf is not None:
@@ -143,10 +144,11 @@ def _check_dflash_target(model: "TargetModel", draft: DraftGeometry) -> None:
     geo = model.geo
     if getattr(draft,'target_model_type','') and draft.target_model_type!=model.config.get('model_type'):
         raise SnowLLMError(f'this DSpark draft requires a {draft.target_model_type} target')
+    if len(set(draft.tap_layers)) != len(draft.tap_layers):
+        raise SnowLLMError(f"draft taps must name distinct target layers, got {list(draft.tap_layers)}")
     if getattr(draft, 'inkling', False):
         if (draft.hidden != geo.hidden or draft.vocab_size != geo.vocab_size
-                or any(i < 0 or i > len(model.visits) for i in draft.tap_layers)
-                or len(set(draft.tap_layers)) != draft.num_taps):
+                or any(i < 0 or i > len(model.visits) for i in draft.tap_layers)):
             raise SnowLLMError('Inkling DSpark vocabulary, hidden width or loop visits differ from target')
         return
     if getattr(model, "config", {}).get("model_type") == "inkling2_loop":
@@ -168,20 +170,18 @@ def _check_dflash_target(model: "TargetModel", draft: DraftGeometry) -> None:
         raise SnowLLMError(
             f"this DFlash draft reads target hidden states of width {draft.hidden}, "
             f"but the loaded model has width {geo.hidden}.")
-    if not draft.num_target_layers:
-        bad = [i for i in draft.tap_layers if not 0 <= i < geo.num_layers]
-        if bad:
-            raise SnowLLMError(
-                f"this DFlash draft taps the target's hidden states at layers "
-                f"{list(draft.tap_layers)}, and {bad} name no depth on a {geo.num_layers}-layer "
-                f"model. Drop --dflash, or use --num-spec for the checkpoint's own MTP head.")
-        return
-    if geo.num_layers != draft.num_target_layers:
+    if draft.num_target_layers and geo.num_layers != draft.num_target_layers:
         raise SnowLLMError(
             f"this DFlash draft reads a {draft.num_target_layers}-layer target and the loaded "
             f"model has {geo.num_layers}. Its fc consumes the target's hidden states at layers "
             f"{list(draft.tap_layers)}, which name other depths on a model of this shape. Drop "
             f"--dflash, or use --num-spec for the checkpoint's own MTP head.")
+    bad = [i for i in draft.tap_layers if not 0 <= i < geo.num_layers]
+    if bad:
+        raise SnowLLMError(
+            f"this DFlash draft taps the target's hidden states at layers "
+            f"{list(draft.tap_layers)}, and {bad} name no depth on a {geo.num_layers}-layer "
+            f"model. Drop --dflash, or use --num-spec for the checkpoint's own MTP head.")
 
 
 def _dspark(geo: object) -> bool:
@@ -214,6 +214,18 @@ class DraftPlan:
     load_peak_bytes: int = 0
     workspace: DraftWorkspace | None = None
     host_load_peak_bytes: int = 0
+    host_bytes: int = 0
+
+    @classmethod
+    def from_load(cls, geo, allocation, workspace, reader_bytes):
+        return cls(geo, device_bytes=allocation.device, load_peak_bytes=allocation.peak_device,
+                   workspace=workspace, host_bytes=allocation.host,
+                   host_load_peak_bytes=allocation.peak_host + reader_bytes)
+
+    def check_host_capacity(self) -> None:
+        if self.host_load_peak_bytes:
+            from ..capacity import check_host
+            check_host(self.host_load_peak_bytes, ops.host_pinned_bytes())
 
 
 def plan_draft(path: str | None, geo: DraftGeometry = None, *, candidate_search=False) -> DraftPlan:
@@ -221,8 +233,9 @@ def plan_draft(path: str | None, geo: DraftGeometry = None, *, candidate_search=
         return DraftPlan(None)
     print('[planner] measuring draft weights and workspace', flush=True)
     geo = _draft_geometry(path) if geo is None else geo
-    weights = _dspark_weight_plan(path, geo) if _dspark(geo) else _dflash_weight_plan(path, geo, candidate_search)
-    return DraftPlan(geo, *weights)
+    if _dspark(geo):
+        return _dspark_weight_plan(path, geo)
+    return _dflash_weight_plan(path, geo, candidate_search)
 
 
 def draft_device_weight_bytes(path: str | None, geo: DraftGeometry = None) -> int:
@@ -233,16 +246,17 @@ def draft_load_peak_bytes(path: str | None, geo: DraftGeometry = None) -> int:
     return plan_draft(path, geo).load_peak_bytes
 
 
-def _dspark_weight_plan(path: str, geo: DraftGeometry) -> tuple[int, int, DraftWorkspace | None, int]:
+def _dspark_weight_plan(path: str, geo: DraftGeometry) -> DraftPlan:
     import pathlib
 
+    from ..checkpoint.gguf.files import is_gguf_file
     from ..checkpoint.gguf.source import GGUFReader, find_dspark_gguf
     from ..models.deepseek_v4 import dspark
 
     p = pathlib.Path(path).expanduser()
-    side = find_dspark_gguf(p) if p.is_dir() else (p if p.suffix == ".gguf" else None)
+    side = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
     if side is None:
-        return 0, 0, None, 0
+        return DraftPlan(geo)
     with GGUFReader(side) as rd:
         return dspark.weight_plan(rd, geo)
 
@@ -252,11 +266,12 @@ def _draft_source(path: str, dry: bool = True) -> "DraftSource | None":
 
     from ..checkpoint.gguf import dflash as dflash_gguf
     from ..checkpoint.reader import Shard
+    from ..checkpoint.gguf.files import is_gguf_file
     from ..checkpoint.gguf.source import find_dspark_gguf
 
     p = pathlib.Path(path).expanduser()
     gguf = ((find_dspark_gguf(p) or dflash_gguf.find_gguf(p)) if p.is_dir()
-            else (p if p.suffix == ".gguf" else None))
+            else (p if is_gguf_file(p) else None))
     if gguf is not None:
         return dflash_gguf.GGUFDraftSource(gguf)
     f = p / "model.safetensors" if p.is_dir() else p
@@ -273,20 +288,20 @@ def _draft_source(path: str, dry: bool = True) -> "DraftSource | None":
     return dflash_gguf.DictDraftSource(sd)
 
 
-def _dflash_weight_plan(path: str, geo: DFlashGeometry, candidate_search=False) -> tuple[int, int, DraftWorkspace | None]:
-    from .. import ops
+def _dflash_weight_plan(path: str, geo: DFlashGeometry, candidate_search=False) -> DraftPlan:
+    from ..checkpoint.gguf.dflash import GGUFDraftSource
     from ..models.qwen3_5 import dflash_draft
 
     src = _draft_source(path)
     if src is None:
-        return 0, 0, None
+        return DraftPlan(geo)
     none = torch.empty(0, dtype=torch.bfloat16, device="meta")
     try:
         with ops.dry_load() as d:
             draft = dflash_draft.load(src, geo, [(none, none)] * geo.num_layers,
                                       ops.Arena(), ops.KV_BLOCK_SIZES[0], candidate_search=candidate_search)
-            sizes = d.device, d.peak_device
-        return *sizes, dflash_draft.Workspace(draft)
+            reader_bytes = src.rd._io_bytes if isinstance(src, GGUFDraftSource) else 0
+            return DraftPlan.from_load(geo, d, dflash_draft.Workspace(draft), reader_bytes)
     finally:
         src.close()
 
@@ -410,6 +425,7 @@ class Engine:
                  mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
                  dflash_adaptive: bool = False) -> None:
         draft_plan = plan_draft(dflash_path, candidate_search=dflash_adaptive) if draft_plan is None else draft_plan
+        draft_plan.check_host_capacity()
         self.dflash_geo = draft_plan.geo
         if dflash_adaptive and not (dflash_path and isinstance(self.dflash_geo, DFlashGeometry)
                                     and (not self.dflash_geo.dspark or self.dflash_geo.inkling)):
@@ -606,7 +622,7 @@ class Engine:
 
     def _retake_draft(self, blocks: int) -> None:
         self._draft_pool.allocate(blocks)
-        self.dflash.blocks.widen(blocks)
+        self.dflash.blocks = BlockAllocator(blocks, self.runner.block_size)
 
     def _draft_n(self) -> int:
         return draft_num_spec(self.dflash_geo, self.dflash_block)
@@ -683,7 +699,16 @@ class Engine:
             system_prefix_len: int = 0, tool_draft: "MtpToolFormat | ToolHeaders | None" = None,
             lookup_passages: tuple[list[int], ...] = ()) -> Request:
         p = params or SamplingParams()
+        if len(prompt) == 0:
+            raise ValueError("prompt must contain at least one token")
+        if p.max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be positive")
         rope_factor = self.default_rope_factor if rope_factor is None else rope_factor
+        if rope_factor != 1.0 and not self.runner.tunable_rope:
+            raise SnowLLMError(
+                f"rope_factor {rope_factor} was asked for and this model's context cannot be "
+                f"extended that way: {type(self.runner.model).__name__} builds its rope tables "
+                f"at load and the engine has no handle on them. Serve it without a =FACTOR.")
         cap = min(self.max_model_len, int(rope_factor * self._rope_orig_max))
         if len(prompt) + p.max_new_tokens > cap:
             raise SnowLLMError(f"prompt {len(prompt)} + {p.max_new_tokens} new > {cap} "
@@ -720,9 +745,9 @@ class Engine:
             self._active_factor = None
 
         pending = self._pending_prefill()
-        if pending is None:
-            group = self._batchable_prefill_group()
-            if group:
+        if pending is None and self.batch_prefill and not self.num_spec and len(self.waiting) >= 2:
+            group = self._admit_prefill_group()
+            if len(group) >= 2:
                 self._prefill_turn = False
                 started = time.perf_counter()
                 self._prefill_batch(group)
@@ -730,20 +755,21 @@ class Engine:
                 for r in group:
                     r.timing.add("prefill", len(r.prompt), elapsed)
                 return "prefill", sum(len(r.prompt) for r in group), 0
-            if len(self.running) < self.max_num_seqs:
-                cand = self._next_admissible()
-                if cand is not None and self._admit(cand):
-                    self.waiting.remove(cand)
-                    self.running.append(cand)
-                    pending = self._pending_prefill()
-                elif cand is not None and not self.running:
-                    raise SnowLLMError(
-                        f"this engine cannot admit a {cand.prefill_len}-token prompt with nothing "
-                        f"else running and the prefix cache already evicted: the pools have "
-                        f"{len(self.blocks.free)} of {self.blocks.total} KV blocks free. It was "
-                        f"built for max_model_len={self.max_model_len} at "
-                        f"max_num_seqs={self.max_num_seqs}, so this is a sizing bug rather than "
-                        f"a load one -- it would not have got smaller by waiting.")
+            pending = self._pending_prefill()
+        if pending is None and len(self.running) < self.max_num_seqs:
+            cand = self._next_admissible()
+            if cand is not None and self._admit(cand):
+                self.waiting.remove(cand)
+                self.running.append(cand)
+                pending = self._pending_prefill()
+            elif cand is not None and not self.running:
+                raise SnowLLMError(
+                    f"this engine cannot admit a {cand.prefill_len}-token prompt with nothing "
+                    f"else running and the prefix cache already evicted: the pools have "
+                    f"{len(self.blocks.free)} of {self.blocks.total} KV blocks free. It was "
+                    f"built for max_model_len={self.max_model_len} at "
+                    f"max_num_seqs={self.max_num_seqs}, so this is a sizing bug rather than "
+                    f"a load one -- it would not have got smaller by waiting.")
 
         decodable = [r for r in self.running if r.prefilled]
         if pending is not None and (not decodable or pending.num_prefilled == 0
@@ -751,7 +777,12 @@ class Engine:
             self._prefill_turn = False
             before = pending.num_prefilled
             started = time.perf_counter()
-            self._prefill_chunk(pending)
+            try:
+                self._prefill_chunk(pending)
+            except BaseException:
+                if self.cache is not None:
+                    self.cache.reclaim_unpublished()
+                raise
             pending.timing.add("prefill", pending.num_prefilled - before,
                                time.perf_counter() - started)
             return "prefill", pending.num_prefilled - before, 0
@@ -807,8 +838,7 @@ class Engine:
             self._activate_rope(r.rope_factor)
             self._active_factor = r.rope_factor
         hit = (self.cache.lookup(r.prefill_src, r.prefill_len)
-               if self.cache is not None and use_cache and r.embeds is None else None)
-        r.cached_tokens = len(hit.tokens) if hit is not None else 0
+               if self.cache is not None and use_cache and r.cacheable_prefix else None)
         ring, pools = self.cache.pages.covered(hit) if hit is not None else (0, 0)
         blocks = self._alloc_blocks(
             ops.kv_blocks_for(r.prefill_len, self.runner.block_size)
@@ -816,22 +846,33 @@ class Engine:
         if blocks is None:
             return False
         self.slots.take(r)
-        if not self._reserve_pools(r, pools, hit):
-            self.slots.give_back(r)
-            self.blocks.release(blocks)
-            return self._admit(r, use_cache=False) if hit is not None else False
-        r.blocks = self.cache.pages.own(self.blocks, hit.blocks, blocks, r) \
-            if hit is not None else blocks
-        if hit is not None:
-            r.num_prefilled = len(hit.tokens)
-        if self.dflash is not None and not self._reserve_draft(
-                r, r.prefill_len - r.num_prefilled, hit):
-            self.blocks.release(r.blocks)
-            self.dflash.release(r)
-            self.runner.release(r.slot)
-            self.slots.give_back(r)
-            r.blocks, r.num_prefilled, r.cached_tokens = [], 0, 0
-            return False
+        r.blocks = blocks
+        admitted = False
+        try:
+            pooled = self._reserve_pools(r, pools, hit)
+            if pooled and hit is not None:
+                r.blocks = self.cache.pages.own(self.blocks, hit.blocks, blocks, r)
+                r.num_prefilled = len(hit.tokens)
+            ready = pooled and (self.dflash is None or
+                                self._reserve_draft(r, r.prefill_len - r.num_prefilled, hit))
+            if ready and hit is not None:
+                self.cache.store.residue.load(hit.ckpt, self.slots.name(r, 1)[0], r.blocks,
+                                              self.cache.pages.target(hit.blocks))
+            admitted = ready
+        finally:
+            if not admitted:
+                self.blocks.release(r.blocks)
+                if self.dflash is not None and r.draft_blocks:
+                    self.dflash.release(r)
+                self.runner.release(r.slot)
+                self.slots.give_back(r)
+                r.blocks, r.num_prefilled = [], 0
+                r.slot = r.state_head = -1
+        if not admitted:
+            return self._admit(r, use_cache=False) if not pooled and hit is not None else False
+        if r.prefill_start < 0:
+            r.cached_tokens = r.num_prefilled
+        r.prefill_start = r.num_prefilled
         if self.cache is not None and use_cache:
             self.cache.took(hit)
             system_end = self._system_cache_end(r)
@@ -840,9 +881,6 @@ class Engine:
             if r.system_entry is not None:
                 r.system_entry.priority = True
             r.prefix_entry = hit if hit is not None and not hit.priority else None
-        if hit is not None:
-            self.cache.store.residue.load(hit.ckpt, self.slots.name(r, 1)[0], r.blocks,
-                                         self.cache.pages.target(hit.blocks))
         return True
 
     def _retire_finished(self) -> None:
@@ -923,11 +961,6 @@ class Engine:
 
     def _activate_rope(self, factor: float) -> None:
         if not self.runner.tunable_rope:
-            if factor != 1.0:
-                raise SnowLLMError(
-                    f"rope_factor {factor} was asked for and this model's context cannot be "
-                    f"extended that way: {type(self.runner.model).__name__} builds its rope tables "
-                    f"at load and the engine has no handle on them. Serve it without a =FACTOR.")
             return
         self.runner.set_rope(*self._rope_table(factor))
         if self._loaded_rope_factor != factor and self.cache is not None:
@@ -945,7 +978,7 @@ class Engine:
         return True
 
     def _system_cache_end(self, r: Request) -> int:
-        if self.cache is None or r.embeds is not None:
+        if self.cache is None or not r.cacheable_prefix:
             return 0
         store = self.cache.store
         # Keep shifted MTP dependencies inside the shared system prefix.
@@ -956,7 +989,7 @@ class Engine:
         def chunk_end(lo: int, hi: int) -> int:
             if lo < system_end < hi:
                 hi = system_end
-            if self.cache is not None and r.embeds is None:
+            if self.cache is not None and r.cacheable_prefix:
                 hi = self.cache.store.prefill_end(lo, hi)
                 aligned = hi // self.cache.pages.align * self.cache.pages.align
                 if aligned > lo:
@@ -972,7 +1005,7 @@ class Engine:
 
         # Front-load the remainder only if both chunks survive checkpoint alignment intact.
         split = end - size
-        if lo == r.cached_tokens and MIN_PLE_FIRST_CHUNK <= split - lo < size:
+        if lo == r.prefill_start and MIN_PLE_FIRST_CHUNK <= split - lo < size:
             if chunk_end(lo, split) == split and chunk_end(split, end) == end:
                 return split, end
         return hi, chunk_end(hi, min(hi + size, end))
@@ -984,7 +1017,7 @@ class Engine:
         marks, idx = [], []
         latest_end = 0
         backed = self.dflash is None or self._reserve_draft(r, hi - lo)
-        if self.cache is not None and backed and r.embeds is None:
+        if self.cache is not None and backed and r.cacheable_prefix:
             marks = self.cache.store.marks(lo, hi)
             keep = {entry for other in self.running if other is not r
                     for entry in (other.system_entry, other.prefix_entry) if entry is not None}
@@ -1057,28 +1090,37 @@ class Engine:
         publish()
         self._retire_finished()
 
-    def _batchable_prefill_group(self) -> list[Request]:
-        if not self.batch_prefill or self.num_spec:
+    def _admit_prefill_group(self) -> list[Request]:
+        room = self.max_num_seqs - len(self.running)
+        if room < 2:
             return []
-        cands = [r for r in self.waiting
-                 if r.num_prefilled == 0 and not r.replay and len(r.prompt) <= self.prefill_chunk
-                 and not (self.cache is not None and r.system_prefix_len)
-                 and (self._active_factor is None or r.rope_factor == self._active_factor)]
-        if len(cands) < 2:
+        candidates = []
+        tokens = 0
+        factor = self._active_factor
+        for r in self.waiting:
+            if (r.num_prefilled or r.replay or len(r.prompt) > self.prefill_chunk
+                    or self.cache is not None and r.system_prefix_len
+                    or factor is not None and r.rope_factor != factor):
+                continue
+            tokens += len(r.prompt)
+            if tokens > self.runner.max_prefill_tokens:
+                break
+            candidates.append(r)
+            factor = r.rope_factor
+            if len(candidates) == room:
+                break
+        if len(candidates) < 2:
             return []
-        f = cands[0].rope_factor
-        group, tokens = [], 0
-        for r in (c for c in cands if c.rope_factor == f):
-            if len(self.running) >= self.max_num_seqs:
-                break
-            if tokens + len(r.prompt) > self.runner.max_prefill_tokens:
-                break
-            if not self._admit(r, use_cache=False):
+        group = []
+        for r in candidates:
+            if not self._admit(r):
                 break
             self.waiting.remove(r)
             self.running.append(r)
+            # A restored request continues from its checkpoint on the single-request path.
+            if r.num_prefilled:
+                break
             group.append(r)
-            tokens += len(r.prompt)
         return group
 
     def _prefill_batch(self, batch: list[Request]) -> None:
@@ -1107,7 +1149,10 @@ class Engine:
                 draft_limit = min(width - 1, capacity - T + 1)
                 if self._decodable_batch(T + max(0, draft_limit - 1)) == batch:
                     break
-        elif isinstance(self.spec, DSparkScheduling) and self.spec.adaptive and n <= SPEC_MAX_STEP_ROWS:
+        elif isinstance(self.spec, DSparkScheduling) and self.spec.adaptive and n not in self.spec.costs:
+            T = 0
+        elif (isinstance(self.spec, DSparkScheduling) and (self.spec.adaptive or self.spec.p_min > 0)
+              and n <= SPEC_MAX_STEP_ROWS):
             while True:
                 batch = [r for r in self.running if r.prefilled]
                 if not batch:
@@ -1186,8 +1231,8 @@ class Engine:
         self.sampler.emit(self.runner.forward(b), batch)
         if self.dflash:
             self.dflash.after_decode(batch, p)
-        elif self.spec and hasattr(self.spec,"after_decode"):
-            self.spec.after_decode(batch,p)
+        elif self.spec:
+            self.spec.after_decode(batch, b)
         for r in batch:
             r.drafts.clear()
         return len(batch)

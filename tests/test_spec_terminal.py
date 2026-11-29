@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -70,6 +71,7 @@ class SpecTerminalTests(unittest.TestCase):
         decoder = object.__new__(DFlashDecoder)
         decoder.uniform_verification = decoder.adaptive = True
         decoder.width, decoder.block = 5, 4
+        decoder.verify_hist = [0] * decoder.width
         a, b = (Request([4, 8], SamplingParams(), out=[12], blocks=[0],
                         drafts=drafts, slot=i) for i, drafts in enumerate(([13], [23, 24, 25])))
         decoder.scheduler = Mock()

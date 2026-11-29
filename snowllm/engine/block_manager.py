@@ -112,13 +112,6 @@ class BlockAllocator:
         self.ring = ring
         self.block_size = block_size
 
-    def widen(self, total: int) -> None:
-        if total <= self.total:
-            return
-        self.free += list(range(self.total, total))
-        self.ref += [0] * (total - self.total)
-        self.total = total
-
     def alloc(self, n: int) -> list[int] | None:
         want = min(n, self.ring) if self.ring else n
         if want > len(self.free):

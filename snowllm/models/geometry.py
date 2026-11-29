@@ -360,6 +360,7 @@ class DFlashGeometry:
         types = cfg.get("layer_types") or []
         if types and len(types) != cfg["num_hidden_layers"]:
             raise ValueError("DFlash layer_types must describe every draft layer")
+        sliding = tuple(t == "sliding_attention" for t in types)
         lfm = "Lfm2DSparkDraftModel" in cfg.get("architectures", [])
         dspark = lfm or bool({"Qwen3DSparkModel", "DSparkDraftModel"}.intersection(cfg.get("architectures", [])))
         d = dict(d)
@@ -386,7 +387,8 @@ class DFlashGeometry:
             head_size=cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"],
             intermediate=cfg["intermediate_size"],
             sliding_window=cfg.get("sliding_window") or 0,
-            num_sliding_layers=sum(t == "sliding_attention" for t in types),
+            num_sliding_layers=sum(sliding),
+            sliding_pattern=sliding,
             tap_layers=tuple(d["target_layer_ids"]),
             mask_token_id=d["mask_token_id"],
             num_target_layers=cfg.get("num_target_layers",d.get("num_target_layers",0)),

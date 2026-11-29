@@ -11,6 +11,13 @@ from snowllm.errors import SnowLLMError
 
 
 class RuntimeBufferTests(unittest.TestCase):
+    def test_sampling_seeds_across_engines(self):
+        def draws(seed):
+            return Sampler((), seed)._uniform(16).cpu()
+
+        self.assertTrue(torch.equal(draws(0), draws(0)))
+        self.assertFalse(torch.equal(draws(None), draws(None)))
+
     def test_scheduler_messages_are_reserved_before_first_batch(self):
         from snowllm import _capi, capacity
         from snowllm.engine.runner import BaseRunner
@@ -153,7 +160,8 @@ class RuntimeBufferTests(unittest.TestCase):
 
     def test_request_rope_factor_remains_configurable(self):
         from snowllm.engine import Engine
-        engine=SimpleNamespace(default_rope_factor=1., _rope_orig_max=128, max_model_len=256)
+        engine=SimpleNamespace(default_rope_factor=1., _rope_orig_max=128, max_model_len=256,
+                               runner=SimpleNamespace(tunable_rope=True))
         request=Engine.add(engine,[1],SamplingParams(max_new_tokens=1),rope_factor=2.,queue=False)
         self.assertEqual(request.rope_factor, 2.)
 

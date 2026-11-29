@@ -105,7 +105,8 @@ class PleChunkOrderTest(unittest.TestCase):
         self.engine.cache = PrefixCache(PrefixStore(SimpleNamespace(align=16), residue, 8))
 
     def chunks(self, length, cached=0, system_end=0):
-        r = Request([0] * length, SamplingParams(), num_prefilled=cached, cached_tokens=cached)
+        r = Request([0] * length, SamplingParams(), num_prefilled=cached)
+        r.prefill_start = cached
         chunks = []
         predicted = None
         while r.num_prefilled < length:

@@ -114,7 +114,7 @@ def main():
     model = SimpleNamespace(geo=SimpleNamespace(vocab_size=8), config={}, state=None, cache=None)
     with patch('snowllm.engine._runner_for', return_value=Phased), \
          patch('snowllm.engine.plan_draft', return_value=DraftPlan(
-             SimpleNamespace(tap_layers=(), dspark=False))), \
+             SimpleNamespace(tap_layers=(), dspark=False, num_layers=1, num_sliding_layers=0))), \
          patch('snowllm.engine._check_dflash_target'), \
          patch.object(Engine, '_build_dflash', side_effect=RuntimeError('draft load failed')), \
          patch('snowllm.engine.runner.gpu_mem_info', return_value=(1<<20,1<<20)):

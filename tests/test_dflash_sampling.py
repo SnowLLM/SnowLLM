@@ -273,6 +273,22 @@ def target_probabilities(ck):
        sampler.sample(logits, rows)[0].item() == 65)
 
 
+def top_one_verification(ck, geo):
+    sampler = Sampler((), 73)
+    sampler.reserve(4, geo.vocab_size)
+    sampling = DFlashSampling(sampler, geo, 2, 2, geo.vocab_size)
+    request = Request([1], SamplingParams(temperature=1., top_k=1), slot=1, drafts=[65])
+    other = Request([1], SamplingParams(temperature=.7, top_k=8), slot=0, drafts=[2])
+    logits = torch.zeros(4, geo.vocab_size, device="cuda")
+    logits[0, 65] = logits[1, 42] = 1e-9
+    ck("positive-temperature top-k=1 takes the unique logit maximum",
+       sampler.sample_list(logits[:1], [request]) == [65])
+    tokens, kept = sampling.verify(logits, [request, other],
+                                   torch.tensor([[65], [2]], device="cuda"))
+    ck("mixed DFlash verification accepts top-k=1 and returns the correct bonus",
+       kept[0].item() == 2 and tokens[0].tolist() == [65, 42])
+
+
 def main():
     torch.set_num_threads(4)
     torch.set_grad_enabled(False)
@@ -286,6 +302,7 @@ def main():
     allocation(ck, geo)
     verify_prefix(ck, geo)
     target_probabilities(ck)
+    top_one_verification(ck, geo)
     return ck.done()
 
 

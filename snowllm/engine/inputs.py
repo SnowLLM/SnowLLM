@@ -15,7 +15,8 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
     for r, lo, hi in spans:
         base = len(ids)
         ids.extend(r.prefill_src[lo:hi])
-        pos.extend(range(lo, hi))
+        if not visual:
+            pos.extend(r.prefill_positions(lo, hi)[0].tolist() if r.pos_delta else range(lo, hi))
         mapping.extend(r.blocks[p // block_size] * block_size + p % block_size
                        for p in range(lo, hi))
         cu.append(len(ids))

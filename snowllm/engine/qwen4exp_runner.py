@@ -42,11 +42,6 @@ class Qwen4ExpRunner(QwenRunner):
             if case is not None:
                 yield case
 
-    def capture(self, shapes):
-        result = super().capture(shapes)
-        self.n_draft_eager = self.n_draft_replays = 0
-        return result
-
     def set_rope(self, inv_freq: torch.Tensor, mscale: float) -> None:
         if mscale != 1.0 and not hasattr(lib, 'snowllm_qwen4exp_qsa_produce_snapshot_scaled'):
             raise ops.SnowLLMError('Flash-Next YaRN needs kernels with scaled QSA key support; '

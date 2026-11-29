@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -52,6 +52,15 @@ class DSparkWorkspaceTests(unittest.TestCase):
         self.assertEqual(events, ['warmup', 'placement', 'capture', 'profile'])
         runner.resources.close()
 
+    def test_rejects_draft_host_peak_before_allocating_runner(self):
+        from snowllm.errors import SnowLLMError
+        plan = DraftPlan(None, host_load_peak_bytes=100, host_bytes=40)
+        with patch('snowllm.capacity.host_room', return_value=90) as available, \
+             patch.object(ops, 'host_pinned_bytes', return_value=30):
+            with self.assertRaisesRegex(SnowLLMError, 'needs 100 bytes, but only 90'):
+                Engine(None, draft_plan=plan)
+        available.assert_called_once_with(30)
+
     def test_draft_host_plan_tracks_allocation_lifetimes_and_reader_buffers(self):
         from snowllm.ops._common import _host_buffer_size
         geo = SimpleNamespace(tap_layers=())
@@ -66,10 +75,12 @@ class DSparkWorkspaceTests(unittest.TestCase):
 
         before = ops.host_pinned_bytes()
         with patch('snowllm.models.deepseek_v4.dspark.load', side_effect=load):
-            device, peak, workspace, host = weight_plan(reader, geo)
-        self.assertEqual(device, 0)
-        self.assertEqual(host, _host_buffer_size(8192) + _host_buffer_size(4096) + reader._io_bytes)
-        self.assertEqual(workspace.draft.weight.numel(), 4096)
+            plan = weight_plan(reader, geo)
+        self.assertEqual(plan.device_bytes, 0)
+        self.assertEqual(plan.host_bytes, 4096)
+        self.assertEqual(plan.host_load_peak_bytes,
+                         _host_buffer_size(8192) + _host_buffer_size(plan.host_bytes) + reader._io_bytes)
+        self.assertEqual(plan.workspace.draft.weight.numel(), 4096)
         self.assertEqual(ops.host_pinned_bytes(), before)
 
     def check_stages(self, v41, graph):

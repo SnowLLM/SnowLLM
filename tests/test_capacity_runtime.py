@@ -165,7 +165,9 @@ def main():
     report.suggestion=64
     with patch('snowllm.memory_report.current', return_value=report), \
          patch('snowllm.engine.capacity.auxiliary_bytes', return_value=0):
-        record_memory(planned, {}, weights=1000, host_weights=0, load_peak=1200, room=2000)
+        record_memory(planned, {'draft_host_weight_bytes': 20, 'host_taken': 50},
+                      weights=1000, host_weights=30, load_peak=1200, room=2000)
+    ck('host weight report adds resident target and draft weights', report.values['host_weights'] == 50)
     ck('GLM carry buffers are fixed request overhead rather than token KV',
        report.values['cache'] == 128 and report.values['other'] == 100)
     ck('per-100K KV growth excludes fixed carry buffers', report.values['cache_100k'] == 100000)

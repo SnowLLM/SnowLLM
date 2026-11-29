@@ -46,6 +46,47 @@ class ContextCapacityTests(unittest.TestCase):
         model.multimodal_type = 'minicpmv4_7'
         self.assertEqual(ContextCapacity.for_model(model, 131072).per_request, 65536)
 
+    def test_engine_rejects_empty_prompts_and_nonpositive_generation_budgets_before_queueing(self):
+        from collections import deque
+        from snowllm.engine import Engine, SamplingParams
+
+        engine = Engine.__new__(Engine)
+        engine.max_model_len = engine._rope_orig_max = 16
+        engine.default_rope_factor = 1.
+        engine.waiting = deque()
+        valid = engine.add([1], SamplingParams(max_new_tokens=1))
+        for prompt, limit in (([], 1), ([1], 0), ([1], -1)):
+            for queue in (True, False):
+                with self.subTest(prompt=prompt, limit=limit, queue=queue), self.assertRaises(ValueError):
+                    engine.add(prompt, SamplingParams(max_new_tokens=limit), queue=queue)
+        self.assertEqual(list(engine.waiting), [valid])
+
+    def test_unsupported_rope_factor_is_rejected_before_other_requests_are_scheduled(self):
+        from collections import deque
+        from snowllm.engine import Engine, SamplingParams
+        import asyncio
+        from snowllm.engine.async_engine import AsyncEngine
+
+        engine = object.__new__(Engine)
+        engine.max_model_len = engine._rope_orig_max = 16
+        engine.default_rope_factor = 1.
+        engine.runner = SimpleNamespace(tunable_rope=False, model=object())
+        engine.waiting, engine.running = deque(), []
+        params = SamplingParams(max_new_tokens=2)
+        first = engine.add([1], params)
+        with self.assertRaisesRegex(SnowLLMError, "rope_factor"):
+            engine.add([2], params, rope_factor=2.)
+        self.assertEqual(list(engine.waiting), [first])
+        api = AsyncEngine(engine)
+        try:
+            second = api.submit([3], params)
+            with self.assertRaisesRegex(SnowLLMError, "rope_factor"):
+                api.submit([4], params, rope_factor=2.)
+            self.assertEqual(api._inbox, [second])
+            self.assertEqual(api._live, [second])
+        finally:
+            asyncio.run(api.close())
+
     def test_invalid_context_lengths_fail(self):
         for total, native in ((0, 16), (-1, 16), (16, 0)):
             with self.subTest(total=total, native=native), self.assertRaises(SnowLLMError):

@@ -56,6 +56,7 @@ class Request:
 
     num_prefilled: int = 0
     cached_tokens: int = 0
+    prefill_start: int = field(default=-1, init=False)
     system_prefix_len: int = 0
     system_entry: object = field(default=None, repr=False)
     prefix_entry: object = field(default=None, repr=False)
@@ -79,6 +80,10 @@ class Request:
     tool_draft: "MtpToolFormat | ToolHeaders | None" = field(default=None, repr=False)
     tool_state: "ToolDraft | None" = field(default=None, init=False, repr=False)
     lookup_passages: tuple[list[int], ...] = field(default=(), repr=False)
+
+    @property
+    def cacheable_prefix(self) -> bool:
+        return self.embeds is None and self.mrope is None and self.pos_delta == 0
 
     @property
     def prefill_len(self) -> int:
@@ -112,7 +117,10 @@ class Request:
 
     def prefill_positions(self, lo: int, hi: int) -> torch.Tensor:
         if self.mrope is None:
-            return torch.arange(lo, hi, dtype=torch.int64).view(1, -1).expand(3, -1)
+            positions = torch.arange(lo, hi, dtype=torch.int64)
+            if self.pos_delta and hi > len(self.prompt):
+                positions[max(0, len(self.prompt) - lo):] += self.pos_delta
+            return positions.view(1, -1).expand(3, -1)
         n = self.mrope.shape[1]
         if hi <= n:
             return self.mrope[:, lo:hi]

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 from collections import deque
+from dataclasses import replace
 from time import perf_counter
 from typing import TYPE_CHECKING
 
@@ -151,6 +152,7 @@ class DSparkScheduling:
         self.scheduler = PrefixScheduler(SPEC_MAX_STEP_ROWS)
         self.confidence = {}
         self.costs = {}
+        self.verify_hist = [0] * (self.block + 1)
 
     def decode_shapes(self, max_num_seqs: int) -> list[DecodeShape]:
         if not self.adaptive or self.uniform_verification:
@@ -177,6 +179,11 @@ class DSparkScheduling:
                 if remember:
                     self.scheduler.reset()
                 return [width + 1]
+        if not self.adaptive:
+            cap = SPEC_MAX_STEP_ROWS // len(batch) - 1
+            if self.uniform_verification:
+                cap = min(cap, min(limits))
+            return [1 + min(limit, cap) for limit in limits]
         if self.uniform_verification:
             cap = SPEC_MAX_STEP_ROWS // len(batch) - 1
             limits = [min(limit, cap) for limit in limits]
@@ -213,7 +220,7 @@ class DSparkScheduling:
                   num_accepted=ones, cu_seqlens=d_cu,
                   total_q_blocks=total, q_block_map=qmap, chunk_decode=True,
                   roll_forward=self.runner.roll_forward,
-                  varlen_decode=self.adaptive and self.runner.roll_forward and B > 1,
+                  varlen_decode=self.runner.roll_forward and B > 1,
                   host_ids=ids, host_seq_lens=ends, host_cu_seqlens=cu)
         tokens = self.sampler.sample(self.runner.forward(b),
                                      [r for r, n in zip(batch, lengths) for _ in range(n)])
@@ -228,6 +235,7 @@ class DSparkScheduling:
             if acc is None:
                 while accepted < lengths[i] and row[accepted-1] == r.drafts[accepted-1]:
                     accepted += 1
+            self.verify_hist[lengths[i] - 1] += 1
             kept.append(self._accept(r, row, accepted))
             r.drafts = []
         return b, kept
@@ -246,8 +254,7 @@ class SpecDecoder:
         self.tables, self.stage = tables, stage
         self.num_spec = num_spec
         self.adaptive = adaptive
-        if adaptive:
-            self.verify_hist = [0] * (num_spec + 1)
+        self.verify_hist = [0] * (num_spec + 1)
         self.window, self.sinks = window, sinks
         self.messages = HostArena()
 
@@ -364,8 +371,7 @@ class SpecDecoder:
 
     def _propose_verified(self, batch, pos, cu, total, k, tv, nacc, seq, states, draft_limit,
                           *, terminal=False):
-        if draft_limit is not None:
-            self.verify_hist[k] += len(batch)
+        self.verify_hist[k] += len(batch)
         if terminal:
             return 0, nacc.tolist()
         if draft_limit is None:
@@ -490,11 +496,20 @@ class SpecDecoder:
         for r,drafts in zip(batch,self.d_drafts[:B,:k].tolist()):
             r.drafts = drafts
 
+    def after_decode(self, requests: list[Request], target: Batch) -> None:
+        if all(r.done for r in requests):
+            return
+        table, lengths = self._window(target.block_tables, target.seq_lens)
+        with self.messages.reading(reuse=True):
+            next_ids = [r.last for r in requests]
+            ids = self.messages.tensor("mtp_next", next_ids)
+            batch = replace(target, input_ids=ids, host_ids=next_ids, block_tables=table, seq_lens=lengths,
+                            need_logits=False)
+            self.runner.mtp_draft(self.runner.last_hidden, ids, batch)
+
     def propose_after_prefill(self, r: Request, b: Batch, lo: int, hi: int, M: int,
                               sampled: int | None = None
                               ) -> tuple[torch.Tensor, torch.Tensor]:
-        from dataclasses import replace
-
         nxt = r.tokens[lo + 1:hi] + [sampled] if sampled is not None else r.tokens[lo + 1:hi + 1]
         ids_next=i64(nxt+[0]*(M-len(nxt)))
         return self.runner.mtp_draft(self.runner.last_hidden, ids_next,
@@ -565,13 +580,9 @@ class DFlashDecoder(DSparkScheduling):
             self.inkling_policy = InklingVerifyPolicy(self.width)
             self.short_width = 2
             self.prefix_feedback = {}
-            self.verify_hist = [0] * self.width
-        elif self.block_history is not None:
-            self.verify_hist = [0] * self.width
-        elif dflash_adaptive and block > 2:
+        elif self.block_history is None and dflash_adaptive and block > 2:
             self.short_width = min(3, block - 1)
             self.prefix_feedback = {}
-            self.verify_hist = [0] * self.width
         self.runner.tap_at = {layer: j for j, layer in enumerate(self.geo.tap_layers)}
         if self.runner.taps.shape[1] != self.geo.num_taps * H:
             raise SnowLLMError(f"the runner was built for {self.runner.num_taps} taps, this draft "
@@ -700,7 +711,7 @@ class DFlashDecoder(DSparkScheduling):
     def verify_step(self, batch: list[Request], T: int | list[int]) -> None:
         timed = self.inkling_policy is not None and len(batch) == 1 and batch[0].params.temperature == 0
         start = perf_counter() if timed else None
-        if isinstance(T, list) and self.uniform_verification:
+        if isinstance(T, list) and (self.uniform_verification or (not self.adaptive and min(T) == max(T))):
             T = min(T)
         if isinstance(T, list):
             b, kept = self.verify_prefixes(batch, T)
@@ -716,7 +727,7 @@ class DFlashDecoder(DSparkScheduling):
             for r in batch:
                 r.drafts += [r.last] * (T - 1 - len(r.drafts))
 
-        roll = self.runner.roll_forward
+        roll = T > 1 and self.runner.roll_forward
         sidx = ([self.slots.name(r, 1)[0] for r in batch] if roll
                 else [s for r in batch for s in self.slots.name(r, T)])
         ids = [t for r in batch for t in [r.last] + r.drafts[:T - 1]]
@@ -735,15 +746,16 @@ class DFlashDecoder(DSparkScheduling):
             seq_lens=seq,
             is_prefill=False, num_tokens=B * T,
             state_indices=d_sidx,
-            num_accepted=ones,
-            cu_seqlens=cu, total_q_blocks=ops.prefill_q_plan([T] * B)[0] if self.runner.plan_query_tiles else 0,
-            chunk_decode=True,
+            num_accepted=ones if T > 1 else None,
+            cu_seqlens=cu if T > 1 else None,
+            total_q_blocks=ops.prefill_q_plan([T] * B)[0] if T > 1 and self.runner.plan_query_tiles else 0,
+            chunk_decode=T > 1,
             roll_forward=roll,
             prev_ids=self._ngram_context(batch, T),
             host_ids=ids, host_cu_seqlens=offsets if self.uniform_verification else None,
         )
         logits = self.runner.forward(b)
-        if self.uniform_verification and T == 1:
+        if T == 1:
             tv = self.sampler.sample(logits, batch).view(B, 1)
             nacc = ones
         elif self.sampling is not None:
@@ -764,8 +776,8 @@ class DFlashDecoder(DSparkScheduling):
         if roll:
             self.runner.linear_advance(i32(sidx), i32(keep), B, T)
 
+        self.verify_hist[T - 1] += B
         if self.adaptive_verification:
-            self.verify_hist[T - 1] += B
             for r, kept in zip(batch, keep):
                 if r.tool_state is not None and r.tool_state.suffix is r.drafts:
                     continue

@@ -42,7 +42,7 @@ class AsyncEngine:
     def start(self) -> None:
         if getattr(self, 'mineru', None) is not None and self.mineru.loop is None:
             self.mineru.start()
-        if self.scheduler is None or self._task is None:
+        if self._task is None:
             self._task = asyncio.create_task(self._run())
 
     async def start_profile(self) -> None:
@@ -96,6 +96,7 @@ class AsyncEngine:
         return str(self.profile_dir)
 
     async def close(self) -> None:
+        self.accepting = False
         if getattr(self, 'mineru', None) is not None:
             await self.mineru.aclose()
         if self._task:
@@ -110,6 +111,7 @@ class AsyncEngine:
                     await self.stop_profile()
             finally:
                 self._worker.shutdown(wait=True)
+                self._fail_all()
             return
         if self._profiler is not None:
             await self.stop_profile()
@@ -148,8 +150,6 @@ class AsyncEngine:
         r = self.engine.add(prompt, params, rope_factor=rope_factor, queue=False, **mm)
         if not self.accepting:
             r.done, r.finish_reason = True, 'abort'
-            self._queues[id(r)] = asyncio.Queue()
-            self._queues[id(r)].put_nowait(None)
             return r
         self._inbox.append(r)
         self._live.append(r)
@@ -161,6 +161,10 @@ class AsyncEngine:
         return r
 
     async def stream(self, r: Request) -> AsyncIterator[int]:
+        if r.done and id(r) not in self._queues:
+            for token in r.out:
+                yield token
+            return
         q = self._queues[id(r)]
         try:
             while True:
@@ -254,8 +258,8 @@ class AsyncEngine:
         st = self.engine.stats()
         kv = 1.0 - st.free_kv_blocks / max(self.engine.blocks.total, 1)
         span = now - was_at
-        exact = cur["decode_seconds"] > was["decode_seconds"]
-        rate = "step" if self.engine.exact_stats else "wall"
+        exact = self.engine.exact_stats
+        rate = "step" if exact else "wall"
         dp_s = cur["prefill_seconds"] - was["prefill_seconds"] if exact else span
         dd_s = cur["decode_seconds"] - was["decode_seconds"] if exact else span
         print(f"{term.stamp(time.strftime('%H:%M:%S'))} "
@@ -286,7 +290,11 @@ class AsyncEngine:
 
     def _fail_all(self) -> None:
         for r in self._live:
-            r.done, r.finish_reason = True, "error"
+            if not r.done:
+                r.done, r.finish_reason = True, "error"
+            if r in self.engine.waiting:
+                self.engine.waiting.remove(r)
+        self._inbox.clear()
         self._dispatch()
 
     def _dispatch(self) -> None:

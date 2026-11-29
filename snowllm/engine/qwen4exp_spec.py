@@ -139,7 +139,6 @@ class Qwen4ExpSpecDecoder(SpecDecoder):
         self.adaptive = MtpDepth() if adaptive or prompt_lookup else None
         self.lookups = weakref.WeakKeyDictionary() if prompt_lookup else None
         self.tool_states = weakref.WeakKeyDictionary()
-        self.verify_hist = [0] * (self.num_spec + 1)
         self.indexer = getattr(runner.model.mtp.layer.attn, 'indexer', None)
         first_scratch = runner.dummy_slot + 1
         self.scratch_states = i32(list(range(first_scratch, first_scratch + runner.max_num_seqs)))

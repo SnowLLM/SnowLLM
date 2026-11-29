@@ -409,3 +409,11 @@ class PrefixCache:
 
     def held_blocks(self) -> int:
         return self.pages.count([e.blocks for e in self.entries])
+
+    def reclaim_unpublished(self) -> None:
+        # Prefill runs serially, so only the failed chunk can own unpublished slots.
+        accounted = set(self.store.free)
+        accounted.update(e.ckpt for e in self.entries)
+        for i in range(self.store.capacity):
+            if i not in accounted:
+                self.store.give(i)

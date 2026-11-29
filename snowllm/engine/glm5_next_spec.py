@@ -53,7 +53,7 @@ class Glm5NextSpecDecoder(SpecDecoder):
                      need_logits=sampled is not None)
         return self.runner.mtp_draft(self.runner.last_hidden,ids,mb)
 
-    def after_decode(self,requests,starts):
+    def after_decode(self,requests,target):
         live = [(i,r) for i,r in enumerate(requests) if not r.done]
         if live:
             h = self.runner.gather_hidden(self.runner.last_hidden,[i for i,_ in live])
@@ -61,7 +61,7 @@ class Glm5NextSpecDecoder(SpecDecoder):
             with self.messages.reading(reuse=True):
                 canonical,_ = self._states([r for _,r in live])
                 self._bt = self.tables([r.blocks for _,r in live])
-                ops.copy_rows(self.d_c[:n],self.messages.tensor("cached",[starts[i]-1 for i,_ in live]))
+                ops.copy_rows(self.d_c[:n],self.messages.tensor("cached",[target.host_seq_lens[i]-2 for i,_ in live]))
                 ops.copy_rows(self.d_pd[:n],self.messages.tensor("delta",[r.pos_delta for _,r in live]))
                 accepted = self.messages.tensor("accepted",[1]*n)
                 pos,mapping,table,lens = self._step_metadata(n,accepted,1)

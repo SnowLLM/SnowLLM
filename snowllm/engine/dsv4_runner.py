@@ -160,7 +160,9 @@ class Dsv4Runner(GraphRunner):
             self.walker.tap_at = was
 
     def _ring_blocks(self, chunk: int) -> int:
-        return ops.dsv4_mla_raw_ring_blocks(self.geo.sliding_window, chunk, self.block_size)
+        # Every row is written before the earliest query reads its sliding window.
+        rows = max(chunk, self.T)
+        return ops.dsv4_mla_raw_ring_blocks(self.geo.sliding_window, rows, self.block_size)
 
     @contextlib.contextmanager
     def _activation_scope(self, chunk):
@@ -309,11 +311,11 @@ class Dsv4Runner(GraphRunner):
             raise SnowLLMError(f"state slot {bad[0]} is outside [0, {self.max_num_seqs}); this "
                                f"runner keys the compressors' carries by it")
         ends = b.host_seq_lens if b.host_seq_lens is not None else b.seq_lens.tolist()
-        if b.is_prefill or b.host_cu_seqlens is not None:
+        cu = b.host_cu_seqlens
+        if cu is None and b.cu_seqlens is not None:
             host = host_view(b.cu_seqlens)
-            cu = b.host_cu_seqlens
-            if cu is None:
-                cu = (b.cu_seqlens if host is None else host).tolist()
+            cu = (b.cu_seqlens if host is None else host).tolist()
+        if cu is not None:
             lens = [cu[i + 1] - cu[i] for i in range(len(ends))]
         else:
             lens = [b.input_ids.numel() // len(ends)] * len(ends)
@@ -321,10 +323,11 @@ class Dsv4Runner(GraphRunner):
 
     def _graph_cases(self, shape: DecodeShape):
         B, T = shape.B, shape.T
-        c, ring = self.block_size, self.ring_blocks
-        nb = ops.kv_blocks_for(c + T, self.block_size)
-        if nb > ring or B * nb > self.cache.plan.raw_blocks:
+        pages = min(self.ring_blocks, self.cache.plan.raw_blocks // B)
+        c = min(self.block_size, self.max_prefill_tokens, pages * self.block_size - T)
+        if c < 1:
             return
+        nb = ops.kv_blocks_for(c + T, self.block_size)
         bt = i32([[i * nb + j for j in range(nb)] for i in range(B)])
         try:
             for i in range(B):
