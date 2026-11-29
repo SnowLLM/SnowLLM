@@ -433,19 +433,27 @@ def _split_images(messages: list[dict], preserve_mode: bool = False) -> tuple[li
 def _developer_as_system(messages: list[dict], model_type: str | None) -> list[dict]:
     if model_type not in ("inkling2_loop", "minicpmv4_7", "glm5_next", "deepseek_v4", "deepseek_v41"):
         return messages
-    if not any(m["role"] == "developer" for m in messages):
+    if any(m["role"] == "developer" for m in messages):
+        normalized = [{**m, "role": "system"} if m["role"] == "developer" else m for m in messages]
+        if model_type != "minicpmv4_7":
+            return normalized
+        systems = [m for m in normalized if m["role"] == "system"]
+        rest = [m for m in normalized if m["role"] != "system"]
+    elif model_type == "minicpmv4_7":
+        end = next((i for i, m in enumerate(messages) if m["role"] != "system"), len(messages))
+        if end < 2:
+            return messages
+        systems, rest = messages[:end], messages[end:]
+    else:
         return messages
-    normalized = [{**m, "role": "system"} if m["role"] == "developer" else m for m in messages]
-    if model_type != "minicpmv4_7":
-        return normalized
     # MiniCPM's template accepts a single leading system message.
-    instructions = [m.get("content") or "" for m in normalized if m["role"] == "system"]
+    instructions = [m.get("content") or "" for m in systems]
     if all(isinstance(content, str) for content in instructions):
         content = "\n\n".join(instructions)
     else:
         content = [part for item in instructions
                    for part in (item if isinstance(item, list) else [{"type": "text", "text": item}])]
-    return [{"role": "system", "content": content}, *(m for m in normalized if m["role"] != "system")]
+    return [{"role": "system", "content": content}, *rest]
 
 
 def prompt_with_images(messages: list[dict], kwargs: dict,
