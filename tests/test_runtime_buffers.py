@@ -160,7 +160,8 @@ class RuntimeBufferTests(unittest.TestCase):
 
     def test_request_rope_factor_remains_configurable(self):
         from snowllm.engine import Engine
-        engine=SimpleNamespace(default_rope_factor=1., _rope_orig_max=128, max_model_len=256)
+        engine=SimpleNamespace(default_rope_factor=1., _rope_orig_max=128, max_model_len=256,
+                               runner=SimpleNamespace(tunable_rope=True))
         request=Engine.add(engine,[1],SamplingParams(max_new_tokens=1),rope_factor=2.,queue=False)
         self.assertEqual(request.rope_factor, 2.)
 
