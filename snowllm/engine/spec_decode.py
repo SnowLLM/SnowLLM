@@ -179,6 +179,11 @@ class DSparkScheduling:
                 if remember:
                     self.scheduler.reset()
                 return [width + 1]
+        if not self.adaptive:
+            cap = SPEC_MAX_STEP_ROWS // len(batch) - 1
+            if self.uniform_verification:
+                cap = min(cap, min(limits))
+            return [1 + min(limit, cap) for limit in limits]
         if self.uniform_verification:
             cap = SPEC_MAX_STEP_ROWS // len(batch) - 1
             limits = [min(limit, cap) for limit in limits]
@@ -215,7 +220,7 @@ class DSparkScheduling:
                   num_accepted=ones, cu_seqlens=d_cu,
                   total_q_blocks=total, q_block_map=qmap, chunk_decode=True,
                   roll_forward=self.runner.roll_forward,
-                  varlen_decode=self.adaptive and self.runner.roll_forward and B > 1,
+                  varlen_decode=self.runner.roll_forward and B > 1,
                   host_ids=ids, host_seq_lens=ends, host_cu_seqlens=cu)
         tokens = self.sampler.sample(self.runner.forward(b),
                                      [r for r, n in zip(batch, lengths) for _ in range(n)])
@@ -706,7 +711,7 @@ class DFlashDecoder(DSparkScheduling):
     def verify_step(self, batch: list[Request], T: int | list[int]) -> None:
         timed = self.inkling_policy is not None and len(batch) == 1 and batch[0].params.temperature == 0
         start = perf_counter() if timed else None
-        if isinstance(T, list) and self.uniform_verification:
+        if isinstance(T, list) and (self.uniform_verification or (not self.adaptive and min(T) == max(T))):
             T = min(T)
         if isinstance(T, list):
             b, kept = self.verify_prefixes(batch, T)

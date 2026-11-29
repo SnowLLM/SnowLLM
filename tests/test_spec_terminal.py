@@ -262,6 +262,42 @@ class SpecTerminalTests(unittest.TestCase):
             AsyncEngine._accept_line(SimpleNamespace(engine=SimpleNamespace(spec=decoder)))
         self.assertIn("accepted 2/4 drafts (50.0%)", log.call_args.args[0])
 
+    def test_confidence_cutoff_verifies_only_retained_drafts(self):
+        from snowllm import _capi
+        from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
+
+        _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
+        for kind in (DFlashDecoder, DSparkDecoder):
+            with self.subTest(decoder=kind.__name__):
+                engine = Engine.__new__(Engine)
+                engine.max_model_len = 32
+                engine.mtp_adaptive = engine._flash_next_adaptive = False
+                engine.mtp_prompt_lookup = engine.mtp_tool_draft = False
+                decoder = engine.spec = engine.dflash = object.__new__(kind)
+                decoder.p_min, decoder.block, decoder.width = .5, 3, 4
+                decoder.init_adaptive(False, decoder.p_min, True)
+                decoder.runner = engine.runner = Mock(block_size=16, prev_context=0, roll_forward=kind is DFlashDecoder)
+                decoder.stage, decoder.tables = Staging(), TableMirror(2, 1)
+                decoder.slots = StateSlots(2, 1, 2)
+                decoder.sampler = Sampler((), seed=7)
+                decoder.sampler.reserve(8, 16)
+                decoder.propose = decoder._propose_prefixes = Mock()
+                requests = engine.running = [
+                    Request([1], SamplingParams(temperature=0), out=[t], blocks=[i], num_prefilled=1)
+                    for i, t in enumerate((3, 5))]
+                for r in requests:
+                    decoder.slots.take(r)
+                decoder._store_proposals(requests, [[3]*3, [5]*3], [[.4]*3, [.9, .9, .4]])
+                self.assertEqual([r.drafts for r in requests], [[], [5, 5]])
+                engine._decodable_batch = lambda rows: requests
+                engine._retire_finished = Mock()
+                decoder.runner.forward.side_effect = lambda b: torch.nn.functional.one_hot(b.input_ids, 16).float()
+                self.assertEqual(engine._decode_or_verify(2), (4, 2))
+                batch = decoder.runner.forward.call_args.args[0]
+                self.assertEqual(batch.host_cu_seqlens, [0, 1, 4])
+                self.assertEqual([r.out for r in requests], [[3, 3], [5]*4])
+                self.assertEqual(decoder.verify_hist, [1, 0, 1, 0])
+
     def test_native_adaptive_depth_uses_accepted_rows_and_context_limit(self):
         from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder
         for cls in (SpecDecoder, Glm5NextSpecDecoder):
