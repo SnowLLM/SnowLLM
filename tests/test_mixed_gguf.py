@@ -35,7 +35,9 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         model = root / 'checkpoint.GGUF'
-        for name in (model.name, 'mmproj-Test.GGUF', 'mtp-Test.GGUF', 'checkpoint.vision.GGUF'):
+        for name in (model.name, 'mmproj-Test.GGUF', 'mtp-Test.GGUF', 'checkpoint.vision.GGUF',
+                     'a.vision-00001-of-00002.GGUF', 'a.vision-00002-of-00002.GGUF',
+                     'b.vision.gguf.part01-of-02', 'b.vision.gguf.part02-of-02'):
             (root / name).touch()
         ck('uppercase GGUF discovery excludes sidecars', models_in(root) == [model])
         ck('uppercase GGUF directory resolves the requested model', find_gguf(root) == model)

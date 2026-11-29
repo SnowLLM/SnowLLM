@@ -156,6 +156,14 @@ def part_number(name: str) -> int | None:
     return int(m["no"]) if m else None
 
 
+def unsharded_name(name: str) -> str:
+    if m := _SPLIT_RE.match(name):
+        return m["stem"] + pathlib.Path(name).suffix
+    if m := _RANGE_RE.match(name):
+        return m["stem"]
+    return name
+
+
 def split_parts(path: pathlib.Path) -> list[pathlib.Path]:
     if m := _RANGE_RE.match(path.name):
         total, width = int(m["total"]), len(m["no"])

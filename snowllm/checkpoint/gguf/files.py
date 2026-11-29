@@ -2,7 +2,7 @@
 import pathlib
 
 from ...errors import SnowLLMError
-from . import part_number
+from . import part_number, unsharded_name
 
 SIDECARS = ("mmproj", "mtp-", "dspark-")
 
@@ -22,7 +22,7 @@ def sidecars_in(root: pathlib.Path, prefix: str, pattern: str = "*") -> list[pat
 
 def models_in(d: pathlib.Path) -> list:
     return [p for p in gguf_files(d)
-            if not p.name.lower().startswith(SIDECARS) and not p.name.lower().endswith(".vision.gguf")]
+            if not p.name.lower().startswith(SIDECARS) and not unsharded_name(p.name).lower().endswith(".vision.gguf")]
 
 
 def gguf_dir(root: pathlib.Path) -> pathlib.Path:
