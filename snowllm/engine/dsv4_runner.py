@@ -311,11 +311,11 @@ class Dsv4Runner(GraphRunner):
             raise SnowLLMError(f"state slot {bad[0]} is outside [0, {self.max_num_seqs}); this "
                                f"runner keys the compressors' carries by it")
         ends = b.host_seq_lens if b.host_seq_lens is not None else b.seq_lens.tolist()
-        if b.is_prefill or b.host_cu_seqlens is not None:
+        cu = b.host_cu_seqlens
+        if cu is None and b.cu_seqlens is not None:
             host = host_view(b.cu_seqlens)
-            cu = b.host_cu_seqlens
-            if cu is None:
-                cu = (b.cu_seqlens if host is None else host).tolist()
+            cu = (b.cu_seqlens if host is None else host).tolist()
+        if cu is not None:
             lens = [cu[i + 1] - cu[i] for i in range(len(ends))]
         else:
             lens = [b.input_ids.numel() // len(ends)] * len(ends)

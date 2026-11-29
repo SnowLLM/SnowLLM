@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from snowllm import _capi, ops
 from snowllm.engine.block_manager import BlockAllocator
 from snowllm.engine.dspark_decode import DSparkDecoder
 from snowllm.engine.request import Request, SamplingParams
@@ -11,6 +12,13 @@ from snowllm.models.deepseek_v4 import deepseek4_weights
 
 
 class DeepSeekRuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        previous = ops.geometry_id()
+        if previous >= 0:
+            cls.addClassCleanup(ops.select_geometry, previous)
+        ops.select_geometry(_capi.GEO_DEEPSEEK_V4_FLASH)
+
     def test_shared_draft_pages_grow_atomically_and_release(self):
         for kind, windowed in ((DSparkDecoder, False), (DSparkDecoder, True),
                                (DFlashDecoder, False)):
@@ -36,6 +44,21 @@ class DeepSeekRuntimeTests(unittest.TestCase):
                 if kind is DFlashDecoder:
                     decoder.sampling.release.assert_called_once_with(request)
 
+    def test_ragged_decode_preserves_sequence_boundaries_with_either_offset_source(self):
+        from snowllm.engine.dsv4_runner import Dsv4Runner
+        from snowllm.engine.inputs import synthetic_batch
+
+        runner = Dsv4Runner.__new__(Dsv4Runner)
+        runner.max_num_seqs = 2
+        batch = synthetic_batch([1, 3], 1, seq_lens=[17, 35], host_seq_lens=[17, 35],
+                                state_indices=[1, 0])
+        device_offsets = batch.cu_seqlens
+        for host, device in (([0, 1, 4], None), (None, device_offsets),
+                             ([0, 1, 4], device_offsets)):
+            with self.subTest(host=host, device=device is not None):
+                batch.host_cu_seqlens, batch.cu_seqlens = host, device
+                self.assertEqual(runner._spans(batch), ([16, 32], [1, 3], [1, 0]))
+
     def test_decode_graph_warmup_respects_a_subpage_prefill_chunk(self):
         from snowllm.engine.dsv4_runner import Dsv4Runner
         from snowllm.engine.forward_context import DecodeShape
@@ -57,15 +80,10 @@ class DeepSeekRuntimeTests(unittest.TestCase):
 
     def test_wide_verification_preserves_the_first_queries_sliding_window(self):
         import torch
-        from snowllm import _capi, ops
         from snowllm.engine.dsv4_runner import Dsv4Runner
         from snowllm.engine.forward_context import i32
         from snowllm.models.deepseek_v4.pools import Pool
 
-        previous = ops.geometry_id()
-        if previous >= 0:
-            self.addCleanup(ops.select_geometry, previous)
-        ops.select_geometry(_capi.GEO_DEEPSEEK_V4_FLASH)
         window, page, history, width = 128, 16, 512, 161
         runner = object.__new__(Dsv4Runner)
         runner.geo = SimpleNamespace(sliding_window=window)
