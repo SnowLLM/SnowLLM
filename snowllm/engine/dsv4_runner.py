@@ -321,10 +321,11 @@ class Dsv4Runner(GraphRunner):
 
     def _graph_cases(self, shape: DecodeShape):
         B, T = shape.B, shape.T
-        c = min(self.block_size, self.max_prefill_tokens)
-        nb = ops.kv_blocks_for(c + T, self.block_size)
-        if nb > self.ring_blocks or B * nb > self.cache.plan.raw_blocks:
+        pages = min(self.ring_blocks, self.cache.plan.raw_blocks // B)
+        c = min(self.block_size, self.max_prefill_tokens, pages * self.block_size - T)
+        if c < 1:
             return
+        nb = ops.kv_blocks_for(c + T, self.block_size)
         bt = i32([[i * nb + j for j in range(nb)] for i in range(B)])
         try:
             for i in range(B):

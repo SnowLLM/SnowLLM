@@ -39,11 +39,14 @@ def profile(decoder, *, warmup=False):
     try:
         for B in range(1, min(runner.max_num_seqs, SPEC_MAX_STEP_ROWS) + 1):
             page = runner.block_size
-            c = min(page, runner.max_prefill_tokens)
-            nb = ops.kv_blocks_for(c+decoder.block+1, page)
             raw_blocks = runner.num_kv_blocks if checkpoint_draft else runner.cache.plan.raw_blocks
-            if (not checkpoint_draft and nb > runner.ring_blocks) or B*nb > raw_blocks:
-                raise ValueError('DSpark profiling needs more raw KV blocks for max_num_seqs')
+            pages = min(raw_blocks, decoder.blocks.total) // B
+            if not checkpoint_draft:
+                pages = min(pages, runner.ring_blocks)
+            c = min(page, runner.max_prefill_tokens, pages * page - decoder.block - 1)
+            if c < 1:
+                break
+            nb = ops.kv_blocks_for(c+decoder.block+1, page)
             bt = i32([[i*nb+j for j in range(nb)] for i in range(B)])
             # The timed proposal follows prefill and one committed target decode.
             requests = [Request([0]*c, SamplingParams(), out=[0, 0], num_prefilled=c, slot=i)

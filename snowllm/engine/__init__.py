@@ -1110,6 +1110,8 @@ class Engine:
                 draft_limit = min(width - 1, capacity - T + 1)
                 if self._decodable_batch(T + max(0, draft_limit - 1)) == batch:
                     break
+        elif isinstance(self.spec, DSparkScheduling) and self.spec.adaptive and n not in self.spec.costs:
+            T = 0
         elif (isinstance(self.spec, DSparkScheduling) and (self.spec.adaptive or self.spec.p_min > 0)
               and n <= SPEC_MAX_STEP_ROWS):
             while True:

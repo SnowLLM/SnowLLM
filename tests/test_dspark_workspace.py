@@ -92,18 +92,24 @@ class DSparkWorkspaceTests(unittest.TestCase):
             batches.append(len(requests))
             pages = set()
             for i, r in enumerate(requests):
-                prefix = min(page, decoder.runner.max_prefill_tokens)
+                prefix = prefixes[len(requests) - 1]
                 self.assertEqual(r.num_cached, prefix + 1)
                 self.assertEqual(r.num_prefilled, prefix)
-                n = ops.kv_blocks_for(r.num_cached + block, page)
+                n = ops.kv_blocks_for(r.num_cached + decoder.block, page)
                 self.assertGreaterEqual(len(r.draft_blocks), n)
                 self.assertTrue(pages.isdisjoint(r.draft_blocks))
                 self.assertEqual(decoder.draft_tables.dev[i, :n].tolist(), r.draft_blocks[:n])
                 pages.update(r.draft_blocks)
 
         decoder._draft_blocks = draft
-        for chunk in (8, 2):
-            with self.subTest(chunk=chunk):
+        for chunk, raw, draft_pages, width, prefixes in (
+            (8, 6, 12, 4, [4, 4]), (2, 6, 12, 4, [2, 2]),
+            (8, 2, 3, 2, [4, 1]), (8, 2, 3, 4, [3]),
+        ):
+            with self.subTest(chunk=chunk, raw=raw, width=width):
+                decoder.block = width
+                decoder.blocks = BlockAllocator(draft_pages, page)
+                decoder.runner.num_kv_blocks = raw
                 decoder.runner.max_prefill_tokens = chunk
                 def forward(b):
                     if b.is_prefill:
@@ -118,7 +124,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
                 decoder.runner.forward = forward
                 batches.clear()
                 profile(decoder, warmup=True)
-                self.assertEqual(batches, [1, 2])
+                self.assertEqual(batches, list(range(1, len(prefixes) + 1)))
                 self.assertFalse(any(decoder.blocks.ref))
 
     def test_draft_host_plan_tracks_allocation_lifetimes_and_reader_buffers(self):

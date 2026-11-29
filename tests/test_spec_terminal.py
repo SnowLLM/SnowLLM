@@ -262,6 +262,16 @@ class SpecTerminalTests(unittest.TestCase):
             AsyncEngine._accept_line(SimpleNamespace(engine=SimpleNamespace(spec=decoder)))
         self.assertIn("accepted 2/4 drafts (50.0%)", log.call_args.args[0])
 
+    def test_uncalibrated_dspark_batch_uses_target_decode(self):
+        engine = Engine.__new__(Engine)
+        engine.mtp_adaptive = False
+        engine.spec = object.__new__(DSparkDecoder)
+        engine.spec.adaptive, engine.spec.costs = True, {1: object()}
+        engine._decode, engine._retire_finished = Mock(return_value=2), Mock()
+        self.assertEqual(engine._decode_or_verify(2), (2, 2))
+        engine._decode.assert_called_once_with()
+        engine._retire_finished.assert_called_once_with()
+
     def test_confidence_cutoff_verifies_only_retained_drafts(self):
         from snowllm import _capi
         from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
