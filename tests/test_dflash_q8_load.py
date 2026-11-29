@@ -2,7 +2,8 @@
 import os
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -28,6 +29,20 @@ class DFlashQ8LoadTests(unittest.TestCase):
             os.environ["SNOWLLM_DFLASH_Q8_ON_LOAD"] = "0"
             for geo in (dspark, dflash2):
                 self.assertIs(prepare_draft_source(source, geo), source)
+
+    def test_load_plan_reserves_gguf_reader_only_while_loading(self):
+        from snowllm.checkpoint.gguf.dflash import GGUFDraftSource
+        from snowllm.engine import plan_draft
+        from snowllm.models.qwen3_5 import dflash_draft
+
+        gguf = Mock(spec=GGUFDraftSource)
+        gguf.rd = SimpleNamespace(_io_bytes=48 << 20)
+        for source, expected in ((gguf, 48 << 20), (DictDraftSource({}), 0)):
+            with patch('snowllm.engine._draft_source', return_value=source), patch.object(dflash_draft, 'load'):
+                plan = plan_draft('draft', SimpleNamespace(num_layers=1))
+            self.assertEqual(plan.host_load_peak_bytes, expected)
+            self.assertEqual(plan.host_bytes, 0)
+        gguf.close.assert_called_once()
 
     def test_zero_blocks_and_signed_rounding(self):
         weights = torch.zeros(2, 32, dtype=torch.bfloat16)

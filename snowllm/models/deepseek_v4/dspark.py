@@ -10,6 +10,7 @@ from ... import _capi, ops
 from ..._capi import SnowLLMError
 from ...checkpoint.gguf import dspark as dspark_gguf
 from ...checkpoint.gguf.source import GGUFReader
+from ...engine import DraftPlan
 from ...engine.cache import CacheStorage
 from ...engine.forward_context import PLAN_DRAFT, Batch, Dsv4Walker
 from ...engine.resources import ActivationProbe, DraftWorkspace
@@ -125,16 +126,14 @@ class DSparkDraft:
                                     workspace=scratch, out=out, fp32_bias=True)
 
 
-def weight_plan(rd: GGUFReader, geo: DSparkGeometry) -> tuple[int, int, DraftWorkspace, int, int]:
+def weight_plan(rd: GGUFReader, geo: DSparkGeometry) -> DraftPlan:
     # The target's embedding and LM head are shared and own no storage in this plan.
     shared = torch.empty(0, dtype=torch.bfloat16, device="meta")
     target = SimpleNamespace(embed=SimpleNamespace(weight=shared), head=object(),
                              geo=SimpleNamespace(num_layers=max(geo.tap_layers, default=0)))
     with ops.dry_load() as dry:
         draft = load(rd, geo, target, Dsv4Walker())
-        sizes = dry.device, dry.peak_device
-        host_bytes, host_peak = dry.host, dry.peak_host + rd._io_bytes
-    return *sizes, Workspace(draft), host_peak, host_bytes
+        return DraftPlan.from_load(geo, dry, Workspace(draft), rd._io_bytes)
 
 
 class Workspace(DraftWorkspace):

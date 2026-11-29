@@ -216,6 +216,12 @@ class DraftPlan:
     host_load_peak_bytes: int = 0
     host_bytes: int = 0
 
+    @classmethod
+    def from_load(cls, geo, allocation, workspace, reader_bytes):
+        return cls(geo, device_bytes=allocation.device, load_peak_bytes=allocation.peak_device,
+                   workspace=workspace, host_bytes=allocation.host,
+                   host_load_peak_bytes=allocation.peak_host + reader_bytes)
+
     def check_host_capacity(self) -> None:
         if self.host_load_peak_bytes:
             from ..capacity import check_host
@@ -227,8 +233,9 @@ def plan_draft(path: str | None, geo: DraftGeometry = None, *, candidate_search=
         return DraftPlan(None)
     print('[planner] measuring draft weights and workspace', flush=True)
     geo = _draft_geometry(path) if geo is None else geo
-    weights = _dspark_weight_plan(path, geo) if _dspark(geo) else _dflash_weight_plan(path, geo, candidate_search)
-    return DraftPlan(geo, *weights)
+    if _dspark(geo):
+        return _dspark_weight_plan(path, geo)
+    return _dflash_weight_plan(path, geo, candidate_search)
 
 
 def draft_device_weight_bytes(path: str | None, geo: DraftGeometry = None) -> int:
@@ -239,7 +246,7 @@ def draft_load_peak_bytes(path: str | None, geo: DraftGeometry = None) -> int:
     return plan_draft(path, geo).load_peak_bytes
 
 
-def _dspark_weight_plan(path: str, geo: DraftGeometry) -> tuple[int, int, DraftWorkspace | None, int, int]:
+def _dspark_weight_plan(path: str, geo: DraftGeometry) -> DraftPlan:
     import pathlib
 
     from ..checkpoint.gguf.files import is_gguf_file
@@ -249,7 +256,7 @@ def _dspark_weight_plan(path: str, geo: DraftGeometry) -> tuple[int, int, DraftW
     p = pathlib.Path(path).expanduser()
     side = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
     if side is None:
-        return 0, 0, None, 0, 0
+        return DraftPlan(geo)
     with GGUFReader(side) as rd:
         return dspark.weight_plan(rd, geo)
 
@@ -281,20 +288,20 @@ def _draft_source(path: str, dry: bool = True) -> "DraftSource | None":
     return dflash_gguf.DictDraftSource(sd)
 
 
-def _dflash_weight_plan(path: str, geo: DFlashGeometry, candidate_search=False) -> tuple[int, int, DraftWorkspace | None]:
-    from .. import ops
+def _dflash_weight_plan(path: str, geo: DFlashGeometry, candidate_search=False) -> DraftPlan:
+    from ..checkpoint.gguf.dflash import GGUFDraftSource
     from ..models.qwen3_5 import dflash_draft
 
     src = _draft_source(path)
     if src is None:
-        return 0, 0, None
+        return DraftPlan(geo)
     none = torch.empty(0, dtype=torch.bfloat16, device="meta")
     try:
         with ops.dry_load() as d:
             draft = dflash_draft.load(src, geo, [(none, none)] * geo.num_layers,
                                       ops.Arena(), ops.KV_BLOCK_SIZES[0], candidate_search=candidate_search)
-            sizes = d.device, d.peak_device
-        return *sizes, dflash_draft.Workspace(draft)
+            reader_bytes = src.rd._io_bytes if isinstance(src, GGUFDraftSource) else 0
+            return DraftPlan.from_load(geo, d, dflash_draft.Workspace(draft), reader_bytes)
     finally:
         src.close()
 
