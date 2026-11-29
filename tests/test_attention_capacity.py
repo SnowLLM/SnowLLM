@@ -13,7 +13,9 @@ class AttentionCapacityTests(unittest.TestCase):
     def test_work_uses_active_requests_with_capacity_sized_buffers(self):
         for cls in (QwenRunner, Qwen4ExpRunner):
             for capacity in (1, 2, 4):
-                runner = SimpleNamespace(
+                runner = cls.__new__(cls)
+                vars(runner).update(
+                    _plan_short_drafts=False,
                     model=SimpleNamespace(eps=1e-5, model=SimpleNamespace(inv_freq=None)),
                     geo=None, arena=None, max_num_seqs=capacity,
                     num_slots=max(12, 8*capacity), decode_plan=object(), decode_ws=None,
@@ -27,7 +29,7 @@ class AttentionCapacityTests(unittest.TestCase):
                         seq_lens=torch.zeros(active), batch_size=active, is_prefill=False)
                     with patch('snowllm.ops.paged_decode_num_slots',
                                side_effect=lambda n: max(12, 8*n)) as slots:
-                        ctx = cls._ctx(runner, batch)
+                        ctx = runner._ctx(batch)
                     slots.assert_called_once_with(active)
                     self.assertEqual(ctx.num_slots, max(12, 8*active))
                     self.assertLessEqual(ctx.num_slots, runner.num_slots)
