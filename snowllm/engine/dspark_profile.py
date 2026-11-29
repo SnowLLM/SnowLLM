@@ -38,8 +38,9 @@ def profile(decoder, *, warmup=False):
     print(f'{term.stamp()} {action} ({len(shapes)} shapes) ...', flush=True)
     try:
         for B in range(1, min(runner.max_num_seqs, SPEC_MAX_STEP_ROWS) + 1):
-            c = runner.block_size
-            nb = ops.kv_blocks_for(c+decoder.block+1, c)
+            page = runner.block_size
+            c = min(page, runner.max_prefill_tokens)
+            nb = ops.kv_blocks_for(c+decoder.block+1, page)
             raw_blocks = runner.num_kv_blocks if checkpoint_draft else runner.cache.plan.raw_blocks
             if (not checkpoint_draft and nb > runner.ring_blocks) or B*nb > raw_blocks:
                 raise ValueError('DSpark profiling needs more raw KV blocks for max_num_seqs')
@@ -64,7 +65,7 @@ def profile(decoder, *, warmup=False):
                         # The no-logits prefill plan reserves one unused head row.
                         warm = synthetic_batch([c]*(hi-lo), nb, block_tables=table,
                             positions=positions([p for _, p in rows]),
-                            slot_mapping=slot_mapping(table, rows, c),
+                            slot_mapping=slot_mapping(table, rows, page),
                             state_indices=list(range(lo, hi)), last_row=[(hi-lo)*c-1],
                             is_prefill=True, need_logits=False, total_q_blocks=total, q_block_map=qmap)
                     else:
@@ -77,8 +78,9 @@ def profile(decoder, *, warmup=False):
                 if checkpoint_draft:
                     total, qmap = ops.prefill_q_plan([1]*B)
                     warm = synthetic_batch([1]*B, nb, block_tables=bt,
-                        positions=positions([c]*B), slot_mapping=slot_mapping(bt, [(i,c) for i in range(B)], c),
-                        seq_lens=[c+1]*B, state_indices=list(range(B)), num_accepted=[1]*B,
+                        positions=positions([c]*B), slot_mapping=slot_mapping(bt, [(i,c) for i in range(B)], page),
+                        seq_lens=[c+1]*B, host_seq_lens=[c+1]*B,
+                        state_indices=list(range(B)), num_accepted=[1]*B,
                         roll_forward=runner.roll_forward, chunk_decode=True, total_q_blocks=total, q_block_map=qmap,
                         varlen_decode=runner.roll_forward and B > 1)
                 else:

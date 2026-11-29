@@ -76,8 +76,9 @@ class DSparkWorkspaceTests(unittest.TestCase):
             batches.append(len(requests))
             pages = set()
             for i, r in enumerate(requests):
-                self.assertEqual(r.num_cached, page + 1)
-                self.assertEqual(r.num_prefilled, page)
+                prefix = min(page, decoder.runner.max_prefill_tokens)
+                self.assertEqual(r.num_cached, prefix + 1)
+                self.assertEqual(r.num_prefilled, prefix)
                 n = ops.kv_blocks_for(r.num_cached + block, page)
                 self.assertGreaterEqual(len(r.draft_blocks), n)
                 self.assertTrue(pages.isdisjoint(r.draft_blocks))
@@ -85,9 +86,24 @@ class DSparkWorkspaceTests(unittest.TestCase):
                 pages.update(r.draft_blocks)
 
         decoder._draft_blocks = draft
-        profile(decoder, warmup=True)
-        self.assertEqual(batches, [1, 2])
-        self.assertFalse(any(decoder.blocks.ref))
+        for chunk in (8, 2):
+            with self.subTest(chunk=chunk):
+                decoder.runner.max_prefill_tokens = chunk
+                def forward(b):
+                    if b.is_prefill:
+                        self.assertLessEqual(b.num_tokens, chunk)
+                    self.assertEqual(b.host_seq_lens, b.seq_lens.tolist())
+                    first = b.host_seq_lens[0] - b.num_tokens // b.batch_size
+                    expected = [int(row[p // page]) * page + p % page
+                                for row in b.block_tables.tolist()
+                                for p in range(first, b.host_seq_lens[0])]
+                    self.assertEqual(b.slot_mapping.tolist(), expected)
+
+                decoder.runner.forward = forward
+                batches.clear()
+                profile(decoder, warmup=True)
+                self.assertEqual(batches, [1, 2])
+                self.assertFalse(any(decoder.blocks.ref))
 
     def test_draft_host_plan_tracks_allocation_lifetimes_and_reader_buffers(self):
         from snowllm.ops._common import _host_buffer_size

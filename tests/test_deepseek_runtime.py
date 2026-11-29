@@ -36,6 +36,25 @@ class DeepSeekRuntimeTests(unittest.TestCase):
                 if kind is DFlashDecoder:
                     decoder.sampling.release.assert_called_once_with(request)
 
+    def test_decode_graph_warmup_respects_a_subpage_prefill_chunk(self):
+        from snowllm.engine.dsv4_runner import Dsv4Runner
+        from snowllm.engine.forward_context import DecodeShape
+
+        runner = object.__new__(Dsv4Runner)
+        runner.max_prefill_tokens, runner.block_size, runner.ring_blocks = 3, 16, 2
+        runner.geo = SimpleNamespace(v41=False)
+        runner.cache = Mock()
+        runner.cache.plan.raw_blocks = 4
+        runner._prepare_batch = lambda batch: (batch, 'decode')
+        runner._graph_values = lambda batch: {}
+        runner.forward = Mock()
+        cases = list(runner._graph_cases(DecodeShape(2, 2)))
+        self.assertEqual(len(cases), 1)
+        batches = [c.args[0] for c in runner.forward.call_args_list]
+        self.assertEqual([b.num_tokens for b in batches], [3, 3])
+        self.assertEqual([b.slot_mapping.tolist() for b in batches], [[0, 1, 2], [16, 17, 18]])
+        self.assertEqual([b.state_indices.item() for b in batches], [0, 1])
+
     def test_ragged_accepted_prefixes_skip_rejected_rows(self):
         for kind in (DSparkDecoder, DFlashDecoder):
             with self.subTest(kind=kind.__name__):
