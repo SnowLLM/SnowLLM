@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -51,6 +51,43 @@ class DSparkWorkspaceTests(unittest.TestCase):
                    dflash_path='draft', dspark_adaptive=True, draft_plan=DraftPlan(geo))
         self.assertEqual(events, ['warmup', 'placement', 'capture', 'profile'])
         runner.resources.close()
+
+    def test_profile_drafts_follow_the_committed_anchor_on_owned_pages(self):
+        from snowllm.engine.block_manager import BlockAllocator, TableMirror
+        from snowllm.engine.dspark_profile import profile
+        from snowllm.engine.spec_decode import DFlashDecoder
+
+        decoder = object.__new__(DFlashDecoder)
+        page, block = 4, 4
+        decoder.block = block
+        decoder.blocks = BlockAllocator(12, page)
+        decoder.draft_tables = TableMirror(2, 3)
+        decoder.tables = Mock()
+        decoder.confidence, decoder.sampling = {}, None
+        decoder.local_table = None
+        decoder.scheduler = Mock()
+        decoder.decode_shapes = lambda n: []
+        decoder.runner = Mock(block_size=page, max_prefill_tokens=8, max_num_seqs=2,
+                              num_kv_blocks=6, roll_forward=True)
+        decoder._write_ctx = Mock()
+        batches = []
+
+        def draft(requests):
+            batches.append(len(requests))
+            pages = set()
+            for i, r in enumerate(requests):
+                self.assertEqual(r.num_cached, page + 1)
+                self.assertEqual(r.num_prefilled, page)
+                n = ops.kv_blocks_for(r.num_cached + block, page)
+                self.assertGreaterEqual(len(r.draft_blocks), n)
+                self.assertTrue(pages.isdisjoint(r.draft_blocks))
+                self.assertEqual(decoder.draft_tables.dev[i, :n].tolist(), r.draft_blocks[:n])
+                pages.update(r.draft_blocks)
+
+        decoder._draft_blocks = draft
+        profile(decoder, warmup=True)
+        self.assertEqual(batches, [1, 2])
+        self.assertFalse(any(decoder.blocks.ref))
 
     def test_draft_host_plan_tracks_allocation_lifetimes_and_reader_buffers(self):
         from snowllm.ops._common import _host_buffer_size

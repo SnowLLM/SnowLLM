@@ -44,7 +44,9 @@ def profile(decoder, *, warmup=False):
             if (not checkpoint_draft and nb > runner.ring_blocks) or B*nb > raw_blocks:
                 raise ValueError('DSpark profiling needs more raw KV blocks for max_num_seqs')
             bt = i32([[i*nb+j for j in range(nb)] for i in range(B)])
-            requests = [Request([0]*c, SamplingParams(), out=[0], slot=i) for i in range(B)]
+            # The timed proposal follows prefill and one committed target decode.
+            requests = [Request([0]*c, SamplingParams(), out=[0, 0], num_prefilled=c, slot=i)
+                        for i in range(B)]
             try:
                 draft_bt = decoder._draft_table(requests)
                 if not checkpoint_draft:
