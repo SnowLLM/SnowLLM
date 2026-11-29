@@ -29,7 +29,7 @@ async def prepare_prompt(function, messages):
     contents = [message.get('content') if isinstance(message, dict) else message.content for message in messages]
     images = any(part.get('type') in ('image', 'image_url')
                  for content in contents if isinstance(content, list) for part in content if isinstance(part, dict))
-    if images and getattr(state, 'processor', None) is not None and state.engine.scheduler is not None:
+    if images and getattr(state, 'processor', None) is not None:
         if (runtime := getattr(state.engine, 'mineru', None)) is not None:
             return await state.engine.call(lambda: runtime.gpu_call(function))
         return await state.engine.call(function)
@@ -60,7 +60,7 @@ def max_new(req: Common, prompt_len: int) -> int:
     return min(st.default_max_tokens, room) if st.default_max_tokens else room
 
 
-def _sampling(req: Common, name: str) -> float | int:
+def sampling_value(req: Common, name: str) -> float | int:
     if name in req.model_fields_set:
         return getattr(req, name)
     try:
@@ -71,11 +71,11 @@ def _sampling(req: Common, name: str) -> float | int:
 
 
 def params(req: Common, want: int) -> SamplingParams:
-    top_p = _sampling(req, "top_p")
+    top_p = sampling_value(req, "top_p")
     return SamplingParams(
-        temperature=_sampling(req, "temperature") if top_p else 0.0,
+        temperature=sampling_value(req, "temperature") if top_p else 0.0,
         top_p=top_p if 0.0 < top_p <= 1.0 else 1.0,
-        top_k=_sampling(req, "top_k"),
+        top_k=sampling_value(req, "top_k"),
         max_new_tokens=want,
         stop_token_ids=(),
         presence_penalty=req.presence_penalty,
@@ -113,7 +113,12 @@ def thinking_open(ids: list[int]) -> bool:
     o, c = st.think_open_id, st.think_close_id
     if o is None or c is None:
         return False
-    return next((t == o for t in reversed(ids) if t in (o, c)), False)
+    for token in reversed(ids):
+        if token == o:
+            return True
+        if token == c or not st.tokenizer.decode([token]).isspace():
+            break
+    return False
 
 
 class ReasoningSplitter:
@@ -422,7 +427,11 @@ def _split_images(messages: list[dict], preserve_mode: bool = False) -> tuple[li
         parts = []
         for part in content:
             if part.get("type") == "image_url":
-                images.append(_load_image(part["image_url"]["url"], preserve_mode))
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else None
+                if not isinstance(url, str) or not url:
+                    raise HTTPException(400, "image_url.url must be a nonempty string")
+                images.append(_load_image(url, preserve_mode))
                 parts.append({"type": "image"})
             else:
                 parts.append(part)
@@ -433,19 +442,27 @@ def _split_images(messages: list[dict], preserve_mode: bool = False) -> tuple[li
 def _developer_as_system(messages: list[dict], model_type: str | None) -> list[dict]:
     if model_type not in ("inkling2_loop", "minicpmv4_7", "glm5_next", "deepseek_v4", "deepseek_v41"):
         return messages
-    if not any(m["role"] == "developer" for m in messages):
+    if any(m["role"] == "developer" for m in messages):
+        normalized = [{**m, "role": "system"} if m["role"] == "developer" else m for m in messages]
+        if model_type != "minicpmv4_7":
+            return normalized
+        systems = [m for m in normalized if m["role"] == "system"]
+        rest = [m for m in normalized if m["role"] != "system"]
+    elif model_type == "minicpmv4_7":
+        end = next((i for i, m in enumerate(messages) if m["role"] != "system"), len(messages))
+        if end < 2:
+            return messages
+        systems, rest = messages[:end], messages[end:]
+    else:
         return messages
-    normalized = [{**m, "role": "system"} if m["role"] == "developer" else m for m in messages]
-    if model_type != "minicpmv4_7":
-        return normalized
     # MiniCPM's template accepts a single leading system message.
-    instructions = [m.get("content") or "" for m in normalized if m["role"] == "system"]
+    instructions = [m.get("content") or "" for m in systems]
     if all(isinstance(content, str) for content in instructions):
         content = "\n\n".join(instructions)
     else:
         content = [part for item in instructions
                    for part in (item if isinstance(item, list) else [{"type": "text", "text": item}])]
-    return [{"role": "system", "content": content}, *(m for m in normalized if m["role"] != "system")]
+    return [{"role": "system", "content": content}, *rest]
 
 
 def prompt_with_images(messages: list[dict], kwargs: dict,

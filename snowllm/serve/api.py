@@ -3,6 +3,7 @@
 
 import contextlib
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -21,6 +22,9 @@ from .thinking import thinking_capabilities
 from ..metrics import gpu_sensors, prometheus
 from ..telemetry import model_session, model_snapshot, enabled as telemetry_enabled
 from ..updates import session as update_session
+
+
+log = logging.getLogger(__name__)
 
 
 @contextlib.asynccontextmanager
@@ -173,15 +177,23 @@ async def _serve(raw: Request, prompt: list[int], req: Common, chat: bool, reaso
                 yield chunk({"role": "assistant", "content": ""}, None)
             fr = "stop"
             done = None
-            async for ev in gen.generate(prompt, req, reasoning=reasoning, types=types, mm=mm):
-                if isinstance(ev, ReasoningDelta):
-                    yield chunk({"reasoning_content": ev.text}, None)
-                elif isinstance(ev, ContentDelta):
-                    yield chunk({"content": ev.text}, None)
-                elif isinstance(ev, ToolCallDone):
-                    yield chunk({"tool_calls": _tool_calls_field([ev], streaming=True)}, None)
-                elif isinstance(ev, Finish):
-                    fr, done = ev.finish_reason, ev.request
+            try:
+                async for ev in gen.generate(prompt, req, reasoning=reasoning, types=types, mm=mm):
+                    if isinstance(ev, ReasoningDelta):
+                        yield chunk({"reasoning_content": ev.text}, None)
+                    elif isinstance(ev, ContentDelta):
+                        yield chunk({"content": ev.text}, None)
+                    elif isinstance(ev, ToolCallDone):
+                        yield chunk({"tool_calls": _tool_calls_field([ev], streaming=True)}, None)
+                    elif isinstance(ev, Finish):
+                        fr, done = ev.finish_reason, ev.request
+                if done is None or fr == "error":
+                    raise RuntimeError("the engine failed this request")
+            except Exception:
+                log.exception("Completion stream failed")
+                error = {"type": "server_error", "message": "The request failed. See the server log."}
+                yield f"data: {json.dumps({'error': error})}\n\n"
+                return
             yield chunk({}, fr)
             if want_usage:
                 body = body_of([])

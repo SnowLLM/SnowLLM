@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 import json
+import logging
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, HTTPException
@@ -17,6 +19,7 @@ from ..engine.request import Request
 from .state import serving
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 
 def _validate(req: ResponsesRequest) -> None:
@@ -133,11 +136,54 @@ def _input_to_messages(inp: str | list[dict], instructions: str | None) -> list[
     return msgs
 
 
-def _usage(prompt_len: int, r: Request) -> dict:
-    out = len(r.out)
+def _reasoning_tokens(tokens: list[int], reasoning: bool) -> int:
+    st = serving()
+    stop_ids = st.engine.engine.stop_token_ids
+    channels = getattr(st.model, "chat_channels", None)
+    if channels:
+        count = 0
+        in_thinking = False
+        for token in tokens:
+            if token in stop_ids:
+                continue
+            if token in channels:
+                in_thinking = channels[token] == "thinking"
+            elif in_thinking:
+                count += 1
+        return count
+
+    if not reasoning and st.think_open_id is None:
+        return 0
+    ids = [t for t in tokens if t not in stop_ids]
+    decode = st.tokenizer.decode
+    text = decode(ids)
+    start = 0
+    if not reasoning:
+        head = text.lstrip()
+        if not head.startswith(gen.THINK_OPEN):
+            return 0
+        start = len(text) - len(head) + len(gen.THINK_OPEN)
+    close = text.find(gen.THINK_CLOSE, start)
+    end = len(text) if close < 0 else close
+    if end == start:
+        return 0
+
+    # A token can straddle a delimiter. Count IDs overlapping the reasoning span.
+    prefixes = range(1, len(ids) + 1)
+    first = bisect_right(prefixes, start, key=lambda n: len(decode(ids[:n]))) if start else 0
+    suffix_length = len(text) - end
+    last = len(ids) if close < 0 else 1 + bisect_left(
+        prefixes, True, key=lambda n: len(decode(ids[n:])) <= suffix_length)
+    return last - first
+
+
+def _usage(prompt_len: int, r: Request, reasoning: bool) -> dict:
+    tokens = r.out.copy()
+    out = len(tokens)
     return {"input_tokens": prompt_len,
             "input_tokens_details": {"cached_tokens": r.cached_tokens},
-            "output_tokens": out, "output_tokens_details": {"reasoning_tokens": 0},
+            "output_tokens": out,
+            "output_tokens_details": {"reasoning_tokens": _reasoning_tokens(tokens, reasoning)},
             "total_tokens": prompt_len + out}
 
 
@@ -155,8 +201,8 @@ def _response_obj(rid: str, created: int, model: str, req: ResponsesRequest,
             "incomplete_details": incomplete, "error": None,
             "instructions": req.instructions, "max_output_tokens": req.max_output_tokens,
             "parallel_tool_calls": req.parallel_tool_calls,
-            "temperature": req.temperature, "top_p": req.top_p,
-            "tool_choice": req.tool_choice if req.tool_choice != "none" else "auto",
+            "temperature": gen.sampling_value(req, "temperature"), "top_p": gen.sampling_value(req, "top_p"),
+            "tool_choice": req.tool_choice,
             "tools": req.tools or [], "metadata": req.metadata or {}}
 
 
@@ -179,17 +225,6 @@ def _function_item(call_id: str, name: str, arguments: str,
             "arguments": arguments, "status": status}
 
 
-def _output_items(reasoning_text: str, content_text: str, calls: list) -> list[dict]:
-    items = []
-    if reasoning_text:
-        items.append(_reasoning_item(reasoning_text))
-    if content_text or not calls:
-        items.append(_message_item(content_text))
-    for c in calls:
-        items.append(_function_item(c.call_id, c.name, c.arguments))
-    return items
-
-
 @router.post("/v1/responses", response_model=None)
 async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingResponse | dict:
     _validate(req)
@@ -205,31 +240,37 @@ async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingRespons
                       max_tokens=req.max_output_tokens)
     rid, created, model = new_id("resp"), int(time.time()), serving().model_name
 
+    gen.max_new(common, len(prompt))
+    events = _response_events(prompt, common, req, reasoning, types, rid, created, model, mm)
     if req.stream:
-        gen.max_new(common, len(prompt))
-        return StreamingResponse(
-            _sse(prompt, common, req, reasoning, types, rid, created, model, mm),
-            media_type="text/event-stream")
-
-    rc_text, ct_text, calls, r, fr = await gen.unless_disconnected(raw, gen.collect(
-        prompt, common, reasoning=reasoning, types=types, mm=mm))
-    status, incomplete = _status(fr)
-    return _response_obj(rid, created, model, req, _output_items(rc_text, ct_text, calls),
-                         _usage(len(prompt), r), status, incomplete)
+        return StreamingResponse(_sse(events), media_type="text/event-stream")
+    return await gen.unless_disconnected(raw, _final_response(events))
 
 
-async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoning: bool,
-               types: dict | None, rid: str, created: int,
-               model: str, mm: dict | None) -> AsyncIterator[str]:
+async def _sse(events: AsyncIterator[dict]) -> AsyncIterator[str]:
+    async for event in events:
+        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+async def _final_response(events: AsyncIterator[dict]) -> dict:
+    async for event in events:
+        if event["type"] in ("response.completed", "response.incomplete"):
+            return event["response"]
+    raise HTTPException(500, "the engine did not finish this response")
+
+
+async def _response_events(prompt: list[int], common: Common, req: ResponsesRequest, reasoning: bool,
+                           types: dict | None, rid: str, created: int,
+                           model: str, mm: dict | None) -> AsyncIterator[dict]:
     seq = 0
 
-    def emit(type_: str, **kw: object) -> str:
+    def emit(type_: str, **kw: object) -> dict:
         nonlocal seq
         body = {"type": type_, "sequence_number": seq, **kw}
         seq += 1
-        return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
+        return body
 
-    def item_ev(type_: str, **kw: object) -> str:
+    def item_ev(type_: str, **kw: object) -> dict:
         return emit(type_, output_index=out_index, item_id=cur_id, content_index=0, **kw)
 
     output: list[dict] = []
@@ -238,7 +279,7 @@ async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoni
     cur_id = None
     cur_text = ""
 
-    def open_item(kind: str) -> list[str]:
+    def open_item(kind: str) -> list[dict]:
         nonlocal cur, cur_id, cur_text
         cur, cur_text = kind, ""
         if kind == "reasoning":
@@ -251,23 +292,23 @@ async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoni
                 item_ev("response.content_part.added",
                         part={"type": "output_text", "text": "", "annotations": []})]
 
-    def close_item() -> list[str]:
+    def close_item() -> list[dict]:
         nonlocal cur, out_index
         if cur is None:
             return []
         if cur == "reasoning":
-            lines = [item_ev("response.reasoning_text.done", text=cur_text)]
+            events = [item_ev("response.reasoning_text.done", text=cur_text)]
             item = _reasoning_item(cur_text, cur_id)
         else:
-            lines = [item_ev("response.output_text.done", logprobs=[], text=cur_text),
+            events = [item_ev("response.output_text.done", logprobs=[], text=cur_text),
                      item_ev("response.content_part.done",
                              part={"type": "output_text", "text": cur_text, "annotations": []})]
             item = _message_item(cur_text, cur_id)
-        lines.append(emit("response.output_item.done", output_index=out_index, item=item))
+        events.append(emit("response.output_item.done", output_index=out_index, item=item))
         output.append(item)
         out_index += 1
         cur = None
-        return lines
+        return events
 
     base = _response_obj(rid, created, model, req, [], None, "in_progress", None)
     yield emit("response.created", response=base)
@@ -278,19 +319,19 @@ async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoni
         async for e in gen.generate(prompt, common, reasoning=reasoning, types=types, mm=mm):
             if isinstance(e, ReasoningDelta):
                 if cur != "reasoning":
-                    for line in close_item() + open_item("reasoning"):
-                        yield line
+                    for event in close_item() + open_item("reasoning"):
+                        yield event
                 cur_text += e.text
                 yield item_ev("response.reasoning_text.delta", delta=e.text)
             elif isinstance(e, ContentDelta):
                 if cur != "message":
-                    for line in close_item() + open_item("message"):
-                        yield line
+                    for event in close_item() + open_item("message"):
+                        yield event
                 cur_text += e.text
                 yield item_ev("response.output_text.delta", logprobs=[], delta=e.text)
             elif isinstance(e, ToolCallDone):
-                for line in close_item():
-                    yield line
+                for event in close_item():
+                    yield event
                 fid = new_id("fc")
                 yield emit("response.output_item.added", output_index=out_index,
                            item=_function_item(e.call_id, e.name, "", fid, "in_progress"))
@@ -305,21 +346,24 @@ async def _sse(prompt: list[int], common: Common, req: ResponsesRequest, reasoni
                 out_index += 1
             elif isinstance(e, Finish):
                 r, fr = e.request, e.finish_reason
-        if fr == "error":
-            raise RuntimeError("the engine failed this request; see the server log")
-    except Exception as exc:
-        for line in close_item():
-            yield line
-        base["status"], base["error"] = "failed", {"code": "server_error", "message": str(exc)}
-        yield emit("response.failed", response=base)
+        if r is None or fr == "error":
+            raise HTTPException(500, "the engine failed this request; see the server log")
+    except Exception:
+        if not req.stream:
+            raise
+        log.exception("Response stream failed")
+        for event in close_item():
+            yield event
+        error = {"code": "server_error", "message": "The request failed. See the server log."}
+        yield emit("response.failed", response={**base, "status": "failed", "error": error})
         return
 
-    for line in close_item():
-        yield line
+    for event in close_item():
+        yield event
     if not any(it["type"] in ("message", "function_call") for it in output):
-        for line in open_item("message") + close_item():
-            yield line
+        for event in open_item("message") + close_item():
+            yield event
     status, incomplete = _status(fr)
-    usage = _usage(len(prompt), r) if r else None
+    usage = _usage(len(prompt), r, reasoning)
     final = _response_obj(rid, created, model, req, output, usage, status, incomplete)
-    yield emit("response.completed", response=final)
+    yield emit(f"response.{status}", response=final)

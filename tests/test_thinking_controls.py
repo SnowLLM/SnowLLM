@@ -36,6 +36,21 @@ def state(required=True):
 
 
 class ThinkingControlsTests(unittest.TestCase):
+    def test_template_receives_boolean_thinking_switch(self):
+        for value, enabled in (({"type": "adaptive"}, True), ({"type": "enabled"}, True),
+                               ({"type": "disabled"}, False), ("off", False), (0, False)):
+            fields = {"thinking": value}
+            for req in (ChatRequest(messages=[], **fields),
+                        ChatRequest(messages=[], chat_template_kwargs=fields),
+                        ResponsesRequest(input="Hi", chat_template_kwargs=fields)):
+                with self.subTest(value=value, request=type(req).__name__):
+                    options = req.template_kwargs()
+                    self.assertIs(options["thinking"], enabled)
+                    self.assertIs(options["enable_thinking"], enabled)
+        options = ResponsesRequest(input="Hi", reasoning={"effort": " NONE "}).template_kwargs()
+        self.assertIs(options["enable_thinking"], False)
+        self.assertEqual(options["reasoning_effort"], "none")
+
     def test_effort_levels_declared_on_a_normalized_template_variable(self):
         source = """
         {% if enable_thinking %}
