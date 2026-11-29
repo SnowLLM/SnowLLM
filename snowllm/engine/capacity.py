@@ -70,7 +70,8 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room):
     cache += snapshots * cache_snapshot_each
     report.values.update(context=int(kv.get('ctx') or r.ctx_cap), requests=r.max_num_seqs,
         chunk=r.max_prefill_tokens, slots=r.slots_per_request, weights=weights,
-        host_weights=host_weights, cache=cache, cache_100k=cache_100k, linear=linear,
+        host_weights=host_weights + int(kv.get('draft_host_weight_bytes') or 0),
+        cache=cache, cache_100k=cache_100k, linear=linear,
         snapshot_each=snapshot_each, cache_snapshot_each=cache_snapshot_each, fixed_workspace=fixed_workspace,
         other=other, snapshots=snapshot_bytes, snapshot_count=snapshots, workspace=workspace,
         total=weights + resident + cache + linear + other + snapshot_bytes + workspace + vision,

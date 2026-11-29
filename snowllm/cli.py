@@ -224,7 +224,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     kv = dict(ctx=max_model_len, slots=max_num_seqs, max_images=limit_mm_per_prompt,
               util=gpu_memory_utilization,
               chunk=prefill_chunk, reserve=draft.load_peak_bytes,
-              draft_weight_bytes=draft.device_bytes,
+              draft_weight_bytes=draft.device_bytes, draft_host_weight_bytes=draft.host_bytes,
               taps=draft.geo.tap_layers if dflash else (), draft_geo=draft.geo,
               draft_workspace=draft.workspace,
               prefix_ratio=prefix_memory_ratio, kv_int8=kv_int8,
@@ -319,7 +319,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     report = memory_report()
     if report is not None and report.values:
         report.ready(weights=model.device_map.device_bytes + draft.device_bytes,
-                     host_weights=model.device_map.host_bytes, workspace=engine.runner.act_bytes,
+                     host_weights=model.device_map.host_bytes + draft.host_bytes, workspace=engine.runner.act_bytes,
                      snapshot_count=engine.runner.prefix_slots, device_used=total-free)
         if host_alloc:
             report.values['host_allocated'] = allocation.allocated_bytes()

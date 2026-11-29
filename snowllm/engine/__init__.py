@@ -214,6 +214,7 @@ class DraftPlan:
     load_peak_bytes: int = 0
     workspace: DraftWorkspace | None = None
     host_load_peak_bytes: int = 0
+    host_bytes: int = 0
 
 
 def plan_draft(path: str | None, geo: DraftGeometry = None, *, candidate_search=False) -> DraftPlan:
@@ -233,7 +234,7 @@ def draft_load_peak_bytes(path: str | None, geo: DraftGeometry = None) -> int:
     return plan_draft(path, geo).load_peak_bytes
 
 
-def _dspark_weight_plan(path: str, geo: DraftGeometry) -> tuple[int, int, DraftWorkspace | None, int]:
+def _dspark_weight_plan(path: str, geo: DraftGeometry) -> tuple[int, int, DraftWorkspace | None, int, int]:
     import pathlib
 
     from ..checkpoint.gguf.files import is_gguf_file
@@ -243,7 +244,7 @@ def _dspark_weight_plan(path: str, geo: DraftGeometry) -> tuple[int, int, DraftW
     p = pathlib.Path(path).expanduser()
     side = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
     if side is None:
-        return 0, 0, None, 0
+        return 0, 0, None, 0, 0
     with GGUFReader(side) as rd:
         return dspark.weight_plan(rd, geo)
 

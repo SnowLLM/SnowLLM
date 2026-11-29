@@ -147,9 +147,10 @@ class DSparkWorkspaceTests(unittest.TestCase):
 
         before = ops.host_pinned_bytes()
         with patch('snowllm.models.deepseek_v4.dspark.load', side_effect=load):
-            device, peak, workspace, host = weight_plan(reader, geo)
+            device, peak, workspace, host_peak, resident = weight_plan(reader, geo)
         self.assertEqual(device, 0)
-        self.assertEqual(host, _host_buffer_size(8192) + _host_buffer_size(4096) + reader._io_bytes)
+        self.assertEqual(resident, 4096)
+        self.assertEqual(host_peak, _host_buffer_size(8192) + _host_buffer_size(resident) + reader._io_bytes)
         self.assertEqual(workspace.draft.weight.numel(), 4096)
         self.assertEqual(ops.host_pinned_bytes(), before)
 
