@@ -190,10 +190,11 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         model = root / "Tiny"
         model.mkdir()
         (model / "config.json").write_text('{}')
-        (model / "weights.bin").write_bytes(b'1234')
+        (model / "model.safetensors").write_bytes(b'1234')
         external = Path(self.tmp.name) / "external"
         external.mkdir()
         (external / "config.json").write_text('{}')
+        (external / "model.safetensors").touch()
         linked = root / "linked"
         linked.symlink_to(external, target_is_directory=True)
         for path in (root, external, linked):
@@ -211,7 +212,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                                      base_url="http://127.0.0.1") as client:
             rows = (await client.get('/daemon/local-models')).json()['models']
             row = next(row for row in rows if row['name'] == 'Tiny')
-            self.assertEqual(row['bytes'], sum(p.stat().st_blocks * 512 if hasattr(p.stat(), 'st_blocks') else p.stat().st_size for p in (model / 'config.json', model / 'weights.bin')))
+            self.assertEqual(row['bytes'], sum(p.stat().st_blocks * 512 if hasattr(p.stat(), 'st_blocks') else p.stat().st_size for p in (model / 'config.json', model / 'model.safetensors')))
             self.assertTrue(row['deletable'])
             self.assertFalse(next(row for row in rows if row['name'] == 'linked')['deletable'])
             self.assertEqual((await client.post('/daemon/models/delete', json={'path': str(external)})).status_code, 409)
