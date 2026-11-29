@@ -8,6 +8,8 @@ that the template both names and accepts when rendering a user message.
 from jinja2 import TemplateError, nodes
 from transformers.utils.chat_template_utils import _compile_jinja_template
 
+from .protocol import thinking_switch
+
 
 def thinking_capabilities(tokenizer, *, required: bool = False) -> dict:
     if required:
@@ -104,11 +106,7 @@ def thinking_capabilities(tokenizer, *, required: bool = False) -> dict:
 
 def thinking_disabled(options: dict) -> bool:
     for name in ("enable_thinking", "thinking"):
-        value = options.get(name)
-        if isinstance(value, dict):
-            value = value.get("type")
-        if (value is False or value == 0 or isinstance(value, str)
-                and value.strip().lower() in ("false", "off", "disabled")):
+        if thinking_switch(options.get(name)) is False:
             return True
     effort = options.get("reasoning_effort")
     return isinstance(effort, str) and effort.strip().lower() == "none"

@@ -52,6 +52,20 @@ class ChatMessage(BaseModel):
 THINK_FIELDS = ("enable_thinking", "thinking", "reasoning_effort", "preserve_thinking")
 
 
+def thinking_switch(value):
+    if isinstance(value, dict):
+        value = value.get("type")
+    if isinstance(value, (bool, int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if name in ("false", "off", "disabled"):
+            return False
+        if name in ("true", "on", "enabled", "adaptive"):
+            return True
+    return value
+
+
 class ChatRequest(Common):
     messages: list[ChatMessage]
     max_completion_tokens: int | None = Field(None, ge=1)
@@ -68,12 +82,12 @@ class ChatRequest(Common):
         kw = dict(self.chat_template_kwargs)
         for f in THINK_FIELDS:
             v = getattr(self, f, None)
-            if isinstance(v, dict):
-                v = v.get("type") == "enabled"
             if v is not None:
                 kw.setdefault(f, v)
         # enable_thinking and thinking name one switch; an effort sets it too ("none" off).
-        switch = kw.get("enable_thinking", kw.get("thinking"))
+        switch = thinking_switch(kw.get("enable_thinking", kw.get("thinking")))
+        if isinstance(effort := kw.get("reasoning_effort"), str) and effort.strip().lower() == "none":
+            kw["reasoning_effort"] = "none"
         if switch is None and "reasoning_effort" in kw:
             switch = str(kw["reasoning_effort"]).lower() != "none"
         if switch is not None:
