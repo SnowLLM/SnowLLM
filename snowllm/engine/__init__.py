@@ -111,13 +111,14 @@ def _draft_geometry(path: str) -> DFlashGeometry:
     from ..checkpoint.gguf import GGUF
     from ..checkpoint.gguf import dflash as dflash_gguf
     from ..checkpoint.gguf import dspark as dspark_gguf
+    from ..checkpoint.gguf.files import is_gguf_file
     from ..checkpoint.gguf.source import find_dspark_gguf
     from ..models.geometry import DSparkGeometry
 
     p = pathlib.Path(path).expanduser()
     if not p.exists():
         raise SnowLLMError(f'draft model path does not exist: {p}. Download the complete recipe, including its draft weights.')
-    gguf = find_dspark_gguf(p) if p.is_dir() else (p if p.suffix == ".gguf" else None)
+    gguf = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
     if gguf is None and p.is_dir():
         gguf = dflash_gguf.find_gguf(p)
     if gguf is not None:
@@ -235,11 +236,12 @@ def draft_load_peak_bytes(path: str | None, geo: DraftGeometry = None) -> int:
 def _dspark_weight_plan(path: str, geo: DraftGeometry) -> tuple[int, int, DraftWorkspace | None, int]:
     import pathlib
 
+    from ..checkpoint.gguf.files import is_gguf_file
     from ..checkpoint.gguf.source import GGUFReader, find_dspark_gguf
     from ..models.deepseek_v4 import dspark
 
     p = pathlib.Path(path).expanduser()
-    side = find_dspark_gguf(p) if p.is_dir() else (p if p.suffix == ".gguf" else None)
+    side = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
     if side is None:
         return 0, 0, None, 0
     with GGUFReader(side) as rd:
@@ -251,11 +253,12 @@ def _draft_source(path: str, dry: bool = True) -> "DraftSource | None":
 
     from ..checkpoint.gguf import dflash as dflash_gguf
     from ..checkpoint.reader import Shard
+    from ..checkpoint.gguf.files import is_gguf_file
     from ..checkpoint.gguf.source import find_dspark_gguf
 
     p = pathlib.Path(path).expanduser()
     gguf = ((find_dspark_gguf(p) or dflash_gguf.find_gguf(p)) if p.is_dir()
-            else (p if p.suffix == ".gguf" else None))
+            else (p if is_gguf_file(p) else None))
     if gguf is not None:
         return dflash_gguf.GGUFDraftSource(gguf)
     f = p / "model.safetensors" if p.is_dir() else p

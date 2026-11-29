@@ -12,7 +12,7 @@ from ..._platform import release_device_cache
 from ..reader import FileReader, TensorMapping, note_bytes
 from . import GGUF, part_number
 from .sequential import _ACTIVE
-from .files import SIDECARS, models_in, gguf_dir, find_gguf
+from .files import SIDECARS, models_in, gguf_dir, find_gguf, sidecars_in
 from . import qwen4exp as qwen4exp_names
 from .dequant import dequantize, fp8_32x32, supported, supported_names
 from .names import (
@@ -43,12 +43,12 @@ RESHAPE = {
 
 def find_mtp_gguf(root: str | pathlib.Path) -> pathlib.Path | None:
     root = pathlib.Path(root)
-    got = sorted(root.glob("mtp-*.gguf")) or sorted(root.glob("*/mtp-*.gguf"))
+    got = sidecars_in(root, "mtp-") or sidecars_in(root, "mtp-", "*/*")
     return got[0] if got else None
 
 
 def find_dspark_gguf(root: str | pathlib.Path) -> pathlib.Path | None:
-    got = sorted(pathlib.Path(root).glob("dspark-*.gguf"))
+    got = sidecars_in(pathlib.Path(root), "dspark-")
     if len(got) > 1:
         raise SnowLLMError(f"{root} holds {len(got)} DSpark drafters and picking one by name "
                            f"would be luck: {', '.join(p.name for p in got)}. Name the one you "
@@ -69,7 +69,7 @@ def find_mmproj(root: str | pathlib.Path, selected: str | None = None) -> pathli
         if not path.is_file():
             raise SnowLLMError(f"selected vision head is missing: {path}")
         return path
-    got = sorted(pathlib.Path(root).glob("mmproj-*.gguf"))
+    got = sidecars_in(pathlib.Path(root), "mmproj-")
     return got[0] if got else None
 
 

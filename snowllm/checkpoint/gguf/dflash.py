@@ -7,7 +7,8 @@ import torch
 
 from ..._capi import SnowLLMError
 from ...models.geometry import DFlashGeometry
-from . import GGUF
+from . import GGUF, part_number
+from .files import gguf_files
 from .source import GGUFReader
 
 ARCH = "dflash"
@@ -58,7 +59,8 @@ def translate(key: str) -> str | None:
 
 def find_gguf(root: str | pathlib.Path) -> pathlib.Path | None:
     """The one .gguf in a drafter's directory, or None. Named files are the caller's business."""
-    got = sorted(p for p in pathlib.Path(root).glob("*.gguf") if not p.name.startswith("dspark-"))
+    got = sorted(p for p in gguf_files(pathlib.Path(root))
+                 if not p.name.lower().startswith("dspark-") and part_number(p.name) in (None, 1))
     if len(got) > 1:
         raise SnowLLMError(f"{root} holds {len(got)} GGUF drafters and picking one by name would "
                            f"be luck: {', '.join(p.name for p in got)}. Name the one you want "
