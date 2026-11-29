@@ -135,10 +135,28 @@ class ModelDirectoryLookupTests(unittest.TestCase):
         (dest / 'model.gguf.snowllm-part').write_bytes(b'data')
         self.assertEqual(recipes.local_copy(self.recipe, self.roots), (dest, recipes.INCOMPLETE))
 
+    def test_format_follows_weights_when_gguf_has_hf_metadata(self):
+        from snowllm.checkpoint.tokenizer import is_gguf
+
+        dest = self.recipe.path(self.roots[0])
+        dest.mkdir()
+        (dest / 'config.json').write_text('{}')
+        self.assertFalse(recipes.loadable(dest))
+        (dest / 'model.gguf').touch()
+        self.assertTrue(recipes.loadable(dest))
+        self.assertTrue(is_gguf(dest))
+        for name in ('model.safetensors', 'model.safetensors.index.json'):
+            with self.subTest(name=name):
+                path = dest / name
+                path.touch()
+                self.assertFalse(is_gguf(dest))
+                path.unlink()
+
     def test_nested_gguf_requires_all_main_shards(self):
         dest = self.recipe.path(self.roots[0])
         quant = dest / 'Q4'
         quant.mkdir(parents=True)
+        (dest / 'config.json').write_text('{}')
         (dest / 'mmproj-BF16.gguf').touch()
         (quant / 'model-00002-of-00003.gguf').touch()
         self.assertFalse(recipes.loadable(dest))
