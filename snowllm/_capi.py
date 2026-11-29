@@ -174,7 +174,7 @@ except OSError as exc:
     raise SnowLLMError(f"cannot load kernel library {_lib_path}: {exc}") from exc
 _lib_path = lib._name
 
-ABI_VERSION = 94
+ABI_VERSION = 95
 
 
 def _check_abi() -> int:
@@ -726,8 +726,9 @@ _SIGS += [
     ("snowllm_vision_projection", c_int, [P]*5 + [c_int64]*3 + [S]),
     ("snowllm_auxiliary_gemm_half_preferred", c_int, [c_int64]*3),
     ("snowllm_auxiliary_transpose_preferred", c_int, [P, P, c_int]),
-    ("snowllm_auxiliary_convolution_path", c_int, [c_int]*3 + [c_int64]*11),
-    ("snowllm_auxiliary_pointwise_channels_last", c_int, [c_int64]*5 + [c_int]*3 + [c_int64]*2 + [c_int]*3),
+    ("snowllm_convolution_plan", c_char_p, [P]*5),
+    ("snowllm_convolution_execute", c_char_p, [P]*8 + [S]),
+    ("snowllm_convolution_destroy", None, [P]),
     ("snowllm_vq_moe_normalized_supported", c_int, [c_int64]*3),
     ("snowllm_vq_moe_workspace_bytes", c_int64, [c_int64]*5),
     ("snowllm_vq_moe_normalized_workspace_bytes", c_int64, [c_int64]*5),
@@ -752,6 +753,7 @@ _SIGS += [sig for sig in (
      [P, P, P, c_int64, c_int64, P, P, c_int64, P, c_int64]),
     ("snowllm_disk_proxy_graph_buffers", c_int, [P, P, c_int, P]),
     ("snowllm_disk_proxy_graph_status", c_int, [P]),
+    ("snowllm_disk_weight_plane", c_int, [c_int]*3 + [c_int64]*4 + [P]),
     ("snowllm_disk_proxy_create", P, [c_int, c_int, P, P, c_int64, P, P, c_int64, P]),
     ("snowllm_disk_proxy_layer", c_int, [P, P, P, c_int, P, c_int, P, c_int, c_int64]),
     ("snowllm_disk_proxy_overflow", c_int, [P, c_int, P, c_int, c_int, P]),

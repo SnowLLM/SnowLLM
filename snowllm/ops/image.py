@@ -8,10 +8,12 @@ import torch
 from torch.utils._pytree import tree_leaves
 
 from .allocation import add_into, empty, active_arena
-from .metadata import index_copy as index_copy
+from .miopen import convolution as plan_convolution
 from .operation import operator
+from .metadata import index_copy as index_copy
 from .._capi import check, lib
 from ._common import _p, _stream, drying
+from .arena import Arena
 
 
 def pair(value):
@@ -78,23 +80,25 @@ def concatenate(values, dim=1):
     return evaluate(torch.cat, shape, (values,), {"dim": dim}, dtype=values[0].dtype)
 
 
+_ACTIVATIONS = {
+    None: 0,
+    "relu": 4,
+    "silu": 5,
+    "sigmoid": 9,
+    "hardsigmoid": 11,
+    "paddle_hsigmoid": 7,
+    "paddle_hswish": 12,
+    "hardswish": 6,
+    "gelu": 2,
+    "tanh": 10,
+}
+
+
 @operator
 def activation(x, kind, scale=None, shift=None):
     if kind is None and scale is None and shift is None:
         return x
     out = empty(x.shape, dtype=x.dtype, device=x.device)
-    acts = {
-        None: 0,
-        "relu": 4,
-        "silu": 5,
-        "sigmoid": 9,
-        "hardsigmoid": 11,
-        "paddle_hsigmoid": 7,
-        "paddle_hswish": 12,
-        "hardswish": 6,
-        "gelu": 2,
-        "tanh": 10,
-    }
     if (
         x.dtype == torch.float16
         and kind in ("relu", "silu", "gelu", "sigmoid", "hardsigmoid")
@@ -130,7 +134,7 @@ def activation(x, kind, scale=None, shift=None):
             channels,
             inner,
             {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}[x.dtype],
-            (kind if isinstance(kind, int) else acts[kind]),
+            (kind if isinstance(kind, int) else _ACTIVATIONS[kind]),
             _stream(),
         ),
         "image_activation",
@@ -153,6 +157,9 @@ def convolution(
     scale=None,
     shift=None,
     act=None,
+    _config=0,
+    _allow_pointwise=True,
+    _allow_depthwise=True,
 ):
     stride, padding, dilation, output_padding = (
         pair(stride),
@@ -160,6 +167,15 @@ def convolution(
         pair(dilation),
         pair(output_padding),
     )
+    if x.ndim != 4 or weight.ndim != 4 or groups <= 0:
+        raise ValueError("expected 4D input and weight and positive groups")
+    if x.device.type not in ("cuda", "meta") or x.dtype not in (torch.float16, torch.float32):
+        raise ValueError("convolution requires FP16 or FP32 input on GPU or meta")
+    if drying() is None and any(v.device != x.device for v in (weight, bias, scale, shift) if v is not None):
+        raise ValueError("convolution tensors must share a device")
+    if (len(stride) != 2 or len(padding) != 2 or len(dilation) != 2 or len(output_padding) != 2
+            or min(*stride, *dilation) < 1 or min(*padding, *output_padding) < 0):
+        raise ValueError("invalid 2D convolution geometry")
     kernel = weight.shape[2:]
     spatial = tuple(
         (size - 1) * step - 2 * pad + k
@@ -175,38 +191,48 @@ def convolution(
     if transpose:
         spatial = tuple(n + p for n, p in zip(spatial, output_padding))
     channels = weight.shape[1] * groups if transpose else weight.shape[0]
-    acts = {None: 0, "relu": 4, "silu": 5, "gelu": 2, "sigmoid": 9}
-    path = lib.snowllm_auxiliary_convolution_path(
-        x.dtype == torch.float32, transpose, acts.get(act, -1), groups, x.shape[1], channels,
-        *kernel, *stride, *padding, *dilation)
-    if path == 1:
-        return pointwise_f32(x, weight, bias, scale, shift, acts[act])
-    if path == 2:
-        return depthwise_conv(x, weight, bias, scale, shift, stride[0], acts[act])
-    out = empty((x.shape[0], channels, *spatial), dtype=x.dtype, device=x.device)
-    from .miopen import convolution as plan_convolution
 
-    x = dense(x)
-    plan = plan_convolution(
-        tuple(x.shape),
-        tuple(weight.shape),
-        tuple(out.shape),
-        x.dtype,
-        stride,
-        padding,
-        dilation,
-        groups,
-        transpose,
-        torch.cuda.current_device(),
-    )
+    if (x.shape[1] % groups or channels % groups or min(*x.shape, *weight.shape, *spatial) < 1
+            or x.shape[1] != (weight.shape[0] if transpose else weight.shape[1] * groups)):
+        raise ValueError("incompatible input, weight or groups for 2D convolution")
+    if weight.dtype != x.dtype or bias is not None and bias.numel() != channels:
+        raise ValueError("convolution weight dtype or number of bias channels does not match")
+    for vector in (scale, shift):
+        if vector is not None and (vector.dtype != torch.float32 or vector.numel() != channels):
+            raise ValueError("convolution affine parameters must be FP32 vectors of output channels")
+
+    def address(tensor):
+        if tensor.is_meta:
+            return tensor.storage_offset() * tensor.element_size()
+        return tensor.data_ptr()
+
+    fp32_bias = bias is not None and bias.dtype != x.dtype
+    shape = (x.shape[0], channels, *spatial)
+    device = x.device.index if x.is_cuda else torch.cuda.current_device()
+    plan = plan_convolution(device, tuple(x.shape), tuple(weight.shape), shape, stride, padding, dilation,
+                            groups, {torch.float32: 0, torch.float16: 1}[x.dtype], transpose,
+                            act if isinstance(act, int) else _ACTIVATIONS[act],
+                            x.is_contiguous(memory_format=torch.channels_last),
+                            weight.is_contiguous() and (bias is None or bias.is_contiguous()), fp32_bias,
+                            scale is not None or shift is not None, _config, _allow_pointwise, _allow_depthwise,
+                            math.gcd(address(x), address(weight), Arena.ALIGN))
+    out = empty(shape, dtype=x.dtype, device=x.device)
     arena = active_arena()
     with arena.frame() if arena is not None else contextlib.nullcontext():
-        workspace = empty((plan.workspace,), dtype=torch.uint8, device=x.device)
-        if out.device.type != "meta":
-            plan(x, weight, out, workspace)
-    if bias is not None:
-        out = add(out, bias[None, :, None, None])
-    return activation(out, act, scale, shift)
+        x = dense(x) if plan.dense_input else x
+        weight = dense(weight)
+        if fp32_bias and bias.dtype != torch.float32:
+            bias = cast(bias, torch.float32)
+        bias, scale, shift = (dense(v) if v is not None else None for v in (bias, scale, shift))
+        workspace = empty(plan.workspace, dtype=torch.uint8, device=x.device) if plan.workspace else None
+        if out.device.type != "meta" and drying() is None:
+            plan(x, weight, bias, scale, shift, out, workspace)
+    return out
+
+
+def batch_norm_affine(weight, bias, mean, variance, eps):
+    scale = weight * torch.rsqrt(variance + eps)
+    return scale, bias - mean * scale
 
 
 @operator
@@ -313,11 +339,6 @@ def pool(x, kernel, stride=None, *, padding=0, ceil=False, average=False):
                 x, kernel, stride, padding, (1, 1), ceil, out=out, indices=indices
             )
     return out
-
-
-def batch_norm_affine(weight, bias, mean, variance, eps):
-    scale = weight * torch.rsqrt(variance + eps)
-    return scale, bias - mean * scale
 
 
 def adaptive_pool(x, size=(1, 1)):
@@ -555,35 +576,7 @@ def prepare_input(x, dtype, admit=None):
 
 @operator
 def pointwise_f32(x, weight, bias=None, scale=None, shift=None, act=0, config=0):
-    if (x.dtype == torch.float32 and x.ndim == weight.ndim == 4
-            and lib.snowllm_auxiliary_pointwise_channels_last(
-                x.shape[1], *weight.shape, x.is_contiguous(memory_format=torch.channels_last),
-                weight.is_contiguous(), bias is None or bias.is_contiguous(), x.storage_offset(),
-                weight.storage_offset(), scale is not None or shift is not None, act, config)):
-        return pointwise_64_8_f32(x, weight, bias)
-    x = dense(x)
-    out = empty(
-        (x.shape[0], weight.shape[0], *x.shape[2:]), dtype=x.dtype, device=x.device
-    )
-    check(
-        lib.snowllm_auxiliary_pointwise_f32(
-            _p(x),
-            _p(weight),
-            _p(bias),
-            _p(scale),
-            _p(shift),
-            _p(out),
-            x.shape[0],
-            x.shape[1],
-            math.prod(x.shape[2:]),
-            weight.shape[0],
-            act,
-            config,
-            _stream(),
-        ),
-        "image_pointwise",
-    )
-    return out
+    return convolution(x, weight, bias, scale=scale, shift=shift, act=act, _config=config)
 
 
 @operator

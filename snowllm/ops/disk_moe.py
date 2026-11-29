@@ -79,28 +79,20 @@ class Layout:
         return sum(align(p.width * p.groups) for p in self.planes(mode))
 
 
-def dense_plane(t, count, tail=0):
-    size, rest = divmod(t.nbytes - tail, count)
-    if rest or size <= 0:
-        raise SnowLLMError('expert storage does not divide into equal slabs')
-    return Plane(size, tail=tail)
+def weight_plane(tensor, count, kind, index, fmt=0, columns=0, stride=0):
+    values = (ctypes.c_int64 * 4)()
+    if lib.snowllm_disk_weight_plane(kind, fmt, index, tensor.nbytes, count, columns, stride, values):
+        raise SnowLLMError('invalid disk expert weight layout')
+    return Plane(*values)
 
 
 def standard_planes(weight, scale, count, columns):
+    buffers = tensors(weight, scale)
     if isinstance(weight, LowBitExpertWeight):
-        unit = 16 if weight.fmt == 2 else 4 if weight.fmt == 0 else 8
-        planes = []
-        for tensor, unit in zip((weight.p0, weight.p1, weight.p2),
-                                (unit, 1 if weight.fmt == 2 else 4, 2)):
-            if tensor is not None:
-                groups, rest = divmod(tensor.nbytes, unit * weight.stride)
-                if rest:
-                    raise SnowLLMError('invalid low-bit expert plane')
-                planes.append(Plane(columns * unit, groups, (weight.stride - columns * count) * unit))
-        return tuple(planes)
-    if isinstance(weight, KQuantExpertWeight):
-        return dense_plane(weight.quant, count, 4), dense_plane(weight.meta, count)
-    return tuple(dense_plane(t, count) for t in (weight, scale) if t is not None)
+        return tuple(weight_plane(t, count, 1, i, weight.fmt, columns, weight.stride)
+                     for i, t in enumerate(buffers))
+    kind = 2 if isinstance(weight, KQuantExpertWeight) else 0
+    return tuple(weight_plane(t, count, kind, i) for i, t in enumerate(buffers))
 
 
 def tensors(weight, scale):
@@ -664,7 +656,7 @@ def bind_inkling(module, layer):
         return
     e = module.router.shape[0]
     def planes(proj):
-        return tuple(dense_plane(t, e, 4 if i == 0 and proj.meta is not None else 0)
+        return tuple(weight_plane(t, e, 2 if proj.meta is not None else 0, i)
                      for i, t in enumerate(inkling_buffers(proj)))
     layout = Layout(e, planes(module.gate_up), planes(module.down))
     if isinstance(build, Catalog):
