@@ -147,13 +147,21 @@ class _Cursor:
         return self.scalar(fmt)
 
 
-_SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<no>\d{5})-of-(?P<total>\d{5})\.gguf$")
-_RANGE_RE = re.compile(r"^(?P<stem>.+\.gguf)\.part(?P<no>\d+)-of-(?P<total>\d+)$")
+_SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<no>\d{5})-of-(?P<total>\d{5})(?i:\.gguf)$")
+_RANGE_RE = re.compile(r"^(?P<stem>.+(?i:\.gguf))\.part(?P<no>\d+)-of-(?P<total>\d+)$")
 
 
 def part_number(name: str) -> int | None:
     m = _SPLIT_RE.match(name) or _RANGE_RE.match(name)
     return int(m["no"]) if m else None
+
+
+def unsharded_name(name: str) -> str:
+    if m := _SPLIT_RE.match(name):
+        return m["stem"] + pathlib.Path(name).suffix
+    if m := _RANGE_RE.match(name):
+        return m["stem"]
+    return name
 
 
 def split_parts(path: pathlib.Path) -> list[pathlib.Path]:
@@ -169,7 +177,7 @@ def split_parts(path: pathlib.Path) -> list[pathlib.Path]:
     if not m:
         return [path]
     total = int(m["total"])
-    parts = [path.with_name(f"{m['stem']}-{i:05d}-of-{total:05d}.gguf")
+    parts = [path.with_name(f"{m['stem']}-{i:05d}-of-{total:05d}{path.suffix}")
              for i in range(1, total + 1)]
     missing = [p.name for p in parts if not p.exists()]
     if missing:

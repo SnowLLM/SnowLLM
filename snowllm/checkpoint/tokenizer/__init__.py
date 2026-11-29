@@ -8,8 +8,9 @@ if TYPE_CHECKING:
 
 
 def is_gguf(root: pathlib.Path) -> bool:
+    from .. import has_safetensors
     from ..gguf.files import gguf_dir, models_in
-    return not (root / "config.json").exists() and bool(models_in(gguf_dir(root)))
+    return not has_safetensors(root) and bool(models_in(gguf_dir(root)))
 
 
 def load_tokenizer(root: pathlib.Path) -> "tuple[PreTrainedTokenizerBase, tuple[int, ...]]":

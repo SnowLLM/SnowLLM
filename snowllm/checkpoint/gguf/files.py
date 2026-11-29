@@ -2,14 +2,27 @@
 import pathlib
 
 from ...errors import SnowLLMError
-from . import part_number
+from . import part_number, unsharded_name
 
 SIDECARS = ("mmproj", "mtp-", "dspark-")
 
 
+def is_gguf_file(path: pathlib.Path) -> bool:
+    return path.suffix.lower() == ".gguf" or part_number(path.name) is not None
+
+
+def gguf_files(root: pathlib.Path, pattern: str = "*") -> list[pathlib.Path]:
+    return [p for p in root.glob(pattern) if is_gguf_file(p) and p.is_file()]
+
+
+def sidecars_in(root: pathlib.Path, prefix: str, pattern: str = "*") -> list[pathlib.Path]:
+    return sorted(p for p in gguf_files(root, pattern)
+                  if p.name.lower().startswith(prefix) and part_number(p.name) in (None, 1))
+
+
 def models_in(d: pathlib.Path) -> list:
-    return [p for p in (*d.glob("*.[gG][gG][uU][fF]"), *d.glob("*.[gG][gG][uU][fF].part*-of-*"))
-            if not p.name.lower().startswith(SIDECARS) and not p.name.lower().endswith(".vision.gguf")]
+    return [p for p in gguf_files(d)
+            if not p.name.lower().startswith(SIDECARS) and not unsharded_name(p.name).lower().endswith(".vision.gguf")]
 
 
 def gguf_dir(root: pathlib.Path) -> pathlib.Path:

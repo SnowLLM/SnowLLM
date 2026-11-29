@@ -428,6 +428,7 @@ def main() -> int:
         directory = soon.path(root)
         directory.mkdir()
         (directory / "config.json").write_bytes(SMALL)
+        (directory / "model.safetensors").write_bytes(SMALL)
         check("existing local weights do not bypass coming soon",
               recipes.loadable(directory) and _raises(recipes.checkpoint, soon.id))
         recipes.write_manifest(soon, directory, [])

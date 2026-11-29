@@ -142,6 +142,8 @@ def sampling_defaults(root: pathlib.Path) -> dict[str, float | int]:
         path = root / "generation_config.json"
         cfg = json.loads(path.read_text()) if path.exists() else {}
         raw = {n: cfg.get(n) for n in ("temperature", "top_p", "top_k")}
+        if cfg.get("do_sample") is False:
+            raw["temperature"] = 0.0
     return {k: int(v) if k == "top_k" else round(float(v), 6) for k, v in raw.items()
             if v is not None}
 

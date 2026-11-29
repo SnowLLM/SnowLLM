@@ -135,10 +135,52 @@ class ModelDirectoryLookupTests(unittest.TestCase):
         (dest / 'model.gguf.snowllm-part').write_bytes(b'data')
         self.assertEqual(recipes.local_copy(self.recipe, self.roots), (dest, recipes.INCOMPLETE))
 
+    def test_format_follows_weights_when_gguf_has_hf_metadata(self):
+        from snowllm.checkpoint.tokenizer import is_gguf
+
+        dest = self.recipe.path(self.roots[0])
+        dest.mkdir()
+        (dest / 'config.json').write_text('{}')
+        self.assertFalse(recipes.loadable(dest))
+        (dest / 'model.gguf').touch()
+        self.assertTrue(recipes.loadable(dest))
+        self.assertTrue(is_gguf(dest))
+        single = dest / 'model.safetensors'
+        single.touch()
+        self.assertFalse(is_gguf(dest))
+        single.unlink()
+        (dest / 'model.safetensors.index.json').write_text(
+            json.dumps({'weight_map': {'a': 'weights/part1.safetensors', 'b': 'weights/part2.safetensors'}}))
+        (dest / 'weights').mkdir()
+        for i in (1, 2):
+            self.assertTrue(is_gguf(dest))
+            self.assertTrue(recipes.loadable(dest))
+            (dest / 'weights' / f'part{i}.safetensors').touch()
+        self.assertFalse(is_gguf(dest))
+        self.assertTrue(recipes.loadable(dest))
+
+    def test_missing_safetensors_shard_does_not_shadow_complete_copy(self):
+        recipe = recipes.Recipe({**self.recipe.raw, 'include': ['*.safetensors', 'config.json']})
+        shard_map = {'weight_map': {'a': 'part1.safetensors', 'b': 'part2.safetensors'}}
+        fast, archive = (recipe.path(root) for root in self.roots)
+        for dest in (fast, archive):
+            dest.mkdir()
+            (dest / 'config.json').write_text('{}')
+            (dest / 'model.safetensors.index.json').write_text(json.dumps(shard_map))
+            (dest / 'part1.safetensors').touch()
+        (archive / 'part2.safetensors').touch()
+        self.assertFalse(recipes.loadable(fast))
+        self.assertEqual(recipes.installed(recipe, self.roots), archive)
+        (fast / 'part2.safetensors').touch()
+        self.assertEqual(recipes.installed(recipe, self.roots), fast)
+        (fast / 'model.safetensors.index.json').write_text('{')
+        self.assertFalse(recipes.loadable(fast))
+
     def test_nested_gguf_requires_all_main_shards(self):
         dest = self.recipe.path(self.roots[0])
         quant = dest / 'Q4'
         quant.mkdir(parents=True)
+        (dest / 'config.json').write_text('{}')
         (dest / 'mmproj-BF16.gguf').touch()
         (quant / 'model-00002-of-00003.gguf').touch()
         self.assertFalse(recipes.loadable(dest))

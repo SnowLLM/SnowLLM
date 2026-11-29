@@ -8,6 +8,7 @@ import torch
 
 from snowllm._capi import SnowLLMError
 from snowllm.checkpoint.gguf import GGUF, TYPES
+from snowllm.checkpoint.gguf.files import find_gguf
 from snowllm.checkpoint.gguf.qwen4exp import projection_views
 from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
 
@@ -96,6 +97,16 @@ class FusedProjectionTests(unittest.TestCase):
                     self.assertEqual(sources[0].rows(key), sources[1].rows(key))
                     self.assertEqual(sources[0].quant_names(key), sources[1].quant_names(key))
 
+    def test_reads_tensors_from_uppercase_gguf_shards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for i in (1, 2):
+                path = root / f'model-{i:05d}-of-00002.GGUF'
+                checkpoint(path, [(f'tensor{i}', (1,), 0, struct.pack('<f', i))])
+            g = GGUF(find_gguf(root))
+            for i in (1, 2):
+                self.assertEqual(g.read(f'tensor{i}'), struct.pack('<f', i))
+
     def test_views_cross_byte_range_parts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -105,10 +116,11 @@ class FusedProjectionTests(unittest.TestCase):
             checkpoint(path, [(name, (512, 5), 21, raw)])
             cut = GGUF(path).file_offset(name) + TYPES[21].nbytes(3 * 512) + 13
             data = path.read_bytes()
-            parts = [root / f'model.gguf.part{i}-of-2' for i in (1, 2)]
+            path.unlink()
+            parts = [root / f'model.GgUf.part{i}-of-2' for i in (1, 2)]
             parts[0].write_bytes(data[:cut])
             parts[1].write_bytes(data[cut:])
-            g = GGUF(parts[0])
+            g = GGUF(find_gguf(root))
             projection_views(g)
             inject = 'blk.0.hc_attn_inject.weight'
             self.assertEqual(len(list(g.ranges(inject))), 2)

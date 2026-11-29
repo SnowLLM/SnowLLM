@@ -671,7 +671,8 @@ def shortfall(recipe: Recipe, dest: pathlib.Path) -> int:
 def loadable(path: pathlib.Path, recipe: Recipe | None = None) -> bool:
     if not path.is_dir():
         return False
-    if not (path / "config.json").is_file():
+    from ..checkpoint import has_safetensors
+    if not has_safetensors(path):
         from ..checkpoint.gguf import split_parts
         from ..checkpoint.gguf.files import find_gguf
         try:

@@ -35,7 +35,9 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         model = root / 'checkpoint.GGUF'
-        for name in (model.name, 'mmproj-Test.GGUF', 'mtp-Test.GGUF', 'checkpoint.vision.GGUF'):
+        for name in (model.name, 'mmproj-Test.GGUF', 'mtp-Test.GGUF', 'checkpoint.vision.GGUF',
+                     'a.vision-00001-of-00002.GGUF', 'a.vision-00002-of-00002.GGUF',
+                     'b.vision.gguf.part01-of-02', 'b.vision.gguf.part02-of-02'):
             (root / name).touch()
         ck('uppercase GGUF discovery excludes sidecars', models_in(root) == [model])
         ck('uppercase GGUF directory resolves the requested model', find_gguf(root) == model)
@@ -47,6 +49,25 @@ def main():
         else:
             ambiguous = False
         ck('mixed-case GGUF ambiguity is rejected', ambiguous)
+    from snowllm.checkpoint.gguf import dflash
+    from snowllm.checkpoint.gguf.source import find_dspark_gguf, find_mmproj, find_mtp_gguf
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        side = root / 'DSpark-Model.GgUf'
+        side.touch()
+        ck('mixed-case DSpark sidecar is found by directory', find_dspark_gguf(root) == side)
+        dflash_path = root / 'Model-DFlash.GGUF'
+        dflash_path.touch()
+        ck('mixed-case DFlash directory excludes its DSpark sidecar', dflash.find_gguf(root) == dflash_path)
+        vision = root / 'mmproj-model.GGUF'
+        vision.touch()
+        ck('uppercase vision tower is discovered', find_mmproj(root) == vision)
+        quant = root / 'quant'
+        quant.mkdir()
+        parts = [quant / f'MTP-model-{i:05}-of-00002.GGUF' for i in (1, 2)]
+        for p in parts:
+            p.touch()
+        ck('nested split MTP sidecar resolves to the first part', find_mtp_gguf(root) == parts[0])
     torch.manual_seed(42)
     _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
     for fmt, name, block, size in FORMATS:
