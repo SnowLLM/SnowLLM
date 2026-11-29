@@ -70,6 +70,31 @@ class SingleModelPathTests(unittest.IsolatedAsyncioTestCase):
             await first.close()
             await second.close()
 
+    def test_periodic_rates_use_the_clock_named_in_the_log(self):
+        module = async_engine_class()
+        engine = FakeEngine()
+        engine.blocks = SimpleNamespace(total=1)
+        engine.stats = lambda: SimpleNamespace(free_kv_blocks=1, running=0, waiting=0,
+            preemptions=0, cache_hits=0, cache_misses=0, prefill_tokens_saved=0)
+        api = module.AsyncEngine(engine, stats_interval=1)
+        try:
+            for exact, decode, expected_prefill, expected_decode in (
+                (False, 20, 10, 2), (True, 20, 50, 5), (True, 0, 50, 0),
+            ):
+                with self.subTest(exact=exact, decode=decode):
+                    engine.exact_stats = exact
+                    values = dict(prefill_tokens=100, prefill_seconds=2, decode_tokens=decode,
+                                  decode_seconds=4 if decode else 0, decode_rows=decode)
+                    engine.acct = SimpleNamespace(snapshot=lambda: values)
+                    api._last_stats = (10., dict.fromkeys(values, 0))
+                    with patch.object(module.time, "monotonic", return_value=20.), patch("builtins.print") as log:
+                        api._log_stats()
+                    line = log.call_args.args[0]
+                    self.assertIn(f"prefill {expected_prefill:7.1f} tok/s", line)
+                    self.assertIn(f"decode {expected_decode:7.1f} tok/s ({'step' if exact else 'wall'})", line)
+        finally:
+            asyncio.run(api.close())
+
     async def test_stream_can_start_after_the_request_finishes(self):
         engine = async_engine_class().AsyncEngine(FakeEngine())
         try:
