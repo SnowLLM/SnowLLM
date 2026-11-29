@@ -682,6 +682,10 @@ class Engine:
             system_prefix_len: int = 0, tool_draft: "MtpToolFormat | ToolHeaders | None" = None,
             lookup_passages: tuple[list[int], ...] = ()) -> Request:
         p = params or SamplingParams()
+        if len(prompt) == 0:
+            raise ValueError("prompt must contain at least one token")
+        if p.max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be positive")
         rope_factor = self.default_rope_factor if rope_factor is None else rope_factor
         cap = min(self.max_model_len, int(rope_factor * self._rope_orig_max))
         if len(prompt) + p.max_new_tokens > cap:
