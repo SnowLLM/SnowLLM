@@ -143,10 +143,11 @@ def _check_dflash_target(model: "TargetModel", draft: DraftGeometry) -> None:
     geo = model.geo
     if getattr(draft,'target_model_type','') and draft.target_model_type!=model.config.get('model_type'):
         raise SnowLLMError(f'this DSpark draft requires a {draft.target_model_type} target')
+    if len(set(draft.tap_layers)) != len(draft.tap_layers):
+        raise SnowLLMError(f"draft taps must name distinct target layers, got {list(draft.tap_layers)}")
     if getattr(draft, 'inkling', False):
         if (draft.hidden != geo.hidden or draft.vocab_size != geo.vocab_size
-                or any(i < 0 or i > len(model.visits) for i in draft.tap_layers)
-                or len(set(draft.tap_layers)) != draft.num_taps):
+                or any(i < 0 or i > len(model.visits) for i in draft.tap_layers)):
             raise SnowLLMError('Inkling DSpark vocabulary, hidden width or loop visits differ from target')
         return
     if getattr(model, "config", {}).get("model_type") == "inkling2_loop":
@@ -168,20 +169,18 @@ def _check_dflash_target(model: "TargetModel", draft: DraftGeometry) -> None:
         raise SnowLLMError(
             f"this DFlash draft reads target hidden states of width {draft.hidden}, "
             f"but the loaded model has width {geo.hidden}.")
-    if not draft.num_target_layers:
-        bad = [i for i in draft.tap_layers if not 0 <= i < geo.num_layers]
-        if bad:
-            raise SnowLLMError(
-                f"this DFlash draft taps the target's hidden states at layers "
-                f"{list(draft.tap_layers)}, and {bad} name no depth on a {geo.num_layers}-layer "
-                f"model. Drop --dflash, or use --num-spec for the checkpoint's own MTP head.")
-        return
-    if geo.num_layers != draft.num_target_layers:
+    if draft.num_target_layers and geo.num_layers != draft.num_target_layers:
         raise SnowLLMError(
             f"this DFlash draft reads a {draft.num_target_layers}-layer target and the loaded "
             f"model has {geo.num_layers}. Its fc consumes the target's hidden states at layers "
             f"{list(draft.tap_layers)}, which name other depths on a model of this shape. Drop "
             f"--dflash, or use --num-spec for the checkpoint's own MTP head.")
+    bad = [i for i in draft.tap_layers if not 0 <= i < geo.num_layers]
+    if bad:
+        raise SnowLLMError(
+            f"this DFlash draft taps the target's hidden states at layers "
+            f"{list(draft.tap_layers)}, and {bad} name no depth on a {geo.num_layers}-layer "
+            f"model. Drop --dflash, or use --num-spec for the checkpoint's own MTP head.")
 
 
 def _dspark(geo: object) -> bool:

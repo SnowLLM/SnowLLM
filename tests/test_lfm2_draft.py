@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 import unittest
+from dataclasses import replace
 
 import torch
 
@@ -37,6 +38,18 @@ class LfmDraftTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError,'lfm2_moe'):
             _check_dflash_target(SimpleNamespace(geo=None,config={'model_type':'qwen3_5_moe'}),
                                  self.geometry())
+
+    def test_declared_target_depth_still_requires_valid_tap_layers(self):
+        draft = self.geometry()
+        model = SimpleNamespace(geo=SimpleNamespace(num_layers=24, hidden=2048),
+                                config={'model_type': 'lfm2_moe', 'vocab_size': draft.vocab_size})
+        for depth in (0, 24):
+            with self.subTest(depth=depth):
+                _check_dflash_target(model, replace(draft, num_target_layers=depth))
+                for layer in (-1, 24, draft.tap_layers[0]):
+                    with self.assertRaisesRegex(SnowLLMError, 'tap'):
+                        _check_dflash_target(model, replace(draft, num_target_layers=depth,
+                                                           tap_layers=(*draft.tap_layers[:-1], layer)))
 
     def test_interleaved_attention_uses_the_configured_layer_order(self):
         types = ['full_attention', 'sliding_attention', 'full_attention', 'sliding_attention', 'full_attention']
