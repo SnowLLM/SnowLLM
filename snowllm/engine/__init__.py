@@ -216,6 +216,11 @@ class DraftPlan:
     host_load_peak_bytes: int = 0
     host_bytes: int = 0
 
+    def check_host_capacity(self) -> None:
+        if self.host_load_peak_bytes:
+            from ..capacity import check_host
+            check_host(self.host_load_peak_bytes, ops.host_pinned_bytes())
+
 
 def plan_draft(path: str | None, geo: DraftGeometry = None, *, candidate_search=False) -> DraftPlan:
     if not path:
@@ -413,6 +418,7 @@ class Engine:
                  mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
                  dflash_adaptive: bool = False) -> None:
         draft_plan = plan_draft(dflash_path, candidate_search=dflash_adaptive) if draft_plan is None else draft_plan
+        draft_plan.check_host_capacity()
         self.dflash_geo = draft_plan.geo
         if dflash_adaptive and not (dflash_path and isinstance(self.dflash_geo, DFlashGeometry)
                                     and (not self.dflash_geo.dspark or self.dflash_geo.inkling)):

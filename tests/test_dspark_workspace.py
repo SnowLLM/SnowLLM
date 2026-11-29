@@ -133,6 +133,15 @@ class DSparkWorkspaceTests(unittest.TestCase):
                 self.assertFalse(any(decoder.blocks.ref))
                 self.assertEqual((runner.n_draft_replays, runner.n_draft_eager), (0, 0))
 
+    def test_rejects_draft_host_peak_before_allocating_runner(self):
+        from snowllm.errors import SnowLLMError
+        plan = DraftPlan(None, host_load_peak_bytes=100, host_bytes=40)
+        with patch('snowllm.capacity.host_room', return_value=90) as available, \
+             patch.object(ops, 'host_pinned_bytes', return_value=30):
+            with self.assertRaisesRegex(SnowLLMError, 'needs 100 bytes, but only 90'):
+                Engine(None, draft_plan=plan)
+        available.assert_called_once_with(30)
+
     def test_draft_host_plan_tracks_allocation_lifetimes_and_reader_buffers(self):
         from snowllm.ops._common import _host_buffer_size
         geo = SimpleNamespace(tap_layers=())

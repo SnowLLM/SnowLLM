@@ -220,6 +220,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     t0 = time.time()
     from .engine import plan_draft, draft_num_spec, _dspark
     draft = plan_draft(dflash, candidate_search=dflash_adaptive)
+    draft.check_host_capacity()
     draft_kv = dict(draft_resident=draft.device_bytes) if _dspark(draft.geo) else {}
     kv = dict(ctx=max_model_len, slots=max_num_seqs, max_images=limit_mm_per_prompt,
               util=gpu_memory_utilization,
