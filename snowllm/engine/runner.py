@@ -115,6 +115,7 @@ class BaseRunner:
         self._configure()
         self.T = self.num_spec + 1
         self.dummy_slot = max_num_seqs * self.slots_per_request
+        self._init_stats()
         self._init_graphs()
         previous = getattr(model, "runtime_resources", None)
         if previous is not None:
@@ -471,7 +472,7 @@ class BaseRunner:
         rows = self.max_prefill_tokens if rows is None else rows
         with self._activation_scope(rows) as allocation:
             self._plan_activations(rows, allocation)
-        self.n_eager_forwards = 0
+        self._init_stats()
         self.arena_after = allocation.extra_bytes
         self.arena_bytes = self._freeze_arena(self.arena_after)
         if allocation.zero:
@@ -534,7 +535,6 @@ class GraphRunner(BaseRunner):
         self._pool = None
         self._host_graph_pool = None
         self._said_miss = False
-        self._init_stats()
 
     # Arena tracing relies on view ownership, which inference_mode disables.
     @torch.no_grad()
@@ -618,7 +618,6 @@ class GraphRunner(BaseRunner):
             if self._capture_shape(shape):
                 got.add(shape.B)
         self._report()
-        self.n_eager_forwards = 0
         return sorted(got)
 
     def probe_graph_bytes(self, shapes: Sequence[DecodeShape]) -> tuple[int, int]:
@@ -651,6 +650,7 @@ class GraphRunner(BaseRunner):
         yield
 
     def _capture_shape(self, shape):
+        eager, draft = self.n_eager_forwards, self.n_draft_eager
         captured = False
         try:
             with contextlib.closing(self._graph_cases(shape)) as cases:
@@ -669,7 +669,7 @@ class GraphRunner(BaseRunner):
             self.budget.full = True
             release_device_cache()
         finally:
-            self.n_eager_forwards = 0
+            self.n_eager_forwards, self.n_draft_eager = eager, draft
         return captured
 
     def _report(self) -> None:

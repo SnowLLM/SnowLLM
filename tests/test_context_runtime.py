@@ -102,6 +102,35 @@ class ContextRuntimeTests(unittest.TestCase):
             expected = 128 if cls is Dsv4Runner else 8
             self.assertEqual(plan.choose(1 << 20, 0)[0], expected)
 
+    def test_recapturing_graphs_preserves_serving_counters(self):
+        from snowllm.engine.forward_context import DecodeShape
+        from snowllm.engine.qwen4exp_runner import Qwen4ExpRunner
+
+        for kind in (Glm5NextRunner, Qwen4ExpRunner):
+            with self.subTest(kind=kind.__name__):
+                runner = object.__new__(kind)
+                runner._init_stats()
+                runner._init_graphs()
+                runner.plan_activations = True
+                engine = object.__new__(Engine)
+                engine.runner, engine.dflash, engine.cache = runner, None, None
+                engine._capture_enabled, engine._profile_after_capture = True, False
+                engine._capture_shapes = (DecodeShape(1, 2),)
+                def walk():
+                    runner.n_eager_forwards += 1
+                    runner.n_draft_eager += 1
+                def cases(shape):
+                    yield SimpleNamespace(key=1, label="mock graph", run=walk, inputs=None, draft=True)
+                runner._graph_cases = cases
+                runner._try_capture = lambda label, run: (None, run())
+                runner._report = lambda: None
+                for counts in ((0, 0, 0, 0), (7, 3, 8, 4)):
+                    runner.n_eager_forwards, runner.n_graph_replays, runner.n_draft_eager, runner.n_draft_replays = counts
+                    engine.invalidate_graphs()
+                    engine.capture_graphs()
+                    self.assertEqual((runner.n_eager_forwards, runner.n_graph_replays,
+                                      runner.n_draft_eager, runner.n_draft_replays), counts)
+
     def test_loading_plan_keeps_shared_bytes_and_per_request_table_width(self):
         target = model(64)
         planned = {}
