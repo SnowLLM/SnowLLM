@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.0.dev4 — 2026-11-29
+
+- Correct speculative decoding after request recovery and improve draft memory accounting.
+  修复请求恢复后的投机解码，并更准确地计算草稿模型的内存需求。
+- Honor greedy checkpoint defaults and handle sharded GGUF image projectors during discovery.
+  遵循检查点的贪心生成设置，正确识别分片 GGUF 视觉投影器。
+- Preserve reasoning and output ordering in the API, handle images returned by tools, and report stream failures.
+  保留 API 输出与推理片段的原始顺序，正确处理工具返回的图片，并向客户端报告流式请求失败。
+
 ## 0.4.0.dev3 — 2026-11-28
 
 - Choose GPU, host or disk placement for supported weights. Set the offload directory in WebUI settings.
