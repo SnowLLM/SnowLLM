@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from collections import deque
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -43,6 +44,64 @@ class PrefixPositionTests(unittest.TestCase):
         self.assertEqual(self.prefill(None), 0)
         self.assertEqual(self.prefill(positions), 0)
         self.assertEqual(self.prefill(None), 4)
+
+    def batching(self, slots, tokens, *requests):
+        e = self.engine
+        e.slots = StateSlots(slots, 1, slots)
+        e.max_num_seqs, e.runner.max_prefill_tokens = slots, tokens
+        e.batch_prefill, e.num_spec, e.n_batched_prefills = True, 0, 0
+        e.prefill_chunk = 8
+        e.runner.tunable_rope = False
+        e.runner.release = lambda slot: None
+        e._prefill = lambda spans: SimpleNamespace(input_ids=torch.tensor(
+            [t for r, lo, hi in spans for t in r.prompt[lo:hi]]), need_logits=True)
+        def emit(logits, batch):
+            for r in batch:
+                r.out.append(1)
+        e.sampler = SimpleNamespace(emit=emit)
+        e.waiting = deque(requests)
+        return e
+
+    def assert_single_prefill_reuses_cache(self, slots, tokens, factor=1.):
+        self.prefill(None)
+        first = Request([1, 2, 3, 4, 6], SamplingParams())
+        other = Request([6, 7, 8, 9], SamplingParams(), rope_factor=factor)
+        e = self.batching(slots, tokens, first, other)
+        self.assertEqual(e._step(), ("prefill", 1, 0))
+        self.assertEqual((first.cached_tokens, e.cache.hits, e.n_batched_prefills), (4, 1, 0))
+        self.assertEqual(list(e.waiting), [other])
+
+    def test_single_slot_prefill_reuses_cached_rows(self):
+        self.assert_single_prefill_reuses_cache(slots=1, tokens=16)
+
+    def test_prefill_over_batch_token_budget_reuses_cached_rows(self):
+        self.assert_single_prefill_reuses_cache(slots=2, tokens=8)
+
+    def test_incompatible_rope_factors_prefill_reuses_cached_rows(self):
+        self.assert_single_prefill_reuses_cache(slots=2, tokens=16, factor=2.)
+
+    def test_second_pool_refusal_preserves_single_prefill_checkpoint(self):
+        first = Request([1, 2, 3, 4], SamplingParams())
+        other = Request([6, 7, 8, 9], SamplingParams())
+        e = self.batching(2, 8, first, other)
+        e.runner.admit = lambda r, length, covered: r is first
+        self.assertEqual(e._step(), ("prefill", 4, 0))
+        self.assertEqual(e.n_batched_prefills, 0)
+        self.assertEqual(e.cache.lookup(first.prompt + [5], 5).tokens, first.prompt)
+        self.assertEqual((e.running, list(e.waiting), len(e.slots.free)), ([first], [other], 1))
+
+    def test_batch_prefill_keeps_cached_candidate_out_of_full_prompt_forward(self):
+        self.prefill(None)
+        first = Request([7, 7], SamplingParams())
+        second = Request([8, 8], SamplingParams())
+        warm = Request([1, 2, 3, 4, 6], SamplingParams())
+        e = self.batching(3, 16, first, second, warm)
+        with patch.object(e, "_prefill", wraps=e._prefill) as forward:
+            self.assertEqual(e._step(), ("prefill", 4, 0))
+            self.assertEqual(forward.call_args.args[0], [(first, 0, 2), (second, 0, 2)])
+        self.assertEqual((warm.num_prefilled, e.n_batched_prefills), (4, 1))
+        e._prefill_turn = True
+        self.assertEqual(e._step(), ("prefill", 1, 0))
 
     def test_failed_prefill_releases_unpublished_checkpoints(self):
         e = self.engine
@@ -117,7 +176,6 @@ class PrefixPositionTests(unittest.TestCase):
         self.assertEqual((r.blocks, r.draft_blocks, r.slot), ([], [], -1))
 
     def test_preemption_keeps_the_original_prompt_cache_usage(self):
-        from collections import deque
         from snowllm.serve.generation import usage
 
         e = self.engine

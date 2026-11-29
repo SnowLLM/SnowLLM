@@ -728,9 +728,9 @@ class Engine:
             self._active_factor = None
 
         pending = self._pending_prefill()
-        if pending is None:
-            group = self._batchable_prefill_group()
-            if group:
+        if pending is None and self.batch_prefill and not self.num_spec and len(self.waiting) >= 2:
+            group = self._admit_prefill_group()
+            if len(group) >= 2:
                 self._prefill_turn = False
                 started = time.perf_counter()
                 self._prefill_batch(group)
@@ -738,20 +738,21 @@ class Engine:
                 for r in group:
                     r.timing.add("prefill", len(r.prompt), elapsed)
                 return "prefill", sum(len(r.prompt) for r in group), 0
-            if len(self.running) < self.max_num_seqs:
-                cand = self._next_admissible()
-                if cand is not None and self._admit(cand):
-                    self.waiting.remove(cand)
-                    self.running.append(cand)
-                    pending = self._pending_prefill()
-                elif cand is not None and not self.running:
-                    raise SnowLLMError(
-                        f"this engine cannot admit a {cand.prefill_len}-token prompt with nothing "
-                        f"else running and the prefix cache already evicted: the pools have "
-                        f"{len(self.blocks.free)} of {self.blocks.total} KV blocks free. It was "
-                        f"built for max_model_len={self.max_model_len} at "
-                        f"max_num_seqs={self.max_num_seqs}, so this is a sizing bug rather than "
-                        f"a load one -- it would not have got smaller by waiting.")
+            pending = self._pending_prefill()
+        if pending is None and len(self.running) < self.max_num_seqs:
+            cand = self._next_admissible()
+            if cand is not None and self._admit(cand):
+                self.waiting.remove(cand)
+                self.running.append(cand)
+                pending = self._pending_prefill()
+            elif cand is not None and not self.running:
+                raise SnowLLMError(
+                    f"this engine cannot admit a {cand.prefill_len}-token prompt with nothing "
+                    f"else running and the prefix cache already evicted: the pools have "
+                    f"{len(self.blocks.free)} of {self.blocks.total} KV blocks free. It was "
+                    f"built for max_model_len={self.max_model_len} at "
+                    f"max_num_seqs={self.max_num_seqs}, so this is a sizing bug rather than "
+                    f"a load one -- it would not have got smaller by waiting.")
 
         decodable = [r for r in self.running if r.prefilled]
         if pending is not None and (not decodable or pending.num_prefilled == 0
@@ -1072,28 +1073,37 @@ class Engine:
         publish()
         self._retire_finished()
 
-    def _batchable_prefill_group(self) -> list[Request]:
-        if not self.batch_prefill or self.num_spec:
+    def _admit_prefill_group(self) -> list[Request]:
+        room = self.max_num_seqs - len(self.running)
+        if room < 2:
             return []
-        cands = [r for r in self.waiting
-                 if r.num_prefilled == 0 and not r.replay and len(r.prompt) <= self.prefill_chunk
-                 and not (self.cache is not None and r.system_prefix_len)
-                 and (self._active_factor is None or r.rope_factor == self._active_factor)]
-        if len(cands) < 2:
+        candidates = []
+        tokens = 0
+        factor = self._active_factor
+        for r in self.waiting:
+            if (r.num_prefilled or r.replay or len(r.prompt) > self.prefill_chunk
+                    or self.cache is not None and r.system_prefix_len
+                    or factor is not None and r.rope_factor != factor):
+                continue
+            tokens += len(r.prompt)
+            if tokens > self.runner.max_prefill_tokens:
+                break
+            candidates.append(r)
+            factor = r.rope_factor
+            if len(candidates) == room:
+                break
+        if len(candidates) < 2:
             return []
-        f = cands[0].rope_factor
-        group, tokens = [], 0
-        for r in (c for c in cands if c.rope_factor == f):
-            if len(self.running) >= self.max_num_seqs:
-                break
-            if tokens + len(r.prompt) > self.runner.max_prefill_tokens:
-                break
-            if not self._admit(r, use_cache=False):
+        group = []
+        for r in candidates:
+            if not self._admit(r):
                 break
             self.waiting.remove(r)
             self.running.append(r)
+            # A restored request continues from its checkpoint on the single-request path.
+            if r.num_prefilled:
+                break
             group.append(r)
-            tokens += len(r.prompt)
         return group
 
     def _prefill_batch(self, batch: list[Request]) -> None:
