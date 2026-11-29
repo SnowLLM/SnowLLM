@@ -55,6 +55,44 @@ class DeepSeekRuntimeTests(unittest.TestCase):
         self.assertEqual([b.slot_mapping.tolist() for b in batches], [[0, 1, 2], [16, 17, 18]])
         self.assertEqual([b.state_indices.item() for b in batches], [0, 1])
 
+    def test_wide_verification_preserves_the_first_queries_sliding_window(self):
+        import torch
+        from snowllm import _capi, ops
+        from snowllm.engine.dsv4_runner import Dsv4Runner
+        from snowllm.engine.forward_context import i32
+        from snowllm.models.deepseek_v4.pools import Pool
+
+        previous = ops.geometry_id()
+        if previous >= 0:
+            self.addCleanup(ops.select_geometry, previous)
+        ops.select_geometry(_capi.GEO_DEEPSEEK_V4_FLASH)
+        window, page, history, width = 128, 16, 512, 161
+        runner = object.__new__(Dsv4Runner)
+        runner.geo = SimpleNamespace(sliding_window=window)
+        runner.block_size, runner.T = page, width
+        pages = runner._ring_blocks(1)
+        end = history + width
+        blocks = BlockAllocator(pages, page, ring=pages).alloc(ops.kv_blocks_for(end, page))
+        table = i32([blocks])
+        pool = Pool(ops.Slabs(), pages, 512, page)
+        pool.k.zero_()
+        positions = torch.arange(history, end, dtype=torch.int32, device="cuda")
+        slots = ops.resolve_slots(table, torch.zeros_like(positions), positions, page)
+        pool.write(torch.ones(width, 512, dtype=torch.bfloat16, device="cuda"), slots)
+
+        query = torch.zeros(width, 64, 512, dtype=torch.bfloat16, device="cuda")
+        out = torch.empty_like(query)
+        sinks = torch.full((64,), -torch.inf, device="cuda")
+        total, qmap = ops.prefill_q_plan([width])
+        scratch = torch.empty(ops.dsv4_attention_scratch_bytes(total, False),
+                              dtype=torch.uint8, device="cuda")
+        ops.dsv4_attention(query, pool.k, out, i32([0, width]), table, i32([end]), qmap,
+                           total, 1., sinks, window, page, scratch)
+        # Zero queries give each visible value the same weight. Only verification rows contain ones.
+        expected = torch.arange(1, width + 1, device="cuda").clamp_max(window) / window
+        torch.testing.assert_close(out, expected.to(out.dtype)[:, None, None].expand_as(out),
+                                   rtol=0, atol=0)
+
     def test_ragged_accepted_prefixes_skip_rejected_rows(self):
         for kind in (DSparkDecoder, DFlashDecoder):
             with self.subTest(kind=kind.__name__):

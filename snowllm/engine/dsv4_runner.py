@@ -160,7 +160,9 @@ class Dsv4Runner(GraphRunner):
             self.walker.tap_at = was
 
     def _ring_blocks(self, chunk: int) -> int:
-        return ops.dsv4_mla_raw_ring_blocks(self.geo.sliding_window, chunk, self.block_size)
+        # Every row is written before the earliest query reads its sliding window.
+        rows = max(chunk, self.T)
+        return ops.dsv4_mla_raw_ring_blocks(self.geo.sliding_window, rows, self.block_size)
 
     @contextlib.contextmanager
     def _activation_scope(self, chunk):
