@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from snowllm.daemon.api import create_app
+from snowllm.daemon.api import create_app, create_inference_app
 from snowllm.daemon.manager import DaemonManager
 from snowllm.metrics import prometheus
 
@@ -67,6 +67,64 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.cancelled.is_set())
         self.assertEqual(self.manager.state, 'ready')
         self.assertEqual(self.manager.models[0]['id'], 'a')
+        self.manager.stop_process.assert_not_awaited()
+
+    async def test_late_status_cannot_overwrite_a_completed_load(self):
+        loading, sampled = asyncio.Event(), asyncio.Event()
+        finish, deliver = asyncio.Event(), asyncio.Event()
+
+        async def worker(request):
+            if request.url.path == '/worker/load':
+                loading.set()
+                await finish.wait()
+                return httpx.Response(200, json=self.snapshot())
+            if request.url.path == '/worker/status':
+                sampled.set()
+                await deliver.wait()
+                return httpx.Response(200, json=dict(models=[], operation=dict(kind='load', stage='loading')))
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"data":[{"id":"a"}]}'))
+
+        await self.manager.client.aclose()
+        self.manager.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+        result = await self.client.post('/daemon/models/load', json={'model': 'source-a', 'id': 'a'})
+        await asyncio.wait_for(loading.wait(), 2)
+        poll = asyncio.create_task(self.client.get('/daemon/status'))
+        try:
+            await asyncio.wait_for(sampled.wait(), 2)
+            finish.set()
+            await asyncio.wait_for(self.manager.task, 2)
+            task = self.manager.jobs.records[result.json()['task_id']]
+            self.assertEqual(task['state'], 'completed')
+        finally:
+            finish.set()
+            deliver.set()
+            refreshed = await poll
+        self.assertEqual(refreshed.json()['state'], 'ready')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(create_inference_app(self.manager)),
+                                     base_url='http://local') as public:
+            response = await public.get('/v1/models')
+            self.assertEqual((response.status_code, response.json()['data'][0]['id']), (200, 'a'))
+
+    async def test_late_failed_poll_cannot_stop_a_healthy_worker(self):
+        sampled, deliver = asyncio.Event(), asyncio.Event()
+
+        async def worker(request):
+            if not sampled.is_set():
+                sampled.set()
+                await deliver.wait()
+                return httpx.Response(200, json={'worker_error': 'old error'})
+            return httpx.Response(200, json=self.snapshot())
+
+        await self.manager.client.aclose()
+        self.manager.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+        old = asyncio.create_task(self.manager.refresh())
+        try:
+            await asyncio.wait_for(sampled.wait(), 2)
+            await self.manager.refresh()
+        finally:
+            deliver.set()
+            await old
+        self.assertEqual(self.manager.state, 'ready')
         self.manager.stop_process.assert_not_awaited()
 
     async def test_rejects_competing_operation_and_reserved_listener_options(self):

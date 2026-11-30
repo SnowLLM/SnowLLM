@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import asdict
 import json
+from itertools import count
 import shutil
 import os
 import re
@@ -50,6 +51,8 @@ class DaemonManager:
         self.state = "idle"
         self.model = None
         self.models = []
+        self._snapshot_order = count(1)
+        self._applied_snapshot = 0
         self.default_model = None
         self.operation = None
         self.shared_worker = False
@@ -419,7 +422,11 @@ class DaemonManager:
         finally:
             self.transition_stage = None
 
-    def accept_snapshot(self, snapshot):
+    def accept_snapshot(self, snapshot, *, order=None):
+        order = next(self._snapshot_order) if order is None else order
+        if order < self._applied_snapshot:
+            return False
+        self._applied_snapshot = order
         self.models = snapshot.get('models', [])
         self.process_config = snapshot.get('process_config')
         self.memory = snapshot.get('memory', {})
@@ -447,23 +454,26 @@ class DaemonManager:
             self.state = 'failed'
         elif not ready and any(row['state'] == 'failed' for row in self.models):
             self.state = 'failed'
+        return True
 
     async def refresh(self):
         if self.transition_stage is not None:
             return self.status()
         if self.shared_worker and self.backend and self.process and self.process.poll() is None:
             backend = self.backend
+            process = self.process
+            order = next(self._snapshot_order)
             try:
                 response = await self.client.get(backend + '/worker/status', timeout=2)
                 response.raise_for_status()
-                if self.transition_stage is not None or backend != self.backend:
+                if self.transition_stage is not None or process is not self.process or backend != self.backend:
                     return self.status()
                 snapshot = response.json()
-                self.accept_snapshot(snapshot)
-                if snapshot.get('worker_error'):
-                    await self.stop_process(self.process)
-                    self.process = self.backend = None
-                    self.shared_worker = False
+                if self.accept_snapshot(snapshot, order=order) and snapshot.get('worker_error'):
+                    await self.stop_process(process)
+                    if self.process is process:
+                        self.process = self.backend = None
+                        self.shared_worker = False
             except httpx.HTTPError:
                 pass
         return self.status()
