@@ -72,8 +72,17 @@
           </details>
         </article>
       </div>
-      <article class="panel server-metrics-panel"><div class="panel-heading"><h2><span data-i18n="Server metrics">Server metrics</span></h2><a id="metrics-link" class="text-link" target="_blank" rel="noopener">/metrics ↗</a></div><dl class="runtime-list"><div><dt><span data-i18n="Running / waiting">Running / waiting</span></dt><dd id="metrics-requests">—</dd></div><div><dt><span data-i18n="Free KV blocks">Free KV blocks</span></dt><dd id="metrics-kv">—</dd></div><div><dt><span data-i18n="Cache hits / misses">Cache hits / misses</span></dt><dd id="metrics-cache">—</dd></div><div><dt><span data-i18n="Avg. prefill / decode">Avg. prefill / decode</span></dt><dd id="metrics-throughput">—</dd></div></dl><div id="gpu-metrics"><p class="muted">—</p></div></article>
-      <article class="panel"><div class="panel-heading"><h2 data-i18n="Resource history">Resource history</h2><label><input id="resource-toggle" type="checkbox"> <span data-i18n="Record last 10 minutes">Record last 10 minutes</span></label></div><div id="resource-charts"></div></article>
+      <article class="panel server-metrics-panel"><div class="panel-heading"><h2><span data-i18n="Server metrics">Server metrics</span></h2><a id="metrics-link" class="text-link" target="_blank" rel="noopener">/metrics ↗</a></div><dl class="runtime-list"><div><dt><span data-i18n="Running / waiting">Running / waiting</span></dt><dd id="metrics-requests">—</dd></div><div><dt><span data-i18n="Free KV blocks">Free KV blocks</span></dt><dd id="metrics-kv">—</dd></div><div><dt><span data-i18n="Cache hits / misses">Cache hits / misses</span></dt><dd id="metrics-cache">—</dd></div><div><dt><span data-i18n="Avg. prefill / decode">Avg. prefill / decode</span></dt><dd id="metrics-throughput">—</dd></div></dl></article>
+      <article class="panel resource-panel">
+        <div class="resource-toolbar"><h2 data-i18n="Resource history">Resource history</h2>
+          <label class="resource-switch"><input id="resource-toggle" type="checkbox"><span class="resource-switch-track" aria-hidden="true"></span><span data-i18n="Record last 10 minutes">Record last 10 minutes</span></label>
+          <div id="resource-display">
+            <details class="resource-picker"><summary data-i18n="Visible metrics">Visible metrics</summary><div id="resource-fields"></div></details>
+          </div>
+        </div>
+        <div id="resource-charts"></div>
+        <dialog id="resource-fullscreen" aria-label="Resource history" data-i18n-aria-label="Resource history"></dialog>
+      </article>
       <article id="logs-panel" class="panel logs-panel"><div class="panel-heading"><div><h2 id="logs-title"><span data-i18n="Activity">Activity</span></h2></div><div class="log-controls"><label class="sr-only" for="log-kind"><span data-i18n="Log source">Log source</span></label><select id="log-kind"><option value="inference" data-i18n="Inference">Inference</option><option value="download" data-i18n="Download">Download</option></select><button id="refresh-logs" class="button secondary" aria-label="Refresh logs" data-i18n-aria-label="Refresh logs" title="Refresh logs" data-i18n-title="Refresh logs">↻</button><button id="expand-logs" class="button secondary" aria-haspopup="dialog" aria-controls="logs-dialog"><span aria-hidden="true">⛶</span> <span data-i18n="Fullscreen">Fullscreen</span></button><button id="close-logs" class="button secondary" aria-label="Exit fullscreen logs" data-i18n-aria-label="Exit fullscreen logs" hidden>×</button></div></div><pre id="logs" class="terminal" tabindex="0"><span data-i18n="No activity.">No activity.</span></pre></article>
     </section>
     <section id="page-tasks" class="page" hidden>
@@ -242,7 +251,7 @@
           </div>
           <div>
             <label for="max-tokens" data-i18n="Max output tokens">Max output tokens</label>
-            <input id="max-tokens" type="number" min="1" value="2048">
+            <input id="max-tokens" type="number" min="1" value="32768">
           </div>
         </div>
         <dl class="runtime-list chat-response-stats">

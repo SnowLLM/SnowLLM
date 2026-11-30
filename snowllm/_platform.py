@@ -370,3 +370,69 @@ def device_mem_info() -> tuple[int, int]:
         reusable = 0 if host_alloc.enabled() else max(0, reserved - torch.cuda.memory_allocated(device))
         return _windows_device_mem_info(device, reserved, reusable)
     return torch.cuda.mem_get_info()
+
+
+class _SegmentInfo(ctypes.Structure):
+    _fields_ = [('commit_limit', ctypes.c_uint64), ('committed', ctypes.c_uint64),
+                ('resident', ctypes.c_uint64), ('evicted', ctypes.c_uint64),
+                ('allocs_committed', ctypes.c_uint32), ('allocs_resident', ctypes.c_uint32),
+                ('aperture', ctypes.c_uint32)]
+
+
+class _StatisticsResult(ctypes.Union):
+    # D3DKMT_QUERYSTATISTICS_RESULT has a fixed 776-byte ABI on x64.
+    _fields_ = [('segment_count', ctypes.c_uint32), ('segment', _SegmentInfo),
+                ('storage', ctypes.c_uint64 * 97)]
+
+
+class _SegmentStats(ctypes.Structure):
+    _fields_ = [('kind', ctypes.c_uint32), ('luid', _Luid), ('process', ctypes.c_void_p),
+                ('result', _StatisticsResult), ('segment', ctypes.c_uint32)]
+
+
+def _shared_resident(luid, query):
+    stats = _SegmentStats(luid=luid)
+    if ctypes.sizeof(stats) != 0x328 or query(ctypes.byref(stats)):
+        return None
+    count = stats.result.segment_count
+    shared = 0
+    for segment in range(count):
+        stats = _SegmentStats(kind=3, luid=luid, segment=segment)
+        if query(ctypes.byref(stats)):
+            return None
+        # SEGMENT_INFORMATION.Aperture distinguishes system-backed resident bytes.
+        if stats.result.segment.aperture:
+            shared += stats.result.segment.resident
+    return shared
+
+
+def windows_shared_memory():
+    dxgi = ctypes.WinDLL("dxgi")
+    query = ctypes.WinDLL("gdi32").D3DKMTQueryStatistics
+    factory = ctypes.c_void_p()
+    _check(dxgi.CreateDXGIFactory1(_guid("770aae78-f26f-4dba-a829-253c83d1b387"),
+                                  ctypes.byref(factory)))
+    rows = []
+    try:
+        enum = _com(factory, 12, ctypes.c_long, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))
+        for index in range(256):
+            adapter = ctypes.c_void_p()
+            if enum(factory, index, ctypes.byref(adapter)):
+                break
+            try:
+                desc = _AdapterDesc()
+                if _com(adapter, 10, ctypes.c_long, ctypes.POINTER(_AdapterDesc))(
+                        adapter, ctypes.byref(desc)) or desc.flags & 2:
+                    continue
+                if (desc.vendor, desc.device) == (0x1414, 0x8c):
+                    continue
+                luid = _Luid.from_buffer_copy(desc.luid)
+                used = _shared_resident(luid, query)
+                if used is not None:
+                    rows.append({'card': f'{desc.name} ({index})', 'device': bytes(luid).hex(),
+                                 'shared_memory_used_bytes': used, 'shared_memory_total_bytes': desc.shared})
+            finally:
+                _com(adapter, 2, ctypes.c_ulong)(adapter)
+    finally:
+        _com(factory, 2, ctypes.c_ulong)(factory)
+    return rows

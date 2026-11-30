@@ -59,7 +59,7 @@ try {
   const saved = JSON.parse(localStorage.getItem('snowllm.conversation') || '{}');
   if (Array.isArray(saved.messages)) conversation = saved.messages.filter(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string').slice(-100);
   $('temperature').value = typeof saved.temperature === 'string' ? saved.temperature : '';
-  $('max-tokens').value = typeof saved.maxTokens === 'string' ? saved.maxTokens : '2048';
+  $('max-tokens').value = typeof saved.maxTokens === 'string' ? saved.maxTokens : $('max-tokens').defaultValue;
   currentChatModel = typeof saved.model === 'string' ? saved.model : null;
   $('system-prompt').value = typeof saved.system === 'string' ? saved.system : '';
   preferredThinkingLevel = typeof saved.thinkingLevel === 'string' ? saved.thinkingLevel : '';
@@ -323,7 +323,7 @@ function selectSession(id) {
   $('chat-input').value = chatDrafts.get(sessionId) || '';
   $('system-prompt').value = item?.system || '';
   $('temperature').value = item?.temperature || '';
-  $('max-tokens').value = item?.maxTokens || '2048';
+  $('max-tokens').value = item?.maxTokens ?? $('max-tokens').defaultValue;
   preferredThinkingLevel = item?.thinkingLevel || '';
   updateThinkingLevels(); renderChatModels(); renderConversation(); saveConversation(); controls();
 }
@@ -331,6 +331,7 @@ function newSession() {
   saveConversation();
   sessionId = newSessionId(); conversation = []; currentChatModel = status?.default_model || status?.model || null;
   $('chat-input').value = '';
+  $('max-tokens').value = $('max-tokens').defaultValue;
   renderChatModels(); updateThinkingLevels(); saveConversation(); renderConversation(); controls();
   $('chat-session').scrollTop = 0;
 }
@@ -688,21 +689,7 @@ async function refreshMetrics() {
   $('metrics-cache').textContent = engine ? `${engine.cache_hits} / ${engine.cache_misses}` : '—';
   const rate = value => Number.isFinite(value) ? `${value.toFixed(1)} tok/s` : '—';
   $('metrics-throughput').textContent = engine ? `${rate(engine.accounting?.prefill_tok_s)} / ${rate(engine.accounting?.decode_tok_s)}` : '—';
-  await refreshResources(data?.gpus);
-  const gpus = data?.gpus || [];
-  $('gpu-metrics').replaceChildren();
-  for (const gpu of gpus) {
-    const row = element('div', 'gpu-metric-row');
-    row.append(element('h3', '', `GPU · ${gpu.device}`));
-    const list = element('dl', 'runtime-list');
-    const value = (number, unit) => Number.isFinite(number) ? `${number.toFixed(1)} ${unit}` : '—';
-    const memory = (used, total) => Number.isFinite(used) && Number.isFinite(total) ? `${(used / 2 ** 30).toFixed(2)} / ${(total / 2 ** 30).toFixed(2)} GiB` : '—';
-    for (const [label, text] of [[t("Utilization"), value(gpu.utilization_percent, '%')], [t("Device power"), value(gpu.power_watts, 'W')], [t("Temperature"), value(gpu.temperature_celsius, '°C')], [t("VRAM"), memory(gpu.memory_used_bytes, gpu.memory_total_bytes)], [t("Shared memory"), memory(gpu.shared_memory_used_bytes, gpu.shared_memory_total_bytes)]]) {
-      const entry = element('div'); entry.append(element('dt', '', label), element('dd', '', text)); list.append(entry);
-    }
-    row.append(list); $('gpu-metrics').append(row);
-  }
-  if (!gpus.length) $('gpu-metrics').append(element('p', 'muted', ready ? t("GPU sensors unavailable") : '—'));
+
 }
 async function refreshLogs() {
   const request = ++logRequest, kind = $('log-kind').value;
@@ -790,8 +777,8 @@ function modelChoices(rows) {
   }
   for (const model of models.values()) {
     if (model.choices.some(row => row.model_id)) {
-      model.choices = model.choices.filter(row => row.preset && Number.isInteger(row.recommend_order))
-        .sort((a, b) => a.recommend_order - b.recommend_order);
+      model.choices = model.choices.filter(row => row.compatibility_version || (row.preset && Number.isInteger(row.recommend_order)))
+        .sort((a, b) => (a.recommend_order ?? Infinity) - (b.recommend_order ?? Infinity));
     }
   }
   return [...models.values()];
@@ -799,12 +786,12 @@ function modelChoices(rows) {
 function presetSelect(select, choices, selected, forLoad = false) {
   const available = choices.filter(row => !forLoad || row.servable);
   const current = available.find(row => row.id === selected) || available.find(row => row.recommended)
-    || available.find(row => !row.model_id);
+    || available.find(row => !row.model_id && !row.compatibility_version);
   const manual = available.some(row => row.variant && row.base_defaults);
   select.replaceChildren();
   if (!manual && !current) select.append(new Option(t("Choose a preset…"), ''));
   for (const row of choices) {
-    let label = row.preset || (row.model_id ? row.id.split(':').slice(1).join(' · ') : row.id);
+    let label = presetName(row);
     if (row.recommended) label += ' · ' + t('Recommended');
     if (row.loadable) label += t(" · local");
     const option = new Option(label, row.id);
@@ -815,6 +802,30 @@ function presetSelect(select, choices, selected, forLoad = false) {
   select.value = manual && (!current || selected === manualPreset) ? manualPreset : current?.id || '';
   select.disabled = !choices.length;
 }
+function presetName(row) {
+  if ((!row.preset && !row.compatibility_version) || !row.precision) return row.preset || row.id;
+  const precision = {
+    mix_q3gud_im: 'Mix Q3GUD IM',
+    'BF16 + original auxiliary weights': t('BF16 + auxiliary models'),
+  }[row.precision] || row.precision;
+  const parts = [precision];
+  const version = row.compatibility_version ? t('{0} legacy', row.compatibility_version) : weightRevision(row);
+  if (version) parts[0] += ' (' + version + ')';
+  if (row.model_id === 'mineru') parts.push(t('Document parsing'));
+  else if (row.model_id === 'mineru-vlm') parts.push(t('Vision-language model'));
+  else {
+    const methods = {mtp: 'MTP', 'mtp-adaptive': t('Adaptive MTP'), none: t('Standard decoding'),
+      dflash: 'DFlash', dflash2: 'DFlash2', dspark: 'DSpark'};
+    const method = row.spec_label || methods[row.spec] || row.spec;
+    if (method) parts.push(method.replace('@', ' @ '));
+    if (row.modalities?.includes('image')) parts.push(t('Vision'));
+  }
+  const context = row.inference?.max_model_len ?? row.defaults?.max_model_len;
+  if (Number.isInteger(context) && context > 0) {
+    parts.push(t('{0} context', context % 1024 === 0 ? context / 1024 + 'K' : context.toLocaleString()));
+  }
+  return parts.join(' · ');
+}
 function precisionRows(preset) {
   if (!preset?.variant) return preset ? [preset] : [];
   const rows = recipes.filter(row => row.model_id === preset.model_id && row.variant && !row.vision_base);
@@ -823,9 +834,13 @@ function precisionRows(preset) {
   const precisions = new Set(named.map(weightPrecision));
   return [preset, ...rows.filter(row => row !== preset && (variants.has(row.variant) || !precisions.has(weightPrecision(row))))];
 }
+function weightRevision(row) {
+  const match = row?.variant?.match(/-(pre-)?ud(\d+(?:\.\d+)+)$/i);
+  return match ? (match[1] || '') + 'UD' + match[2] : '';
+}
 function weightPrecision(row) {
-  const version = row?.variant?.match(/-(pre-)?ud(\d+(?:\.\d+)+)$/i);
-  return version ? `${version[1] || ''}UD${version[2]} · ${row.precision}` : row?.precision;
+  const version = weightRevision(row);
+  return version ? version + ' · ' + row.precision : row?.precision;
 }
 function precisionLabel(precision) {
   return precision?.replace(/^pre-UD\d+(?:\.\d+)+ · /i, '');
@@ -957,7 +972,7 @@ function renderRecipes() {
     const variants = model.choices[0]?.variant;
     const rows = variants ? precisionRows(model.choices[0]) : model.choices;
     const matches = rows.filter(row => (!$('installed-only').checked || row.loadable || row.vision_options?.some(option => option.loadable))
-      && [model.name, model.family, row.id, weightPrecision(row), row.type, recipeTypes[row.type]].join(' ').toLowerCase().includes(search));
+      && [model.name, model.family, row.id, presetName(row), weightPrecision(row), row.type, recipeTypes[row.type]].join(' ').toLowerCase().includes(search));
     if (matches.length) visible.push(variants ? model : {...model, choices: matches});
   }
   $('recipe-count').textContent = t("{0} models", visible.length);
@@ -1725,3 +1740,4 @@ async function poll() {
   finally { polling = false; }
 }
 poll(); setInterval(poll, 2000);
+refreshResources(); setInterval(refreshResources, 2000);

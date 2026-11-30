@@ -35,6 +35,8 @@ snowllm unload
 
 In **Settings → Disk offload**, enter a directory on the server or use **Browse**. The next model load writes expert files under `experts/` and packed vision weights under `vision/`. Clear the field to restore the defaults. Existing files stay in their original location. V4.1 reads its Engram tables from the model directory. If set, `SNOWLLM_MOE_CACHE_DIRS` takes precedence for experts. The disk budget and vision placement are selected in the load dialog.
 
+Qwen3.8 Flash Next presets labeled **UD3 legacy** use the original UD3 weights. Automatic recommendations use UD3.1.
+
 GGUF recipes with selectable projectors show a **Vision head** menu on the model card and in the load dialog. The card updates its download size and local availability for the selected head. Choose **Off** for text-only inference. Heads already on disk stay available, and switching heads reuses the target and draft weights in the same recipe directory.
 
 The **Vision weight placement** menu in the load dialog controls the selected encoder. Choose **Stream from disk** to release its projection buffers between image requests, or **Keep on GPU** to reuse resident weights across requests. **Model default** streams chat encoders and keeps the MinerU VLM encoder on the GPU. The equivalent option is `--vision-placement auto|disk|gpu`.
@@ -47,7 +49,9 @@ Deletion requires confirmation. Loaded models, their drafters and symlinks are p
 
 ## Monitoring
 
-On **Overview**, enable **Resource history → Record last 10 minutes** to plot CPU utilization and I/O wait, RAM usage, per-device disk throughput, and available GPU sensors. The visible overview samples approximately every two seconds, even with no model loaded. Turning the option off clears the graphs. The browser remembers the switch and keeps samples in memory.
+**Overview → Resource history** is off by default. When enabled, the visible Web UI samples every two seconds and retains ten minutes, even with no model loaded. It shows CPU and integrated GPU utilization and temperature, integrated GPU power, and used host RAM and integrated GPU memory. The legend shows current readings. Hover or touch to inspect history; ≈ marks interpolated values. Each metric has its own ten-minute chart. Select **Fullscreen** to expand it, then press Esc or **Exit fullscreen** to return.
+
+GPU curves require an AMD integrated adapter identified by the Linux amdgpu or Windows AMD driver. New chats default to a maximum output of 32,768 tokens.
 
 Overview shows the current operation and the next three queued tasks. Open **Tasks** for the full model and benchmark queue, inference requests, and recent results. Each task row offers details such as waiting reasons or errors, plus cancellation when available. Expand **Inference requests** to inspect or cancel individual requests. Benchmark client requests go directly to the worker and are not duplicated in the task center. Task records contain model and execution metadata, without prompts or replies.
 
@@ -57,7 +61,7 @@ Assign an explicit model ID when loading to select that pending ID on the benchm
 
 Chat replies show prefill and generation speed (tok/s), including thinking tokens. These figures exclude browser and network delays and remain visible after refreshing the conversation.
 
-The Overview shows request and cache statistics, plus GPU utilization, power, temperature and memory when Linux sensors provide them. Unsupported readings appear as unavailable. On integrated GPUs, power readings may include the entire APU.
+The overview also shows engine queue and cache statistics.
 
 For external monitoring, use `/metrics` (Prometheus) or `/metrics?format=json` on the inference port. Statistics reset when a model is unloaded or the service restarts.
 

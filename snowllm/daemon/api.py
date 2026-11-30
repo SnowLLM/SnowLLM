@@ -358,8 +358,8 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
         return {"text": manager.read_log(download)}
 
     @app.get("/daemon/host-metrics")
-    def host_metrics(include_gpu: bool = False):
-        return host_sample(include_gpu)
+    def host_metrics(include_gpu: bool = False, integrated_only: bool = False):
+        return host_sample(include_gpu, integrated_only=integrated_only)
 
     @app.get("/daemon/metrics")
     async def metrics(request: Request):

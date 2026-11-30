@@ -2,6 +2,7 @@
 """CPU-only request accounting, hardware sensor reads, and Prometheus formatting."""
 from dataclasses import dataclass
 from pathlib import Path
+from math import isfinite
 
 
 @dataclass
@@ -26,25 +27,54 @@ class RequestTiming:
         return result
 
 
-def gpu_sensors(root=Path('/sys/class/drm')):
+def sensor_read(reader, *args, **kwargs):
+    try:
+        return reader(*args, **kwargs)
+    except Exception:
+        # Optional OS/driver probes may fail independently, including during hot unplug.
+        return None
+
+
+def sensor_paths(root, pattern):
+    return sensor_read(lambda: sorted(root.glob(pattern))) or ()
+
+
+def _integrated_amd(device):
+    import ctypes
+    import fcntl
+    import struct
+
+    if (device / 'driver').resolve().name != 'amdgpu':
+        return False
+    node = next((device / 'drm').glob('renderD*'))
+    # AMDGPU_INFO_DEV_INFO has ids_flags at byte 136; bit 0 is AMDGPU_IDS_FLAGS_FUSION.
+    info = ctypes.create_string_buffer(144)
+    request = struct.pack('=QII16x', ctypes.addressof(info), len(info), 0x16)
+    with (Path('/dev/dri') / node.name).open('rb', buffering=0) as render:
+        fcntl.ioctl(render, 0x40206445, request)
+    return bool(struct.unpack_from('=Q', info, 136)[0] & 1)
+
+
+def gpu_sensors(root=Path('/sys/class/drm'), *, integrated_only=False):
     """Read Linux DRM/hwmon sensors without spawning GPU tools.
 
     Missing sensors are omitted, rather than reporting zero utilization/power.
     Power values are Linux hwmon microwatts; temperatures are millidegrees C.
     """
     devices = []
-    for card in sorted(root.glob('card[0-9]*')):
+    for card in sensor_paths(root, 'card[0-9]*'):
         if not card.name[4:].isdigit():
             continue
         device = card / 'device'
-        if not device.exists():
+        resolved = sensor_read(device.resolve, strict=True)
+        if resolved is None or (integrated_only and not sensor_read(_integrated_amd, device)):
             continue
-        row = {'device': device.resolve().name, 'card': card.name}
+        row = {'device': resolved.name, 'card': card.name}
 
         def read(path, key, scale=1):
             try:
                 value = float(path.read_text().strip()) / scale
-                if value >= 0:
+                if isfinite(value) and value >= 0:
                     row[key] = value
             except (OSError, ValueError):
                 pass
@@ -54,10 +84,12 @@ def gpu_sensors(root=Path('/sys/class/drm')):
         read(device / 'mem_info_vram_total', 'memory_total_bytes')
         read(device / 'mem_info_gtt_used', 'shared_memory_used_bytes')
         read(device / 'mem_info_gtt_total', 'shared_memory_total_bytes')
-        for hwmon in sorted((device / 'hwmon').glob('hwmon*')):
+        for hwmon in sensor_paths(device / 'hwmon', 'hwmon*'):
             read(hwmon / 'power1_average', 'power_watts', 1e6)
             if 'power_watts' not in row:
                 read(hwmon / 'power1_input', 'power_watts', 1e6)
+            read(hwmon / 'power1_cap', 'power_limit_watts', 1e6)
+            read(hwmon / 'temp1_crit', 'temperature_limit_celsius', 1e3)
             read(hwmon / 'temp1_input', 'temperature_celsius', 1e3)
         if len(row) > 2:
             devices.append(row)
