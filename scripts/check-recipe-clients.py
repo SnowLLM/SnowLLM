@@ -19,10 +19,15 @@ from snowllm.hub import recipes
 assert __version__ == sys.argv[2], __version__
 book = recipes.catalogue(sys.argv[3], refresh=True)
 current = json.loads(pathlib.Path(sys.argv[4]).read_text())['recipes']
+all_ids = {r['id'] for r in current}
 expected = {r['id']: r for r in current
             if recipes.version(str(r.get('requires') or '0')) <= recipes.version(__version__)}
 assert expected, 'no recipes compatible with this client'
-assert {r.id for r in book} == set(expected), 'catalogue does not match client version requirements'
+listed_ids = set(expected) if __version__ == '0.3.13' else all_ids
+assert {r.id for r in book} == listed_ids, 'catalogue does not match client version requirements'
+for target in book:
+    if target.id not in expected:
+        assert target.stale and not target.servable, target.id
 for raw in expected.values():
     target = recipes.find(raw['id'], book)
     defaults = dict(raw.get('defaults') or {})
