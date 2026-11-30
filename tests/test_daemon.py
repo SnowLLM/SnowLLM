@@ -136,23 +136,22 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.manager.process)
             self.manager.active = 0
 
-    async def test_cancel_loading_reaps_child_and_can_retry(self):
-        def sleeping(*args, **kwargs):
-            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
-                                     start_new_session=os.name != "nt")
-            self.children.append(child)
-            return child
-        with patch.object(self.manager, "spawn", side_effect=sleeping):
-            await self.manager.switch("cancel", ["--max-model-len", "1024"])
-            await asyncio.sleep(.05)
-            status = await self.manager.cancel_load()
-            self.assertEqual(status["state"], "idle")
-            self.assertIsNone(status["model"])
-            self.assertIsNotNone(self.children[-1].poll())
+    async def test_running_switch_rejects_user_cancellation(self):
         with patch.object(self.manager, "spawn", side_effect=self.spawn):
-            await self.manager.switch(**status["last_load"])
+            await self.manager.switch("first", [])
             await self.manager.task
-            self.assertEqual(self.manager.state, "ready")
+            self.manager.active = 1
+            try:
+                await self.manager.switch("second", [])
+                await asyncio.sleep(.01)
+                with self.assertRaisesRegex(ValueError, 'cannot be cancelled'):
+                    await self.manager.cancel_load()
+                self.assertEqual(self.manager.state, 'draining')
+            finally:
+                self.manager.active = 0
+            await self.manager.task
+            self.assertEqual(self.manager.state, 'ready')
+            self.assertEqual(self.manager.model, 'second')
 
     async def test_offload_directory_save_override_and_clear(self):
         from snowllm.checkpoint.expert_cache import ExpertDiskCache

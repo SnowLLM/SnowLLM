@@ -365,6 +365,198 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.records['a'].phase, 'ready')
         self.assertEqual(self.registry.records['b'].phase, 'failed')
         self.assertEqual(self.registry.default, 'a')
+        self.registry.builder = lambda *args: state('b')
+        await self.registry.load('b', [])
+        self.assertEqual(self.registry.records['b'].phase, 'ready')
+        self.assertEqual(self.disposed, [])
+
+    async def test_worker_recaptures_sibling_and_releases_failed_instance_before_retry(self):
+        from fastapi import FastAPI
+        from snowllm.daemon.worker import configure
+
+        events = []
+        original = state('a')
+        sibling = state('b')
+        replacement = state('a')
+        for item in (original, sibling):
+            item.engine.engine.runner = SimpleNamespace(budget=SimpleNamespace(retained_bytes=32, driver_bytes=8))
+        original.engine.engine.capture_graphs = lambda: events.append('capture a')
+
+        def fail_capture():
+            raise RuntimeError('capture interrupted')
+
+        def capture_sibling():
+            self.assertEqual(self.registry.records['b'].phase, 'loading')
+            events.append('capture b')
+
+        def build(source, options, model_id):
+            events.append('build ' + source)
+            return {'first': original, 'sibling': sibling, 'retry': replacement}[source]
+
+        sibling.engine.engine.capture_graphs = capture_sibling
+        sibling.engine.start = lambda: events.append('start b')
+        self.registry.builder = build
+        self.registry.disposer = lambda item: events.append(('dispose', id(item), item.engine.closed))
+        app = FastAPI()
+        configure(app, self.registry)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://worker') as client:
+            first = await client.post('/worker/load', json={'model': 'first', 'id': 'a'})
+            self.assertEqual(first.status_code, 200)
+            original.engine.engine.capture_graphs = fail_capture
+            failed = await client.post('/worker/load', json={'model': 'sibling', 'id': 'b'})
+            self.assertEqual(failed.status_code, 409)
+            self.assertIn('capture interrupted', failed.json()['detail'])
+            rows = {row['id']: row for row in (await client.get('/worker/status')).json()['models']}
+            self.assertEqual((rows['a']['state'], rows['b']['state']), ('failed', 'ready'))
+            self.assertEqual(rows['b']['memory']['graph_bytes'], 32)
+            with self.assertRaisesRegex(RuntimeError, 'capture interrupted'):
+                self.registry.acquire('a')
+            lease = self.registry.acquire('b')
+            lease.active -= 1
+            sibling.engine.engine.capture_graphs = lambda: events.append('recapture b')
+            retry = await client.post('/worker/load', json={'model': 'retry', 'id': 'a'})
+            self.assertEqual(retry.status_code, 200)
+            self.assertNotEqual(retry.json()['loaded']['a'], first.json()['loaded']['a'])
+            lease = self.registry.acquire()
+            self.assertIs(lease.state, replacement)
+            lease.active -= 1
+            unloaded = await client.post('/worker/unload', json={'id': 'a'})
+            self.assertEqual(unloaded.status_code, 200)
+        self.assertEqual(events, ['build first', 'capture a', 'build sibling', 'capture b', 'start b',
+                                  ('dispose', id(original), True), 'build retry', 'recapture b',
+                                  ('dispose', id(replacement), True)])
+
+    async def test_fatal_capture_failure_leaves_only_healthy_target_ready(self):
+        self.install_npu()
+        events = []
+
+        def fail_capture():
+            events.append('capture a')
+            raise RuntimeError('device lost')
+
+        def build(source, options, model_id):
+            item = state(source)
+            item.engine.engine.capture_graphs = fail_capture if source == 'a' else lambda: events.append('capture b')
+            item.engine.start = lambda: events.append('start ' + source)
+            return item
+
+        self.registry.builder = build
+        with self.assertRaisesRegex(RuntimeError, 'device lost'):
+            await self.registry.load_many([dict(model='a'), dict(model='b'), dict(model='c', target='npu')])
+        self.assertEqual({name: record.phase for name, record in self.registry.records.items()},
+                         {'a': 'failed', 'b': 'failed', 'c': 'ready'})
+        self.assertIn('device lost', self.registry.snapshot()['target_errors']['gpu'])
+        self.assertEqual(events, ['capture a'])
+        lease = self.registry.acquire('c')
+        lease.active -= 1
+
+    async def test_runtime_failure_is_reported_and_same_load_replaces_instance(self):
+        self.registry.builder = lambda source, options, model_id: state(model_id or 'implicit')
+        for model_id in (None, 'explicit'):
+            with self.subTest(model_id=model_id):
+                name = model_id or 'implicit'
+                await self.registry.load('recipe', [], model_id)
+                old = self.registry.records[name]
+                old.state.engine.error = 'decode step failed'
+                self.assertEqual(old.snapshot()['state'], 'failed')
+                with self.assertRaisesRegex(RuntimeError, 'decode step failed'):
+                    self.registry.acquire(name)
+                result = await self.registry.load('recipe', [], model_id)
+                self.assertNotEqual(result['loaded'][model_id or 'recipe']['instance'], old.instance)
+                self.assertIsNone(old.state)
+                self.assertEqual(self.disposed[-1], name)
+                lease = self.registry.acquire()
+                self.assertEqual(lease.id, name)
+                lease.active -= 1
+                await self.registry.unload(name)
+
+    async def test_advertised_alias_routes_past_a_failed_load_record(self):
+        from fastapi import FastAPI
+        from unittest.mock import patch
+        from snowllm.serve import api
+        from snowllm.serve.state import Alias
+        from snowllm.loading import serving_model_row
+
+        def build(source, options, model_id):
+            if source == 'missing':
+                raise FileNotFoundError('missing weights')
+            item = state('base')
+            item.aliases = {'base': Alias(1, 4096), 'base-512k': Alias(2, 4096)}
+            item.tokenizer, item.model, item.created = None, None, 0
+            return item
+
+        self.registry.builder = build
+        with self.assertRaises(FileNotFoundError):
+            await self.registry.load('missing', [], 'base-512k')
+        await self.registry.load('base', [])
+        app = FastAPI()
+        app.state.registry = self.registry
+        app.add_middleware(ModelRouting)
+        app.get('/v1/models')(api.models)
+
+        @app.post('/v1/probe')
+        async def probe():
+            return serving().model_name
+
+        with patch.object(api.app.state, 'registry', self.registry, create=True):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://worker') as client:
+                models = (await client.get('/v1/models')).json()['data']
+                self.assertIn('base-512k', [row['id'] for row in models])
+                response = await client.post('/v1/probe', json={'model': 'base-512k'})
+                self.assertEqual((response.status_code, response.json()), (200, 'base'))
+        rows = self.registry.snapshot()['models']
+        self.assertEqual(serving_model_row(rows, 'base-512k')['id'], 'base')
+        await self.registry.unload('base-512k')
+        self.assertEqual(self.registry.records['base'].status, 'ready')
+
+    async def test_load_timeout_while_draining_preserves_active_model(self):
+        await self.registry.load('a', [])
+        lease = self.registry.acquire()
+        lease.state.engine.engine.capture_graphs = lambda: self.fail('captured while request was active')
+        with self.assertRaisesRegex(TimeoutError, 'timed out'):
+            await self.registry.load('b', [], timeout=.01)
+        self.assertEqual((lease.status, lease.active), ('ready', 1))
+        self.assertEqual(self.registry.records['b'].phase, 'skipped')
+        lease.active -= 1
+
+    async def test_retry_keeps_failed_record_if_disposal_fails_or_load_is_cancelled(self):
+        await self.registry.load('a', [])
+        old = self.registry.records['a']
+        old.phase, old.error = 'failed', 'capture failed'
+
+        def fail_dispose(item):
+            raise RuntimeError('disposal interrupted')
+
+        self.registry.disposer = fail_dispose
+        with self.assertRaisesRegex(RuntimeError, 'disposal interrupted'):
+            await self.registry.load('retry', [], 'a')
+        self.assertIs(self.registry.records['a'], old)
+        self.assertIn('disposal interrupted', old.snapshot()['error'])
+        self.assertIsNotNone(old.state)
+
+        started, finish = threading.Event(), threading.Event()
+
+        def dispose(item):
+            started.set()
+            finish.wait(3)
+            self.disposed.append(item.model_name)
+
+        self.registry.disposer = dispose
+        retry = asyncio.create_task(self.registry.load('retry', [], 'a'))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            self.assertEqual(self.registry.snapshot()['models'][0]['state'], 'unloading')
+            retry.cancel()
+        finally:
+            finish.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await retry
+        self.assertIs(self.registry.records['a'], old)
+        self.assertIsNone(old.state)
+        self.assertEqual(old.phase, 'failed')
+        await self.registry.load('retry', [], 'a')
+        self.assertEqual(self.registry.records['a'].phase, 'ready')
+        self.assertEqual(self.disposed, ['a'])
 
     async def test_batch_failure_records_unattempted_models_and_logs_the_cause(self):
         built = []
@@ -391,8 +583,12 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.default, 'a')
         record = self.registry.acquire('a')
         record.active -= 1
-        await self.registry.unload('later')
-        self.assertNotIn('later', self.registry.records)
+        self.registry.builder = original
+        ready_instance = self.registry.records['a'].instance
+        result = await self.registry.load_many([dict(model='missing-draft'), dict(model='later')])
+        self.assertEqual(set(result['loaded']), {'missing-draft', 'later'})
+        self.assertEqual(self.registry.records['a'].instance, ready_instance)
+        self.assertTrue(all(row['state'] == 'ready' for row in result['models']))
 
     async def test_cancelled_load_disposes_completed_build(self):
         started, finish = threading.Event(), threading.Event()
@@ -406,9 +602,9 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(self.registry.load('a', []))
         while not started.is_set():
             await asyncio.sleep(0.001)
-        self.registry.cancel_load()
+        task.cancel()
         finish.set()
-        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+        with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertEqual(self.disposed, ['a'])
         self.assertIsNone(self.registry.default)

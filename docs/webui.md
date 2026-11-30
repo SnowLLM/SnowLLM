@@ -51,7 +51,7 @@ On **Overview**, enable **Resource history → Record last 10 minutes** to plot 
 
 Overview shows the current operation and the next three queued tasks. Open **Tasks** for the full model and benchmark queue, inference requests, and recent results. Each task row offers details such as waiting reasons or errors, plus cancellation when available. Expand **Inference requests** to inspect or cancel individual requests. Benchmark client requests go directly to the worker and are not duplicated in the task center. Task records contain model and execution metadata, without prompts or replies.
 
-Loads, unloads, and benchmarks execute in submission order; operations submitted while busy enter the queue. Inference retains its concurrent scheduler. Model operations drain affected requests, while a benchmark drains existing requests and reserves the entire inference service. New inference requests still receive HTTP 503 during a benchmark; model operations may queue behind it. Pending tasks can be cancelled, running loads and benchmarks clean up at safe boundaries, and an unload cannot be cancelled once started.
+Loads, unloads, and benchmarks execute in submission order; operations submitted while busy enter the queue. Inference retains its concurrent scheduler. Model operations drain affected requests, while a benchmark drains existing requests and reserves the entire inference service. New inference requests still receive HTTP 503 during a benchmark; model operations may queue behind it. You can cancel queued tasks. Once a load or unload starts, it runs to completion or failure. Running benchmarks can still be cancelled.
 
 Assign an explicit model ID when loading to select that pending ID on the benchmark page and queue its test after loading. Model readiness, instance identity, and capacity are checked again before execution. A failed load prevents a dependent benchmark from starting. The queue accepts up to 64 pending operations, with a one-hour queue wait limit. The UI shows the latest 20 completed tasks; the service retains 100. Browser refreshes and disconnects do not stop management tasks. Restarting the service clears the task list without replaying pending operations; benchmark results remain on disk.
 
@@ -85,6 +85,8 @@ single-model behavior; with multiple models, specify an ID or `--all`. Add
 as `snowllm webui load|unload|default`.
 
 When unloading, wait for the model's requests to finish or interrupt them. If one model fails to load, other loaded models remain available.
+
+After a batch build fails, fix the reported error and select **Retry loading** to submit the failed and unattempted entries. If inference fails for an individual model while its device is healthy, load it again with the same ID to replace the failed instance.
 
 GPU models share the memory limit set during the first load. New models use the remaining space; context length and other settings can be set separately. Select GPU for now; NPU is not yet available.
 

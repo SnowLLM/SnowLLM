@@ -221,19 +221,24 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('instance', row['error'])
         self.assertEqual(self.manager.models[0]['instance'], 'new')
 
-    async def test_worker_load_cancel_drains_at_safe_boundary_before_next_unload(self):
+    @patch.dict('os.environ')
+    async def test_running_load_rejects_cancellation_during_capture_and_finishes_before_unload(self):
         entered, release = threading.Event(), threading.Event()
         disposed = []
 
+        def capture():
+            entered.set()
+            self.assertTrue(release.wait(5))
+
         def build(source, options, model_id):
-            if source == 'slow':
-                entered.set()
-                release.wait(3)
             engine = SimpleNamespace(
                 error=None, busy=False, memory={}, process_config={},
                 engine=SimpleNamespace(runtime_config={'model_path':'/models/fake', 'max_model_len':4096}),
                 context=SimpleNamespace(activate=lambda: None, snapshot=lambda: {}),
                 stats=Stats, start=Mock(), close=AsyncMock(), cancel_all=Mock())
+            if source == 'slow':
+                engine.engine.capture_graphs = capture
+                engine.engine.runner = SimpleNamespace(budget=SimpleNamespace(retained_bytes=0, driver_bytes=0))
             return SimpleNamespace(model_name=model_id, aliases={model_id:object()}, engine=engine)
 
         registry = ModelRegistry(builder=build, disposer=lambda state: disposed.append(state.model_name))
@@ -254,18 +259,21 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.01)
             self.assertTrue(entered.is_set())
             following = await self.manager.unload_model('first')
-            await self.manager.jobs.cancel(second['task_id'])
-            self.assertFalse(self.manager.task.done())
+            for path in ('/daemon/load/cancel', f"/daemon/tasks/{second['task_id']}/cancel"):
+                response = await self.api.post(path)
+                self.assertEqual(response.status_code, 409)
+            response = await self.manager.client.post('/worker/load/cancel')
+            self.assertEqual(response.status_code, 409)
+            job = self.manager.jobs.records[second['task_id']]
+            self.assertEqual((job['state'], job['cancellable'], job['cancel_requested']), ('running', False, False))
             self.assertEqual(self.manager.jobs.records[following['task_id']]['state'], 'queued')
-            with self.assertLogs('snowllm.serve.registry', level='ERROR') as logs:
-                release.set()
-                await asyncio.wait_for(self.manager.task, 3)
-            self.assertEqual(len(logs.records), 1)
-            self.assertIn('model loading cancelled', logs.records[0].getMessage())
-            self.assertEqual(self.manager.jobs.records[second['task_id']]['state'], 'cancelled')
+            release.set()
+            await asyncio.wait_for(self.manager.task, 3)
+            self.assertEqual(job['state'], 'completed')
+            self.assertEqual(job['loaded']['second']['instance'], registry.records['second'].instance)
+            self.assertEqual(registry.records['second'].status, 'ready')
             self.assertEqual(self.manager.jobs.records[following['task_id']]['state'], 'completed')
-            self.assertNotIn('first', registry.records)
-            self.assertIn('second', disposed)
+            self.assertEqual(disposed, ['first'])
         finally:
             release.set()
             await self.manager.jobs.close()

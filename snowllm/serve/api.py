@@ -67,7 +67,7 @@ async def health() -> dict:
         snapshot = registry.snapshot()
         default = registry.records.get(registry.default)
         telemetry = {}
-        if telemetry_enabled() and default and default.state and default.phase == 'ready':
+        if telemetry_enabled() and default and default.state and default.status == 'ready':
             runtime = default.state.engine.engine.runtime_config
             telemetry['telemetry'] = model_snapshot(default.state, runtime.get('gpu_arch'))
         return {"status": "failed" if snapshot['worker_error'] else "ok", **snapshot, **telemetry}
@@ -127,7 +127,7 @@ async def stop_profile() -> dict:
 async def models() -> dict:
     registry = getattr(app.state, 'registry', None)
     states = ([record.state for record in registry.records.values()
-               if record.phase == 'ready' and record.state and not record.state.engine.error
+               if record.status == 'ready'
                and not registry.schedulers[record.target].failed]
               if registry else [serving()])
     rows = []

@@ -16,6 +16,7 @@ class LoadModel(BaseModel):
     models_dir: str | None = None
     models_dirs: list[str] | None = Field(None, min_length=1)
     recipes_url: str | None = None
+    timeout: float | None = Field(None, gt=0, allow_inf_nan=False)
     target: Target | None = None
 
 
@@ -34,6 +35,7 @@ class BatchLoad(LoadBatch):
     models_dir: str | None = None
     models_dirs: list[str] | None = Field(None, min_length=1)
     recipes_url: str | None = None
+    timeout: float | None = Field(None, gt=0, allow_inf_nan=False)
 
 
 def model_sources(body):
@@ -93,7 +95,7 @@ def configure(app, registry):
                 body.options,
                 body.id,
                 target=body.target,
-                sources=model_sources(body),
+                sources=model_sources(body), timeout=body.timeout,
             )
         except (ValueError, RuntimeError, MemoryError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -109,7 +111,7 @@ def configure(app, registry):
     async def load_many(body: BatchLoad):
         try:
             return await registry.load_many([item.model_dump() for item in body.models],
-                                            sources=model_sources(body))
+                                            sources=model_sources(body), timeout=body.timeout)
         except (ValueError, RuntimeError, MemoryError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -122,10 +124,7 @@ def configure(app, registry):
 
     @app.post('/worker/load/cancel')
     async def cancel():
-        try:
-            return registry.cancel_load()
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(409, 'a model load cannot be cancelled after it starts')
 
 
 def main(argv):

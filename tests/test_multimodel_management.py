@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -32,7 +33,7 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
             )
         ]
         self.operation = None
-        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
         self.manager.accept_snapshot(self.snapshot())
         self.manager.client = httpx.AsyncClient(transport=httpx.MockTransport(self.upstream))
         self.client = httpx.AsyncClient(
@@ -44,18 +45,28 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.close()
         self.temp.cleanup()
 
+    async def wait_for_drain(self):
+        for _ in range(100):
+            if self.manager.transition_stage == 'waiting':
+                return
+            await asyncio.sleep(.01)
+        self.fail('model transition did not start draining')
+
     def snapshot(self):
         return dict(default_model='a', models=self.rows, operation=self.operation)
 
     async def upstream(self, request):
         if request.url.path == '/worker/load':
             self.operation = dict(kind='load', model='b', stage='loading')
-            await self.cancelled.wait()
-            self.operation = None
-            self.rows.append(dict(id='b', source='source-b', state='failed', error='cancelled'))
-            return httpx.Response(409, json={'detail': 'model loading cancelled'})
-        if request.url.path == '/worker/load/cancel':
-            self.cancelled.set()
+            try:
+                await asyncio.wait_for(self.release.wait(), json.loads(request.content)['timeout'])
+            except asyncio.TimeoutError:
+                self.rows.append(dict(id='b', source='source-b', state='failed', error='model loading timed out'))
+                return httpx.Response(409, json={'detail': 'model loading timed out'})
+            finally:
+                self.operation = None
+        if request.url.path == '/worker/unload':
+            self.rows = [row for row in self.rows if row['id'] != json.loads(request.content)['id']]
         return httpx.Response(200, json=self.snapshot())
 
     async def test_timeout_cancels_only_load_and_keeps_resident_worker(self):
@@ -64,7 +75,8 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status_code, 200)
         await asyncio.wait_for(self.manager.task, 2)
-        self.assertTrue(self.cancelled.is_set())
+        self.assertEqual(self.manager.jobs.records[response.json()['task_id']]['state'], 'failed')
+        self.assertIn('timed out', self.manager.error)
         self.assertEqual(self.manager.state, 'ready')
         self.assertEqual(self.manager.models[0]['id'], 'a')
         self.manager.stop_process.assert_not_awaited()
@@ -127,12 +139,12 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.state, 'ready')
         self.manager.stop_process.assert_not_awaited()
 
-    async def test_rejects_competing_operation_and_reserved_listener_options(self):
+    async def test_queues_competing_operation_and_rejects_reserved_listener_options(self):
         response = await self.client.post('/daemon/models/load', json={'model': 'source-b'})
         self.assertEqual(response.status_code, 200)
         response = await self.client.post('/daemon/models/unload', json={'id': 'a'})
-        self.assertEqual(response.status_code, 409)
-        self.cancelled.set()
+        self.assertEqual(response.status_code, 200)
+        self.release.set()
         await self.manager.task
         response = await self.client.post(
             '/daemon/models/load', json={'model': 'b', 'options': ['--port=12']}
@@ -144,13 +156,14 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
                               runtime_config={'model_path': '/models/b'}))
         self.manager.accept_snapshot(self.snapshot())
         response = await self.client.post('/daemon/unload')
-        self.assertEqual(response.status_code, 409)
-        self.assertIn('snowllm unload MODEL_ID', response.json()['detail'])
+        self.assertEqual(response.status_code, 200)
+        await self.manager.task
+        self.assertIn('snowllm unload MODEL_ID', self.manager.jobs.records[response.json()['task_id']]['error'])
         self.manager.stop_process.assert_not_awaited()
         self.manager.active = 1
         response = await self.client.post('/daemon/unload', params={'all_models': 'true'})
         self.assertEqual(response.status_code, 200)
-        await asyncio.sleep(0)
+        await self.wait_for_drain()
         self.assertFalse(self.manager.task.done())
         self.manager.stop_process.assert_not_awaited()
         status = await self.client.get('/daemon/status')
@@ -178,18 +191,20 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.state, 'idle')
         self.assertEqual(self.manager.models, [])
 
-    async def test_cancel_while_unload_all_is_draining_preserves_worker(self):
+    async def test_cancel_while_unload_all_is_draining_is_rejected(self):
         self.rows.append(dict(id='b', source='source-b', state='ready',
                               runtime_config={'model_path': '/models/b'}))
         self.manager.accept_snapshot(self.snapshot())
         self.manager.active = 1
         await self.client.post('/daemon/unload', params={'all_models': 'true'})
-        await asyncio.sleep(0)
+        await self.wait_for_drain()
         response = await self.client.post('/daemon/load/cancel')
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['state'], 'ready')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.manager.state, 'draining')
         self.assertEqual(len(self.manager.models), 2)
         self.manager.stop_process.assert_not_awaited()
+        self.manager.active = 0
+        await self.manager.task
         self.assertIsNone(self.manager.transition_stage)
 
     async def test_kernel_library_cannot_change_under_resident_models(self):
@@ -321,6 +336,7 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.manager.process)
         self.manager.stop_process.assert_awaited_once()
         await self.manager.unload_model('a')
+        await self.manager.task
         self.assertEqual(self.manager.state, 'idle')
         self.assertFalse(self.manager.models)
 

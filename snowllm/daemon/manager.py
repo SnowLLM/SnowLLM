@@ -314,16 +314,11 @@ class DaemonManager:
                     await self._remove_stopped_model(model)
                     return
                 self.operation = dict(kind=kind, model=model, target=target or 'gpu', stage='queued')
-                try:
-                    loaded = await self._model_operation(kind, payload)
-                    if kind == 'load':
-                        job['loaded'] = loaded or {}
-                finally:
-                    if job['cancel_requested']:
-                        self.error = None
+                loaded = await self._model_operation(kind, payload)
+                if kind == 'load':
+                    job['loaded'] = loaded or {}
 
-            row, _ = self.jobs.submit(kind, model, target, run,
-                                      cancel=self._cancel_model_execution if kind == 'load' else None)
+            row, _ = self.jobs.submit(kind, model, target, run)
             if kind == 'load':
                 row['models'] = [dict(id=item.get('id'), model=item['model'], target=item.get('target'))
                                  for item in payload.get('models', [payload])]
@@ -593,20 +588,9 @@ class DaemonManager:
             if not self.backend or not self.process or self.process.poll() is not None:
                 await self._start_shared_worker()
             endpoint = 'load-many' if kind == 'load' and 'models' in payload else kind
-            pending = asyncio.create_task(self.client.post(self.backend + '/worker/' + endpoint, json=payload))
-            try:
-                response = await asyncio.wait_for(asyncio.shield(pending), self.load_timeout) if kind == 'load' else await pending
-            except asyncio.TimeoutError:
-                self.error = f'model loading exceeded {self.load_timeout:g}s; cancelling at a safe boundary'
-                await self.client.post(self.backend + '/worker/load/cancel')
-                response = await pending
-            except asyncio.CancelledError:
-                pending.cancel()
-                try:
-                    await pending
-                except asyncio.CancelledError:
-                    pass
-                raise
+            if kind == 'load':
+                payload = {**payload, 'timeout': self.load_timeout}
+            response = await self.client.post(self.backend + '/worker/' + endpoint, json=payload)
             if not response.is_success:
                 raise ValueError(response.json().get('detail', 'model operation failed'))
             result = response.json()
@@ -654,40 +638,6 @@ class DaemonManager:
             raise ValueError('no model load is in progress')
         await self.jobs.cancel(active['id'])
         return self.status()
-
-    async def _cancel_model_execution(self):
-        async with self.lock:
-            execution = self.jobs.execution
-            if not execution or execution.done():
-                raise ValueError("no model transition is in progress")
-            if self.shared_worker and self.backend and self.transition_stage is None:
-                deadline = asyncio.get_running_loop().time() + 5
-                while not execution.done():
-                    response = await self.client.post(self.backend + '/worker/load/cancel', timeout=5)
-                    if response.is_success:
-                        self.accept_snapshot(response.json())
-                        return
-                    if asyncio.get_running_loop().time() >= deadline:
-                        raise ValueError('loading has not reached a cancellable stage; try again')
-                    await asyncio.sleep(.05)
-                return
-            waiting = self.transition_stage == "waiting"
-            execution.cancel()
-            try:
-                await execution
-            except asyncio.CancelledError:
-                pass
-            # Cancellation during draining preserves the old ready worker.
-            if self.process and self.process.poll() is None and self.state == "draining" and waiting:
-                self.state = "ready"
-            else:
-                await self.stop_process(self.process)
-                self.process = None
-                self.backend = None
-                self.model = None
-                self.runtime_config = None
-                self.state = "idle"
-            self.error = None
 
     async def delete_model(self, path):
         async with self.lock:

@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from collections.abc import Callable
 
 from ..execution import ExecutionScheduler
-from ..loading import match_model_name, model_name_key
+from ..loading import LoadBatch, match_model_name, model_name_key
 from ..targets import TARGETS, NPU_UNAVAILABLE, Target, normalize_target, resolve_target
 from .state import validate_model_id
 
@@ -35,12 +35,25 @@ class ModelRecord:
     error: str | None = None
     frozen: dict | None = None
     blocked_by: str | None = None
+    implicit_id: bool = False
+
+    @property
+    def failure(self):
+        if self.frozen is None and self.state and self.state.engine.error:
+            return self.state.engine.error
+        return self.error
+
+    @property
+    def status(self):
+        if self.phase == 'ready' and self.failure:
+            return 'failed'
+        return self.phase
 
     def snapshot(self):
-        if self.phase == 'unloading' and self.frozen is not None:
-            return {**self.frozen, 'state': self.phase, 'active_requests': self.active}
+        if self.frozen is not None:
+            return {**self.frozen, 'state': self.phase, 'active_requests': self.active,
+                    'error': self.error or self.frozen['error']}
         engine = self.state.engine if self.state is not None else None
-        error = engine.error if engine is not None else None
         memory = dict(getattr(engine, 'memory', {}) if engine else {})
         arena = getattr(getattr(getattr(engine, 'engine', None), 'runner', None), 'arena', None)
         if arena is not None and getattr(arena, 'shared_workspace', None) is not None:
@@ -53,9 +66,9 @@ class ModelRecord:
             source=self.source,
             target=self.target,
             instance=self.instance,
-            state='failed' if error else self.phase,
+            state=self.status,
             active_requests=self.active,
-            error=error or self.error,
+            error=self.failure,
             blocked_by=self.blocked_by,
             aliases=list(self.state.aliases) if self.state else [],
             runtime_config=getattr(engine.engine, 'runtime_config', None) if engine else None,
@@ -75,7 +88,7 @@ class ModelRegistry:
         self.default = None
         self.operation = None
         self._operation_task = None
-        self.cancel_requested = False
+        self._load_deadline = None
         self.builder = builder or self._build
         self.disposer = disposer or self._dispose
         self.backends = {
@@ -93,14 +106,14 @@ class ModelRegistry:
         if name is not None and (not isinstance(name, str) or not name):
             raise ValueError('model must be a nonempty string')
         record = self.records.get(name or self.default)
-        if record is None and name:
+        if name and (record is None or record.state is None):
             record = next(
                 (
                     item
                     for item in self.records.values()
                     if item.state and match_model_name(name, item.state.aliases) is not None
                 ),
-                None,
+                record,
             )
         if record is None:
             if name:
@@ -109,11 +122,10 @@ class ModelRegistry:
         if (
             self.closing
             or self.schedulers[record.target].failed
-            or record.phase != 'ready'
-            or record.state.engine.error
+            or record.status != 'ready'
         ):
             raise RuntimeError(
-                self.schedulers[record.target].failed or record.error or f'model {record.id} is {record.phase}'
+                self.schedulers[record.target].failed or record.failure or f'model {record.id} is {record.status}'
             )
         record.active += 1
         return record
@@ -137,7 +149,7 @@ class ModelRegistry:
             default_model=self.default,
             models=rows,
             operation=self.operation,
-            cancel_requested=self.cancel_requested,
+            cancel_requested=False,
             worker_error=failed,
             target_errors=errors,
             queues={target: {**scheduler.snapshot(), 'available': target in self.backends}
@@ -177,11 +189,11 @@ class ModelRegistry:
             ),
         )
 
-    async def load(self, source, options, model_id=None, *, sources=None, target=None):
-        return await self.load_many([dict(model=source, options=options, id=model_id, target=target)], sources=sources)
+    async def load(self, source, options, model_id=None, *, sources=None, target=None, timeout=None):
+        return await self.load_many([dict(model=source, options=options, id=model_id, target=target)],
+                                    sources=sources, timeout=timeout)
 
     def _validate_loads(self, models):
-        from ..loading import LoadBatch
         entries = [item.model_dump() for item in LoadBatch(models=models).models]
         keys = set()
         for item in entries:
@@ -193,34 +205,56 @@ class ModelRegistry:
             if self.schedulers[item['target']].failed:
                 raise RuntimeError(self.schedulers[item['target']].failed)
             validate_model_id(item['id'])
-            key = item['id'] or item['model']
-            if key in keys:
+            request_key = item['id'] or item['model']
+            key = request_key
+            if not item['id'] and key not in self.records:
+                matches = [record.id for record in self.records.values()
+                           if record.implicit_id and record.status == 'failed' and record.source == item['model']
+                           and record.target == item['target'] and record.options == item['options']]
+                if len(matches) == 1:
+                    key = matches[0]
+            item['key'] = key
+            batch_keys = {request_key, key}
+            if item['id']:
+                batch_keys.add(model_name_key(key))
+            if not keys.isdisjoint(batch_keys):
                 raise ValueError(f'duplicate model in load batch: {key}')
-            keys.add(key)
+            keys.update(batch_keys)
             if any((key == record.id or item['id'] and record.state and match_model_name(key, record.state.aliases))
-                   and record.phase != 'failed' for record in self.records.values()):
+                   and record.status not in ('failed', 'skipped') for record in self.records.values()):
                 raise ValueError(f'model id or alias is already loaded: {key}')
         return entries
 
-    async def load_many(self, models, *, sources=None):
+    def _check_load(self):
+        if self.closing:
+            raise RuntimeError('model loading cancelled')
+        if self._load_deadline is not None and time.monotonic() >= self._load_deadline:
+            raise TimeoutError('model loading timed out')
+
+    async def load_many(self, models, *, sources=None, timeout=None):
         if self.closing or self.operation:
             raise ValueError('a model operation is already in progress')
         entries = self._validate_loads(models)
         targets = {item['target'] for item in entries}
         parked = [record for record in self.records.values()
-                  if record.target in targets and record.state and record.phase == 'ready']
+                  if record.target in targets and record.state and record.status == 'ready']
         created = []
+        drained = False
         stopped_by = None
         queued = []
         for item in entries:
-            record = ModelRecord(item['id'] or item['model'], item['model'], list(item['options']),
+            key = item['key']
+            previous = self.records.get(key)
+            if previous and previous.state:
+                continue
+            record = ModelRecord(key, item['model'], list(item['options']),
                                  target=item['target'], phase='queued')
             self.records[record.id] = record
             queued.append(record)
         self.operation = dict(kind='load', model=entries[0]['id'] or entries[0]['model'],
                               target=entries[0]['target'], stage='draining', total=len(entries), index=0,
                               started=time.time())
-        self.cancel_requested = False
+        self._load_deadline = None if timeout is None else time.monotonic() + timeout
         self._operation_task = asyncio.current_task()
         for record in parked:
             record.phase = 'draining'
@@ -228,18 +262,24 @@ class ModelRegistry:
             self.schedulers[target].defer_capture = True
         try:
             while any(record.active or record.state.engine.busy for record in parked):
-                if self.cancel_requested or self.closing:
-                    raise RuntimeError('model loading cancelled')
+                self._check_load()
                 await asyncio.sleep(0.02)
+            drained = True
             for index, item in enumerate(entries, 1):
-                if self.cancel_requested or self.closing:
-                    raise RuntimeError('model loading cancelled')
-                self.operation.update(model=item['id'] or item['model'], target=item['target'],
-                                      stage='loading', index=index)
+                self._check_load()
+                key = item['key']
+                self.operation.update(model=key, target=item['target'], stage='loading', index=index)
                 try:
+                    previous = self.records[key]
+                    if previous.state and previous.status == 'failed':
+                        previous.phase, previous.error = 'failed', previous.failure
+                        if await self._release(previous):
+                            raise asyncio.CancelledError
+                        self._check_load()
+                        self.operation.update(target=item['target'], stage='loading')
                     created.append(await self._load_one(item, sources))
                 except Exception as exc:
-                    stopped_by = item['id'] or item['model'], str(exc)
+                    stopped_by = key, str(exc)
                     record = self.records.get(stopped_by[0])
                     if record is not None and record.phase == 'queued':
                         record.phase, record.error = 'failed', str(exc)
@@ -251,25 +291,22 @@ class ModelRegistry:
                     record.phase = 'skipped'
                     record.blocked_by = stopped_by[0] if stopped_by else None
                     record.error = (f'Not attempted: batch stopped after {stopped_by[0]!r} failed: {stopped_by[1]}'
-                                    if stopped_by else 'Not attempted: model loading was cancelled')
+                                    if stopped_by else 'Not attempted: loading stopped before this model was built')
                     logger.warning('Skipped model %r: %s', record.id, record.error)
             async def finish():
                 self.operation['stage'] = 'capturing'
                 try:
-                    if not self.closing:
-                        for target in sorted(targets):
-                            await self.schedulers[target].run(lambda target=target: self._capture_target(target))
-                finally:
-                    for record in parked + created:
-                        if record.state and record.phase != 'failed':
+                    if drained:
+                        await self._initialize_models(parked + created)
+                    else:
+                        for record in parked:
                             record.phase = 'ready'
-                    for record in created:
-                        if record.phase == 'ready' and not self.closing:
-                            record.state.engine.start()
+                finally:
                     for target in targets:
                         self.schedulers[target].defer_capture = False
                     self.operation = None
                     self._operation_task = None
+                    self._load_deadline = None
             task = asyncio.create_task(finish())
             cancelled = False
             while True:
@@ -280,6 +317,8 @@ class ModelRegistry:
                     cancelled = True
             if cancelled:
                 raise asyncio.CancelledError
+        if self.closing:
+            raise RuntimeError('model loading cancelled')
         return {**self.snapshot(), 'loaded': {
             item['id'] or item['model']: {'id': record.id, 'instance': record.instance}
             for item, record in zip(entries, created)}}
@@ -287,11 +326,11 @@ class ModelRegistry:
     async def _load_one(self, item, sources):
         source, options, model_id, target = (item[key] for key in ('model', 'options', 'id', 'target'))
         scheduler, backend = self.schedulers[target], self.backends[target]
-        key = model_id or source
+        key = item['key']
         if any(other.state and (key == other.id or model_id and match_model_name(key, other.state.aliases))
                for other in self.records.values()):
             raise ValueError(f'model id or alias is already loaded: {key}')
-        record = ModelRecord(key, source, list(options), target=target)
+        record = ModelRecord(key, source, list(options), target=target, implicit_id=model_id is None)
         self.records[key] = record
         state = None
         try:
@@ -313,7 +352,7 @@ class ModelRegistry:
                     state = await asyncio.shield(build)
                     break
                 except asyncio.CancelledError:
-                    cancelled = self.cancel_requested = True
+                    cancelled = True
             if cancelled:
                 raise asyncio.CancelledError
             name = state.model_name
@@ -322,8 +361,7 @@ class ModelRegistry:
                    any(model_name_key(alias) in aliases for alias in (*other.state.aliases, other.id))
                    for other in self.records.values()):
                 raise ValueError('model id or aliases conflict with a loaded model; choose a unique id')
-            if self.cancel_requested or self.closing:
-                raise RuntimeError('model loading cancelled')
+            self._check_load()
             if target == 'gpu' and self.process_config is None:
                 self.process_config = state.engine.process_config
             del self.records[key]
@@ -331,7 +369,9 @@ class ModelRegistry:
             record.state = state
             state.engine.context.name = record.id
             self.records[record.id] = record
-            if self.default is None and sum(row.state is not None for row in self.records.values()) == 1:
+            if self.default == key or (
+                self.default is None and sum(row.state is not None for row in self.records.values()) == 1
+            ):
                 self.default = record.id
             return record
         except BaseException as exc:
@@ -352,23 +392,47 @@ class ModelRegistry:
                 record.state.engine.memory.update(graph_bytes=0, driver_graph_bytes=0)
         gc.collect()
 
-    def _capture_target(self, target):
-        for record in self.records.values():
-            if record.target != target or not record.state or record.phase == 'failed':
-                continue
-            engine = record.state.engine.engine
-            if not hasattr(engine, 'capture_graphs'):
-                continue
+    @staticmethod
+    def _capture_record(record):
+        engine = record.state.engine.engine
+        if hasattr(engine, 'capture_graphs'):
+            record.state.engine.context.activate()
+            engine.capture_graphs()
+            budget = engine.runner.budget
+            record.state.engine.memory.update(graph_bytes=budget.retained_bytes,
+                                              driver_graph_bytes=budget.driver_bytes)
+
+    async def _initialize_models(self, records):
+        first_error = None
+        for record in records:
+            if self.closing:
+                return
+            scheduler = self.schedulers[record.target]
             try:
-                record.state.engine.context.activate()
-                engine.capture_graphs()
-                budget = engine.runner.budget
-                record.state.engine.memory.update(graph_bytes=budget.retained_bytes,
-                                                  driver_graph_bytes=budget.driver_bytes)
+                await scheduler.run(lambda record=record: self._capture_record(record))
             except Exception as exc:
                 record.phase, record.error = 'failed', f'graph initialization failed: {exc}'
                 record.state.engine.error = record.error
-                raise
+                first_error = first_error or exc
+        if self.closing:
+            return
+        for record in records:
+            if record.phase == 'failed':
+                continue
+            if error := self.schedulers[record.target].failed:
+                record.phase, record.error = 'failed', error
+                continue
+            if record.phase == 'loading':
+                try:
+                    record.state.engine.start()
+                except Exception as exc:
+                    record.phase, record.error = 'failed', f'engine start failed: {exc}'
+                    record.state.engine.error = record.error
+                    first_error = first_error or exc
+                    continue
+            record.phase = 'ready'
+        if first_error is not None:
+            raise first_error
 
     def _build(self, source, options, model_id):
         import torch
@@ -503,11 +567,40 @@ class ModelRegistry:
         gc.collect()
         release_device_cache()
 
-    def cancel_load(self):
-        if not self.operation or self.operation['kind'] != 'load':
-            raise ValueError('no model load is in progress')
-        self.cancel_requested = True
-        return self.snapshot()
+    async def _release(self, record):
+        state = record.state
+        engine = state.engine
+        scheduler, backend = self.schedulers[record.target], self.backends[record.target]
+        previous_phase = record.phase
+        self.operation.update(target=record.target, stage='draining')
+        while True:
+            if self.operation['kind'] == 'load':
+                self._check_load()
+            if not record.active and (record.frozen is not None or not engine.busy):
+                break
+            await asyncio.sleep(0.02)
+        record.frozen = record.snapshot()
+        self.operation['stage'] = record.phase = 'unloading'
+
+        async def release():
+            await engine.close()
+            await scheduler.run(lambda: backend.dispose(state), context=engine.context)
+
+        task = asyncio.create_task(release())
+        cancelled = False
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            task.result()
+        except BaseException as exc:
+            record.phase, record.error = 'failed', f'unload failed: {exc}'
+            raise
+        record.state = record.frozen = None
+        record.phase = previous_phase
+        return cancelled
 
     async def unload(self, model_id, force=False):
         if self.operation:
@@ -515,51 +608,27 @@ class ModelRegistry:
         record = self.records.get(model_id)
         if record is None:
             raise LookupError(f'unknown model: {model_id}')
-        scheduler = self.schedulers[record.target]
-        backend = self.backends[record.target]
         self.operation = dict(kind='unload', model=model_id, target=record.target, stage='draining', started=time.time())
+        previous_phase = record.phase
         record.phase = 'draining'
-        releasing = False
         self._operation_task = asyncio.current_task()
         try:
+            cancelled = False
             if record.state:
-                engine = record.state.engine
-                if force:
-                    engine.cancel_all()
-                while record.active or engine.busy:
-                    await asyncio.sleep(0.02)
-                record.frozen = record.snapshot()
-                self.operation['stage'] = record.phase = 'unloading'
-                releasing = True
-
-                async def release():
-                    await engine.close()
-                    await scheduler.run(
-                        lambda: backend.dispose(record.state), context=engine.context
-                    )
-
-                task = asyncio.create_task(release())
-                cancelled = False
-                while True:
-                    try:
-                        await asyncio.shield(task)
-                        break
-                    except asyncio.CancelledError:
-                        cancelled = True
-            else:
-                cancelled = False
+                if force and record.frozen is None:
+                    record.state.engine.cancel_all()
+                cancelled = await self._release(record)
             del self.records[model_id]
             if self.default == model_id:
                 self.default = None
             if cancelled:
                 raise asyncio.CancelledError
             return self.snapshot()
-        except BaseException as exc:
-            record.phase = 'ready' if record.state and not releasing else 'failed'
-            if releasing:
-                record.error = str(exc)
-            elif record.state:
-                record.state.engine.accepting = True
+        except BaseException:
+            if record.phase == 'draining':
+                record.phase = previous_phase
+                if force and previous_phase == 'ready' and record.state:
+                    record.state.engine.accepting = True
             raise
         finally:
             self.operation = None
@@ -573,9 +642,8 @@ class ModelRegistry:
 
     async def close(self):
         self.closing = True
-        self.cancel_requested = True
         for record in self.records.values():
-            if record.state:
+            if record.state and record.frozen is None:
                 record.state.engine.cancel_all()
         task = self._operation_task
         if task and task is not asyncio.current_task():

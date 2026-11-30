@@ -368,7 +368,6 @@ function toast(message) {
   toastTimer = setTimeout(() => node.hidden = true, 5500);
 }
 function bytes(value) { if (!Number.isFinite(value) || value <= 0) return '—'; return `${(value / 2 ** 30).toFixed(1)} GiB`; }
-function transition() { return Boolean(status?.operation || status && ['loading', 'draining'].includes(status.state)); }
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...options.headers } });
   if (!response.ok) {
@@ -408,8 +407,6 @@ function controls() {
   $('close-load-dialog').disabled = submittingLoad;
   for (const card of loadCards) card.node.inert = submittingLoad;
   syncChatControls();
-  $('cancel-load').hidden = !transition() || status?.operation?.kind === 'unload';
-  $('cancel-load').disabled = !online || status?.cancel_requested;
   $('retry-load').disabled = !online;
   $('retry-load').hidden = !status?.error || !status?.last_load;
   document.querySelectorAll('[data-download]').forEach(button => button.disabled = !online || Boolean(status?.benchmark) || status?.download?.exit_code === null);
@@ -497,7 +494,7 @@ function renderChatModels() {
 function renderResidentModels(next) {
   const operation = next.operation;
   $('model-operation').textContent = !operation ? '' : operation.kind === 'load'
-    ? next.cancel_requested ? t('Cancelling after the current build finishes.') : t('Loading {0} on {1}. Inference on this target resumes after initialization.', operation.model, (operation.target || 'gpu').toUpperCase())
+    ? t('Loading {0} on {1}. Inference on this target resumes after initialization.', operation.model, (operation.target || 'gpu').toUpperCase())
     : t('Unloading {0}.', operation.model);
   const queues = $('execution-queues'); queues.replaceChildren();
   for (const target of ['gpu', 'npu']) {
@@ -1558,7 +1555,6 @@ function dismissOnBackdrop(dialog, cancelButton) {
 dismissOnBackdrop($('load-dialog'), $('close-load-dialog'));
 dismissOnBackdrop($('delete-chat-dialog'), $('cancel-chat-delete'));
 $('add-load-model').addEventListener('click', () => { const card = addLoadCard(); card.fields['load-target'].focus(); });
-$('cancel-load').addEventListener('click', () => action($('cancel-load'), async () => { renderStatus(await post('/daemon/load/cancel')); toast(t('Load cancellation requested')); }));
 $('retry-load').addEventListener('click', () => action($('retry-load'), async () => {
   const {model, options, id, target, models} = status.last_load;
   const remaining = models?.filter(item => !(status.models || []).some(row => row.state === 'ready'
