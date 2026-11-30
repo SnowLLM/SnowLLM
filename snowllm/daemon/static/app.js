@@ -2,6 +2,7 @@
 import { t, translatePage, language, setLanguage } from './i18n.js';
 import { parseOptions, readEvents } from './stream.js?v=2';
 import { thinkingProfile, thinkingParameters } from './thinking.js?v=3';
+import { createResourceCharts } from './resource-charts.js';
 import { renderLogs } from './logs.js';
 import { modelLoadCommand } from './commands.js';
 import { writeClipboard } from './clipboard.js';
@@ -677,6 +678,7 @@ function renderChatStats() {
   $('chat-prefill').textContent = rate(metrics?.prefill_tok_s);
   $('chat-decode').textContent = rate(metrics?.decode_tok_s);
 }
+const refreshResources = createResourceCharts($('resource-toggle'), $('resource-charts'), api, t);
 async function refreshMetrics() {
   const ready = status?.state === 'ready';
   let data = null;
@@ -688,6 +690,7 @@ async function refreshMetrics() {
   $('metrics-cache').textContent = engine ? `${engine.cache_hits} / ${engine.cache_misses}` : '—';
   const rate = value => Number.isFinite(value) ? `${value.toFixed(1)} tok/s` : '—';
   $('metrics-throughput').textContent = engine ? `${rate(engine.accounting?.prefill_tok_s)} / ${rate(engine.accounting?.decode_tok_s)}` : '—';
+  await refreshResources(data?.gpus);
   const gpus = data?.gpus || [];
   $('gpu-metrics').replaceChildren();
   for (const gpu of gpus) {

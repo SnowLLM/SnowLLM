@@ -569,3 +569,12 @@ body:has(#page-chat:not([hidden])) :is(#load-advice, #bench-exclusive) { display
   .chat-brand-mark img { width: 26px; height: 26px; }
   .chat-empty h2 { margin-bottom: 8px; font-size: 18px; }
 }
+
+#resource-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 1rem; }
+#resource-charts figure { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+#resource-charts figcaption { font-weight: 600; }
+#resource-charts svg { display: block; width: 100%; }
+#resource-charts line { stroke: var(--line); }
+#resource-charts text { fill: var(--muted); font-size: 12px; }
+#resource-charts path { fill: none; stroke: var(--teal); stroke-width: 2.5; stroke-linejoin: round; }
+#resource-charts circle { fill: var(--teal); }

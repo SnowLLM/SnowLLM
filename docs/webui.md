@@ -47,6 +47,8 @@ Deletion requires confirmation. Loaded models, their drafters and symlinks are p
 
 ## Monitoring
 
+On **Overview**, enable **Resource history → Record last 10 minutes** to plot CPU utilization and I/O wait, RAM usage, per-device disk throughput, and available GPU sensors. The visible overview samples approximately every two seconds, even with no model loaded. Turning the option off clears the graphs. The browser remembers the switch and keeps samples in memory.
+
 Overview shows the current operation and the next three queued tasks. Open **Tasks** for the full model and benchmark queue, inference requests, and recent results. Each task row offers details such as waiting reasons or errors, plus cancellation when available. Expand **Inference requests** to inspect or cancel individual requests. Benchmark client requests go directly to the worker and are not duplicated in the task center. Task records contain model and execution metadata, without prompts or replies.
 
 Loads, unloads, and benchmarks execute in submission order; operations submitted while busy enter the queue. Inference retains its concurrent scheduler. Model operations drain affected requests, while a benchmark drains existing requests and reserves the entire inference service. New inference requests still receive HTTP 503 during a benchmark; model operations may queue behind it. Pending tasks can be cancelled, running loads and benchmarks clean up at safe boundaries, and an unload cannot be cancelled once started.

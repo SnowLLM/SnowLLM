@@ -1,4 +1,11 @@
 {
+  "Resource history": "资源趋势",
+  "Record last 10 minutes": "记录最近 10 分钟",
+  "RAM used": "已用内存",
+  "CPU I/O wait": "CPU I/O 等待",
+  "Disk read": "磁盘读取",
+  "Disk write": "磁盘写入",
+  "Resource readings unavailable": "暂无资源监测数据",
   "Disk offload": "磁盘卸载",
   "Cache directory": "缓存目录",
   "Default cache location": "默认缓存位置",

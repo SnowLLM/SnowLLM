@@ -1,4 +1,11 @@
 {
+  "Resource history": "Resource history",
+  "Record last 10 minutes": "Record last 10 minutes",
+  "RAM used": "RAM used",
+  "CPU I/O wait": "CPU I/O wait",
+  "Disk read": "Disk read",
+  "Disk write": "Disk write",
+  "Resource readings unavailable": "Resource readings unavailable",
   "Disk offload": "Disk offload",
   "Cache directory": "Cache directory",
   "Default cache location": "Default cache location",

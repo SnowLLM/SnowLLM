@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 
+from .host_metrics import host_sample
 from .manager import DaemonManager
 from ..auth import authorized, inference_auth_failure, is_loopback, unauthorized
 from ..targets import Target
@@ -355,6 +356,10 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
     @app.get("/daemon/logs")
     async def logs(download: bool = False):
         return {"text": manager.read_log(download)}
+
+    @app.get("/daemon/host-metrics")
+    def host_metrics(include_gpu: bool = False):
+        return host_sample(include_gpu)
 
     @app.get("/daemon/metrics")
     async def metrics(request: Request):
