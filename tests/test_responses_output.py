@@ -37,10 +37,67 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(gen, 'generate', generate), patch.object(gen, 'serving',
                 return_value=SimpleNamespace(sampling={})), self.assertLogs(responses.log) as logs:
             events = [event async for event in responses._response_events(
-                [1], req, req, False, None, 'id', 0, 'local', None)]
+                [1], req, False, None, 'id', 0, 'local', None)]
         self.assertEqual(events[-1]['type'], 'response.failed')
         self.assertNotIn('backend-only detail', json.dumps(events))
         self.assertIn('backend-only detail', '\n'.join(logs.output))
+
+    async def test_parallel_tool_calls_limit_applies_to_stream_and_final_output(self):
+        pieces = ['<tool_call><function=first></function></tool_call>',
+                  '<tool_call><function=second></function></tool_call>', 'tail']
+
+        async def tokens(request):
+            for token in request.out:
+                yield token
+
+        def submit(prompt, params, **kwargs):
+            return Request(prompt, params, out=[0, 1, 2], finish_reason='stop')
+
+        engine = SimpleNamespace(engine=SimpleNamespace(stop_token_ids=()), stream=tokens, submit=submit)
+        tokenizer = SimpleNamespace(decode=lambda ids: ''.join(pieces[i] for i in ids))
+        server = SimpleNamespace(model_name='local', model=None, engine=engine, tokenizer=tokenizer,
+                                 aliases={'local': Alias(1, 128)}, default_max_tokens=16, sampling={},
+                                 think_open_id=None, think_close_id=None)
+        tools = [{'type': 'function', 'name': fn} for fn in ('first', 'second')]
+        with patch.object(state, '_STATE', server), \
+             patch.object(gen, 'prompt_with_images', return_value=([1], None)):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url='http://test') as client:
+                for parallel, names in ((False, ['first']), (True, ['first', 'second'])):
+                    for stream in (False, True):
+                        with self.subTest(parallel=parallel, stream=stream):
+                            reply = await client.post('/v1/responses', json={'input': 'Hi', 'tools': tools,
+                                'parallel_tool_calls': parallel, 'stream': stream})
+                            self.assertEqual(reply.status_code, 200)
+                            if stream:
+                                events = [json.loads(line[6:]) for line in reply.text.splitlines()
+                                          if line.startswith('data: ')]
+                                added = [e['item'] for e in events if e['type'] == 'response.output_item.added']
+                                self.assertEqual([i['name'] for i in added if i['type'] == 'function_call'], names)
+                                body = events[-1]['response']
+                            else:
+                                body = reply.json()
+                            calls = [i['name'] for i in body['output'] if i['type'] == 'function_call']
+                            self.assertEqual(calls, names)
+                            self.assertEqual(body['output'][-1]['content'][0]['text'], 'tail')
+                            self.assertEqual(body['usage']['output_tokens'], len(pieces))
+
+                            chat_tools = [{'type': 'function', 'function': {'name': t['name']}} for t in tools]
+                            reply = await client.post('/v1/chat/completions', json={
+                                'messages': [{'role': 'user', 'content': 'Hi'}], 'tools': chat_tools,
+                                'parallel_tool_calls': parallel, 'stream': stream})
+                            self.assertEqual(reply.status_code, 200)
+                            if stream:
+                                choices = [json.loads(line[6:])['choices'][0] for line in reply.text.splitlines()
+                                           if line.startswith('data: {')]
+                                calls = [call for choice in choices for call in choice['delta'].get('tool_calls', [])]
+                                self.assertEqual(choices[-1]['finish_reason'], 'tool_calls')
+                                self.assertEqual([call['index'] for call in calls], list(range(len(names))))
+                            else:
+                                choice = reply.json()['choices'][0]
+                                calls = choice['message']['tool_calls']
+                                self.assertEqual(choice['finish_reason'], 'tool_calls')
+                                self.assertEqual(choice['message']['content'], 'tail')
+                            self.assertEqual([call['function']['name'] for call in calls], names)
 
     def test_sampling_defaults_overrides_and_tool_choice(self):
         state = SimpleNamespace(sampling={"temperature": 0.7, "top_p": 0.9})

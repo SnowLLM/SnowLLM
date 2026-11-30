@@ -263,6 +263,7 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
     native_tools = types if getattr(model, "tool_invoke_id", None) is not None else None
     tp = tool_parser.StreamingToolParser(types) if types is not None and native_tools is None else None
     idx = 0
+    parallel_tool_calls = getattr(req, "parallel_tool_calls", True)
     r: Request | None = None
 
     def emit(events: Iterable[str | tool_parser.ToolCall]) -> Iterator[ContentDelta | ToolCallDone]:
@@ -271,6 +272,8 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
             if isinstance(event, str):
                 if event:
                     yield ContentDelta(event)
+                continue
+            if idx and not parallel_tool_calls:
                 continue
             try:
                 arguments = json.dumps(event.arguments, ensure_ascii=False, allow_nan=False)

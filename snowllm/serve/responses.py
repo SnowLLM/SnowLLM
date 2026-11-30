@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from . import generation as gen
 from . import tool_parser
 from .generation import ContentDelta, Finish, ReasoningDelta, ToolCallDone, new_id
-from .protocol import Common, ResponsesRequest
+from .protocol import ResponsesRequest
 from ..engine.request import Request
 from .state import serving
 
@@ -240,13 +240,11 @@ async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingRespons
     reasoning = gen.thinking_open(prompt)
     types = tool_parser.tool_types(chat_tools)
 
-    common = Common(**{k: getattr(req, k) for k in Common.model_fields
-                       if k != "max_tokens" and k in req.model_fields_set},
-                      max_tokens=req.max_output_tokens)
+    req = req.model_copy(update={"max_tokens": req.max_output_tokens})
     rid, created = new_id("resp"), int(time.time())
 
-    gen.max_new(common, len(prompt))
-    events = _response_events(prompt, common, req, reasoning, types, rid, created, model, mm)
+    gen.max_new(req, len(prompt))
+    events = _response_events(prompt, req, reasoning, types, rid, created, model, mm)
     if req.stream:
         return StreamingResponse(_sse(events), media_type="text/event-stream")
     return await gen.unless_disconnected(raw, _final_response(events))
@@ -264,7 +262,7 @@ async def _final_response(events: AsyncIterator[dict]) -> dict:
     raise HTTPException(500, "the engine did not finish this response")
 
 
-async def _response_events(prompt: list[int], common: Common, req: ResponsesRequest, reasoning: bool,
+async def _response_events(prompt: list[int], req: ResponsesRequest, reasoning: bool,
                            types: dict | None, rid: str, created: int,
                            model: str, mm: dict | None) -> AsyncIterator[dict]:
     seq = 0
@@ -321,7 +319,7 @@ async def _response_events(prompt: list[int], common: Common, req: ResponsesRequ
 
     r, fr = None, "stop"
     try:
-        async for e in gen.generate(prompt, common, reasoning=reasoning, types=types, mm=mm):
+        async for e in gen.generate(prompt, req, reasoning=reasoning, types=types, mm=mm):
             if isinstance(e, ReasoningDelta):
                 if cur != "reasoning":
                     for event in close_item() + open_item("reasoning"):

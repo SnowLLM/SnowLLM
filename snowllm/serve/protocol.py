@@ -76,6 +76,7 @@ class ChatRequest(Common):
     preserve_thinking: object = None
     tools: list[dict] | None = None
     tool_choice: str | dict = "auto"
+    parallel_tool_calls: bool = True
     response_format: dict | None = None
 
     def template_kwargs(self) -> dict:
