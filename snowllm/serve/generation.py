@@ -14,6 +14,7 @@ from fastapi import Request as HTTPRequest
 from jinja2 import TemplateError
 
 from ..engine import Request, SamplingParams
+from ..loading import match_model_name
 from ..engine.mtp_lookup import tool_lookup_passages
 from ..models import multimodal
 from . import tool_parser
@@ -42,7 +43,11 @@ def new_id(prefix: str) -> str:
 
 def resolve_alias(model: str | None) -> tuple[str, Alias]:
     st = serving()
-    name = model if model in st.aliases else st.model_name
+    if model == "":
+        raise HTTPException(400, "model must be a nonempty string")
+    name = st.model_name if model is None else match_model_name(model, st.aliases)
+    if name is None:
+        raise HTTPException(404, f"unknown model: {model}")
     return name, st.aliases[name]
 
 

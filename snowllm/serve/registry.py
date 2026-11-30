@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from collections.abc import Callable
 
 from ..execution import ExecutionScheduler
+from ..loading import match_model_name, model_name_key
 from ..targets import TARGETS, NPU_UNAVAILABLE, Target, normalize_target, resolve_target
 from .state import validate_model_id
 
@@ -97,7 +98,7 @@ class ModelRegistry:
                 (
                     item
                     for item in self.records.values()
-                    if item.state and name in item.state.aliases
+                    if item.state and match_model_name(name, item.state.aliases) is not None
                 ),
                 None,
             )
@@ -196,7 +197,7 @@ class ModelRegistry:
             if key in keys:
                 raise ValueError(f'duplicate model in load batch: {key}')
             keys.add(key)
-            if any((key == record.id or item['id'] and record.state and key in record.state.aliases)
+            if any((key == record.id or item['id'] and record.state and match_model_name(key, record.state.aliases))
                    and record.phase != 'failed' for record in self.records.values()):
                 raise ValueError(f'model id or alias is already loaded: {key}')
         return entries
@@ -287,7 +288,7 @@ class ModelRegistry:
         source, options, model_id, target = (item[key] for key in ('model', 'options', 'id', 'target'))
         scheduler, backend = self.schedulers[target], self.backends[target]
         key = model_id or source
-        if any(other.state and (key == other.id or model_id and key in other.state.aliases)
+        if any(other.state and (key == other.id or model_id and match_model_name(key, other.state.aliases))
                for other in self.records.values()):
             raise ValueError(f'model id or alias is already loaded: {key}')
         record = ModelRecord(key, source, list(options), target=target)
@@ -315,9 +316,10 @@ class ModelRegistry:
                     cancelled = self.cancel_requested = True
             if cancelled:
                 raise asyncio.CancelledError
-            name, aliases = state.model_name, set(state.aliases)
+            name = state.model_name
+            aliases = {model_name_key(alias) for alias in (*state.aliases, name)}
             if any(other is not record and other.state and
-                   (aliases & (set(other.state.aliases) | {other.id}) or name == other.id)
+                   any(model_name_key(alias) in aliases for alias in (*other.state.aliases, other.id))
                    for other in self.records.values()):
                 raise ValueError('model id or aliases conflict with a loaded model; choose a unique id')
             if self.cancel_requested or self.closing:
@@ -426,12 +428,12 @@ class ModelRegistry:
         from pathlib import Path
 
         aliases = {
-            name.partition('=')[0]
+            model_name_key(name.partition('=')[0])
             for name in args.served_model_name
             or [recipe.serve_as if recipe and recipe.serve_as else Path(path).name]
         }
         if any(
-            record.state and aliases & (set(record.state.aliases) | {record.id})
+            record.state and any(model_name_key(alias) in aliases for alias in (*record.state.aliases, record.id))
             for record in self.records.values()
         ):
             raise ValueError('model id or aliases conflict with a loaded model; choose a unique id')

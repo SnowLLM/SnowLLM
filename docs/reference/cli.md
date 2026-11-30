@@ -32,7 +32,7 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | `--api-key-file` | Unset | File containing the inference API key. The environment alternative is `SNOWLLM_API_KEY`. |
 | `--enable-api-auth` | Unset | Enable inference authentication and initialize its key file if needed. The JSON field is `enable_api_auth`. |
 | `--port` | `8000` | API listener port. |
-| `--served-model-name` | Unset | `NAME` inherits the default context factor; `NAME=FACTOR` overrides it. Repeatable. |
+| `--served-model-name` | Unset | `NAME` inherits the default YaRN factor. `NAME=FACTOR` sets it explicitly. Repeatable. Explicit IDs take precedence over generated [YaRN aliases](../integrations/http-api#yarn-model-aliases). |
 | `--default-max-tokens` | Unset | Default reply limit; unset uses remaining context. |
 | `--seed` | Unset | Random seed for sampling. |
 
@@ -41,7 +41,7 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | Option | Default | Description |
 | --- | --- | --- |
 | `--max-num-seqs` | `4` | Maximum concurrent requests, up to 256; each request holds attention state. |
-| `--max-model-len` / `--max-ctx-len` | `409600` | Total KV token capacity shared by all requests. Input + output per request is capped at the smaller of this capacity and the model's supported context limit. YaRN follows that per-request limit; see [model details](./models). |
+| `--max-model-len` / `--max-ctx-len` | `409600` | Total KV token capacity shared by all requests. Input + output per request is capped at the smaller of this capacity and the model's supported context limit. The base model ID uses this limit to select its default YaRN factor. |
 | `--max-gpu-mem` | `0.9` | GPU memory ceiling: fraction (`0.9`) or capacity (`20GB`, `20GiB`). |
 | `--max-host-mem` | Unset; no automatic host weight offload | Host buffer ceiling: fraction or capacity; explicitly enables automatic host weight offload. Without a configured ceiling, host buffers are constrained by available RAM and platform mapping limits. |
 | `--host-alloc` | Disabled | Allocate GPU tensors with mapped `hipHostMalloc` memory. Weights, KV, workspace and temporary tensors use host RAM; excludes host/disk offload. |

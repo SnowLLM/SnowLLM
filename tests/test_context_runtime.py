@@ -37,7 +37,10 @@ class TinyRunner(QwenRunner):
         return 0
 
     def set_rope(self, inv_freq, mscale):
-        self.inv_freq, self.mscale = inv_freq, mscale
+        if not hasattr(self.model, 'inv_freq'):
+            self.model.inv_freq = torch.empty_like(inv_freq, device='cuda')
+            self.d_mscale = torch.empty(1, device='cuda')
+        super().set_rope(inv_freq, mscale)
 
 
 def model(native, kind='other'):
@@ -84,11 +87,31 @@ class ContextRuntimeTests(unittest.TestCase):
             self.assertEqual(engine.default_rope_factor, 1_000_000/262144)
             self.assertEqual(engine.blocks.total*engine.runner.block_size, total)
             expected, mscale = yarn_rope_table(target.config, 1_000_000/262144)
-            torch.testing.assert_close(engine.runner.inv_freq.cpu(), expected)
-            self.assertEqual(engine.runner.mscale, mscale)
+            torch.testing.assert_close(target.inv_freq.cpu(), expected)
+            self.assertAlmostEqual(engine.runner.d_mscale.item(), mscale, places=6)
             engine.add([1], SamplingParams(max_new_tokens=999999), queue=False)
             with self.assertRaises(SnowLLMError):
                 engine.add([1], SamplingParams(max_new_tokens=1_000_000), queue=False)
+
+    def test_yarn_switch_updates_the_captured_rope_kernel(self):
+        target = model(262144, 'qwen3_5_moe_text')
+        engine = self.start(target, 409600)
+        runner = engine.runner
+        engine._activate_rope(1.)
+        pos = torch.full((3, 1), 127, dtype=torch.int64, device='cuda')
+        cos = torch.empty((1, 64), device='cuda')
+        sin = torch.empty_like(cos)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ops.rope_cos_sin(pos, target.inv_freq, cos, sin, mscale=runner.d_mscale)
+
+        for factor in (1., 2., 1_000_000/262144, engine.default_rope_factor, 1.):
+            engine._activate_rope(factor)
+            graph.replay()
+            inv, scale = yarn_rope_table(target.config, factor, orig_max_pos=262144)
+            angles = (127 * inv).repeat(2)
+            torch.testing.assert_close(cos[0].cpu(), scale * angles.cos())
+            torch.testing.assert_close(sin[0].cpu(), scale * angles.sin())
 
     def test_all_pool_layouts_accept_shared_capacity_above_one_context(self):
         for cls in (QwenRunner, Glm5NextRunner, Dsv4Runner):

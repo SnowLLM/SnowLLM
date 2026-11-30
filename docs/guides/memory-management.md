@@ -31,7 +31,7 @@ snowllm MODEL --max-ctx-len 2M --max-num-seqs 2
 
 This plans a shared pool with 2M tokens of KV capacity, allowing two requests with up to 1M tokens each, counting both input and output. More short requests can share the pool, subject to `--max-num-seqs`; concurrency does not multiply the total KV capacity. A request exceeding the model's context limit is rejected even if the pool has free space.
 
-Models with automatic YaRN use `min(shared KV capacity, supported extended context limit)` to configure static scaling. Increasing the pool from 1M to 2M does not extend individual requests further. Official limits are exact token counts: 1,000,000 for Flash-Next and 1,010,000 for Qwen3.6; the CLI suffix `1M` means 1,048,576 tokens. Startup logs and the Web UI show shared capacity and the per-request limit separately.
+Models with automatic YaRN use `min(shared KV capacity, supported extended context limit)` to configure scaling for the base model ID. [YaRN aliases](../integrations/http-api#yarn-model-aliases) select a scaling factor within the same memory plan. Increasing the pool from 1M to 2M does not extend individual requests further. Official limits are exact token counts: 1,000,000 for Flash-Next and 1,010,000 for Qwen3.6; the CLI suffix `1M` means 1,048,576 tokens. Startup logs and the Web UI show shared capacity and the per-request limit separately.
 
 If temporary memory still prevents loading, try a smaller prefill chunk, such as `--max-num-batched-tokens 1024`. Smaller chunks may take longer to process long prompts.
 

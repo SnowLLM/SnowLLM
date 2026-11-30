@@ -15,7 +15,7 @@ from .host_metrics import host_sample
 from .manager import DaemonManager
 from ..auth import authorized, inference_auth_failure, is_loopback, unauthorized
 from ..targets import Target
-from ..loading import LoadBatch
+from ..loading import LoadBatch, serving_model_row
 
 
 class Load(BaseModel):
@@ -414,8 +414,7 @@ async def forward(manager: DaemonManager, path: str, request: Request, *, strip_
                 name = content['model']
         except (ValueError, UnicodeError):
             pass
-        record = next((row for row in manager.models if row['id'] == (name or manager.default_model)
-                       or name in row.get('aliases', [])), None)
+        record = serving_model_row(manager.models, name, manager.default_model)
 
         async def cancel_request():
             cancelled.set()

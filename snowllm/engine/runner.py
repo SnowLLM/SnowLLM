@@ -490,6 +490,10 @@ class BaseRunner:
     def set_rope(self, inv_freq: torch.Tensor, mscale: float) -> None:
         self._no("tunable rope table", "runner.tunable_rope")
 
+    @property
+    def supports_scaled_rope(self) -> bool:
+        return self.tunable_rope
+
     def mtp_draft(self, hidden: torch.Tensor, next_ids: torch.Tensor,
                   b: Batch) -> tuple[torch.Tensor, torch.Tensor]:
         self._no("MTP head to draft with", "an mtp.* tree in the checkpoint")

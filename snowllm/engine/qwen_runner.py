@@ -269,5 +269,5 @@ class QwenRunner(GraphRunner):
             chunk_decode=chunk if T > 1 else False)
 
     def set_rope(self, inv_freq: torch.Tensor, mscale: float) -> None:
-        self.model.inv_freq.copy_(inv_freq.to(self.model.inv_freq))
+        self.model.inv_freq.copy_(inv_freq)
         self.d_mscale.fill_(mscale)

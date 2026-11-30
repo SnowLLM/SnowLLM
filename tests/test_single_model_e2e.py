@@ -40,7 +40,7 @@ async def main():
         ) as client:
             models = await client.get("/v1/models")
             assert models.status_code == 200, models.text
-            assert [row["id"] for row in models.json()["data"]] == ["single"]
+            assert {row["id"] for row in models.json()["data"]} == set(state.aliases)
             messages = [{"role": "user", "content": "Say hello briefly."}]
             cases = [
                 (
@@ -85,10 +85,10 @@ async def main():
                     "max_tokens": 16,
                 },
             )
-            assert response.status_code == 200, response.text
-            assert response.json()["choices"] == report["chat"]
+            assert response.status_code == 404, response.text
+            assert "unlisted-legacy-alias" in response.json()["detail"]
             print(
-                "PASS: original standalone executor, three protocols, streaming and legacy model fallback"
+                "PASS: standalone executor, three protocols, streaming and unknown model rejection"
             )
             if os.environ.get("SNOWLLM_SINGLE_REPORT"):
                 Path(os.environ["SNOWLLM_SINGLE_REPORT"]).write_text(

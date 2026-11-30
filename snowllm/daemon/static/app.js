@@ -683,7 +683,8 @@ async function refreshMetrics() {
   const ready = status?.state === 'ready';
   let data = null;
   if (ready) { try { data = await api('/daemon/metrics?format=json'); } catch {} }
-  const selected = data?.models?.find(row => row.id === selectedModel() || row.aliases?.includes(selectedModel()));
+  const selected = data?.models?.find(row => row.aliases?.includes(selectedModel()))
+    || data?.models?.find(row => row.id === selectedModel());
   const engine = selected?.engine || data?.engine;
   $('metrics-requests').textContent = engine ? `${engine.running} / ${engine.waiting}` : '—';
   $('metrics-kv').textContent = engine?.free_kv_blocks ?? '—';

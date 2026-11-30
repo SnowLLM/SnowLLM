@@ -189,7 +189,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     from .engine.dspark_decode import DEFAULT_DSPARK_P_MIN
     from .engine.prefix_cache import DEFAULT_PREFIX_MEMORY_RATIO
     from .checkpoint.reader import read_bytes
-    from .serve.state import Alias, ServerState
+    from .serve.state import ServerState, model_aliases
     from .checkpoint import loader
     from ._capi import SnowLLMError
     from . import ops
@@ -379,19 +379,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     _log(f"decode graphs: {graph_status} "
          f"(engine init + capture {time.time() - t1:.1f}s total)")
 
-    orig_max = engine._rope_orig_max
-    aliases = {}
-    for s in served_names or [serve_as or root.name]:
-        name, _, fac = s.partition("=")
-        factor = float(fac) if fac else engine.default_rope_factor
-        if factor != 1.0 and not engine.runner.tunable_rope:
-            raise SnowLLMError(
-                f"--served-model-name {s}: {root.name} cannot be served at a YaRN factor. Its rope "
-                f"is built at load out of one table per compression flavour, with the ramp already "
-                f"folded into the frequencies, and the engine has no handle on it. Drop the "
-                f"=FACTOR.")
-        aliases[name] = Alias(factor, min(engine.max_model_len, int(factor * orig_max)))
-    tok.model_max_length = max(alias.ctx for alias in aliases.values())
+    aliases = model_aliases(served_names or [serve_as or root.name], engine)
+    tok.model_max_length = engine.max_model_len
     proc = None
     if model.visual is not None:
         proc = loader.load_processor(root, tok, vision_head)
@@ -499,8 +488,8 @@ def parser() -> argparse.ArgumentParser:
                    help="Inference key file, defaults to keys/inference.key beside the config when enabled.")
     g.add_argument("--enable-api-auth", action=argparse.BooleanOptionalAction,
                    help="Enable inference authentication and initialize its key file if needed.")
-    g.add_argument("--served-model-name", action="append", metavar="NAME=FACTOR",
-                   help='API model name and context factor; repeatable.')
+    g.add_argument("--served-model-name", action="append", metavar="NAME[=FACTOR]",
+                   help='API model name with optional YaRN scaling factor. Repeatable.')
     g.add_argument("--default-max-tokens", type=int, default=None, metavar="N",
                    help='Default reply limit; unset uses remaining context.')
     g.add_argument("--seed", type=int, default=None, help="Random seed for sampling.")

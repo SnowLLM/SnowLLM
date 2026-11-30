@@ -231,6 +231,8 @@ def _parse_tool_args(messages: list[dict]) -> list[dict]:
 @app.post("/v1/chat/completions", response_model=None)
 async def chat_completions(req: ChatRequest, raw: Request) -> StreamingResponse | dict:
     gen.check_unsupported(req)
+    if req.model is not None:
+        req.model = gen.resolve_alias(req.model)[0]
     fmt = (req.response_format or {}).get("type")
     if fmt in ("json_schema", "json_object"):
         raise HTTPException(400, f"response_format={fmt!r} is unsupported: no grammar-constrained "
@@ -247,6 +249,8 @@ async def chat_completions(req: ChatRequest, raw: Request) -> StreamingResponse 
 @app.post("/v1/completions", response_model=None)
 async def completions(req: CompletionRequest, raw: Request) -> StreamingResponse | dict:
     gen.check_unsupported(req)
+    if req.model is not None:
+        req.model = gen.resolve_alias(req.model)[0]
     if isinstance(req.prompt, list):
         if len(req.prompt) != 1:
             raise HTTPException(400, "a batched `prompt` list is not supported; send one string")

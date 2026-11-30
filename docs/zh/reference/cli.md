@@ -32,7 +32,7 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | `--api-key-file` | 未设置 | 存放推理 API Key 的文件，也可用环境变量 `SNOWLLM_API_KEY` 设置。 |
 | `--enable-api-auth` | 未设置 | 开启推理认证，按需初始化 Key 文件。对应的 JSON 字段是 `enable_api_auth`。 |
 | `--port` | `8000` | API 监听端口。 |
-| `--served-model-name` | 未设置 | `名称` 继承默认上下文倍率，`名称=倍率` 显式覆盖；可重复指定。 |
+| `--served-model-name` | 未设置 | `名称` 继承默认 YaRN 倍率，`名称=倍率` 可显式指定。支持多个名称，显式配置的 ID 优先于自动生成的 [YaRN 别名](../integrations/http-api#yarn-model-aliases)。 |
 | `--default-max-tokens` | 未设置 | 默认回复上限；未设置时使用剩余上下文。 |
 | `--seed` | 未设置 | 采样随机种子。 |
 
@@ -41,7 +41,7 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--max-num-seqs` | `4` | 最大并发请求数，最多 256；每个请求持有注意力状态。 |
-| `--max-model-len` / `--max-ctx-len` | `409600` | 所有请求共享的 KV token 总容量。单请求的输入与输出总长度不超过该值和模型支持上限中的较小值；YaRN 按单请求上限配置，见[模型说明](./models)。 |
+| `--max-model-len` / `--max-ctx-len` | `409600` | 所有请求共享的 KV token 总容量。单请求的输入与输出总长度不超过该值和模型支持上限中的较小值。基础模型 ID 按单请求上限确定默认 YaRN 倍率。 |
 | `--max-gpu-mem` | `0.9` | GPU 内存上限：比例（`0.9`）或容量（`20GB`、`20GiB`）。 |
 | `--max-host-mem` | 未设置，不自动 host 卸载 | host 缓冲上限：比例或容量；显式设置后允许自动 host 权重卸载。未设置上限时，主机缓冲受可用 RAM 和平台映射限制约束。 |
 | `--host-alloc` | 关闭 | 通过映射的 `hipHostMalloc` 分配 GPU Tensor：权重、KV、workspace 和临时 Tensor 均使用主机 RAM；与 host/disk offload 互斥。 |

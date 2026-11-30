@@ -11,6 +11,7 @@ import torch
 from .. import ops
 from .._capi import SnowLLMError
 from .._platform import gpu_mem_info, release_device_cache
+from ..context import validate_rope_factor
 from ..defaults import DEFAULT_GPU_UTIL, DEFAULT_MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK
 from ..models.geometry import DeepSeekV4Geometry, DFlashGeometry, Glm5NextGeometry, ModelGeometry, Qwen4ExpGeometry
 from .block_manager import BlockAllocator, StateSlots
@@ -704,15 +705,11 @@ class Engine:
         if p.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         rope_factor = self.default_rope_factor if rope_factor is None else rope_factor
-        if rope_factor != 1.0 and not self.runner.tunable_rope:
-            raise SnowLLMError(
-                f"rope_factor {rope_factor} was asked for and this model's context cannot be "
-                f"extended that way: {type(self.runner.model).__name__} builds its rope tables "
-                f"at load and the engine has no handle on them. Serve it without a =FACTOR.")
-        cap = min(self.max_model_len, int(rope_factor * self._rope_orig_max))
-        if len(prompt) + p.max_new_tokens > cap:
-            raise SnowLLMError(f"prompt {len(prompt)} + {p.max_new_tokens} new > {cap} "
-                               f"(factor {rope_factor}, max_model_len {self.max_model_len})")
+        validate_rope_factor(rope_factor)
+        if rope_factor != 1.0 and not self.runner.supports_scaled_rope:
+            raise SnowLLMError(f"this model and runner do not support rope_factor {rope_factor}")
+        if len(prompt) + p.max_new_tokens > self.max_model_len:
+            raise SnowLLMError(f"prompt {len(prompt)} + {p.max_new_tokens} new > {self.max_model_len}")
         if not 0 <= system_prefix_len <= len(prompt):
             raise ValueError('system_prefix_len must be within the prompt')
         if tool_draft is not None and not self.mtp_tool_draft:
@@ -956,14 +953,14 @@ class Engine:
             from ..checkpoint import loader
             inv, mscale = loader.yarn_rope_table(self.runner.model.config, factor,
                                                  orig_max_pos=self._rope_orig_max)
-            self._rope_cache[factor] = (inv.cuda(), mscale)
+            self._rope_cache[factor] = (inv, mscale)
         return self._rope_cache[factor]
 
     def _activate_rope(self, factor: float) -> None:
-        if not self.runner.tunable_rope:
+        if not self.runner.tunable_rope or self._loaded_rope_factor == factor:
             return
         self.runner.set_rope(*self._rope_table(factor))
-        if self._loaded_rope_factor != factor and self.cache is not None:
+        if self.cache is not None:
             while self.cache.evict():
                 pass
         self._loaded_rope_factor = factor

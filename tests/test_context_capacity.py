@@ -70,7 +70,7 @@ class ContextCapacityTests(unittest.TestCase):
         engine = object.__new__(Engine)
         engine.max_model_len = engine._rope_orig_max = 16
         engine.default_rope_factor = 1.
-        engine.runner = SimpleNamespace(tunable_rope=False, model=object())
+        engine.runner = SimpleNamespace(supports_scaled_rope=False, model=object())
         engine.waiting, engine.running = deque(), []
         params = SamplingParams(max_new_tokens=2)
         first = engine.add([1], params)

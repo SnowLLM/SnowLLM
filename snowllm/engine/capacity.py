@@ -91,12 +91,11 @@ def auxiliary_bytes(r, kv):
     from .sampler import Sampler
     from .spec_decode import SpecDecoder, DFlashDecoder
     from .dspark_decode import DSparkDecoder
-    from ..checkpoint.loader import yarn_rope_table
     with ops.dry_load() as dry:
         sampler = object.__new__(Sampler)
         sampler.reserve_device(r.max_num_seqs*r.T, r.geo.vocab_size,arena=r.arena)
         tables, stage = r.create_inputs()
-        spec, inv = None, None
+        spec = None
         geo = kv.get('draft_geo')
         if geo is not None:
             block = draft_block(geo, kv.get('dflash_block', 0))
@@ -121,10 +120,4 @@ def auxiliary_bytes(r, kv):
             decoder = getattr(r, 'spec_decoder_type', SpecDecoder)
             spec = decoder(r, sampler, None, tables, stage, num_spec=r.num_spec,
                            window=kv.get('mtp_window', 0), sinks=kv.get('mtp_sinks', 64))
-        if r.auto_yarn:
-            from ..context import ContextCapacity
-            capacity = r.context_capacity or ContextCapacity.for_model(r.model, r.ctx_cap)
-            inv, _ = yarn_rope_table(r.model.config, capacity.rope_factor,
-                                    orig_max_pos=capacity.original)
-            inv = inv.cuda()
         return dry.device + getattr(r, 'vision_bytes', 0)

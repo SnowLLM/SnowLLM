@@ -75,9 +75,8 @@ async def main():
             assert manager.process.pid == pid
             assert len(manager.models) == 2
             response = await client.get('/v1/models')
-            assert {row['id'] for row in response.json()['data']} == {'small', 'main'}, (
-                response.text
-            )
+            expected_ids = {name for row in manager.models for name in row['aliases']}
+            assert {'small', 'main'} <= expected_ids == {row['id'] for row in response.json()['data']}, response.text
             response = await admin.post('/daemon/models/default', json={'id': 'main'})
             assert response.status_code == 200, response.text
 

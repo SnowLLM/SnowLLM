@@ -114,20 +114,24 @@ def http_request(url, *, data=None, headers=None):
 
 
 def model_info(base_url: str, model: str) -> dict:
+    from snowllm.loading import match_model_name
+
     with urllib.request.urlopen(http_request(base_url.rstrip("/") + "/models"), timeout=30) as response:
         models = json.load(response)["data"]
-    selected = next((item for item in models if item.get("id") == model), None)
+    by_name = {item["id"]: item for item in models if isinstance(item.get("id"), str)}
+    selected = by_name.get(match_model_name(model, by_name))
     if selected is None:
         raise ValueError(f"model {model!r} is not advertised by {base_url}/models")
     return selected
 
 
 def model_health(data: dict, model: str | None = None) -> dict:
+    from snowllm.loading import serving_model_row
+
     if "models" not in data:
         return data
     selected = model or data.get("default_model")
-    row = next((row for row in data["models"]
-                if row["id"] == selected or selected in row.get("aliases", [])), None)
+    row = serving_model_row(data["models"], model, data.get("default_model"))
     if row is None:
         raise ValueError(f"model {selected!r} is missing from server health")
     return {"runtime_config": row.get("runtime_config") or {}, **(row.get("engine") or {})}

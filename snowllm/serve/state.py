@@ -9,10 +9,15 @@ from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from ..context import validate_rope_factor
+from ..errors import SnowLLMError
+from ..loading import match_model_name
+
 if TYPE_CHECKING:
     from torch import nn
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
+    from ..engine import Engine
     from ..engine.async_engine import AsyncEngine
 
 
@@ -26,6 +31,43 @@ def validate_model_id(value):
 class Alias:
     factor: float
     ctx: int
+
+
+def model_aliases(names: list[str], engine: Engine) -> dict[str, Alias]:
+    aliases = {}
+    for spec in names:
+        name, separator, value = spec.partition("=")
+        try:
+            validate_model_id(name)
+        except ValueError as exc:
+            raise SnowLLMError(f"--served-model-name {spec}: {exc}") from exc
+        try:
+            factor = float(value) if separator else engine.default_rope_factor
+        except ValueError as exc:
+            raise SnowLLMError(f"--served-model-name {spec}: invalid YaRN factor") from exc
+        validate_rope_factor(factor)
+        if factor != 1.0 and not engine.runner.supports_scaled_rope:
+            raise SnowLLMError(f"--served-model-name {spec}: this runner cannot apply a YaRN factor")
+        existing = match_model_name(name, aliases)
+        if existing is not None and existing != name:
+            if aliases[existing].factor != factor:
+                raise SnowLLMError(f"--served-model-name {spec}: conflicting factors for {existing}")
+            continue
+        aliases[name] = Alias(factor, engine.max_model_len)
+
+    if engine.runner.auto_yarn and engine.runner.supports_scaled_rope:
+        targets = {"256k": 262144, "512k": 524288, "1m": 1_000_000}
+        configured_names = tuple(aliases)
+        for name in configured_names:
+            parent, _, suffix = name.rpartition("-")
+            if parent in configured_names and suffix.lower() in targets:
+                continue
+            for suffix, tokens in targets.items():
+                factor = max(1.0, tokens / engine.runner.context_capacity.original)
+                preset = f"{name}-{suffix}"
+                if match_model_name(preset, aliases) is None:
+                    aliases[preset] = Alias(factor, engine.max_model_len)
+    return aliases
 
 
 @dataclass(frozen=True)

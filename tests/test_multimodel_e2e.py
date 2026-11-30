@@ -182,7 +182,8 @@ async def main():
                     flush=True,
                 )
             models = (await client.get("/v1/models")).json()
-            assert {row["id"] for row in models["data"]} == {"small", "main"}
+            expected_ids = {name for row in registry.records.values() for name in row.state.aliases}
+            assert {"small", "main"} <= expected_ids == {row["id"] for row in models["data"]}
             assert (
                 await client.post(
                     "/v1/chat/completions", json={"model": "missing", "messages": []}

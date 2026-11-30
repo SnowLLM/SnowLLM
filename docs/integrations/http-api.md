@@ -39,6 +39,21 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 
+## YaRN model aliases
+
+For Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.8-27B and Qwen3.8-Flash-Next, `GET /v1/models` lists the base model ID and three YaRN presets when the runner supports scaling. Send the listed ID in the request's `model` field. All four IDs use the same weights, KV pool and per-request limit. The `context_length` field gives the actual input-plus-output limit for each ID.
+
+For example, with Qwen3.6-35B-A3B and `--max-model-len 409600`:
+
+| Request model ID | YaRN factor | `context_length` |
+| --- | ---: | ---: |
+| `Qwen3.6-35B-A3B` | 1.5625 | 409600 |
+| `Qwen3.6-35B-A3B-256k` | 1 (native RoPE) | 409600 |
+| `Qwen3.6-35B-A3B-512k` | 2 | 409600 |
+| `Qwen3.6-35B-A3B-1m` | 1,000,000 / 262,144 | 409600 |
+
+The base ID uses the startup factor. The suffixes select scaling targets of 262,144, 524,288 and 1,000,000 tokens. Requests accept both cases of the unit letter, so `-512K` and `-512k` select the same preset. The base name is case-sensitive. Responses use the advertised spelling. An unknown model ID returns HTTP 404. For example, a 300,000-token request fits the `-256k` alias above and uses native RoPE beyond its original context range. A 500,000-token request exceeds this instance's limit even with `-1m`. Models with fixed RoPE keep their configured IDs.
+
 ## API types and request formats
 
 The three conversation APIs use the same model inference engine. Choose the protocol expected by your client.

@@ -235,6 +235,7 @@ async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingRespons
     expose = gen.check_tool_choice(req.tool_choice)
     chat_tools = _to_chat_tools(req.tools) if expose else None
     messages = _input_to_messages(req.input, req.instructions)
+    model = gen.resolve_alias(req.model)[0]
     prompt, mm = await gen.prepare_prompt(lambda: gen.prompt_with_images(messages, req.template_kwargs(), chat_tools), messages)
     reasoning = gen.thinking_open(prompt)
     types = tool_parser.tool_types(chat_tools)
@@ -242,7 +243,7 @@ async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingRespons
     common = Common(**{k: getattr(req, k) for k in Common.model_fields
                        if k != "max_tokens" and k in req.model_fields_set},
                       max_tokens=req.max_output_tokens)
-    rid, created, model = new_id("resp"), int(time.time()), serving().model_name
+    rid, created = new_id("resp"), int(time.time())
 
     gen.max_new(common, len(prompt))
     events = _response_events(prompt, common, req, reasoning, types, rid, created, model, mm)

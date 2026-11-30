@@ -204,6 +204,23 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.registry.records)
         self.assertFalse(self.registry.snapshot()['queues']['npu']['available'])
 
+    async def test_yarn_units_route_to_the_advertised_model(self):
+        def build(source, options, model_id):
+            item = state('Local')
+            item.aliases.update({'Local-512k': object(), 'Local-1M': object()})
+            return item
+
+        self.registry.builder = build
+        await self.registry.load('source', [])
+        for alias in ('Local-512K', 'Local-1m'):
+            lease = self.registry.acquire(alias)
+            self.assertEqual(lease.id, 'Local')
+            lease.active -= 1
+        with self.assertRaises(LookupError):
+            self.registry.acquire('local-512K')
+        with self.assertRaises(ValueError):
+            await self.registry.load('other', [], 'Local-512K')
+
     async def test_worker_load_endpoint_routes_target_to_backend(self):
         from fastapi import FastAPI
         from snowllm.daemon.worker import configure

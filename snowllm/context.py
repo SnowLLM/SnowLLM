@@ -12,6 +12,11 @@ _YARN_LIMITS = {
 }
 
 
+def validate_rope_factor(factor: float) -> None:
+    if not 0 < factor < float('inf'):
+        raise SnowLLMError('rope_factor must be finite and positive')
+
+
 @dataclass(frozen=True)
 class ContextCapacity:
     tokens: int

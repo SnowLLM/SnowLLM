@@ -30,6 +30,7 @@ GATHER_CHUNK = 4096
 
 class Qwen4ExpRunner(QwenRunner):
     auto_yarn = True
+    supports_scaled_rope = hasattr(lib, 'snowllm_qwen4exp_qsa_produce_snapshot_scaled')
     spec_decoder_type = Qwen4ExpSpecDecoder
 
     def _graph_cases(self, shape):
@@ -43,7 +44,7 @@ class Qwen4ExpRunner(QwenRunner):
                 yield case
 
     def set_rope(self, inv_freq: torch.Tensor, mscale: float) -> None:
-        if mscale != 1.0 and not hasattr(lib, 'snowllm_qwen4exp_qsa_produce_snapshot_scaled'):
+        if mscale != 1.0 and not self.supports_scaled_rope:
             raise ops.SnowLLMError('Flash-Next YaRN needs kernels with scaled QSA key support; '
                                   'rebuild SnowLLM-Kernels and set SNOWLLM_LIB to that library.')
         super().set_rope(inv_freq, mscale)

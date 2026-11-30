@@ -34,7 +34,7 @@ class MessagesRoute(APIRoute):
             except (HTTPException, RequestValidationError, TemplateError) as exc:
                 status = exc.status_code if isinstance(exc, HTTPException) else 400
                 message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-                kind = "api_error" if status >= 500 else "invalid_request_error"
+                kind = "api_error" if status >= 500 else "not_found_error" if status == 404 else "invalid_request_error"
                 return JSONResponse({"type": "error", "error": {
                     "type": kind, "message": message}}, status_code=status)
             except Exception:
@@ -170,6 +170,7 @@ async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common
             _invalid("Custom thinking display modes are unsupported")
         kwargs["enable_thinking"] = kwargs["thinking"] = kind != "disabled"
     messages = _messages(req)
+    gen.resolve_alias(req.model)
     prompt, mm = await gen.prepare_prompt(lambda: gen.prompt_with_images(messages, kwargs, tools), messages)
     common = Common(**{k: getattr(req, k) for k in Common.model_fields
                        if k in req.model_fields_set and k != "stop"},
