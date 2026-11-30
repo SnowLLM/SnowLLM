@@ -1,6 +1,17 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.0.dev5 — 2026-11-30
+
+- Select a YaRN preset by model ID on supported Qwen models. The aliases share the loaded weights and the configured request limit.
+  支持 YaRN 的 Qwen 模型可通过模型 ID 选择缩放预设。各别名共享已加载的权重和实例的请求长度上限。
+- Preserve output order, honor parallel tool-call settings, and report cancelled or interrupted inference across the API and daemon task list.
+  保留输出顺序，遵循并行工具调用设置，并在 API 和守护进程任务列表中报告取消或中断的推理请求。
+- Retry failed model loads and keep late status updates from overwriting a healthy worker's state. Checkpoint discovery skips unindexed Safetensors shard sets.
+  支持重试失败的模型加载，防止过期状态覆盖健康 worker 的状态。查找权重时跳过缺少索引的 Safetensors 分片组。
+- Optionally record ten minutes of CPU, RAM, disk and GPU metrics on the WebUI overview.
+  WebUI 概览页可按需记录最近十分钟的 CPU、内存、磁盘和 GPU 指标。
+
 ## 0.4.0.dev4 — 2026-11-29
 
 - Correct speculative decoding after request recovery and improve draft memory accounting.
