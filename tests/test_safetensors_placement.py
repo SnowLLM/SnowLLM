@@ -208,6 +208,20 @@ class SafetensorsPlacementTests(unittest.TestCase):
                 Reader(self.root)
         self.assertEqual(capacity._host_reserved, self.reserved)
 
+    def test_unindexed_reader_selects_standalone_weights(self):
+        shard = self.root / 'model-00001-of-00002.safetensors'
+        save_file({'partial': torch.zeros(1)}, str(shard))
+        with self.assertRaisesRegex(loader.SnowLLMError, 'model.safetensors.index.json'):
+            Reader(self.root)
+        model = self.root / 'model.safetensors'
+        save_file({'whole': torch.ones(1)}, str(model))
+        with Reader(self.root, queue_depth=1, chunk_bytes=4096, num_buffers=2) as reader:
+            self.assertEqual(reader.weight_map, {'whole': model.name})
+        model.unlink()
+        single = shard.rename(self.root / 'model-00001-of-00001.safetensors')
+        with Reader(self.root, queue_depth=1, chunk_bytes=4096, num_buffers=2) as reader:
+            self.assertEqual(reader.weight_map, {'partial': single.name})
+
 
 if __name__ == '__main__':
     unittest.main()

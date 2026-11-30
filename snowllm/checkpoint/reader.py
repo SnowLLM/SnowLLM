@@ -15,6 +15,7 @@ from collections.abc import KeysView, Mapping
 
 import torch
 
+from . import single_safetensors
 from .. import ops, term
 from .._capi import SnowLLMError, check, lib
 
@@ -251,10 +252,11 @@ class Reader(FileReader):
         if selected is None and index.exists():
             self.weight_map = json.loads(index.read_text())["weight_map"]
         else:
-            only = selected or next(self.root.glob("*.safetensors")).name
-            self.weight_map = {}
-            for k in Shard(self.root / only).meta:
-                self.weight_map[k] = only
+            path = self.root / selected if selected is not None else single_safetensors(self.root)
+            if path is None:
+                raise SnowLLMError(f"{self.root}: expected standalone safetensors weights or "
+                                   "model.safetensors.index.json for a sharded checkpoint")
+            self.weight_map = dict.fromkeys(Shard(path).meta, path.name)
         self._shards: dict[str, Shard] = {}
 
         self._cache_cap = shard_cache

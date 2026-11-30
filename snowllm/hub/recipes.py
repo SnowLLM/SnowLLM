@@ -714,8 +714,8 @@ def local_copy(recipe, root):
 
 
 def installed(recipe: Recipe, root: pathlib.Path) -> pathlib.Path | None:
-    path, _ = local_copy(recipe, root)
-    if path is not None:
+    path, status = local_copy(recipe, root)
+    if status == DOWNLOADED or (path is not None and loadable(path)):
         return path
     # Older manual checkpoints can have filenames outside the recipe's download patterns.
     for directory in models_roots(root):

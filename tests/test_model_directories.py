@@ -189,6 +189,28 @@ class ModelDirectoryLookupTests(unittest.TestCase):
         (quant / 'model-00003-of-00003.gguf').touch()
         self.assertEqual(recipes.local_copy(self.recipe, self.roots), (dest, recipes.DOWNLOADED))
 
+    def test_unindexed_safetensors_shards_do_not_shadow_complete_weights(self):
+        from snowllm.checkpoint.tokenizer import is_gguf
+
+        recipe = recipes.Recipe({**self.recipe.raw, 'include': ['*.safetensors', 'config.json']})
+        fast, archive = (recipe.path(root) for root in self.roots)
+        fast.mkdir()
+        (fast / 'config.json').write_text('{}')
+        (fast / 'model-00001-of-00002.safetensors').touch()
+        self.assertEqual(recipes.local_copy(recipe, self.roots), (fast, recipes.INCOMPLETE))
+        self.assertIsNone(recipes.installed(recipe, self.roots))
+
+        archive.mkdir()
+        (archive / 'config.json').write_text('{}')
+        (archive / 'weights.safetensors').touch()
+        self.assertEqual(recipes.installed(recipe, self.roots), archive)
+        (fast / 'model-00002-of-00002.safetensors').touch()
+        self.assertEqual(recipes.installed(recipe, self.roots), archive)
+        (fast / 'model.gguf').touch()
+        self.assertTrue(is_gguf(fast))
+        (fast / 'model.safetensors').touch()
+        self.assertFalse(is_gguf(fast))
+
     def test_shared_draft_directory_counts_for_reading_only(self):
         self.recipe = recipes.Recipe({**self.recipe.raw, 'sources': [
             dict(repo='example/draft', subdir='draft', include=['config.json', 'model.safetensors'])]})
