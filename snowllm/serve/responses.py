@@ -108,6 +108,10 @@ def _input_to_messages(inp: str | list[dict], instructions: str | None) -> list[
 
     for item in inp:
         typ = item.get("type", "message")
+        if typ == "item_reference" or (item.get("type") is None and "id" in item
+                                       and item.keys() <= {"id", "type"}):
+            raise HTTPException(400, "item_reference is unsupported because this server is stateless. "
+                                     "Resend the full referenced item in `input`.")
         if typ == "message":
             role = item.get("role", "user")
             content = _content_of(item.get("content"))

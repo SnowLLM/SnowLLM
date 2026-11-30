@@ -13,6 +13,21 @@ from snowllm.serve.protocol import ResponsesRequest
 
 
 class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
+    async def test_item_reference_rejected_before_prompt_preparation(self):
+        transport = httpx.ASGITransport(app=api.app)
+        with patch.object(state, '_STATE', SimpleNamespace(model=None)), patch.object(gen, 'prepare_prompt') as prepare:
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                for ref in ({'type': 'item_reference', 'id': 'msg_1'}, {'id': 'msg_1'},
+                            {'type': None, 'id': 'msg_1'}):
+                    for stream in (False, True):
+                        with self.subTest(ref=ref, stream=stream):
+                            reply = await client.post('/v1/responses', json={'stream': stream, 'input': [
+                                ref, {'role': 'user', 'content': 'What did I say?'}]})
+                            self.assertEqual(reply.status_code, 400)
+                            self.assertIn('item_reference', reply.json()['detail'])
+                            self.assertIn('Resend the full referenced item', reply.json()['detail'])
+            prepare.assert_not_called()
+
     async def test_stream_failure_keeps_engine_details_in_server_log(self):
         async def generate(*args, **kwargs):
             yield gen.ContentDelta('partial')

@@ -10,7 +10,7 @@
 
 All three support streaming and function tool calls. Image input requires a checkpoint with a vision tower; send data URLs, or enable HTTP(S) image fetching with `--allow-image-urls`.
 
-Compatibility covers the implemented inference endpoints, not the entire upstream APIs. Responses is stateless: resend the conversation in `input`; `previous_response_id` and background requests are unsupported. Built-in tools, grammar-constrained JSON output and forced tool selection are unsupported.
+Compatibility covers the implemented inference endpoints, not the entire upstream APIs. Responses is stateless. Resend the full conversation items in `input`. Requests using `item_reference` or `previous_response_id` return HTTP 400. Background requests, built-in tools, grammar-constrained JSON output and forced tool selection are unsupported.
 
 Client base URLs:
 

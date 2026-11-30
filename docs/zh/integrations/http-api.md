@@ -11,7 +11,7 @@
 
 三种 API 均支持流式输出和工具调用。图片输入需要带视觉模块的模型；可发送 data URL，或通过 `--allow-image-urls` 启用 HTTP(S) 图片下载。
 
-兼容范围限于已实现的推理端点，并非上游 API 的全部功能。Responses 不保存会话状态：请在 `input` 中重新发送历史消息；不支持 `previous_response_id` 和后台请求。暂不支持内置工具、语法约束 JSON 输出与强制工具选择。
+兼容范围限于已实现的推理端点，并非上游 API 的全部功能。Responses 不保存会话状态，请在 `input` 中重新发送完整的历史条目。使用 `item_reference` 或 `previous_response_id` 的请求会返回 HTTP 400。暂不支持后台请求、内置工具、语法约束 JSON 输出与强制工具选择。
 
 客户端基础地址：
 
