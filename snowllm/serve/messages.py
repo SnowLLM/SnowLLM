@@ -209,24 +209,44 @@ async def messages(req: MessagesRequest, raw: HTTPRequest) -> StreamingResponse 
     gen.max_new(common, len(prompt))
     rid, model = new_id("msg"), gen.resolve_alias(req.model)[0]
     reasoning = gen.thinking_open(prompt)
+    events = gen.generate(prompt, common, reasoning=reasoning, types=types, mm=mm)
     if req.stream:
-        return StreamingResponse(_sse(prompt, common, reasoning, types, mm, rid, model),
+        return StreamingResponse(_sse(events, prompt, rid, model),
                                  media_type="text/event-stream")
-    rc, text, calls, request, reason = await gen.unless_disconnected(raw, gen.collect(
-        prompt, common, reasoning=reasoning, types=types, mm=mm))
+    return await gen.unless_disconnected(raw, _collect_message(events, prompt, rid, model))
+
+
+def _text_block(kind: str, text: str | list[str] = "") -> dict:
+    block = {"type": kind, kind: text}
+    if kind == "thinking":
+        block["signature"] = ""
+    return block
+
+
+async def _collect_message(events: AsyncIterator[object], prompt: list[int], rid: str, model: str) -> dict:
     content = []
-    if rc:
-        content.append({"type": "thinking", "thinking": rc, "signature": ""})
-    if text or not calls:
-        content.append({"type": "text", "text": text})
-    for call in calls:
-        content.append({"type": "tool_use", "id": call.call_id, "name": call.name,
-                        "input": gen.loads_args(call.arguments, call.call_id)})
-    return _message(rid, model, content, _usage(prompt, request), **_stop(request, reason))
+    request, reason = None, "stop"
+    async for event in events:
+        if isinstance(event, (ReasoningDelta, ContentDelta)):
+            kind = "thinking" if isinstance(event, ReasoningDelta) else "text"
+            if not content or content[-1]["type"] != kind:
+                content.append(_text_block(kind, []))
+            content[-1][kind].append(event.text)
+        elif isinstance(event, ToolCallDone):
+            content.append({"type": "tool_use", "id": event.call_id, "name": event.name,
+                            "input": gen.loads_args(event.arguments, event.call_id)})
+        elif isinstance(event, Finish):
+            request, reason = event.request, event.finish_reason
+    gen.check_finished(request, reason)
+    for block in content:
+        kind = block["type"]
+        if kind in ("thinking", "text"):
+            block[kind] = "".join(block[kind])
+    return _message(rid, model, content or [_text_block("text")], _usage(prompt, request),
+                    **_stop(request, reason))
 
 
-async def _sse(prompt: list[int], common: Common, reasoning: bool, types: dict | None,
-               mm: dict | None, rid: str, model: str) -> AsyncIterator[str]:
+async def _sse(events: AsyncIterator[object], prompt: list[int], rid: str, model: str) -> AsyncIterator[str]:
     def emit(kind: str, **body: object) -> str:
         return f"event: {kind}\ndata: {json.dumps({'type': kind, **body}, ensure_ascii=False)}\n\n"
 
@@ -248,17 +268,14 @@ async def _sse(prompt: list[int], common: Common, reasoning: bool, types: dict |
         rid, model, [], _usage(prompt, None), stop_reason=None, stop_sequence=None))
     request, reason = None, "stop"
     try:
-        async for event in gen.generate(prompt, common, reasoning=reasoning, types=types, mm=mm):
+        async for event in events:
             if isinstance(event, (ReasoningDelta, ContentDelta)):
                 kind = "thinking" if isinstance(event, ReasoningDelta) else "text"
                 if current != kind:
                     for line in close():
                         yield line
                     current = kind
-                    block = {"type": kind, kind: ""}
-                    if kind == "thinking":
-                        block["signature"] = ""
-                    yield emit("content_block_start", index=index, content_block=block)
+                    yield emit("content_block_start", index=index, content_block=_text_block(kind))
                 yield emit("content_block_delta", index=index,
                            delta={"type": f"{kind}_delta", kind: event.text})
             elif isinstance(event, ToolCallDone):
@@ -273,12 +290,10 @@ async def _sse(prompt: list[int], common: Common, reasoning: bool, types: dict |
                 index += 1
             elif isinstance(event, Finish):
                 request, reason = event.request, event.finish_reason
-        if request is None or reason == "error":
-            raise RuntimeError("The engine failed this request; see the server log.")
+        gen.check_finished(request, reason)
     except Exception:
         log.exception("Messages stream failed")
-        yield emit("error", error={"type": "api_error",
-                                  "message": "The request failed; see the server log."})
+        yield emit("error", error={"type": "api_error", "message": gen.failure_message(reason)})
         return
     for line in close():
         yield line

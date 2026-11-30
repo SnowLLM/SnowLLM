@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
@@ -6,12 +7,61 @@ from unittest.mock import patch
 
 import httpx
 
+from snowllm.engine.async_engine import AsyncEngine
 from snowllm.engine.request import Request, SamplingParams
-from snowllm.serve import api, generation as gen
+from snowllm.serve import api, generation as gen, state
 from snowllm.serve.state import Alias
 
 
 class CompletionStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_server_cancellation_is_reported_by_all_generation_routes(self):
+        chat = {'messages': [{'role': 'user', 'content': 'Hi'}]}
+        routes = [('responses', {'input': 'Hi'}), ('messages', {**chat, 'model': 'local', 'max_tokens': 8}),
+                  ('chat/completions', chat), ('completions', {'prompt': 'Hi'})]
+        requests = []
+
+        def cancel():
+            engine.cancel_all()
+            engine._apply()
+
+        def add(prompt, params, **kwargs):
+            request = Request(prompt, params)
+            requests.append(request)
+            asyncio.get_running_loop().call_soon(cancel)
+            return request
+
+        tokenizer = SimpleNamespace(encode=lambda _: [1], decode=lambda _: '')
+        server = SimpleNamespace(model_name='local', model=None, aliases={'local': Alias(1, 128)},
+                                 default_max_tokens=8, tokenizer=tokenizer, sampling={},
+                                 think_open_id=None, think_close_id=None)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url='http://test') as client:
+            with patch.object(state, '_STATE', server), patch.object(gen, 'prompt_with_images', return_value=([1], None)):
+                for route, body in routes:
+                    for stream in (False, True):
+                        with self.subTest(route=route, stream=stream):
+                            engine = AsyncEngine(SimpleNamespace(add=add, waiting=[], running=[], stop_token_ids=()))
+                            server.engine = engine
+                            try:
+                                reply = await client.post('/v1/' + route, json={**body, 'stream': stream})
+                            finally:
+                                await engine.close()
+                            self.assertEqual((requests[-1].finish_reason, requests[-1].out), ('abort', []))
+                            if not stream:
+                                self.assertEqual(reply.status_code, 503)
+                                self.assertIn('cancelled', reply.text)
+                                continue
+                            self.assertEqual(reply.status_code, 200)
+                            self.assertNotIn('[DONE]', reply.text)
+                            frames = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith('data: ')]
+                            terminal = frames[-1]
+                            if route == 'responses':
+                                self.assertEqual(terminal['type'], 'response.failed')
+                                terminal = terminal['response']
+                                self.assertEqual(terminal['status'], 'failed')
+                            elif route == 'messages':
+                                self.assertEqual(terminal['type'], 'error')
+                            self.assertIn('cancelled', terminal['error']['message'])
+
     async def test_malformed_chat_image_returns_client_error(self):
         state = SimpleNamespace(processor=None, limit_mm_per_prompt=1)
         transport = httpx.ASGITransport(app=api.app, raise_app_exceptions=False)

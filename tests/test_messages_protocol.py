@@ -113,6 +113,15 @@ async def main() -> int:
             check("tool arguments stay objects", msgs[1]["tool_calls"][0]["function"]["arguments"] ==
                   {"city": "Paris"})
             check("tool errors identified", msgs[3]["content"] == "Tool error: Failed")
+            events = [gen.ContentDelta("before"), gen.ToolCallDone(0, "call_a", "weather", '{}'),
+                      gen.ContentDelta("af"), gen.ContentDelta("ter"), gen.ReasoningDelta("plan"),
+                      gen.ContentDelta("tail"), gen.Finish(r, "tool_calls")]
+            plain = await client.messages.create(**args, tools=[TOOL])
+            async with client.messages.stream(**args, tools=[TOOL]) as stream:
+                final = await stream.get_final_message()
+            check("mixed blocks preserve generation order", content(plain) == content(final) and
+                  [b.type for b in plain.content] == ["text", "tool_use", "text", "thinking", "text"] and
+                  [b.text for b in plain.content if b.type == "text"] == ["before", "after", "tail"])
             await client.messages.create(**args, tools=[TOOL], tool_choice={"type": "none"})
             check("none disables tool parsing", inputs[-1][2] is None)
 

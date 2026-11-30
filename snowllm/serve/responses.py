@@ -295,18 +295,18 @@ async def _response_events(prompt: list[int], req: ResponsesRequest, reasoning: 
                 item_ev("response.content_part.added",
                         part={"type": "output_text", "text": "", "annotations": []})]
 
-    def close_item() -> list[dict]:
+    def close_item(status: str = "completed") -> list[dict]:
         nonlocal cur, out_index
         if cur is None:
             return []
         if cur == "reasoning":
             events = [item_ev("response.reasoning_text.done", text=cur_text)]
-            item = _reasoning_item(cur_text, cur_id)
+            item = _reasoning_item(cur_text, cur_id, status)
         else:
             events = [item_ev("response.output_text.done", logprobs=[], text=cur_text),
                      item_ev("response.content_part.done",
                              part={"type": "output_text", "text": cur_text, "annotations": []})]
-            item = _message_item(cur_text, cur_id)
+            item = _message_item(cur_text, cur_id, status)
         events.append(emit("response.output_item.done", output_index=out_index, item=item))
         output.append(item)
         out_index += 1
@@ -349,16 +349,15 @@ async def _response_events(prompt: list[int], req: ResponsesRequest, reasoning: 
                 out_index += 1
             elif isinstance(e, Finish):
                 r, fr = e.request, e.finish_reason
-        if r is None or fr == "error":
-            raise HTTPException(500, "the engine failed this request; see the server log")
+        gen.check_finished(r, fr)
     except Exception:
         if not req.stream:
             raise
         log.exception("Response stream failed")
-        for event in close_item():
+        for event in close_item("incomplete"):
             yield event
-        error = {"code": "server_error", "message": "The request failed. See the server log."}
-        yield emit("response.failed", response={**base, "status": "failed", "error": error})
+        error = {"code": "server_error", "message": gen.failure_message(fr)}
+        yield emit("response.failed", response={**base, "status": "failed", "error": error, "output": output})
         return
 
     for event in close_item():

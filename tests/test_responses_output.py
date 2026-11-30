@@ -30,6 +30,7 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_failure_keeps_engine_details_in_server_log(self):
         async def generate(*args, **kwargs):
+            yield gen.ToolCallDone(0, 'call_1', 'lookup', '{}')
             yield gen.ContentDelta('partial')
             raise RuntimeError('backend-only detail')
 
@@ -39,6 +40,12 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
             events = [event async for event in responses._response_events(
                 [1], req, False, None, 'id', 0, 'local', None)]
         self.assertEqual(events[-1]['type'], 'response.failed')
+        output = events[-1]['response']['output']
+        self.assertEqual(output, [e['item'] for e in events if e['type'] == 'response.output_item.done'])
+        self.assertEqual([(item['type'], item['status']) for item in output],
+                         [('function_call', 'completed'), ('message', 'incomplete')])
+        self.assertEqual(output[1]['content'][0]['text'], 'partial')
+        self.assertEqual(events[0]['response']['output'], [])
         self.assertNotIn('backend-only detail', json.dumps(events))
         self.assertIn('backend-only detail', '\n'.join(logs.output))
 

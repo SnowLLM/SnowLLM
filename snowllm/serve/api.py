@@ -187,11 +187,10 @@ async def _serve(raw: Request, prompt: list[int], req: Common, chat: bool, reaso
                         yield chunk({"tool_calls": _tool_calls_field([ev], streaming=True)}, None)
                     elif isinstance(ev, Finish):
                         fr, done = ev.finish_reason, ev.request
-                if done is None or fr == "error":
-                    raise RuntimeError("the engine failed this request")
+                gen.check_finished(done, fr)
             except Exception:
                 log.exception("Completion stream failed")
-                error = {"type": "server_error", "message": "The request failed. See the server log."}
+                error = {"type": "server_error", "message": gen.failure_message(fr)}
                 yield f"data: {json.dumps({'error': error})}\n\n"
                 return
             yield chunk({}, fr)

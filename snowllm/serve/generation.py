@@ -190,6 +190,17 @@ class Finish:
     finish_reason: str
 
 
+def failure_message(reason: str) -> str:
+    if reason == "abort":
+        return "Generation was cancelled by the server."
+    return "The request failed. See the server log."
+
+
+def check_finished(request: Request | None, reason: str) -> None:
+    if request is None or reason in ("error", "abort"):
+        raise HTTPException(503 if reason == "abort" else 500, failure_message(reason))
+
+
 async def _run(
     prompt: list[int], req: Common, mm: dict | None = None, *, native_tools: dict | None = None,
 ) -> AsyncIterator[tuple[str | ContentDelta | ReasoningDelta, Request, tool_parser.ToolCall | None]]:
@@ -326,8 +337,7 @@ async def collect(prompt: list[int], req: Common, *, reasoning: bool, types: dic
             calls.append(ev)
         elif isinstance(ev, Finish):
             r, fr = ev.request, ev.finish_reason
-    if r is None or fr == "error":
-        raise HTTPException(500, "the engine failed this request; see the server log")
+    check_finished(r, fr)
     return rc_text, ct_text, calls, r, fr
 
 
