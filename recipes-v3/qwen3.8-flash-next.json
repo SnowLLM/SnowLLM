@@ -9,11 +9,19 @@
     "mode": "by_memory",
     "candidates": [
       "iq4-mtp-adaptive",
-      "q3-mtp-adaptive"
+      "q3-mtp-adaptive",
+      "ud-iq4-xs-ud3.1:dflash2",
+      "ud-iq4-xs-ud3.1:dflash2-san-digital",
+      "ud-q3-k-xl-ud3.1:dflash2",
+      "ud-q3-k-xl-ud3.1:dflash2-san-digital"
     ],
     "min_system_gib": {
       "iq4-mtp-adaptive": 128,
-      "q3-mtp-adaptive": 96
+      "q3-mtp-adaptive": 96,
+      "ud-iq4-xs-ud3.1:dflash2": 128,
+      "ud-iq4-xs-ud3.1:dflash2-san-digital": 128,
+      "ud-q3-k-xl-ud3.1:dflash2": 96,
+      "ud-q3-k-xl-ud3.1:dflash2-san-digital": 96
     }
   },
   "presets": {
@@ -38,6 +46,54 @@
       "draft_params": {
         "num_spec": 7
       },
+      "inference": {
+        "max_model_len": 409600,
+        "max_num_seqs": 4,
+        "max_num_batched_tokens": 8192,
+        "kv_cache_dtype": "bf16"
+      }
+    },
+    "ud-iq4-xs-ud3.1:dflash2": {
+      "summary": "UD-IQ4_XS UD3.1 with vision and the adaptive DFlash2 drafter from incoai.",
+      "variant": "ud-iq4-xs-ud3.1",
+      "draft": "dflash2",
+      "draft_params": {},
+      "inference": {
+        "max_model_len": 409600,
+        "max_num_seqs": 4,
+        "max_num_batched_tokens": 8192,
+        "kv_cache_dtype": "bf16"
+      }
+    },
+    "ud-iq4-xs-ud3.1:dflash2-san-digital": {
+      "summary": "UD-IQ4_XS UD3.1 with vision and the adaptive DFlash2 drafter from san-digital.",
+      "variant": "ud-iq4-xs-ud3.1",
+      "draft": "dflash2-san-digital",
+      "draft_params": {},
+      "inference": {
+        "max_model_len": 409600,
+        "max_num_seqs": 4,
+        "max_num_batched_tokens": 8192,
+        "kv_cache_dtype": "bf16"
+      }
+    },
+    "ud-q3-k-xl-ud3.1:dflash2": {
+      "summary": "UD-Q3_K_XL UD3.1 with vision and the adaptive DFlash2 drafter from incoai.",
+      "variant": "ud-q3-k-xl-ud3.1",
+      "draft": "dflash2",
+      "draft_params": {},
+      "inference": {
+        "max_model_len": 409600,
+        "max_num_seqs": 4,
+        "max_num_batched_tokens": 8192,
+        "kv_cache_dtype": "bf16"
+      }
+    },
+    "ud-q3-k-xl-ud3.1:dflash2-san-digital": {
+      "summary": "UD-Q3_K_XL UD3.1 with vision and the adaptive DFlash2 drafter from san-digital.",
+      "variant": "ud-q3-k-xl-ud3.1",
+      "draft": "dflash2-san-digital",
+      "draft_params": {},
       "inference": {
         "max_model_len": 409600,
         "max_num_seqs": 4,
@@ -95,10 +151,6 @@
       "BF16": {
         "file": "mmproj-BF16.gguf",
         "bytes": 907542944
-      },
-      "F16": {
-        "file": "mmproj-F16.gguf",
-        "bytes": 904004000
       }
     }
   },

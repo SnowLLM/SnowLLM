@@ -137,8 +137,11 @@ def expand(model):
             yield row
     for key, alias in model.get('legacy_ids', {}).items():
         preset = presets[alias['preset']] if 'preset' in alias else {}
-        yield resolve(key, preset.get('variant', alias.get('variant')), preset.get('draft', alias.get('spec')),
-                      preset, alias)
+        variant = preset.get('variant', alias.get('variant'))
+        row = resolve(key, variant, preset.get('draft', alias.get('spec')), preset, alias)
+        if model['id'] == 'qwen3.8-flash-next' and variant.endswith('-pre-ud3.1'):
+            row['compatibility_version'] = 'UD3'
+        yield row
 
 
 def recommended(name, candidates, memory_gib=None):

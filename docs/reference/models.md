@@ -16,7 +16,7 @@ Expand **Recipes** to see recipe IDs. See [Model downloads](../guides/models) fo
 | --- | --- |
 | Qwen3.8-Flash-Next | PLE lookup tables are read on demand; keep them on a local SSD. |
 | DeepSeek V4 / V4.1 | V4 serves text. V4.1 Flash 1017 accepts images with the BF16 vision head included in the download. Keep its matching Engram tables on a local SSD. |
-| GLM-5.3-Flash | Select the BF16 or F16 vision head to accept images. The recipes default to text. |
+| GLM-5.3-Flash | Select the BF16 vision head to accept images. The recipes default to text. |
 | Inkling-2-Mini (GGUF) | The Q4 and Q8 vision recipes accept one or more images through chat `image_url` parts. Text generation uses BF16 KV and supports batched requests. Both DSpark recipes pair Q4_K_M or Q8_K_XL with a Q8_0 draft and enable prompt lookup. For single-request greedy decoding, the draft selects candidate vocabulary tiles and the target adapts its verification width up to eight positions, including the anchor. Sampled drafts use full-vocabulary scores and rejection sampling. For a smaller memory footprint use `--no-dflash-adaptive --dflash-block 4`. |
 | MiniCPM-V 4.7 | Single images, multiple images and high-resolution slices are supported. Video and LES expert streaming are not implemented. |
 | LFM2.5-8B-A1B | Thinking must stay enabled. Requests that disable it return HTTP 400. |

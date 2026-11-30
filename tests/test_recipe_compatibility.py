@@ -29,7 +29,6 @@ class RecipeCompatibilityTests(unittest.TestCase):
         glm = recipes.find('b/glm-5.3-flash:ud-iq2-xxs-mtp', book)
         for base, key, filename, delta in (
             (glm, 'bf16', 'mmproj-BF16.gguf', 1164010176),
-            (glm, 'f16', 'mmproj-F16.gguf', 1128047296),
             (ink, 'bf16', 'mmproj-BF16.gguf', 641805760),
             (mini, 'f16-4x', 'mmproj-model-f16-4x.gguf', 910491648 - 1119575840),
             (mini, 'none', None, -1119575840),
@@ -59,15 +58,21 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'no vision head'):
             recipes.find('b/qwen3.8-flash-next:q4-fast:none:vision=bf16', book)
         alias = recipes.find('b/inkling-2-mini-ud-q4-k-m-dspark:vision=bf16', book)
+        for row in book:
+            heads = row.raw.get('vision_heads', {})
+            if 'BF16' in heads:
+                self.assertEqual(set(heads), {'BF16'}, row.id)
+        with self.assertRaisesRegex(SnowLLMError, 'no vision head'):
+            recipes.find(glm.ref + ':vision=f16', book)
         self.assertEqual(alias.dir, ink.dir)
         self.assertEqual(alias.raw['vision_file'], 'vision/mmproj-BF16.gguf')
 
     def test_old_official_catalogue_inherits_heads_only_for_matching_sources(self):
         model = json.loads((ROOT / 'recipes-v3/inkling-2-mini.json').read_text())
         del model['vision_heads']
-        ref = 'inkling-2-mini:ud-q4-k-m-dspark:vision=f16'
+        ref = 'inkling-2-mini:ud-q4-k-m-dspark:vision=bf16'
         book = recipes._catalogue({'models': [model]}, recipes.CATALOGUE_URL)
-        self.assertEqual(recipes.find(ref, book).raw['vision_file'], 'vision/mmproj-F16.gguf')
+        self.assertEqual(recipes.find(ref, book).raw['vision_file'], 'vision/mmproj-BF16.gguf')
         model['variants']['ud-q4-k-m']['revision'] = 'c' * 40
         book = recipes._catalogue({'models': [model]}, recipes.CATALOGUE_URL)
         with self.assertRaisesRegex(SnowLLMError, 'no vision head'):
@@ -182,7 +187,13 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'system RAM'):
             recipes.find('qwen3.8-flash-next', book, memory_gib=32)
         presets = [r for r in book if 'preset' in r.raw and r.spec != 'none']
-        self.assertEqual(len(presets), 22)
+        self.assertEqual(len(presets), 26)
+        for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
+            for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
+                name = f'{variant}:{draft}'
+                picked = recipes.find(f'qwen3.8-flash-next:{name}', book)
+                self.assertEqual(picked.raw['preset'], name)
+                self.assertIs(picked, recipes.find(f'qwen3.8-flash-next:{variant}:DFlash2@{author}', book))
         for quant in ('ud-q4-k-m', 'ud-q8-k-xl'):
             vision = recipes.find(f'inkling-2-mini:{quant}-vision', book)
             text = recipes.find(f'inkling-2-mini:{quant}-dspark', book)
