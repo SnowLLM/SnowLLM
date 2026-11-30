@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 from dataclasses import dataclass
+import gzip
 import json
 from pathlib import Path
 import tempfile
@@ -335,6 +336,56 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await asyncio.wait_for(request, 1)).status_code, 499)
         self.assertEqual(self.manager.active, 0)
         self.assertEqual(self.manager.jobs.records[row['id']]['state'], 'cancelled')
+
+    async def test_inference_task_tracks_stream_errors_and_preserves_events(self):
+        class Stream(httpx.AsyncByteStream):
+            def __init__(self, content):
+                self.content = content
+
+            async def __aiter__(self):
+                for offset in range(0, len(self.content), 3):
+                    yield self.content[offset:offset + 3]
+
+        def upstream(request):
+            content = gzip.compress(body) if compressed else body
+            headers = {'content-type': 'text/event-stream; charset=utf-8', 'content-length': str(len(content))}
+            if compressed:
+                headers['content-encoding'] = 'gzip'
+            return httpx.Response(200, headers=headers, stream=Stream(content))
+
+        await self.manager.client.aclose()
+        self.manager.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        self.manager.state, self.manager.backend = 'ready', 'http://worker'
+        partial = 'data: {"delta":"private reply é"}\r\n\r\n'.encode()
+        cases = [
+            ('responses', b'data: {"type":"response.failed",\r\ndata: "response":{"status":"failed"}}\r\n\r\n', 'failed'),
+            ('chat/completions', b'data: {"error":{"message":"failure"}}\n\ndata: [DONE]\n\n', 'failed'),
+            ('completions', b'data: {"error":{"message":"failure"}}\n\n', 'failed'),
+            ('messages', b'event: error\rdata: {"type":"error","error":{"type":"api_error"}}\r\r', 'failed'),
+            ('responses', b'data: {"type":"response.completed","response":{"error":null}}\n\n', 'completed'),
+            ('responses', b'data: {"type":"response.incomplete"}\n\n', 'completed'),
+            ('messages', b'event: message_stop\ndata: {"type":"message_stop"}\n\n', 'completed'),
+            ('chat/completions', b'', 'interrupted'),
+            ('completions', b'data: {"text":"[DONE]"}\n\n', 'interrupted'),
+            ('messages', b'data: {"text":"message_stop"}\n\n', 'interrupted'),
+            ('responses', b'data: {"type":"response.output_text.delta","delta":"response.completed"}\n\n', 'interrupted'),
+            ('chat/completions', b'data: {"choices":[{"delta":{"content":"response.failed"}}]}\n\ndata: [DONE]\n\n',
+             'completed'),
+        ]
+        transport = httpx.ASGITransport(app=create_inference_app(self.manager))
+        async with httpx.AsyncClient(transport=transport, base_url='http://local') as public:
+            for path, terminal, expected in cases:
+                with self.subTest(path=path, terminal=terminal):
+                    body = partial + terminal
+                    compressed = path == 'completions'
+                    result = await public.post('/v1/' + path, json={'model':'main', 'stream':True})
+                    self.assertEqual(result.status_code, 200)
+                    self.assertEqual(result.content, body)
+                    row = self.manager.jobs.records[result.headers['x-snowllm-task-id']]
+                    self.assertEqual(row['state'], expected)
+                    self.assertEqual(bool(row['error']), expected != 'completed')
+                    self.assertNotIn('private reply', json.dumps(row))
+                    self.assertEqual(self.manager.active, 0)
 
     async def test_stream_cancellation_closes_upstream_and_finishes_task(self):
         entered, closed = asyncio.Event(), asyncio.Event()

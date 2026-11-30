@@ -397,6 +397,80 @@ def create_inference_app(manager: DaemonManager, *, api_key=None):
     return app
 
 
+class _InferenceEvents:
+    _terminal = {
+        'v1/chat/completions': (b'[DONE]',),
+        'v1/completions': (b'[DONE]',),
+        'v1/messages': (b'message_stop',),
+        'v1/responses': (b'response.completed', b'response.incomplete'),
+    }
+
+    def __init__(self, path):
+        self.terminal = self._terminal.get(path.rstrip('/'), ())
+        self.markers = (*self.terminal, b'error', b'response.failed', b'\\')
+        self.finished = False
+        self.pending = bytearray()
+        self.trailing_cr = False
+        self.error = None
+
+    def feed(self, chunk: bytes):
+        if self.error or not chunk:
+            return
+        if self.trailing_cr:
+            chunk = chunk.removeprefix(b'\n')
+        self.trailing_cr = chunk.endswith(b'\r')
+        search_from = max(0, len(self.pending) - 1)
+        self.pending.extend(chunk.replace(b'\r\n', b'\n').replace(b'\r', b'\n'))
+        start = 0
+        while (end := self.pending.find(b'\n\n', search_from)) >= 0:
+            self._inspect_event(self.pending[start:end])
+            if self.error:
+                self.pending.clear()
+                return
+            start = search_from = end + 2
+        del self.pending[:start]
+
+    def finish(self):
+        if self.pending and not self.error:
+            self._inspect_event(self.pending)
+        self.pending.clear()
+
+    def _inspect_event(self, event):
+        # Token deltas usually contain neither an error nor a terminal event.
+        if not any(marker in event for marker in self.markers):
+            return
+        data = []
+        name = b''
+        for line in event.removeprefix(b'\xef\xbb\xbf').split(b'\n'):
+            field, _, value = line.partition(b':')
+            if field == b'event':
+                name = value.strip()
+            elif field == b'data':
+                data.append(value.removeprefix(b' '))
+        if not data:
+            return
+        if name in (b'error', b'response.failed'):
+            self.error = 'Inference stream reported ' + name.decode()
+            return
+        payload = b'\n'.join(data)
+        if b'[DONE]' in self.terminal and payload.strip() == b'[DONE]':
+            self.finished = True
+            return
+        try:
+            body = json.loads(payload)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(body, dict):
+            if body.get('type') == 'response.failed':
+                self.error = 'Inference stream reported response.failed'
+            elif body.get('type') == 'error' or body.get('error') is not None:
+                self.error = 'Inference stream reported an error'
+            elif b'[DONE]' not in self.terminal and (
+                name in self.terminal or any(body.get('type') == marker.decode() for marker in self.terminal)
+            ):
+                self.finished = True
+
+
 async def forward(manager: DaemonManager, path: str, request: Request, *, strip_credentials=False):
     body = await request.body()
     if manager.benchmarks.busy and request.method != 'GET':
@@ -482,17 +556,24 @@ async def forward(manager: DaemonManager, path: str, request: Request, *, strip_
             await asyncio.gather(watcher, return_exceptions=True)
 
     completed = False
+    media_type = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+    events = _InferenceEvents(path) if task and media_type == 'text/event-stream' else None
+    decoded = events is not None and 'content-encoding' in response.headers
 
     async def chunks():
         nonlocal completed
-        iterator = response.aiter_raw().__aiter__()
+        iterator = response.aiter_bytes() if decoded else response.aiter_raw()
         try:
             while True:
                 try:
                     chunk = await wait_for_response(anext(iterator)) if task else await anext(iterator)
                 except StopAsyncIteration:
+                    if events is not None:
+                        events.finish()
                     completed = True
                     return
+                if events is not None:
+                    events.feed(chunk)
                 yield chunk
         except asyncio.CancelledError:
             if not cancelled.is_set():
@@ -513,13 +594,20 @@ async def forward(manager: DaemonManager, path: str, request: Request, *, strip_
                 finally:
                     manager.active -= 1
                     if task:
+                        if events is not None and events.error:
+                            error = error or events.error
                         state = ('cancelled' if cancelled.is_set() or not completed and not error
                                  else 'failed' if error or response.status_code >= 400 else 'completed')
+                        if state == 'completed' and events and events.terminal and not events.finished:
+                            state, error = 'interrupted', 'Inference stream ended before the terminal event'
                         manager.jobs.finish_request(task['id'], state,
                             error or (f'HTTP {response.status_code}' if response.status_code >= 400 else None))
 
     headers = {k: v for k, v in response.headers.items()
                if k.lower() not in ("connection", "transfer-encoding", "keep-alive")}
+    if decoded:
+        headers.pop('content-encoding', None)
+        headers.pop('content-length', None)
     if task:
         headers['X-SnowLLM-Task-ID'] = task['id']
     return ProxyResponse(chunks(), status_code=response.status_code, headers=headers)
