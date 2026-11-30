@@ -1,6 +1,19 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.0 — 2026-11-30
+
+- Choose model presets, weight formats, draft checkpoints and supported vision heads in the WebUI. Qwen3.8 Flash Next retains five legacy UD3 choices alongside UD3.1 recommendations.
+  WebUI 支持选择模型预设、权重格式、草稿模型和可用视觉头。Qwen3.8 Flash Next 推荐 UD3.1，并保留五种 UD3 旧版方案。
+- Select supported Qwen YaRN context presets by model ID, configure weight placement across GPU, host and disk, and retry failed model loads.
+  支持按模型 ID 选择 Qwen YaRN 上下文预设，配置 GPU、主机和磁盘上的权重放置，并重试失败的模型加载。
+- Preserve reasoning and tool output order while streaming and report interrupted requests in the task list.
+  流式响应保留推理内容和工具输出的顺序，任务列表显示中断的请求。
+- The WebUI can record ten minutes of CPU and integrated GPU activity on Linux and Windows. Each chart supports fullscreen. New chat sessions default to 32,768 output tokens.
+  Linux 和 Windows 上的 WebUI 可按需记录最近十分钟的 CPU 和核显指标，每个指标支持独立全屏。新聊天会话的默认输出上限为 32,768 token。
+- Reuse the Linux and Windows SnowLLM-Kernels 0.4.1.dev3 wheels shipped with 0.4.0.dev5.
+  沿用 0.4.0.dev5 使用的 Linux 和 Windows SnowLLM-Kernels 0.4.1.dev3。
+
 ## 0.4.0.dev5 — 2026-11-30
 
 - Select a YaRN preset by model ID on supported Qwen models. The aliases share the loaded weights and the configured request limit.
