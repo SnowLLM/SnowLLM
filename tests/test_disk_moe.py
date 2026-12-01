@@ -67,6 +67,7 @@ class DiskExpertTests(unittest.TestCase):
             self.addCleanup(store.close)
             self.assertTrue(all(t.is_pinned() for t in (store.ids, store.mapping, *store.stages)))
             gpu = torch.zeros((2, 8), dtype=torch.uint8, device='cuda')
+            torch.cuda.current_stream().synchronize()  # Finish zeroing before the proxy writes from its I/O stream.
             records = Records(self.layout, 'all', [gpu], 2)
             records.file = file
             record = lambda e: bytes([10 + e] * 3 + [20 + e] * 3).ljust(records.size, b'\0')
