@@ -337,7 +337,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     import torch
     gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
     engine.runtime_config = dict(model_path=str(root.resolve()), moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
-                                 device_map=device_map or 'auto',
+                                 stats_exact=engine.exact_stats, device_map=device_map or 'auto',
                                  vision_placement=(('disk' if getattr(model.visual, 'streamed', False) else 'gpu')
                                                    if model.visual is not None else None),
                                  disk_offload_gpu_cache_experts=store.capacity if store and store.active else 0,

@@ -221,7 +221,7 @@ def featured_labels() -> set:
 def point_of(r: dict, n_max: int | None) -> dict:
     al, derived = al_of(r, n_max)
     step = step_ms_of(r)
-    if step is None and al and r.get("decode_tok_s"):
+    if step is None and r.get("conc", 1) == 1 and al and r.get("decode_tok_s"):
         step = round(1e3 * al / r["decode_tok_s"], 2)
     return {
         "isl_target": r["isl_target"],
@@ -278,6 +278,9 @@ def accept_of(row: dict, n_max: int | None = None) -> dict | None:
 
 
 def step_ms_of(row: dict) -> float | None:
+    legacy_http = row.get("measurement") == "http_stream_usage_tokens" or "step_s_reps" in row
+    if row.get("conc", 1) > 1 and legacy_http and not row.get("step_time_source"):
+        return None
     return round(row["step_s"] * 1e3, 2) if row.get("step_s") else None
 
 

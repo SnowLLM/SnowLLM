@@ -62,6 +62,15 @@ class ResultsParser(HTMLParser):
 
 
 class BenchmarkPageTests(unittest.TestCase):
+    def test_concurrent_step_time_requires_batch_timing(self):
+        row = dict(conc=2, isl_target=1024, isl=1024, decode_tok_s=40., prefill_tok_s=800.,
+                   ttft_s=1., accept_mean=2., accept_unit='AL', step_s=0.05, step_s_reps=[0.05])
+        point = BUILDER['point_of']
+        self.assertIsNone(point(row, None)['step_ms'])
+        self.assertIsNone(point(dict(row, step_s=None), None)['step_ms'])
+        row.update(step_s=0.1, step_time_source='engine_decode_counters')
+        self.assertEqual(point(row, None)['step_ms'], 100.)
+
     def test_retired_files_cannot_replace_current_measurements(self):
         with tempfile.TemporaryDirectory() as directory:
             runs = Path(directory)

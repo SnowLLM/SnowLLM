@@ -310,14 +310,14 @@ def edge() -> int | None:
     return None
 
 
-def draft_accept_len(base_url: str, model: str | None = None) -> tuple[int, int] | None:
+def decode_accounting(base_url: str, model: str | None = None) -> dict:
     try:
         url = base_url.rstrip("/").removesuffix("/v1") + "/health"
         with urllib.request.urlopen(http_request(url), timeout=3) as r:
-            a = model_health(json.load(r), model)["accounting"]
-        return a["decode_tokens"], a["decode_rows"]
+            accounting = model_health(json.load(r), model).get("accounting")
+            return accounting if isinstance(accounting, dict) else {}
     except Exception:
-        return None
+        return {}
 
 
 def one_at(url: str, model: str, isl: int, rep: int, osl: int, warm: bool,
@@ -375,15 +375,21 @@ def one_rep(url: str, model: str, isl: int, rep: int, osl: int, warm: bool,
     }
 
 
-def accept_stat(result: dict, health_before: tuple[int, int] | None,
-                health_after: tuple[int, int] | None
-                ) -> tuple[float, str] | tuple[None, None]:
+def counter_ratio(before: dict, after: dict, numerator: str, denominator: str) -> float | None:
+    if not all(isinstance(snapshot.get(key), (int, float))
+               for snapshot in (before, after) for key in (numerator, denominator)):
+        return None
+    total = after[numerator] - before[numerator]
+    count = after[denominator] - before[denominator]
+    return total / count if total >= 0 and count > 0 else None
+
+
+def accept_stat(result: dict, health_before: dict, health_after: dict) -> tuple[float | None, str | None]:
     t = result.get("timings") or {}
     if t.get("draft_n"):
         return t["draft_n_accepted"] / t["draft_n"], "accept%"
-    if health_before and health_after and health_after[1] != health_before[1]:
-        return (health_after[0] - health_before[0]) / (health_after[1] - health_before[1]), "AL"
-    return None, None
+    al = counter_ratio(health_before, health_after, "decode_tokens", "decode_rows")
+    return (al, "AL") if al is not None else (None, None)
 
 
 def parser():
@@ -466,9 +472,9 @@ def run(a, emit=lambda event: None):
                 emit(dict(type="progress", isl=isl, conc=conc, warm=is_warm,
                           repetition=i + 1 if is_warm else i - a.warm + 1,
                           completed=completed, total=total))
-                h0 = draft_accept_len(a.base_url, a.model)
+                h0 = decode_accounting(a.base_url, a.model)
                 r = one_rep(url, a.model, isl, i, a.osl, is_warm, a.tokenizer, conc, thinking=thinking, workload=workload)
-                h1 = draft_accept_len(a.base_url, a.model)
+                h1 = decode_accounting(a.base_url, a.model)
                 completed += 1
                 emit(dict(type="sample", isl=isl, conc=conc, warm=is_warm,
                           repetition=i + 1 if is_warm else i - a.warm + 1,
@@ -480,8 +486,12 @@ def run(a, emit=lambda event: None):
                 if val is not None:
                     accepts.append(val)
                     unit = u
-                    if u == "AL" and r["decode_tok_s"] > 0:
+                    if conc == 1 and u == "AL" and r["decode_tok_s"] > 0:
                         steps_s.append(val / r["decode_tok_s"])
+                if conc > 1:
+                    step = counter_ratio(h0, h1, "decode_seconds", "decode_steps")
+                    if step is not None and step > 0:
+                        steps_s.append(step)
             edge_after = edge()
             ttft = got[0]["ttft_s"]
             accept_mean = st.mean(accepts) if accepts else None
@@ -510,6 +520,7 @@ def run(a, emit=lambda event: None):
                 "accept_reps": accepts,
                 "step_s": st.median(steps_s) if steps_s else None,
                 "step_s_reps": steps_s,
+                "step_time_source": "engine_decode_counters" if conc > 1 else "http_al_over_decode_rate",
                 "loop_period_reps": [r["loop_period"] for r in got],
                 "text_tails": [r["text_tail"] for r in got],
                 "measurement": "http_stream_usage_tokens",

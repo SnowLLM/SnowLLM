@@ -25,8 +25,13 @@ const contextLabel = value => value >= 1024 ? `${Number((value / 1024).toPrecisi
 export function resultMetrics(row) {
   const al = Number.isFinite(row.accept_length_mean) ? row.accept_length_mean
     : row.accept_unit === 'AL' && Number.isFinite(row.accept_mean) ? row.accept_mean : null;
-  // Older records can derive step time from known AL and decode throughput.
-  const seconds = positive(row.step_s) ? row.step_s : positive(al) && positive(row.decode_tok_s) ? al / row.decode_tok_s : null;
+  let seconds = positive(row.step_s) ? row.step_s : null;
+  if (row.conc > 1) {
+    const legacyHttp = row.measurement === 'http_stream_usage_tokens' || Array.isArray(row.step_s_reps);
+    if (legacyHttp && !row.step_time_source) seconds = null;
+  } else if (!seconds && positive(al) && positive(row.decode_tok_s)) {
+    seconds = al / row.decode_tok_s;
+  }
   return {decode_tok_s: row.decode_tok_s, step_hz: seconds ? 1 / seconds : null, step_ms: seconds ? seconds * 1000 : null,
     al, prefill_tok_s: row.prefill_tok_s, ttft_s: row.ttft_s};
 }

@@ -32,7 +32,11 @@ export function comparisonDifferences(left, right) {
   for (const key of ['osl', 'reps', 'warm', 'thinking', 'conc', 'isl']) {
     if (JSON.stringify(left.config[key]) !== JSON.stringify(right.config[key])) differences.push(key);
   }
-  if (JSON.stringify(canonical(left.model?.runtime_config)) !== JSON.stringify(canonical(right.model?.runtime_config))) differences.push('Inference settings');
+  const {stats_exact: leftTiming, ...leftSettings} = left.model?.runtime_config || {};
+  const {stats_exact: rightTiming, ...rightSettings} = right.model?.runtime_config || {};
+  if (typeof leftTiming !== 'boolean' || typeof rightTiming !== 'boolean') differences.push('Unknown timing mode');
+  else if (leftTiming !== rightTiming) differences.push('GPU timing synchronization');
+  if (JSON.stringify(canonical(leftSettings)) !== JSON.stringify(canonical(rightSettings))) differences.push('Inference settings');
   const corpus = run => run.events.find(event => event.type === 'validated')?.corpus_sha256;
   if (!corpus(left) || corpus(left) !== corpus(right)) differences.push('Corpus');
   const client = run => run.provenance?.client_sha256;
@@ -83,6 +87,12 @@ export function createBenchmarkUI({ api, post, action, toast, getStatus, renderS
     if (!current) return;
     $('bench-run-title').textContent = `${current.config.model_id} · ${workloadName(current.config)} · ${stateLabel(current.state)}`;
     $('bench-run-id').textContent = `${current.id} · ${new Date(current.created_at).toLocaleString()}`;
+    if (current.started_at || current.state === 'completed') {
+      const exact = current.model?.runtime_config?.stats_exact;
+      const timing = typeof exact === 'boolean'
+        ? [t('GPU timing synchronization'), t(exact ? 'On' : 'Off')].join(' · ') : t('Unknown timing mode');
+      $('bench-run-id').textContent += ' · ' + timing;
+    }
     $('bench-cancel').disabled = terminal.has(current.state) || ['cancelling', 'stopping'].includes(current.state);
     $('bench-export').href = `/daemon/benchmarks/${current.id}/export`;
     $('bench-export-rows').href = `/daemon/benchmarks/${current.id}/export?results_only=true`;
@@ -90,7 +100,7 @@ export function createBenchmarkUI({ api, post, action, toast, getStatus, renderS
     $('bench-progress').max = progress?.total || 1;
     $('bench-progress').value = progress?.completed || 0;
     $('bench-progress-text').textContent = progress
-      ? t('{0}/{1} requests · input {2} · concurrency {3} · {4} {5}', progress.completed, progress.total,
+      ? t('{0}/{1} rounds · input {2} · concurrency {3} · {4} {5}', progress.completed, progress.total,
         progress.isl, progress.conc, progress.warm ? t('Warm-up') : t('Measurement'), progress.repetition || '')
       : stateLabel(current.state);
     const start = current.started_at || current.created_at;

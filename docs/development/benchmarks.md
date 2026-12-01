@@ -26,6 +26,8 @@ The default sweep uses 1K, 8K, 32K, 128K and 220K inputs. At each length, the cl
 | AL | Mean tokens emitted per verification step, including the correction token. |
 | Step time (ms) | Milliseconds per verification step. If the run omits step timing, the chart estimates it as `1000 × AL / decode tok/s`. |
 
+For concurrent SnowLLM runs, step time uses the increase in engine decode seconds divided by the increase in batch decode steps over each retained repetition. The result is the median of the available repetitions. The engine timer includes GPU synchronization when launched with `--stats-exact`. Results record this setting in `runtime_config.stats_exact`. The Web UI flags comparisons with different or unknown timing modes. Concurrent runs without these counters have no step-time estimate.
+
 When llama.cpp reports only an acceptance fraction, the chart estimates AL as `1 + maximum draft width × acceptance fraction`. Shorter proposals make this an upper bound. For historical comparisons, check the measurement field and engine settings. Older HTTP runs may count stream chunks, and runs labeled **Engine** use engine wall time. [HTTP client](https://github.com/SnowLLM/SnowLLM/blob/main/snowllm/benchmark/context.py)
 
 ## Radeon 780M runs {#radeon-780m}

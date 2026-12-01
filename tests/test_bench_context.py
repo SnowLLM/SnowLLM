@@ -226,6 +226,27 @@ class BenchmarkRunTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
             send.assert_not_called()
 
+    def test_concurrent_step_time_uses_batch_counters(self):
+        sample = dict(ttft_s=1., decode_tok_s=40., decode_tok_s_user=20., isl=1024,
+                      osl=32, timings=None, loop_period=0, text_tail='answer')
+        base = dict(decode_seconds=4., decode_steps=40, decode_tokens=200, decode_rows=100)
+        for extra, expected in [({'decode_seconds': 5., 'decode_steps': 50}, 0.1), ({}, None)]:
+            after = dict(decode_tokens=240, decode_rows=120, **extra)
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as folder:
+                out = Path(folder) / 'results.json'
+                args = bench.parser().parse_args(['--tokenizer', 'local', '--isl', '1024', '--conc', '2',
+                                                  '--warm', '0', '--reps', '1', '--out', str(out)])
+                with patch.object(bench, 'model_info', return_value={'thinking': {}}), \
+                        patch.object(bench, 'server_runtime', return_value={}), \
+                        patch.object(bench, 'one_rep', return_value=sample), \
+                        patch.object(bench, 'decode_accounting', side_effect=[base, after]), \
+                        patch.object(bench, 'edge', return_value=None):
+                    bench.run(args)
+                row, = json.loads(out.read_text())
+                self.assertEqual(row['accept_mean'], 2.)
+                self.assertEqual(row['step_s'], expected)
+                self.assertEqual(row['step_s_reps'], [expected] if expected else [])
+
     def test_retained_samples_and_actual_runtime_are_saved(self):
         sample = dict(ttft_s=1., decode_tok_s=8., total_s=3., isl=1024, osl=17,
                       timings=None, loop_period=0, text_tail='answer')
@@ -234,9 +255,9 @@ class BenchmarkRunTests(unittest.TestCase):
             with patch('sys.argv', ['bench_context.py', '--model', 'model', '--tokenizer', 'local',
                     '--isl', '1024', '--osl', '32', '--reps', '2', '--warm', '1', '--out', str(output)]), \
                     patch.object(bench, 'model_info', return_value={'thinking': {'required': True}, 'context_length': 2048}), \
-                    patch.object(bench, 'server_runtime', return_value={'gpu_arch': 'gfx1103', 'version': '0.3.20'}), \
+                    patch.object(bench, 'server_runtime', return_value={'gpu_arch': 'gfx1103', 'version': '0.3.20', 'stats_exact': True}), \
                     patch.object(bench, 'one_rep', return_value=sample) as send, \
-                    patch.object(bench, 'draft_accept_len', return_value=None), \
+                    patch.object(bench, 'decode_accounting', return_value={}), \
                     patch.object(bench, 'edge', return_value=None), patch('sys.stdout', new=io.StringIO()):
                 bench.main()
             row = json.loads(output.read_text())[0]
@@ -246,6 +267,7 @@ class BenchmarkRunTests(unittest.TestCase):
             self.assertEqual(row['thinking'], 'on')
             self.assertEqual(row['platform'], 'gfx1103')
             self.assertEqual(row['version'], '0.3.20')
+            self.assertIs(row['runtime_config']['stats_exact'], True)
             self.assertEqual(row['measurement'], 'http_stream_usage_tokens')
             self.assertEqual(len(row['corpus_sha256']), 64)
 

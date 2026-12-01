@@ -26,6 +26,8 @@ ISL=8192 "$HOME/withgpu/withgpu" benchmarks/run.sh snowllm qwen3.6-35b-a3b-q4-k-
 | AL | 每个验证步平均输出的 token 数，包含纠正 token。 |
 | 每步耗时（毫秒） | 每个验证步的耗时。记录缺少每步耗时时，图表按 `1000 × AL / Decode tok/s` 估算。 |
 
+SnowLLM 并发测试在每次保留的重复测量前后读取引擎计数器，以 decode 累计耗时增量除以批次 decode 步数增量，再取有效样本的中位数。使用 `--stats-exact` 启动引擎时，计时包含 GPU 同步。结果在 `runtime_config.stats_exact` 中保存实际生效的同步设置。Web UI 会提示计时模式不同或未知的对比。并发记录缺少这些计数器时，步耗时留空。
+
 llama.cpp 只报告接受比例时，图表用 `1 + 最大草稿宽度 × 接受比例` 估算 AL。草稿实际较短时，这个估计是上界。对照历史数据时，核对记录中的测量口径和引擎配置。早期 HTTP 测试可能按流式数据块计数，标为 **Engine** 的记录使用引擎侧墙钟时间。[HTTP 客户端](https://github.com/SnowLLM/SnowLLM/blob/main/snowllm/benchmark/context.py)
 
 ## Radeon 780M 测试 {#radeon-780m}

@@ -55,7 +55,7 @@ class ConfigTests(unittest.TestCase):
                  engine={'accounting': {'decode_tokens': 12, 'decode_rows': 4}})])
         self.assertEqual(context.model_health(data, 'served')['runtime_config']['gpu_arch'], 'right')
         with patch.object(context.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(data).encode())):
-            self.assertEqual(context.draft_accept_len('http://local/v1', 'served'), (12, 4))
+            self.assertEqual(context.decode_accounting('http://local/v1', 'served'), {'decode_tokens': 12, 'decode_rows': 4})
         with self.assertRaises(ValueError):
             context.model_health(data, 'missing')
 

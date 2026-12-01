@@ -55,7 +55,7 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) 
     const progress = overviewTask?.state === 'running' && benchmarkProgress?.id === overviewTask.id
       ? benchmarkProgress.value : null;
     const measured = progress?.total > 0 && Number.isFinite(progress.completed);
-    detail.textContent = measured ? t('{0}/{1} requests completed', progress.completed, progress.total)
+    detail.textContent = measured ? t('{0}/{1} rounds completed', progress.completed, progress.total)
       : overviewTask ? reasonFor(overviewTask) || elapsedFor(overviewTask) : '';
     detail.hidden = !detail.textContent;
     meter.hidden = !measured;

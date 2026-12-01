@@ -194,6 +194,11 @@ test('benchmark step metrics use measured step time and only derive it when AL i
     decode_tok_s: 100, step_hz: 50, step_ms: 20, al: 2.5, prefill_tok_s: 2000, ttft_s: 0.5,
   });
   assert.equal(resultMetrics(row).step_ms, 25);
+  const concurrent = {...row, conc: 2, measurement: 'http_stream_usage_tokens'};
+  assert.equal(resultMetrics(concurrent).step_ms, null);
+  assert.equal(resultMetrics({...row, conc: 2, step_s: 0.05, step_s_reps: [0.05]}).step_ms, null);
+  assert.equal(resultMetrics({...concurrent, step_s: 0.05}).step_ms, null);
+  assert.equal(resultMetrics({...concurrent, step_s: 0.1, step_time_source: 'engine_decode_counters'}).step_ms, 100);
   assert.equal(resultMetrics({...row, accept_length_mean: 2, accept_unit: 'accept%'}).step_hz, 50);
   const missing = resultMetrics({...row, accept_unit: 'accept%', accept_mean: 0.5});
   assert.equal(missing.al, null);
@@ -208,11 +213,17 @@ test('benchmark comparisons expose outdated, incomplete and mismatched measureme
   assert.throws(() => parseLengths('1k,0'), /positive/);
   assert.throws(() => parseLengths('1k,,8k'), /comma/);
   const left = {state: 'completed', outdated: false, config: {isl:[1024], conc:[1], osl:256, reps:4, warm:1, thinking:'auto'},
-    model: {runtime_config: {native: {sha256:'native'}, prefill_chunk:8192}}, model_identity: {files:[{path:'weights.gguf', size:1024}]},
+    model: {runtime_config: {native: {sha256:'native'}, prefill_chunk:8192, stats_exact:false}}, model_identity: {files:[{path:'weights.gguf', size:1024}]},
     events:[{type:'validated', corpus_sha256:'corpus'}], provenance:{client_sha256:'client'}};
   const right = structuredClone(left);
   right.config.workload = 'pg19';
   assert.deepEqual(comparisonDifferences(left, right), []);
+  right.model.runtime_config.stats_exact = true;
+  assert.deepEqual(comparisonDifferences(left, right), ['GPU timing synchronization']);
+  delete right.model.runtime_config.stats_exact;
+  assert.deepEqual(comparisonDifferences(left, right), ['Unknown timing mode']);
+  assert.deepEqual(comparisonDifferences(right, right), ['Unknown timing mode']);
+  right.model.runtime_config.stats_exact = false;
   right.config.workload = 'file-edit';
   assert.deepEqual(comparisonDifferences(left, right), ['Workload']);
   right.config.workload = 'pg19';
