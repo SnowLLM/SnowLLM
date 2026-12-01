@@ -279,6 +279,31 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.jobs.close()
             await registry.close()
 
+    async def test_worker_exit_during_load_fails_models_and_task(self):
+        proc = Mock(pid=1234, returncode=None)
+        proc.poll.side_effect = lambda: proc.returncode
+        self.manager.process = proc
+        self.manager.backend, self.manager.shared_worker = 'http://worker', True
+
+        async def disconnect(*args, **kwargs):
+            self.manager.accept_snapshot(dict(operation={'kind': 'load', 'stage': 'loading'},
+                models=[dict(id='old', state='draining'), dict(id='new', state='loading')]))
+            proc.returncode = 42
+            raise httpx.RemoteProtocolError('Server disconnected')
+
+        with patch.object(self.manager.client, 'post', side_effect=disconnect):
+            submission = await self.manager.add_model('recipe', [], 'new')
+            await self.manager.task
+        for _ in range(2):
+            status = (await self.api.get('/daemon/status')).json()
+            self.assertEqual(status['state'], 'failed')
+            self.assertIn('exited with code 42', status['error'])
+            self.assertEqual([(r['id'], r['state'], r['error']) for r in status['models']],
+                             [('old', 'failed', status['error']), ('new', 'failed', status['error'])])
+            self.assertIsNone(status['operation'])
+        task = self.manager.jobs.records[submission['task_id']]
+        self.assertEqual((task['state'], task['error']), ('failed', status['error']))
+
     async def test_failed_load_prevents_queued_benchmark_from_using_old_model(self):
         entered, release = asyncio.Event(), asyncio.Event()
         self.manager.shared_worker, self.manager.backend = True, 'http://worker'

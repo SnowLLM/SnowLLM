@@ -110,13 +110,16 @@ class DaemonManager:
     def models_dirs(self):
         return list(map(str, models_directories(self.config_path, self.config, self.models_override)[0]))
 
+    def worker_state(self):
+        if (self.backend and self.process and self.transition_stage is None
+                and not self.closing and self.process.poll() is not None):
+            self._record_worker_exit()
+        return self.state
+
     def status(self):
+        self.worker_state()
         directories, source = models_directories(self.config_path, self.config, self.models_override)
         directory = directories[0]
-        if self.process and self.process.poll() is not None and self.state == "ready":
-            self.state = "failed"
-            self.error = self.worker_error()
-            self.models = [{**row, "state": "failed", "error": self.error} for row in self.models]
         offload = disk_offload_directory(self.config_path, self.config)
         recipe_url, recipe_source = recipes_source(self.config_path, self.config)
         library, lib_source = library_path(self.config_path, self.config)
@@ -227,6 +230,14 @@ class DaemonManager:
             if re.match(r'^(?:snowllm(?:: error)?|[\w.]+(?:Error|Exception)):\s*', line):
                 return line[:2048]
         return f"inference exited with code {self.process.returncode}; see {self.log_path}"
+
+    def _record_worker_exit(self):
+        self.error = self.worker_error()
+        self.state = 'failed'
+        self.shared_worker = False
+        self.backend = self.operation = None
+        self.queues = {}
+        self.models = [{**row, 'state': 'failed', 'error': self.error} for row in self.models]
 
     def spawn(self, args, log):
         env = os.environ.copy()
@@ -611,8 +622,9 @@ class DaemonManager:
             result = response.json()
             self.accept_snapshot(result)
             if not any(row.get('runtime_config') for row in self.models):
+                self.backend = None
                 await self.stop_process(self.process)
-                self.process = self.backend = None
+                self.process = None
                 self.shared_worker = False
                 self.process_config = None
                 self.memory = {}
@@ -623,8 +635,11 @@ class DaemonManager:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if self.process is not None and self.process.poll() is not None:
+                self._record_worker_exit()
+                raise RuntimeError(self.error) from exc
             self.error = str(exc)
-            if self.process is None or self.process.poll() is not None:
+            if self.process is None:
                 self.state = 'failed'
                 self.shared_worker = False
             await self.refresh()

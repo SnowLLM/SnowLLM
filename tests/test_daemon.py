@@ -106,6 +106,11 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         child = self.manager.process
         child.terminate()
         await asyncio.to_thread(child.wait)
+        inference = create_inference_app(self.manager, api_key="request-secret")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=inference),
+                                     base_url="http://inference") as client:
+            probe = await client.get("/health")
+            self.assertEqual((probe.status_code, probe.json()), (503, {"status": "unavailable"}))
         self.assertEqual(self.manager.status()['state'], 'failed')
         self.assertIsNone(self.manager.status()['error_kind'])
         self.assertIn('exited with code', self.manager.error)

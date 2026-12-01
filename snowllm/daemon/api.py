@@ -400,7 +400,7 @@ def create_inference_app(manager: DaemonManager, *, api_key=None):
     async def proxy(path: str, request: Request):
         if not (path.startswith("v1/") or path in ("health", "metrics")):
             raise HTTPException(404, "unknown inference endpoint")
-        failure = inference_auth_failure(request, api_key, ready=manager.state == "ready")
+        failure = inference_auth_failure(request, api_key, ready=path == "health" and manager.worker_state() == "ready")
         if failure is not None:
             return failure
         return await forward(manager, path, request, strip_credentials=api_key is not None)
@@ -486,7 +486,7 @@ async def forward(manager: DaemonManager, path: str, request: Request, *, strip_
     body = await request.body()
     if manager.benchmarks.busy and request.method != 'GET':
         raise HTTPException(503, 'a benchmark has exclusive use of inference')
-    if manager.status()["state"] != "ready":
+    if manager.worker_state() != "ready":
         raise HTTPException(503, f"model is {manager.state}")
     backend = manager.backend
     cancelled = asyncio.Event()
