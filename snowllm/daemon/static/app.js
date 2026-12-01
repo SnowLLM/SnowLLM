@@ -111,6 +111,17 @@ function restoreLoadSettings(card) {
   if (!['gpu', 'npu'].includes(card.fields['load-target'].value)) card.fields['load-target'].value = 'gpu';
   renderLoadHints(card, saved);
 }
+function resetLoadSettings(card) {
+  for (const id of loadFieldIds) card.fields[id].value = '';
+  for (const input of Object.values(card.specInputs)) input.value = '';
+  card.fields['load-target'].value = 'gpu';
+  updateTargetSettings(card);
+  saveLoadSettings(card);
+  if (card.source === 'recipe') {
+    renderPrecisionOptions(card);
+    selectLoadModel(card);
+  }
+}
 function updateTargetSettings(card) {
   const npu = card.fields['load-target'].value === 'npu';
   card.fields['npu-load-hint'].hidden = !npu;
@@ -179,12 +190,7 @@ function addLoadCard(selection = null) {
     const manual = fields['load-recipe'].value === manualPreset;
     renderPrecisionOptions(card, manual ? weightPrecision(previous) : '', manual ? fields['spec-method'].value : '', manual ? fields['vision-head'].value : '');
     selectLoadModel(card);
-    resetOverrides();
   });
-  function resetOverrides() {
-    for (const id of [...Object.keys(inferenceOptions), 'extra-options']) fields[id].value = '';
-    for (const input of Object.values(card.specInputs)) input.value = '';
-  }
   function applyOverrides() {
     const spec = Object.fromEntries(Object.entries(card.specInputs).map(([key, input]) => [key, input.value]));
     selectLoadModel(card, spec);
@@ -210,15 +216,7 @@ function addLoadCard(selection = null) {
   });
   fields['save-load-settings'].addEventListener('click', () => saveLoadSettings(card));
   fields['copy-load-command'].addEventListener('click', () => action(fields['copy-load-command'], () => copyText(modelLoadCommand(modelLoadRequest(card), location.href))));
-  fields['reset-load-settings'].addEventListener('click', () => {
-    if (card.source === 'recipe') {
-      renderPrecisionOptions(card);
-      selectLoadModel(card);
-    }
-    for (const id of loadFieldIds) fields[id].value = '';
-    resetOverrides();
-    fields['load-target'].value = 'gpu'; updateTargetSettings(card); saveLoadSettings(card);
-  });
+  fields['reset-load-settings'].addEventListener('click', () => resetLoadSettings(card));
   fields['browse-model'].addEventListener('click', () => openDirectory(fields['load-path'].id));
   fields['remove-model'].addEventListener('click', () => {
     if (loadCards.length === 1 || submittingLoad) return;
@@ -254,6 +252,86 @@ function openModelLoader(field) {
     $('load-dialog').showModal();
   }
   field?.focus();
+}
+function pendingBatchLoads(models, residents) {
+  function primaryServedName(options = []) {
+    for (const [i, arg] of options.entries()) {
+      const [flag, inlineName] = arg.split('=', 2);
+      if (flag.startsWith('--ser') && '--served-model-name'.startsWith(flag)) {
+        return inlineName ?? options[i + 1]?.split('=', 1)[0];
+      }
+    }
+  }
+  const pending = [];
+  for (const item of models) {
+    const name = primaryServedName(item.options);
+    const row = residents.find(row => row.source === item.model && (!item.target || row.target === item.target)
+      && (item.id ? row.id === item.id : row.implicit_id && primaryServedName(row.options) === name));
+    if (row?.state !== 'ready') pending.push({item, state: row?.state});
+  }
+  return pending;
+}
+function restoreBatchCard(item) {
+  const card = addLoadCard({source: 'path', model: item.model});
+  const fields = card.fields;
+  for (const id of loadFieldIds) fields[id].value = '';
+  for (const input of Object.values(card.specInputs)) input.value = '';
+  fields['load-id'].value = item.id || '';
+  fields['load-target'].value = item.target || 'gpu';
+  updateTargetSettings(card);
+  const inputs = new Map(Object.entries(inferenceOptions).map(([id, flag]) => ['--' + flag, fields[id]]));
+  inputs.set('--max-ctx-len', fields['context-length']);
+  inputs.set('--target', fields['load-target']);
+  const switches = new Map();
+  for (const [key, input] of Object.entries(card.specInputs)) {
+    const flag = key.replaceAll('_', '-');
+    if (input.tagName === 'SELECT' && Array.from(input.options).some(option => option.value === 'on')) {
+      switches.set('--' + flag, [input, 'on']);
+      switches.set('--no-' + flag, [input, 'off']);
+    } else inputs.set('--' + flag, input);
+  }
+  const extra = [];
+  for (let i = 0; i < item.options.length; i++) {
+    const arg = item.options[i], equals = arg.indexOf('=');
+    if (switches.has(arg)) {
+      const [input, value] = switches.get(arg);
+      input.value = value;
+      continue;
+    }
+    const flag = equals < 0 ? arg : arg.slice(0, equals);
+    const input = inputs.get(flag);
+    const value = equals < 0 ? item.options[i + 1] : arg.slice(equals + 1);
+    if (input && !input.disabled && value && !value.startsWith('--')) {
+      input.value = value;
+      if (input.value === value) {
+        if (equals < 0) i++;
+        continue;
+      }
+    }
+    extra.push(arg);
+  }
+  fields['extra-options'].value = extra.map(arg => /^[^\s'"\\]+$/.test(arg) ? arg
+    : '"' + arg.replace(/["\\]/g, '\\$&') + '"').join(' ');
+  return card;
+}
+function adjustLoadSettings(pending) {
+  const key = item => {
+    const target = item.target || 'gpu';
+    const options = item.options;
+    // The daemon appends the selected target to single-model requests.
+    const hasTargetSuffix = options.at(-2) === '--target' && options.at(-1) === target;
+    return JSON.stringify([item.model, item.id || null, target, hasTargetSuffix ? options.slice(0, -2) : options]);
+  };
+  const previous = new Map();
+  for (const card of loadCards) {
+    try { previous.set(key(modelLoadRequest(card)), card); }
+    catch { /* An incomplete form may be open when a load from another client fails. */ }
+  }
+  const cards = pending.map(({item}) => previous.get(key(item)) || restoreBatchCard(item));
+  loadCards.splice(0, loadCards.length, ...cards);
+  $('load-models').replaceChildren(...cards.map(card => card.node));
+  renderLoadCards();
+  return cards[Math.max(0, pending.findIndex(entry => entry.state === 'failed'))];
 }
 async function submitLoad(body) {
   const result = await post('/daemon/models/load', body);
@@ -423,6 +501,7 @@ function controls() {
 function renderLoadError(next) {
   const banner = $('model-error');
   banner.hidden = !next.error;
+  $('adjust-load-settings').hidden = !next.last_load;
   const stopped = next.models?.some(row => row.state === 'skipped' && row.blocked_by);
   const title = stopped ? t('Batch loading stopped after a model failed')
     : next.error_kind === 'capacity' ? t('Not enough memory for these settings') : t('Model failed to load or stopped');
@@ -1619,8 +1698,7 @@ dismissOnBackdrop($('delete-chat-dialog'), $('cancel-chat-delete'));
 $('add-load-model').addEventListener('click', () => { const card = addLoadCard(); card.fields['load-target'].focus(); });
 $('retry-load').addEventListener('click', () => action($('retry-load'), async () => {
   const {model, options, id, target, models} = status.last_load;
-  const remaining = models?.filter(item => !(status.models || []).some(row => row.state === 'ready'
-    && (item.id ? row.id === item.id : row.source === item.model && (!item.target || row.target === item.target))));
+  const remaining = models && pendingBatchLoads(models, status.models || []).map(entry => entry.item);
   if (remaining && !remaining.length) throw new Error(t('All listed models are already loaded.'));
   await submitLoad(remaining ? {models: remaining} : {model, options, id, target});
   toast(t('Load task submitted'));
@@ -1640,9 +1718,15 @@ $('expand-logs').addEventListener('click', () => resizeLogs(true));
 $('close-logs').addEventListener('click', () => resizeLogs(false));
 $('logs-dialog').addEventListener('cancel', event => { event.preventDefault(); resizeLogs(false); });
 $('adjust-load-settings').addEventListener('click', () => {
-  const card = loadCards.find(item => loadKey(item) === status?.last_load?.model) || loadCards[0];
-  card.node.querySelector('.advanced').open = true;
-  openModelLoader(card.fields['context-length'].disabled ? card.fields['load-target'] : card.fields['context-length']);
+  const last = status?.last_load;
+  if (!last) return;
+  const pending = last.models ? pendingBatchLoads(last.models, status.models || []) : [{item: last}];
+  if (!pending.length) { toast(t('All listed models are already loaded.')); return; }
+  const card = adjustLoadSettings(pending);
+  const field = card.fields['context-length'].disabled ? card.fields['load-target'] : card.fields['context-length'];
+  const details = field.closest('details');
+  if (details) details.open = true;
+  openModelLoader(field);
 });
 $('load-error-logs').addEventListener('click', () => action($('load-error-logs'), () => showLogs('inference')));
 $('load-form').addEventListener('submit', async event => {

@@ -461,7 +461,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(old.snapshot()['state'], 'failed')
                 with self.assertRaisesRegex(RuntimeError, 'decode step failed'):
                     self.registry.acquire(name)
-                result = await self.registry.load('recipe', [], model_id)
+                result = await self.registry.load('recipe', ['--max-model-len', '8192'], model_id)
                 self.assertNotEqual(result['loaded'][model_id or 'recipe']['instance'], old.instance)
                 self.assertIsNone(old.state)
                 self.assertEqual(self.disposed[-1], name)
@@ -469,6 +469,27 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(lease.id, name)
                 lease.active -= 1
                 await self.registry.unload(name)
+
+    async def test_implicit_retry_keeps_other_served_names_from_the_same_source(self):
+        from snowllm.cli import parser
+        cli = parser()
+
+        def build(source, options, model_id):
+            names = cli.parse_args([source, *options]).served_model_name
+            return state(names[0].partition('=')[0] if names else 'base')
+
+        self.registry.builder = build
+        for name in ('helper', 'other'):
+            await self.registry.load('recipe', ['--served-model-name', name])
+            self.registry.records[name].state.engine.error = 'engine start failed'
+        other = self.registry.records['other']
+        await self.registry.load('recipe', ['--max-model-len', '8192'])
+        self.assertEqual(self.disposed, [])
+        await self.registry.load('recipe', ['--served-model-name=helper', '--max-model-len', '8192'])
+        self.assertEqual(self.disposed, ['helper'])
+        self.assertIs(self.registry.records['other'], other)
+        self.assertEqual({r.id: r.status for r in self.registry.records.values()},
+                         {'base': 'ready', 'helper': 'ready', 'other': 'failed'})
 
     async def test_advertised_alias_routes_past_a_failed_load_record(self):
         from fastapi import FastAPI
@@ -508,6 +529,31 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(serving_model_row(rows, 'base-512k')['id'], 'base')
         await self.registry.unload('base-512k')
         self.assertEqual(self.registry.records['base'].status, 'ready')
+
+    async def test_capture_timeout_restores_existing_model_and_allows_retry(self):
+        from unittest.mock import patch
+
+        await self.registry.load('base', [])
+        captured = []
+
+        def capture(record):
+            captured.append(record.id)
+            if record.id == 'slow':
+                self.registry._load_deadline = 0
+
+        with patch.object(self.registry, '_capture_record', side_effect=capture):
+            with self.assertRaisesRegex(TimeoutError, 'model loading timed out'):
+                await self.registry.load_many([dict(model='slow'), dict(model='next')], timeout=10)
+        self.assertEqual(captured, ['base', 'slow'])
+        self.assertIsNone(self.registry.operation)
+        lease = self.registry.acquire('base')
+        lease.active -= 1
+        for name in ('slow', 'next'):
+            self.assertEqual(self.registry.records[name].phase, 'failed')
+            with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                self.registry.acquire(name)
+        await self.registry.load('slow', [])
+        self.assertEqual(self.registry.records['slow'].phase, 'ready')
 
     async def test_load_timeout_while_draining_preserves_active_model(self):
         await self.registry.load('a', [])

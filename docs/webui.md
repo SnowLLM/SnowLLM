@@ -90,7 +90,7 @@ as `snowllm webui load|unload|default`.
 
 When unloading, wait for the model's requests to finish or interrupt them. If one model fails to load, other loaded models remain available.
 
-After a batch build fails, fix the reported error and select **Retry loading** to submit the failed and unattempted entries. If inference fails for an individual model while its device is healthy, load it again with the same ID to replace the failed instance.
+After a batch load fails, select **Adjust inference settings** to edit the failed model and submit it with the unattempted entries. Use **Retry loading** to retry those entries with their original settings. If inference fails for an individual model while its device is healthy, load it again with the same ID to replace the failed instance.
 
 GPU models share the memory limit set during the first load. New models use the remaining space; context length and other settings can be set separately. Select GPU for now; NPU is not yet available.
 

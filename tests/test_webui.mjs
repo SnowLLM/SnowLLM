@@ -266,6 +266,74 @@ test('model load sends explicit spec overrides and inherits recipe defaults', as
     '--disk-offload-gpu-cache-experts', '316']);
 });
 
+test('adjusting a failed batch edits the failed and skipped requests in submission order', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const batch = [
+    {model: '/large', id: null, target: 'gpu', options: []},
+    {model: '/small', id: 'helper', target: 'gpu', options: ['--max-model-len', '32768']},
+    {model: '/small', id: 'second', target: 'gpu', options: []},
+  ];
+  const residents = [
+    {source: '/small', id: 'second', target: 'gpu', state: 'skipped'},
+    {source: '/large', id: 'Large', implicit_id: true, target: 'gpu', state: 'ready'},
+    {source: '/small', id: 'helper', target: 'gpu', state: 'failed'},
+  ];
+  const cards = batch.map(request => ({request, node: {}}));
+  const loadCards = [...cards];
+  const context = vm.createContext({loadCards, modelLoadRequest: card => card.request,
+    $: () => ({replaceChildren() {}}), renderLoadCards() {}});
+  vm.runInContext(app.slice(app.indexOf('function pendingBatchLoads('), app.indexOf('async function submitLoad(')), context);
+  const pending = context.pendingBatchLoads(batch, residents);
+  assert.equal(context.adjustLoadSettings(pending), cards[1]);
+  assert.deepEqual(loadCards, cards.slice(1));
+  cards[1].request.options = ['--max-model-len', '8192'];
+  assert.deepEqual(loadCards.map(card => card.request.options), [['--max-model-len', '8192'], []]);
+  const single = {...cards[1].request, options: ['--max-model-len', '8192', '--target', 'gpu']};
+  assert.equal(context.adjustLoadSettings([{item: single}]), cards[1]);
+  assert.deepEqual(loadCards, [cards[1]]);
+});
+
+test('batch retry distinguishes implicit service names sharing the same checkpoint', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function pendingBatchLoads('), app.indexOf('function restoreBatchCard(')), context);
+  const item = {model: '/small', target: 'gpu', options: ['--served-model-name=helper=2', '--served-model-name', 'second-alias']};
+  const row = {source: '/small', target: 'gpu', implicit_id: true};
+  const main = {...row, id: 'main', state: 'ready', options: ['--served-model-name', 'main']};
+  const helper = {...row, id: 'helper', state: 'failed', options: ['--served-model-name', 'helper=2']};
+  const batch = [{...item, options: ['--served-model-name=main']}, item];
+  for (const residents of [[main, helper], [helper, main]]) {
+    const pending = context.pendingBatchLoads(batch, residents);
+    assert.deepEqual(Array.from(pending, entry => [entry.item, entry.state]), [[item, 'failed']]);
+  }
+  const unnamed = {...item, options: []};
+  assert.equal(context.pendingBatchLoads([unnamed], [main])[0].item, unnamed);
+  assert.equal(context.pendingBatchLoads([item], [{...helper, id: '/small'}])[0].state, 'failed');
+});
+
+test('reset clears the selected override and restores the saved settings of the default recipe', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const fields = {'load-recipe': {value: 'ink:dspark'}, 'load-model': {value: 'Inkling'},
+    'spec-method': {selectedOptions: [{dataset: {recipe: 'ink:none'}}]}, 'vision-head': {selectedOptions: []},
+    'load-precision': {}, 'load-target': {value: 'gpu'}, 'context-length': {value: '4096'}};
+  const card = {fields, source: 'recipe', specInputs: {}};
+  const storage = new Map();
+  const loadSettings = {'ink:dspark': {'context-length': '8192'}};
+  const context = vm.createContext({loadSettings, loadFieldIds: ['context-length', 'load-target'], bundleCatalog: false,
+    localStorage: {setItem: (key, value) => storage.set(key, value)}, t: key => key, toast() {},
+    updateTargetSettings() {}, renderLoadHints() {}, renderPrecisionOptions() {
+      fields['spec-method'].selectedOptions = [{dataset: {recipe: 'ink:dspark'}}];
+    }});
+  vm.runInContext(app.slice(app.indexOf('function loadKey('), app.indexOf('function updateTargetSettings(')), context);
+  const override = context.loadSettingsKey(card);
+  context.saveLoadSettings(card);
+  context.resetLoadSettings(card);
+  const stored = JSON.parse(storage.get('snowllm.load-settings'));
+  assert.equal(stored[override]['context-length'], '');
+  assert.equal(stored['ink:dspark']['context-length'], '8192');
+  assert.equal(fields['context-length'].value, '8192');
+});
+
 test('model library shows only ordered recommendation candidates for v3 models', async () => {
   const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
   const context = vm.createContext({});

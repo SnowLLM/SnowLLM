@@ -16,6 +16,15 @@ from .state import validate_model_id
 logger = logging.getLogger(__name__)
 
 
+def _requested_served_name(source, options):
+    from ..cli import parser
+    try:
+        names = parser().parse_args([source, *options]).served_model_name
+    except SystemExit as exc:
+        raise ValueError('invalid model load options') from exc
+    return names[0].partition('=')[0] if names else None
+
+
 @dataclass(frozen=True)
 class ModelBackend:
     build: Callable
@@ -63,7 +72,9 @@ class ModelRecord:
             memory['shared_workspace_bytes'] = shared
         return dict(
             id=self.id,
+            implicit_id=self.implicit_id,
             source=self.source,
+            options=list(self.options),
             target=self.target,
             instance=self.instance,
             state=self.status,
@@ -208,11 +219,15 @@ class ModelRegistry:
             request_key = item['id'] or item['model']
             key = request_key
             if not item['id'] and key not in self.records:
-                matches = [record.id for record in self.records.values()
-                           if record.implicit_id and record.status == 'failed' and record.source == item['model']
-                           and record.target == item['target'] and record.options == item['options']]
-                if len(matches) == 1:
-                    key = matches[0]
+                candidates = [record for record in self.records.values()
+                              if record.implicit_id and record.status == 'failed'
+                              and record.source == request_key and record.target == item['target']]
+                if candidates:
+                    name = _requested_served_name(request_key, item['options'])
+                    matches = [record.id for record in candidates if record.id == name or
+                               (name is None and _requested_served_name(record.source, record.options) is None)]
+                    if len(matches) == 1:
+                        key = matches[0]
             item['key'] = key
             batch_keys = {request_key, key}
             if item['id']:
@@ -248,7 +263,7 @@ class ModelRegistry:
             if previous and previous.state:
                 continue
             record = ModelRecord(key, item['model'], list(item['options']),
-                                 target=item['target'], phase='queued')
+                                 target=item['target'], phase='queued', implicit_id=item['id'] is None)
             self.records[record.id] = record
             queued.append(record)
         self.operation = dict(kind='load', model=entries[0]['id'] or entries[0]['model'],
@@ -409,6 +424,8 @@ class ModelRegistry:
                 return
             scheduler = self.schedulers[record.target]
             try:
+                if record.phase == 'loading':
+                    self._check_load()
                 await scheduler.run(lambda record=record: self._capture_record(record))
             except Exception as exc:
                 record.phase, record.error = 'failed', f'graph initialization failed: {exc}'
@@ -424,6 +441,7 @@ class ModelRegistry:
                 continue
             if record.phase == 'loading':
                 try:
+                    self._check_load()
                     record.state.engine.start()
                 except Exception as exc:
                     record.phase, record.error = 'failed', f'engine start failed: {exc}'
