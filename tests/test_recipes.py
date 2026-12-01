@@ -53,6 +53,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     served = 0
     whole_left = -1
     ignore_range = False
+    range_header = None
     lock = threading.Lock()
 
     def log_message(self, *a: object) -> None:
@@ -91,7 +92,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             lo, _, hi = rng.removeprefix("bytes=").partition("-")
             start, end = int(lo), int(hi) + 1
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(body)}")
+            header = Handler.range_header
+            if header is None:
+                header = f"bytes {start}-{end - 1}/{len(body)}"
+            if header:
+                self.send_header("Content-Range", header)
         else:
             self.send_response(200)
         piece = body[start:end]
@@ -136,6 +141,10 @@ def main() -> int:
         download.fetch(blobs(base, one), jobs=4, chunk=CHUNK)
         check("a file already on disk is not fetched again", Handler.served == 0)
 
+        (one / "big.gguf").write_bytes(bytes(len(BIG)))
+        download.fetch(blobs(base, one), jobs=4, chunk=CHUNK)
+        check("verification replaces a same-size stale file", (one / "big.gguf").read_bytes() == BIG)
+
         print("\n=== resume ===")
         two = tmp / "two"
         keep, download.RETRIES = download.RETRIES, 1
@@ -177,6 +186,20 @@ def main() -> int:
               not (three / "big.gguf").exists()
               and not (three / ("big.gguf" + download.PART_SUFFIX)).exists())
 
+        for header in ("", "bytes 1-5/6", f"bytes 0-{CHUNK - 1}/{len(BIG) + 1}",
+                       f"bytes 0-{CHUNK - 1}/{len(BIG)}"):
+            path = tmp / "range" / "weight"
+            blob = download.Blob(blobs(base, path.parent)[0].url, path, len(BIG))
+            with patch.object(Handler, 'range_header', header), patch.object(download, 'RETRIES', 1):
+                try:
+                    download.fetch([blob], chunk=CHUNK, jobs=1)
+                    caught = ""
+                except download.DownloadError as e:
+                    caught = str(e)
+            check("invalid or repeated Content-Range cannot publish an unchecked file",
+                  "Content-Range" in caught and not path.exists(), repr(header))
+            download.forget(blob, CHUNK)
+
         Handler.ignore_range = True
         try:
             download.fetch(blobs(base, tmp / "four"), jobs=4, chunk=CHUNK)
@@ -186,6 +209,99 @@ def main() -> int:
         Handler.ignore_range = False
         check("a server that ignores Range is an error, not a corrupt file",
               "ignored Range" in caught, caught[:60])
+
+        Handler.ignore_range = True
+        Handler.served = 0
+        try:
+            download.fetch(blobs(base, tmp / "serial"), jobs=1, chunk=CHUNK)
+            check("one job streams an ignored range as one whole file",
+                  (tmp / "serial/big.gguf").read_bytes() == BIG and Handler.served == len(BIG))
+            blob, = blobs(base, tmp / "serial-resume")
+            part = download._Part(blob, CHUNK)
+            part.open()
+            part.write(BIG[:CHUNK], 0)
+            part.took(0)
+            part.close()
+            Handler.served = 0
+            transferred = download.fetch([blob], jobs=1, chunk=CHUNK)
+            check("an ignored resume range restarts at zero and counts the whole transfer",
+                  transferred == Handler.served == len(BIG) and blob.dest.read_bytes() == BIG)
+        finally:
+            Handler.ignore_range = False
+
+        area = tmp / 'changed'
+        blob, = blobs(base, area)
+        unchecked = download.Blob(blob.url, blob.dest, blob.size)
+        for identity in ('previous-url', 'previous-hash', 'legacy'):
+            old = download.Blob(blob.url if identity != 'previous-url' else base + '/old',
+                                blob.dest, blob.size, 'old' if identity == 'previous-hash' else None)
+            part = download._Part(old, CHUNK)
+            part.open()
+            part.write(bytes(CHUNK), 0)
+            part.took(0)
+            part.close()
+            if identity == 'legacy':
+                marks = json.loads(part.marks.read_text())
+                del marks['source_id']
+                part.marks.write_text(json.dumps(marks))
+            Handler.served = 0
+            download.fetch([unchecked], jobs=1, chunk=CHUNK)
+            check(f"{identity} marks cannot reuse stale bytes",
+                  blob.dest.read_bytes() == BIG and Handler.served == len(BIG))
+            blob.dest.unlink()
+        part.path.write_bytes(BIG + b'old tail')
+        download.fetch([unchecked], jobs=4, chunk=CHUNK)
+        check("an oversized partial is truncated without a published hash", blob.dest.read_bytes() == BIG)
+
+        explicit = recipes.Recipe(dict(id='explicit', files=[
+            dict(path='model.gguf', url=blob.url, size=blob.size, sha256=sha(BIG))]))
+        store = tmp / 'explicit-store'
+        dest = explicit.path(store)
+        recipes.pull(explicit, dest)
+        extra = dict(path='aux.bin', url=f'{base}/{REPO}/resolve/main/config.json', size=len(SMALL))
+        expanded = recipes.Recipe({**explicit.raw, 'files': [*explicit.files, extra]})
+        check("a new explicit file invalidates the old receipt and model lookup",
+              not recipes.complete(expanded, dest) and not recipes.loadable(dest, expanded)
+              and recipes.installed(expanded, store) is None)
+        recipes.pull(expanded, dest)
+        check("a refreshed receipt includes the new required file",
+              recipes.complete(expanded, dest) and recipes.installed(expanded, store) == dest)
+        FILES['replacement.bin'] = bytes(len(SMALL))
+        revised = recipes.Recipe({**explicit.raw, 'files': [*explicit.files, {
+            **extra, 'url': f'{base}/{REPO}/resolve/main/replacement.bin'}]})
+        check("a new explicit URL invalidates a same-size auxiliary file", not recipes.complete(revised, dest))
+        recipes.pull(revised, dest)
+        check("pull refreshes a changed URL without a published hash",
+              (dest / 'aux.bin').read_bytes() == bytes(len(SMALL)) and recipes.complete(revised, dest))
+        receipt = (dest / recipes.MANIFEST).read_bytes()
+        before = (dest / 'model.gguf').read_bytes()
+        FILES['replacement.bin'] = b'X' * len(SMALL)
+        with patch.dict(FILES, {'big.gguf': bytes(blob.size)}):
+            try:
+                recipes.pull(revised, dest, force=True)
+                caught = ""
+            except download.DownloadError as e:
+                caught = str(e)
+        check("a failed forced verification keeps all installed files and the receipt",
+              'corrupt' in caught and (dest / 'model.gguf').read_bytes() == before
+              and (dest / 'aux.bin').read_bytes() == bytes(len(SMALL))
+              and (dest / recipes.MANIFEST).read_bytes() == receipt)
+        del FILES['replacement.bin']
+        try:
+            recipes.pull(revised, dest, force=True)
+            caught = ""
+        except download.DownloadError as e:
+            caught = str(e)
+        check("a 404 during forced download preserves installed files",
+              '404' in caught and (dest / 'model.gguf').read_bytes() == before
+              and (dest / 'aux.bin').read_bytes() == bytes(len(SMALL))
+              and (dest / recipes.MANIFEST).read_bytes() == receipt)
+        FILES['replacement.bin'] = b'X' * len(SMALL)
+        Handler.served = 0
+        recipes.pull(revised, dest, force=True)
+        check("force downloads every file again even with complete staging from a failed pull",
+              Handler.served == len(BIG) + len(SMALL) and (dest / 'aux.bin').read_bytes() == FILES['replacement.bin'])
+        del FILES['replacement.bin']
 
         print("\n=== the catalogue ===")
         book = tmp / "recipe.json"
@@ -251,6 +367,35 @@ def main() -> int:
             check("an unreachable catalogue with nothing cached falls back to disk",
                   [r.id for r in fell] == ["tiny-q4"], str([r.id for r in fell]))
             check("so the id still resolves", recipes.checkpoint("tiny-q4") == dest)
+            offline = fell[0]
+            receipt = (dest / recipes.MANIFEST).read_bytes()
+            said = []
+            recipes.pull(offline, dest, dry_run=True, log=said.append)
+            check("an offline receipt can preview verified local files", "0 B to fetch" in said[-1])
+            recipes.pull(offline, dest)
+            check("an offline no-op preserves the original receipt", (dest / recipes.MANIFEST).read_bytes() == receipt)
+            sidecar = dest / 'config.json'
+            sidecar.unlink()
+            said.clear()
+            recipes.pull(offline, dest, dry_run=True, log=said.append)
+            check("an offline plan reports which files are missing",
+                  any('missing' in line and 'config.json' in line for line in said))
+            try:
+                recipes.pull(offline, dest)
+                caught = ""
+            except download.DownloadError as e:
+                caught = str(e)
+            check("an offline pull explains when it needs a download source",
+                  'No download URL for config.json' in caught and (dest / recipes.MANIFEST).read_bytes() == receipt)
+            source_blob = next(b for b in recipes.resolve(offline, dest) if b.dest == sidecar)
+            part = download._Part(source_blob, download.CHUNK_BYTES)
+            part.open()
+            part.write(SMALL, 0)
+            part.took(0)
+            part.close()
+            recipes.pull(offline, dest)
+            check("a complete verified partial can finish from a receipt without a URL",
+                  sidecar.read_bytes() == SMALL and not part.path.exists())
         finally:
             os.environ["SNOWLLM_RECIPES_URL"] = keep_url
             if keep_cache is None:

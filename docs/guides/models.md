@@ -13,8 +13,10 @@ and `snowllm --bundle RECIPE` use that bundled catalogue, as do
 `snowllm pull b/RECIPE` and `snowllm b/RECIPE`. Only the recipe definitions are
 bundled; pulling still downloads model files. In the WebUI, select **Bundled** under **Recipe source** on Overview or Models.
 
-- Fetches over several connections at once, and resumes where it stopped
-- Verifies SHA-256 for files whose repository or catalogue provides a digest
+- Resumes matching download chunks. If the server ignores byte ranges, use `--jobs 1` to stream the whole file.
+- Verifies existing and newly downloaded files when the repository or catalogue provides a SHA-256 digest. A same-size file with a different digest is replaced after the new download passes verification.
+- `--force` downloads every file from the beginning. Existing files stay available until all downloads and requested checks finish. Allow space for the replacement files alongside the installed copy.
+- When the catalogue falls back to a local receipt, `--dry-run` can still report missing files. Fetching them requires a catalogue with download URLs.
 - A recipe that wants a newer snowllm downloads anyway and says which version it wants
 
 Checkpoints live in `~/models` by default. Set `models_dir` in the JSON configuration

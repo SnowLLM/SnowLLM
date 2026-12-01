@@ -57,7 +57,7 @@ class BundledRecipeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             entry.path(root).mkdir()
-            (entry.path(root) / 'config.json').write_text('{}')
+            (entry.path(root) / 'model.gguf').touch()
             with patch.object(recipes, 'models_roots', return_value=[root]), \
                  patch.object(recipes, '_fetch_json', side_effect=AssertionError('network')):
                 for name, bundle in ((entry.ref, False), (entry.id, True)):
@@ -78,7 +78,7 @@ class BundledRecipeTests(unittest.TestCase):
             entry, dest = pull.call_args.args
             self.assertEqual(entry.id, full)
             dest.mkdir()
-            (dest / 'config.json').write_text('{}')
+            (dest / 'model.gguf').touch()
             for argv in ([f'b/{short}'], ['--model', full, '--bundle']):
                 _, args, path, selected = prepare([*argv, '--max-model-len', '8k'])
                 self.assertEqual((selected.ref, path), (entry.ref, str(dest)))
@@ -95,7 +95,7 @@ class BundledRecipeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(recipes, 'models_roots', return_value=[Path(folder)]):
             dest = entry.path(Path(folder))
             dest.mkdir()
-            (dest / 'config.json').write_text('{}')
+            (dest / 'model.gguf').touch()
             with contextlib.redirect_stdout(io.StringIO()):
                 _, args, path, selected = prepare([entry.ref, '--recipe-preset', 'mix-q3gud-im-dspark-32g',
                                                   '--max-num-batched-tokens', '2048'])
@@ -114,7 +114,7 @@ class BundledRecipeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(recipes, 'models_roots', return_value=[Path(folder)]):
             dest = entry.path(Path(folder))
             dest.mkdir()
-            (dest / 'config.json').write_text('{}')
+            (dest / 'model.gguf').touch()
             with contextlib.redirect_stdout(io.StringIO()):
                 _, args, _, selected = prepare([entry.ref, '--no-recipe-preset', '--max-model-len', '8192'])
             self.assertEqual(selected.defaults, entry.raw['base_defaults'])

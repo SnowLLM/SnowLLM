@@ -25,7 +25,7 @@ from ..errors import SnowLLMError
 from .._version import __version__
 from ..defaults import DEFAULT_CONTEXT_TARGET, DEFAULT_MAX_NUM_SEQS
 from .model_recipes import expand, recommended
-from .download import DEFAULT_JOBS, PART_SUFFIX, USER_AGENT, Blob, fetch, forget, held, human
+from .download import DEFAULT_JOBS, PART_SUFFIX, USER_AGENT, Blob, fetch, held, human
 
 from ..config import DEFAULT_RECIPES_URL
 
@@ -467,8 +467,8 @@ def under(dest: pathlib.Path, rel: str) -> pathlib.Path:
 
 def resolve(recipe: Recipe, dest: pathlib.Path) -> list[Blob]:
     if recipe.files:
-        blobs = [Blob(url=f["url"], dest=under(dest, f["path"]), size=int(f["size"]),
-                      sha256=f.get("sha256")) for f in recipe.files]
+        blobs = [Blob(url=f.get("url"), dest=under(dest, f["path"]), size=int(f["size"]),
+                      sha256=f.get("sha256"), receipt_source_id=f.get("source_id")) for f in recipe.files]
     else:
         blobs = []
         for s in recipe.sources:
@@ -487,7 +487,7 @@ def resolve(recipe: Recipe, dest: pathlib.Path) -> list[Blob]:
                                   sha256=lfs.get("oid")))
     if not blobs:
         raise SnowLLMError(f"recipe {recipe.id!r} matches no file in {recipe.source()}")
-    seen: dict[pathlib.Path, str] = {}
+    seen: dict[pathlib.Path, str | None] = {}
     for b in blobs:
         if b.dest in seen and seen[b.dest] != b.url:
             raise SnowLLMError(f"recipe {recipe.id!r} draws {b.dest.name} from two sources "
@@ -527,7 +527,8 @@ def write_manifest(recipe: Recipe, dest: pathlib.Path, blobs: list[Blob]) -> Non
         "source_digest": source_digest(recipe),
         "fetched": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "bytes": sum(b.size for b in blobs),
-        "files": [{"path": b.dest.relative_to(dest).as_posix(), "size": b.size, "sha256": b.sha256}
+        "files": [{"path": b.dest.relative_to(dest).as_posix(), "size": b.size, "sha256": b.sha256,
+                   "source_id": b.source_id}
                   for b in blobs],
     }
     profile = recipe.defaults.get("mtp_adaptive") or "model_id" in recipe.raw or 'vision_base' in recipe.raw
@@ -559,6 +560,12 @@ def write_manifest(recipe: Recipe, dest: pathlib.Path, blobs: list[Blob]) -> Non
 
 def source_digest(recipe):
     sources = [vars(source) for source in recipe.sources]
+    if recipe.files:
+        # An offline recipe is reconstructed from a receipt, which omits download URLs.
+        if all("url" not in entry for entry in recipe.files) and recipe.raw.get("source_digest"):
+            return recipe.raw["source_digest"]
+        files = [{key: entry.get(key) for key in ("path", "url", "size", "sha256")} for entry in recipe.files]
+        sources.append({"files": sorted(files, key=lambda entry: entry["path"])})
     return hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
 
 
@@ -573,13 +580,14 @@ def _matches_file(dest, entry):
 def complete(recipe, dest):
     saved = manifest(recipe, dest)
     return bool(saved and saved.get('source_digest') == source_digest(recipe)
-                and saved.get('files') and all(_matches_file(dest, entry) for entry in saved['files']))
+                and saved.get('files') and all(_matches_file(dest, entry) for entry in (recipe.files or saved['files'])))
 
 
-def plan(blobs: list[Blob], dest: pathlib.Path) -> list[tuple[str, str, int, int]]:
+def plan(blobs: list[Blob], dest: pathlib.Path, *, verify: bool = True,
+         refresh: frozenset[pathlib.Path] = frozenset()) -> list[tuple[str, str, int, int]]:
     rows = []
     for b in blobs:
-        got = held(b)
+        got = held(b, verify=verify, refresh=b.dest in refresh)
         rows.append(("have" if got == b.size else "partial" if got else "missing",
                      str(b.dest.relative_to(dest)), b.size, got))
     return rows
@@ -590,14 +598,17 @@ def pull(recipe: Recipe, dest: pathlib.Path, jobs: int = DEFAULT_JOBS, verify: b
          log: Callable[..., None] = print) -> pathlib.Path:
     dest.mkdir(parents=True, exist_ok=True)
     blobs = resolve(recipe, dest)
-    if force and not dry_run:
-        for b in blobs:
-            forget(b)
-    rows = ([("missing", str(b.dest.relative_to(dest)), b.size, 0) for b in blobs] if force
-            else plan(blobs, dest))
-    total = sum(b.size for b in blobs)
-    have = sum(n for *_, n in rows)
+    refresh = frozenset()
+    saved = manifest(recipe, dest) or {}
+    if recipe.files or (saved and saved.get('source_digest') != source_digest(recipe)):
+        previous = {item["path"]: item.get("source_id") for item in saved.get("files", [])}
+        refresh = frozenset(b.dest for b in blobs if not b.sha256 and
+                            previous.get(b.dest.relative_to(dest).as_posix()) != b.source_id)
     if dry_run:
+        rows = ([("missing", str(b.dest.relative_to(dest)), b.size, 0) for b in blobs] if force
+                else plan(blobs, dest, verify=verify, refresh=refresh))
+        total = sum(b.size for b in blobs)
+        have = sum(n for *_, n in rows)
         log(f"{term.stamp()} {recipe.id} from {recipe.source()} -> {dest}")
         for state, path, size, got in rows:
             what = f"{human(got)} of {human(size)}" if state == "partial" else human(size)
@@ -605,10 +616,10 @@ def pull(recipe: Recipe, dest: pathlib.Path, jobs: int = DEFAULT_JOBS, verify: b
         log(f"{term.stamp()} {len(blobs)} files, {human(total)}: {human(total - have)} to fetch, "
             f"{human(have)} present")
         return dest
-    if total > have:
-        log(f"{term.stamp()} {recipe.id}: {human(total - have)} to fetch from {recipe.source()}")
-    fetch(blobs, jobs=jobs, verify=verify, headers=headers)
-    write_manifest(recipe, dest, blobs)
+    log(f"{term.stamp()} {recipe.id} from {recipe.source()} -> {dest}")
+    fetch(blobs, jobs=jobs, verify=verify, headers=headers, refresh=refresh, force=force)
+    if all(b.url for b in blobs):
+        write_manifest(recipe, dest, blobs)
     log(f"{term.stamp()} {recipe.id} is in {dest}")
     return dest
 
@@ -685,7 +696,7 @@ def loadable(path: pathlib.Path, recipe: Recipe | None = None) -> bool:
     if unfetched(recipe, path):
         return False
     saved = manifest(recipe, path)
-    if saved and saved.get('source_digest') == source_digest(recipe):
+    if saved and (recipe.files or saved.get('source_digest') == source_digest(recipe)):
         return complete(recipe, path)
     return all(_matches_file(path, entry) for entry in recipe.files)
 
@@ -715,12 +726,12 @@ def local_copy(recipe, root):
 
 def installed(recipe: Recipe, root: pathlib.Path) -> pathlib.Path | None:
     path, status = local_copy(recipe, root)
-    if status == DOWNLOADED or (path is not None and loadable(path)):
+    if status == DOWNLOADED or (not recipe.files and path is not None and loadable(path)):
         return path
     # Older manual checkpoints can have filenames outside the recipe's download patterns.
     for directory in models_roots(root):
         here = recipe.path(directory)
-        if not (here / MANIFEST).is_file() and loadable(here):
+        if not (here / MANIFEST).is_file() and loadable(here, recipe if recipe.files else None):
             return here
     return None
 

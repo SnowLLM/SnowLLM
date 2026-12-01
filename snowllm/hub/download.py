@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import threading
@@ -43,10 +44,15 @@ class Unrangeable(DownloadError):
 
 @dataclass(frozen=True)
 class Blob:
-    url: str
+    url: str | None
     dest: pathlib.Path
     size: int
     sha256: str | None = None
+    receipt_source_id: str | None = None
+
+    @property
+    def source_id(self) -> str | None:
+        return hashlib.sha256(self.url.encode()).hexdigest() if self.url else self.receipt_source_id
 
 
 def human(n: float) -> str:
@@ -218,11 +224,15 @@ class _Part:
                 state = json.loads(self.marks.read_text())
             except (OSError, ValueError):
                 state = {}
-        fits = (state.get("size") == self.blob.size and state.get("chunk") == self.chunk
-                and self.path.exists() and self.path.stat().st_size == self.blob.size)
-        if not fits:
+        if (not isinstance(state, dict) or not self.blob.source_id or state.get("source_id") != self.blob.source_id
+                or state.get("sha256") != self.blob.sha256 or state.get("size") != self.blob.size
+                or state.get("chunk") != self.chunk or not self.path.is_file()
+                or self.path.stat().st_size != self.blob.size):
             return False, set()
-        return True, {i for i in state.get("have", []) if 0 <= i < self.count}
+        have = state.get("have")
+        if not isinstance(have, list) or not all(type(i) is int and 0 <= i < self.count for i in have):
+            return False, set()
+        return True, set(have)
 
     def reserved(self) -> int:
         try:
@@ -244,7 +254,10 @@ class _Part:
     def open(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
-        if os.fstat(self.fd).st_size != self.blob.size:
+        size = os.fstat(self.fd).st_size
+        if size > self.blob.size:
+            os.ftruncate(self.fd, self.blob.size)
+        elif size < self.blob.size:
             try:
                 os.posix_fallocate(self.fd, 0, self.blob.size)
             except (AttributeError, OSError):
@@ -259,14 +272,17 @@ class _Part:
             os.lseek(self.fd, offset, os.SEEK_SET)
             return os.write(self.fd, buf)
 
-    def took(self, i: int) -> bool:
+    def took(self, i: int | None) -> None:
         with self.lock:
-            self.have.add(i)
+            if i is None:
+                self.have.update(range(self.count))
+            else:
+                self.have.add(i)
             tmp = self.marks.with_name(self.marks.name + ".tmp")
             tmp.write_text(json.dumps({"size": self.blob.size, "chunk": self.chunk,
+                                       "source_id": self.blob.source_id, "sha256": self.blob.sha256,
                                        "have": sorted(self.have)}))
             tmp.replace(self.marks)
-            return len(self.have) == self.count
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -287,12 +303,13 @@ def _elsewhere(a: str, b: str) -> bool:
 
 
 def _get(source: Source, headers: dict[str, str], start: int, end: int,
-         whole: bool) -> http.client.HTTPResponse:
+         whole: bool, serial: bool) -> http.client.HTTPResponse:
     url = source.direct()
     ask = dict(headers)
     if _elsewhere(url, source.url):
         ask.pop("Authorization", None)
-    ask["Range"] = f"bytes={start}-{end - 1}"
+    if not whole:
+        ask["Range"] = f"bytes={start}-{end - 1}"
     try:
         r = urllib.request.urlopen(urllib.request.Request(url, headers=ask), timeout=TIMEOUT)
     except urllib.error.HTTPError as e:
@@ -300,7 +317,7 @@ def _get(source: Source, headers: dict[str, str], start: int, end: int,
         if e.code in (401, 403, 410):
             source.expired(url)
         raise
-    if r.status == 200 and not whole:
+    if r.status == 200 and not (whole or serial):
         r.close()
         raise Unrangeable(f"{source.url}: the server ignored Range and offered the whole file, "
                           f"so it cannot be fetched in parallel. Retry with --jobs 1.")
@@ -311,20 +328,37 @@ def _get(source: Source, headers: dict[str, str], start: int, end: int,
 
 
 def _chunk(part: _Part, source: Source, headers: dict[str, str], i: int,
-           progress: Progress, stop: threading.Event) -> None:
+           progress: Progress, stop: threading.Event, serial: bool) -> int:
+    if serial and i in part.have:
+        return 0
     start, end = part.span(i)
     whole = start == 0 and end == part.blob.size
+    restarted = 0
     for attempt in range(RETRIES):
         if stop.is_set():
-            return
+            return 0
         at = start
         try:
-            r = _get(source, headers, start, end, whole)
+            r = _get(source, headers, start, end, whole, serial)
             with r:
+                if r.status == 206:
+                    value = r.headers.get("Content-Range", "")
+                    match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", value.strip(), re.IGNORECASE)
+                    if not match or tuple(map(int, match.groups())) != (start, end - 1, part.blob.size):
+                        raise DownloadError(f"{source.url}: unexpected Content-Range {value!r}, "
+                                            f"expected bytes {start}-{end - 1}/{part.blob.size}")
+                if r.status == 200 and not whole:
+                    # Only the serial worker may replace previously completed ranges.
+                    restarted = part.held(part.have)
+                    progress.add(-restarted)
+                    part.marks.unlink(missing_ok=True)
+                    part.have.clear()
+                    start, at, end = 0, 0, part.blob.size
+                    whole = True
                 while at < end:
                     if stop.is_set():
                         progress.add(start - at)
-                        return
+                        return 0
                     buf = r.read(min(BLOCK_BYTES, end - at))
                     if not buf:
                         break
@@ -336,9 +370,11 @@ def _chunk(part: _Part, source: Source, headers: dict[str, str], i: int,
                         n += wrote
                     at += n
                     progress.add(n)
+                if at == end and r.read(1):
+                    raise DownloadError(f"{source.url}: response exceeds expected length {end - start}")
             if at == end:
-                part.took(i)
-                return
+                part.took(None if whole else i)
+                return restarted
             raise DownloadError(f"{source.url}: got {at - start} of {end - start} bytes")
         except (OSError, urllib.error.URLError, http.client.HTTPException, DownloadError) as e:
             progress.add(start - at)
@@ -350,7 +386,7 @@ def _chunk(part: _Part, source: Source, headers: dict[str, str], i: int,
                 raise DownloadError(f"{source.url}: {e}") from e
             if not stop.wait(BACKOFF ** attempt):
                 continue
-            return
+            return 0
 
 
 def digest(path: pathlib.Path, progress: Progress | None = None,
@@ -369,15 +405,16 @@ def digest(path: pathlib.Path, progress: Progress | None = None,
     return h.hexdigest()
 
 
-def present(blob: Blob) -> bool:
+def present(blob: Blob, verify: bool = False) -> bool:
     try:
-        return blob.dest.stat().st_size == blob.size
+        return (blob.dest.is_file() and blob.dest.stat().st_size == blob.size
+                and (not verify or not blob.sha256 or digest(blob.dest) == blob.sha256))
     except OSError:
         return False
 
 
-def held(blob: Blob, chunk: int = CHUNK_BYTES) -> int:
-    return blob.size if present(blob) else _Part(blob, chunk).held()
+def held(blob: Blob, chunk: int = CHUNK_BYTES, *, verify: bool = False, refresh: bool = False) -> int:
+    return blob.size if not refresh and present(blob, verify) else _Part(blob, chunk).held()
 
 
 def forget(blob: Blob, chunk: int = CHUNK_BYTES) -> None:
@@ -387,17 +424,21 @@ def forget(blob: Blob, chunk: int = CHUNK_BYTES) -> None:
 
 def fetch(blobs: list[Blob], jobs: int = DEFAULT_JOBS, verify: bool = True,
           headers: Callable[[str], dict[str, str]] | None = None,
-          chunk: int = CHUNK_BYTES) -> int:
+          chunk: int = CHUNK_BYTES, refresh: frozenset[pathlib.Path] = frozenset(),
+          force: bool = False) -> int:
     ask = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
     jobs = max(1, jobs)
 
-    want = [b for b in blobs if not present(b)]
+    want = [b for b in blobs if force or b.dest in refresh or not present(b, verify)]
     if not want:
         return 0
 
     parts = [_Part(b, chunk) for b in want]
+    for part in parts:
+        if not part.blob.url and (force or len(part.usable()[1]) != part.count):
+            raise DownloadError(f"No download URL for {part.blob.dest.name}. "
+                                "Use a catalogue with download sources to fetch it.")
     total = sum(b.size for b in want)
-    already = sum(p.resume() for p in parts)
 
     free = shutil.disk_usage(_nearest(want[0].dest.parent)).free
     need = total - sum(p.reserved() for p in parts)
@@ -405,6 +446,10 @@ def fetch(blobs: list[Blob], jobs: int = DEFAULT_JOBS, verify: bool = True,
         raise DownloadError(f"{human(need)} more disk space needed, {human(free)} free on "
                             f"{want[0].dest.parent}")
 
+    if force:
+        for p in parts:
+            p.marks.unlink(missing_ok=True)
+    already = sum(p.resume() for p in parts)
     progress = Progress(total)
     progress.done = already
     stop = threading.Event()
@@ -414,15 +459,14 @@ def fetch(blobs: list[Blob], jobs: int = DEFAULT_JOBS, verify: bool = True,
         for p in parts:
             p.open()
         sources = {id(p): Source(p.blob.url, {**ask, **(headers(p.blob.url) if headers else {})})
-                   for p in parts}
+                   for p in parts if p.blob.url}
         progress.start()
         with ThreadPoolExecutor(jobs, thread_name_prefix="snowllm-fetch") as pool:
             futures = [pool.submit(_chunk, p, sources[id(p)], sources[id(p)].headers, i,
-                                   progress, stop)
+                                   progress, stop, jobs == 1)
                        for p, i in work]
             try:
-                for f in futures:
-                    f.result()
+                restarted = sum(f.result() for f in futures)
             except BaseException:
                 stop.set()
                 for f in futures:
@@ -439,7 +483,7 @@ def fetch(blobs: list[Blob], jobs: int = DEFAULT_JOBS, verify: bool = True,
         progress.stop()
         for p in parts:
             p.close()
-    return total - already
+    return total - already + restarted
 
 
 def _verify(parts: list[_Part], progress: Progress, stop: threading.Event, jobs: int) -> None:
