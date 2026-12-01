@@ -1,6 +1,17 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.1.dev1 — 2026-12-01
+
+- Reject nested model storage directories when saving settings. With existing configurations, block deletion of a model that contains another configured storage directory and explain how to move it safely.
+  保存设置时拒绝嵌套模型库。对于已有配置，删除模型时若发现其中包含另一个已配置的模型库，会阻止删除并提示如何安全迁移。
+- Verify resumed model downloads, preserve installed files during forced downloads, and resolve recipe profiles using installation receipts and the selected storage directories.
+  校验断点续传的模型文件，强制重新下载时保留已有文件，并根据安装记录和所选模型库解析配方配置。
+- Report inference worker exits, allow retrying failed instances, restore pending batch load settings and preserve the selected chat alias across status updates.
+  显示推理进程退出状态，支持重试失败实例、恢复待加载的批量配置，并在状态刷新时保留聊天所选的模型别名。
+- Report timing modes for concurrent decoding benchmarks, recover benchmark leases and preserve exports after failed runs.
+  并发解码测试会标明计时方式。测试失败后可恢复资源占用状态并保留导出结果。
+
 ## 0.4.0 — 2026-11-30
 
 - Choose model presets, weight formats, draft checkpoints and supported vision heads in the WebUI. Qwen3.8 Flash Next retains five legacy UD3 choices alongside UD3.1 recommendations.
