@@ -98,6 +98,21 @@ class ModelDirectoryLookupTests(unittest.TestCase):
         self.assertEqual(recipes.installed(self.recipe, self.roots), dest)
         self.assertIsNone(recipes.installed(self.recipe, self.roots[0]))
 
+    def test_offline_cli_uses_roots_from_command_line(self):
+        dest = self.copy(self.roots[1])
+        recipes.write_manifest(self.recipe, dest, [recipes.Blob('https://example/model.gguf', dest / 'model.gguf', 4)])
+        with patch.dict(os.environ, {'SNOWLLM_MODEL_DIRS': json.dumps([str(self.root / 'empty')]),
+                                     'XDG_CACHE_HOME': str(self.root / 'cache')}), \
+             patch.object(recipes, '_fetch_json', side_effect=recipes.SnowLLMError('offline')):
+            url = ['--catalogue', 'https://example/catalogue']
+            with redirect_stdout(io.StringIO()) as listing:
+                self.assertEqual(recipes.main('recipes', [*url, '--json', '--models-dirs', *map(str, self.roots)]), 0)
+            self.assertEqual([row['id'] for row in json.loads(listing.getvalue())], [self.recipe.id])
+            with redirect_stdout(io.StringIO()) as preview:
+                self.assertEqual(recipes.main('pull', [self.recipe.id, *url, '--dry-run',
+                                                       '--models-dir', str(self.roots[1])]), 0)
+            self.assertIn('0 B to fetch', preview.getvalue())
+
     def test_first_usable_copy_wins_and_partial_does_not_shadow_it(self):
         archive = self.copy(self.roots[1])
         self.copy(self.roots[0], partial=True)

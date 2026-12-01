@@ -305,13 +305,16 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ref, iq4['id'] + ':vision=none')
             self.assertEqual(head['vision_file'], 'none')
             with patch.object(self.manager, 'pull', return_value={}) as pull:
-                self.assertEqual((await client.post('/daemon/pull', json={'recipe': ref})).status_code, 200)
-                pull.assert_called_once_with(ref)
+                qualified = 'b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital'
+                for name in (ref, qualified, qualified + ':vision=none'):
+                    self.assertEqual((await client.post('/daemon/pull', json={'recipe': name})).status_code, 200)
+                    pull.assert_called_with(name)
             with patch.object(self.manager, 'spawn', side_effect=self.spawn) as spawn:
                 self.assertEqual((await client.post('/daemon/load', json={'model': ref})).status_code, 200)
                 await self.manager.task
                 self.assertEqual(spawn.call_args.args[0][0], ref)
-            for invalid in ('b/../model', 'b/b/model', '../model', 'model::spec', 'model:../spec'):
+            for invalid in ('b/../model', 'b/b/model', '../model', 'model::spec', 'model:../spec',
+                            'model@other', 'model:variant@other', 'model:variant:spec@', 'model:v:s@../other'):
                 self.assertEqual((await client.post('/daemon/pull', json={'recipe': invalid})).status_code, 422)
 
     async def test_recipe_picker_orders_an_older_official_catalogue(self):

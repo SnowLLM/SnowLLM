@@ -123,8 +123,9 @@ class Source:
 
 
 class Recipe:
-    def __init__(self, raw: dict, *, bundle: bool = False) -> None:
+    def __init__(self, raw: dict, *, bundle: bool = False, from_receipt: bool = False) -> None:
         self.raw = raw
+        self.from_receipt = from_receipt
         self.runtime = raw.get('runtime', 'llm')
         if self.runtime not in ('llm', 'mineru'):
             raise SnowLLMError(f'unsupported recipe runtime: {self.runtime!r}')
@@ -239,22 +240,25 @@ def cached_at(url: str) -> pathlib.Path:
     return cache_dir() / f"recipe-{tag}.json"
 
 
-def on_disk(root: pathlib.Path | None = None) -> list[Recipe]:
-    out, seen = [], set()
+def _installed_profiles(directory: pathlib.Path, *, bundle: bool = False) -> list[Recipe]:
+    profiles = {}
+    for receipt in (directory / MANIFEST, *sorted((directory / _PROFILE_DIR).glob("*.json"))):
+        try:
+            raw = json.loads(receipt.read_text(encoding="utf-8"))
+            recipe = Recipe({**raw, "dir": directory.name or raw["id"]}, bundle=bundle, from_receipt=True)
+        except (OSError, ValueError, SnowLLMError):
+            continue
+        profiles[recipe.id] = recipe
+    return list(profiles.values())
+
+
+def on_disk(root=None) -> list[Recipe]:
+    profiles = {}
     for directory in models_roots(root):
         for d in sorted(directory.glob("*")):
-            profiles = {}
-            for receipt in (d / MANIFEST, *sorted((d / _PROFILE_DIR).glob("*.json"))):
-                try:
-                    raw = json.loads(receipt.read_text(encoding="utf-8"))
-                    recipe = Recipe({**raw, "dir": d.name})
-                except (OSError, ValueError, SnowLLMError):
-                    continue
-                if recipe.id not in seen:
-                    profiles[recipe.id] = recipe
-            out.extend(profiles.values())
-            seen.update(profiles)
-    return out
+            for recipe in _installed_profiles(d):
+                profiles.setdefault(recipe.id, recipe)
+    return list(profiles.values())
 
 
 def _bundled_entries() -> list[dict]:
@@ -283,7 +287,8 @@ def catalogue_for_display(book: list[Recipe], url: str, *, bundle: bool) -> list
     return [(r, r.raw.get("type") or bundled.get(r.id, {}).get("type")) for r in book]
 
 
-def catalogue(url: str | None = None, refresh: bool = False, *, bundle: bool = False) -> list[Recipe]:
+def catalogue(url: str | None = None, refresh: bool = False, *, bundle: bool = False,
+              roots: list[pathlib.Path] | None = None) -> list[Recipe]:
     print(f"{term.stamp()} {BUNDLE_HELP}", file=sys.stderr, flush=True)
     if bundle:
         book = _catalogue({"recipes": _bundled_entries()}, "bundled recipes", bundle=True)
@@ -311,10 +316,10 @@ def catalogue(url: str | None = None, refresh: bool = False, *, bundle: bool = F
                       f"the catalogue cached at {cached}",
                       file=sys.stderr)
                 raw = json.loads(cached.read_text())
-            elif here := on_disk():
+            elif here := on_disk(roots):
                 print(f"{term.stamp()} {term.paint(url, term.YELLOW)} is unreachable and "
                       f"nothing is cached; going by the "
-                      f"{len(here)} model(s) already in {models_root()}", file=sys.stderr)
+                      f"{len(here)} locally installed recipe(s)", file=sys.stderr)
                 return here
             else:
                 raise
@@ -895,7 +900,7 @@ def main(cmd: str, argv: list[str]) -> int:
         root = roots[0]
         name = getattr(a, "recipe", None)
         bundle = a.bundle or bool(name and name.startswith("b/"))
-        recipes = catalogue(a.catalogue, a.refresh, bundle=bundle)
+        recipes = catalogue(a.catalogue, a.refresh, bundle=bundle, roots=roots)
         if not recipes:
             raise SnowLLMError("the catalogue is empty")
         if cmd == "recipes":
@@ -915,7 +920,10 @@ def main(cmd: str, argv: list[str]) -> int:
         pull(recipe, dest, jobs=a.jobs, verify=not a.no_verify, force=a.force,
              dry_run=a.dry_run)
         if recipe.servable and not a.dry_run:
-            print(f"{term.stamp()} serve it: snowllm {recipe.ref}")
+            command = ["snowllm", recipe.ref]
+            if a.dir or a.models_dir or a.models_dirs or a.catalogue:
+                command.extend(["--dir", str(dest.resolve())])
+            print(f"{term.stamp()} serve it: {term.shell_command(command)}")
         return 0
     except KeyboardInterrupt:
         print("\n[snowllm] stopped. The same command picks up where this left off.",
@@ -930,11 +938,12 @@ def checkpoint(name: str) -> pathlib.Path:
     return locate(name)[0]
 
 
-def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None) -> tuple[pathlib.Path, "Recipe | None"]:
+def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
+           directory: pathlib.Path | None = None) -> tuple[pathlib.Path, "Recipe | None"]:
     if name.startswith("b/"):
         bundle = True
         name = name[2:]
-    else:
+    elif directory is None:
         here = pathlib.Path(name).expanduser()
         if here.is_dir():
             if preset is not None:
@@ -944,9 +953,13 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None) -> 
     if os.sep in name or name.startswith("~"):
         raise SnowLLMError(f"no checkpoint directory at {here}")
 
-    roots = models_roots()
-    root = roots[0]
-    book = catalogue(bundle=bundle)
+    if directory is None:
+        book = catalogue(bundle=bundle)
+    else:
+        directory = directory.expanduser().resolve()
+        book = _installed_profiles(directory, bundle=bundle)
+        if not book:
+            raise SnowLLMError(f"no installed recipe receipt in {directory}")
     recipe = find(name, book, memory_gib=memory_gib)
     if preset is False:
         if 'base_defaults' not in recipe.raw:
@@ -962,6 +975,12 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None) -> 
         recipe = Recipe({**recipe.raw, 'defaults': defaults}, bundle=recipe.bundle)
     if not recipe.servable:
         raise SnowLLMError(why(recipe))
+    if directory is not None:
+        if not all(_matches_file(directory, entry) for entry in recipe.files):
+            raise SnowLLMError(f"{directory} is an incomplete copy of {recipe.id}")
+        return directory, recipe
+    roots = models_roots()
+    root = roots[0]
     dest = installed(recipe, roots)
     if recipe.runtime == 'mineru':
         dest = dest or recipe.path(root)

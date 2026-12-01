@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 import os
+import shlex
+import subprocess
 import sys
 from typing import TextIO
 
@@ -13,6 +15,10 @@ GREEN = "\033[32m"
 YELLOW = "\033[33m"
 BLUE = "\033[34m"
 CYAN = "\033[36m"
+
+
+def shell_command(argv: list[str]) -> str:
+    return subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
 
 
 def enabled(stream: TextIO | None = None) -> bool:

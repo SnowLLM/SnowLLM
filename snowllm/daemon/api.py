@@ -52,8 +52,15 @@ class ModelPath(BaseModel):
     path: str = Field(min_length=1)
 
 
+_RECIPE_PART = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+
+
 class Pull(BaseModel):
-    recipe: str = Field(min_length=1, pattern=r"^(?:b/)?[A-Za-z0-9][A-Za-z0-9_.-]*(?::[A-Za-z0-9][A-Za-z0-9_.-]*){0,2}(?::vision=[A-Za-z0-9][A-Za-z0-9_.-]*)?$")
+    recipe: str = Field(pattern=(
+        rf"^(?:b/)?{_RECIPE_PART}"
+        rf"(?::{_RECIPE_PART}(?::{_RECIPE_PART}(?:@{_RECIPE_PART})?)?)?"
+        rf"(?::vision={_RECIPE_PART})?$"
+    ))
 
 
 def storage_bytes(path):
@@ -155,7 +162,7 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
         def inventory():
             roots = [Path(value) for value in getattr(manager, 'models_dirs', [manager.models_dir])]
             url = manager.status()["recipes_url"]
-            book = recipes.catalogue(url=url, refresh=refresh, bundle=bundle)
+            book = recipes.catalogue(url=url, refresh=refresh, bundle=bundle, roots=roots)
             from ..hub.model_recipes import recommended, system_memory_gib
             candidates = {}
             for recipe in book:
@@ -180,7 +187,7 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
             rows = []
             for recipe, recipe_type in recipes.catalogue_for_display(book, url, bundle=bundle):
                 row = {**recipe.raw, **local_state(recipe), "type": recipe_type,
-                       "servable": recipe.servable, "recommended": recipe.ref in picks}
+                       "servable": recipe.servable, "recommended": recipe.ref in picks, "from_receipt": recipe.from_receipt}
                 heads = recipe.raw.get('vision_heads')
                 if heads and 'vision_base' not in recipe.raw:
                     options = []

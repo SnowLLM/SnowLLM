@@ -28,6 +28,7 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | Option | Default | Description |
 | --- | --- | --- |
 | `PATH` | Unset | Checkpoint directory or downloaded recipe. |
+| `--dir DIR` | Unset | Load the named recipe using its receipt and weights in this checkpoint directory. |
 | `--host` | `127.0.0.1` | API listener address. |
 | `--api-key-file` | Unset | File containing the inference API key. The environment alternative is `SNOWLLM_API_KEY`. |
 | `--enable-api-auth` | Unset | Enable inference authentication and initialize its key file if needed. The JSON field is `enable_api_auth`. |

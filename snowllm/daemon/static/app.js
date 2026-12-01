@@ -767,25 +767,27 @@ function groupRecipes(rows) {
   }
   return [...groups.values()];
 }
-function modelChoices(rows) {
+function modelChoices(rows, installedOnly = false) {
   const models = new Map();
   for (const row of rows) {
-    if (row.vision_base) continue;
+    if (row.vision_base && !installedOnly) continue;
     const name = row.model || row.id;
     if (!models.has(name)) models.set(name, {name, family: row.family, type: row.type, choices: []});
     models.get(name).choices.push(row);
   }
   for (const model of models.values()) {
     if (model.choices.some(row => row.model_id)) {
-      model.choices = model.choices.filter(row => row.compatibility_version || (row.preset && Number.isInteger(row.recommend_order)))
+      model.choices = model.choices.filter(row => row.from_receipt || row.compatibility_version || (installedOnly && row.variant) || (row.preset && Number.isInteger(row.recommend_order)))
         .sort((a, b) => (a.recommend_order ?? Infinity) - (b.recommend_order ?? Infinity));
     }
+    if (installedOnly) model.choices = model.choices.filter(row => row.loadable);
   }
   return [...models.values()];
 }
 function presetSelect(select, choices, selected, forLoad = false) {
   const available = choices.filter(row => !forLoad || row.servable);
   const current = available.find(row => row.id === selected) || available.find(row => row.recommended)
+    || available.find(row => row.from_receipt && row.loadable)
     || available.find(row => !row.model_id && !row.compatibility_version);
   const manual = available.some(row => row.variant && row.base_defaults);
   select.replaceChildren();
@@ -846,9 +848,9 @@ function precisionLabel(precision) {
   return precision?.replace(/^pre-UD\d+(?:\.\d+)+ · /i, '');
 }
 function selectionRow(selection, modelName) {
-  return selection === manualPreset
-    ? recipes.find(row => row.model === modelName && row.preset && row.variant)
-    : recipes.find(row => row.id === selection);
+  if (selection !== manualPreset) return recipes.find(row => row.id === selection);
+  const variants = recipes.filter(row => row.model === modelName && row.variant && !row.vision_base);
+  return variants.find(row => row.preset) || variants[0];
 }
 function precisionOptions(select, preset, selected = '', manual = false) {
   select.replaceChildren();
@@ -935,6 +937,8 @@ function renderPrecisionOptions(card, precision, method, vision) {
 function renderPresetOptions(card, selected = '', method = '', precision = '', vision = '') {
   const name = card.fields['load-model'].value;
   const choices = modelChoices(recipes).find(model => model.name === name)?.choices || [];
+  const exact = recipes.find(row => row.id === selected && (row.model || row.id) === name);
+  if (exact && !choices.includes(exact)) choices.push(exact);
   presetSelect(card.fields['load-recipe'], choices, selected, true);
   renderPrecisionOptions(card, precision, method, vision);
 }
@@ -965,14 +969,15 @@ function renderRecipeOptions() {
 }
 const libraryPresets = new Map();
 const libraryOverrides = new Map();
+const localRecipeSelections = new Map();
 function renderRecipes() {
   const search = $('model-search').value.trim().toLowerCase();
+  const installedOnly = $('installed-only').checked;
   const visible = [];
-  for (const model of modelChoices(recipes)) {
-    const variants = model.choices[0]?.variant;
+  for (const model of modelChoices(recipes, installedOnly)) {
+    const variants = !installedOnly && model.choices[0]?.variant;
     const rows = variants ? precisionRows(model.choices[0]) : model.choices;
-    const matches = rows.filter(row => (!$('installed-only').checked || row.loadable || row.vision_options?.some(option => option.loadable))
-      && [model.name, model.family, row.id, presetName(row), weightPrecision(row), row.type, recipeTypes[row.type]].join(' ').toLowerCase().includes(search));
+    const matches = rows.filter(row => [model.name, model.family, row.id, presetName(row), weightPrecision(row), row.type, recipeTypes[row.type]].join(' ').toLowerCase().includes(search));
     if (matches.length) visible.push(variants ? model : {...model, choices: matches});
   }
   $('recipe-count').textContent = t("{0} models", visible.length);
@@ -985,12 +990,34 @@ function renderRecipes() {
     title.id = `recipe-group-${encodeURIComponent(type)}`;
     section.setAttribute('aria-labelledby', title.id);
     const grid = element('div', 'recipe-grid');
-    grid.append(...rows.map(modelCard));
+    grid.append(...rows.map(installedOnly ? localRecipeCard : modelCard));
     section.append(title, grid);
     list.append(section);
   }
   if (!visible.length) list.append(element('p', 'empty-state', t("No recipes match your filters.")));
   controls();
+}
+function localRecipeCard(model) {
+  const card = element('article', 'recipe-card local');
+  const select = document.createElement('select');
+  const label = element('label', '', t('Recipe'));
+  label.append(select);
+  for (const row of model.choices) select.append(new Option(row.id, row.id));
+  const current = model.choices.find(row => row.id === localRecipeSelections.get(model.name))
+    || model.choices.find(row => row.recommended) || model.choices[0];
+  select.value = current.id;
+  function render() {
+    const recipe = model.choices[select.selectedIndex];
+    card.replaceChildren(element('h3', '', model.name), label);
+    renderRecipeDetails(card, recipe, recipe.vision_base || recipe.id, '', '', recipe.vision_base ? recipe.vision_head : '');
+  }
+  select.addEventListener('change', () => {
+    localRecipeSelections.set(model.name, select.value);
+    render();
+    controls();
+  });
+  render();
+  return card;
 }
 function modelCard(model) {
   const card = element('article', 'recipe-card');

@@ -267,9 +267,23 @@ test('model library shows only ordered recommendation candidates for v3 models',
     {model: 'Flash', model_id: 'flash', preset: 'iq4', id: 'flash:iq4', recommend_order: 0, recommended: true},
     {model: 'Custom', id: 'custom-q4'},
     {model: 'Custom', id: 'custom-q8'},
+    {model: 'Offline', model_id: 'offline', id: 'offline:q4-none', preset: 'q4-none', from_receipt: true},
+    {model: 'Offline', model_id: 'offline', id: 'offline:q4:draft', variant: 'q4', from_receipt: true},
   ]);
   assert.deepEqual(JSON.parse(JSON.stringify(groups.map(m => m.choices.map(r => r.id)))),
-    [['flash:iq4', 'flash:q3'], ['custom-q4', 'custom-q8']]);
+    [['flash:iq4', 'flash:q3'], ['custom-q4', 'custom-q8'], ['offline:q4-none', 'offline:q4:draft']]);
+});
+
+test('local library lists installed draft and vision choices even without a matching recommended preset', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function modelChoices('), app.indexOf('function presetSelect(')), context);
+  const q4 = {model: 'Inkling', model_id: 'ink', variant: 'q4', id: 'ink:q4-none', loadable: true};
+  const q8 = {...q4, variant: 'q8', id: 'ink:q8', preset: 'q8', recommend_order: 0, recommended: true, loadable: false};
+  const head = {...q8, vision_base: q8.id, id: 'ink:q8:vision=bf16', recommended: false, loadable: true};
+  const rows = [q4, q8, head];
+  assert.deepEqual(Array.from(context.modelChoices(rows)[0].choices, r => r.id), [q8.id]);
+  assert.deepEqual(Array.from(context.modelChoices(rows, true)[0].choices, r => r.id), [head.id, q4.id]);
 });
 
 test('v3 preset selection recommends by memory and allows an explicit manual choice', async () => {
@@ -282,6 +296,9 @@ test('v3 preset selection recommends by memory and allows an explicit manual cho
   context.presetSelect(select, [row]);
   assert.deepEqual(select.options.map(o => o.value), [row.id, '@manual']);
   assert.equal(select.value, '@manual');
+  const installed = {...row, id: 'flash:q4-none', preset: 'q4-none', from_receipt: true, loadable: true};
+  context.presetSelect(select, [installed], '', true);
+  assert.equal(select.value, installed.id);
   row.recommended = true;
   context.presetSelect(select, [row]);
   assert.equal(select.value, row.id);

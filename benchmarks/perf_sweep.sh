@@ -29,24 +29,27 @@ if [ "$ENGINE" = llama ] && [ -z "$VERSION" ]; then
 fi
 
 if [ -n "$RECIPE" ]; then
-    read -r RECIPE_DIR RECIPE_MODEL RECIPE_SLUG <<EOF
-$("$PY" -c "
+    {
+        IFS= read -r -d '' RECIPE_DIR &&
+        IFS= read -r -d '' RECIPE_MODEL &&
+        IFS= read -r -d '' RECIPE_SLUG
+    } < <("$PY" - "$RECIPE" <<'PY'
 from snowllm.hub import recipes
 import sys
 d, r = recipes.locate(sys.argv[1])
 i = r.id if r else ''
-print(d, r.model if r else '', i.replace('.', '_').replace('-', '_'))
-" "$RECIPE")
-EOF
-    [ -n "$RECIPE_DIR" ] || exit 1
+print(d, r.model if r else '', i.replace('.', '_').replace('-', '_'), sep='\0', end='\0')
+PY
+    ) || exit 1
     : "${TOKENIZER:=$RECIPE_DIR}"
 fi
 
-if [ -n "${RECIPE_MODEL:-}" ] && [ $# -eq 1 ]; then
+if [[ $# -ge 2 && $2 != -* ]]; then
+    MODEL=$1 ADDR=$2; shift 2
+elif [[ $# -ge 1 && -n ${RECIPE_MODEL:-} ]]; then
     MODEL=$RECIPE_MODEL ADDR=$1; shift
 else
-    [ $# -ge 2 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
-    MODEL=$1 ADDR=$2; shift 2
+    sed -n '2,8p' "$0" >&2; exit 2
 fi
 
 ISL=${ISL:-1024,8192,32768,131072,225280}

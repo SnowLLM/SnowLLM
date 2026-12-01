@@ -28,6 +28,7 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PATH` | 未设置 | 模型目录或已下载的方案。 |
+| `--dir DIR` | 未设置 | 从指定的模型目录读取所选配方的收据和权重。 |
 | `--host` | `127.0.0.1` | API 监听地址。 |
 | `--api-key-file` | 未设置 | 存放推理 API Key 的文件，也可用环境变量 `SNOWLLM_API_KEY` 设置。 |
 | `--enable-api-auth` | 未设置 | 开启推理认证，按需初始化 Key 文件。对应的 JSON 字段是 `enable_api_auth`。 |

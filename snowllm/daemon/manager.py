@@ -669,7 +669,7 @@ class DaemonManager:
                     from ..hub import recipes
                     try:
                         match = next((r for r in recipes.catalogue(url=self.status()["recipes_url"],
-                            bundle=self.model.startswith("b/")) if r.ref == self.model), None)
+                            bundle=self.model.startswith("b/"), roots=roots) if r.ref == self.model), None)
                         if match:
                             active = str(recipes.installed(match, roots) or match.path(root))
                     except Exception:

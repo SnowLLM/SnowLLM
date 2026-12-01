@@ -5,8 +5,6 @@ import argparse
 import os
 import pathlib
 import re
-import shlex
-import subprocess
 import sys
 import time
 from typing import TYPE_CHECKING
@@ -470,6 +468,8 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("model", nargs="?", metavar="PATH", default=argparse.SUPPRESS,
                    help='Checkpoint directory or downloaded recipe.')
     g.add_argument("--model", dest="model_flag", metavar="PATH", help=argparse.SUPPRESS)
+    g.add_argument("--dir", type=pathlib.Path, metavar="DIR",
+                   help="Load the selected recipe from its download receipt in this checkpoint directory.")
     from .hub.recipes import positive_gib
     g.add_argument("--recipe-memory", type=positive_gib, metavar="GiB",
                    help="Select a preset for this system RAM capacity.")
@@ -615,9 +615,11 @@ def _equivalent_command(p, a, model, recipe):
     command = ['snowllm', str(pathlib.Path(model).resolve())]
     if getattr(recipe, 'runtime', 'llm') == 'mineru':
         command[1] = ('b/' if recipe.bundle else '') + recipe.id
+        if a.dir is not None:
+            command.extend(('--dir', str(pathlib.Path(model).resolve())))
     for action in p._actions:
         if not action.option_strings or action.dest in (
-                'model_flag', 'bundle', 'recipe_memory', 'recipe_preset', 'max_gpu_mem_util', 'max_gpu_mem_gib', 'max_host_mem_util', 'max_host_mem_gib'):
+                'model_flag', 'dir', 'bundle', 'recipe_memory', 'recipe_preset', 'max_gpu_mem_util', 'max_gpu_mem_gib', 'max_host_mem_util', 'max_host_mem_gib'):
             continue
         value = values.get(action.dest)
         if value is None or (value == action.default and action.dest not in important):
@@ -631,7 +633,7 @@ def _equivalent_command(p, a, model, recipe):
         else:
             for item in value if isinstance(value, list) else [value]:
                 command.extend((flag, str(item)))
-    return subprocess.list2cmdline(command) if sys.platform == 'win32' else shlex.join(command)
+    return term.shell_command(command)
 
 
 def prepare(argv, *, managed=False):
@@ -674,7 +676,8 @@ def prepare(argv, *, managed=False):
 
     from .hub import recipes
     try:
-        found, recipe = recipes.locate(model, bundle=a.bundle, memory_gib=a.recipe_memory, preset=a.recipe_preset)
+        found, recipe = recipes.locate(model, bundle=a.bundle, memory_gib=a.recipe_memory,
+                                       preset=a.recipe_preset, directory=a.dir)
         model = str(found)
     except SnowLLMError as e:
         p.exit(2, f"{term.paint('snowllm:', term.BOLD, term.RED, stream=sys.stderr)} {e}\n")

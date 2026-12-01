@@ -19,7 +19,7 @@ snowllm pull qwen3.6-35b-a3b-fp8     # or just `snowllm pull`, and pick from the
 - 配方目录回退到本地收据时，`--dry-run` 仍可列出缺失文件。补下这些文件需要提供下载地址的配方目录。
 - 如果方案要求更新的 SnowLLM，仍可下载，并会提示所需版本。
 
-模型文件默认放在 `~/models`。可通过 JSON 配置中的 `models_dir` 或 `SNOWLLM_MODELS` 修改。`snowllm <recipe>` 会在该目录下查找模型。`snowllm pull --dir PATH` 直接下载到指定的模型目录，不会修改已配置的模型根目录；如果下载位置在根目录之外，请直接使用路径启动。
+模型文件默认放在 `~/models`。可通过 JSON 配置中的 `models_dir` 或 `SNOWLLM_MODELS` 修改。`snowllm <recipe>` 会在该目录下查找模型。`snowllm pull RECIPE --dir PATH` 直接下载到指定目录。执行下载后打印的 `snowllm RECIPE --dir PATH`，即可用该配方保存的设置启动模型。配方服务不可达且没有缓存时，`recipes` 和 `pull` 会到 `--models-dir` 或 `--models-dirs` 指定的根目录中查找收据。
 
 目录地址、镜像与下载凭据见[配置](../reference/configuration#environment-variables)。
 

@@ -21,7 +21,7 @@ bundled; pulling still downloads model files. In the WebUI, select **Bundled** u
 
 Checkpoints live in `~/models` by default. Set `models_dir` in the JSON configuration
 or override it with `SNOWLLM_MODELS`. `snowllm <recipe>` looks there;
-`snowllm pull --dir PATH` downloads directly into that checkpoint directory; it does not change the configured model root. Serve that path directly if it is outside the root.
+`snowllm pull RECIPE --dir PATH` downloads directly into that checkpoint directory. Use the printed `snowllm RECIPE --dir PATH` command to start it with the settings saved for that recipe. When the catalogue is unavailable and uncached, `recipes` and `pull` look for receipts in the roots selected by `--models-dir` or `--models-dirs`.
 
 See [Configuration](../reference/configuration#environment-variables) for catalogue URLs, mirrors and download credentials.
 

@@ -66,6 +66,34 @@ class BundledRecipeTests(unittest.TestCase):
                     self.assertEqual(selected.defaults, entry.defaults)
                     self.assertEqual(selected.ref, entry.ref)
 
+    def test_custom_download_hint_selects_the_pulled_profile_from_its_receipt(self):
+        from snowllm.cli import prepare
+        from snowllm.term import shell_command
+        target = 'Inkling-2-Mini-UD-Q4_K_M.gguf'
+        draft = 'dspark-Inkling-2-Mini-Q8_0.gguf'
+        tree = [dict(path=name, type='file', size=4) for name in (target, draft)]
+        with tempfile.TemporaryDirectory() as folder, patch.object(recipes, 'tree', return_value=tree):
+            dest = Path(folder).resolve() / 'model with spaces'
+            (dest / 'dspark').mkdir(parents=True)
+            (dest / target).write_bytes(b'test')
+            (dest / 'dspark' / draft).write_bytes(b'test')
+            for method in ('none', 'dspark'):
+                ref = 'b/inkling-2-mini:ud-q4-k-m-' + method
+                argv = [ref, '--dir', str(dest)]
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(recipes.main('pull', argv), 0)
+                self.assertTrue(output.getvalue().rstrip().endswith(shell_command(['snowllm', *argv])))
+                with patch.object(recipes, 'catalogue', side_effect=AssertionError('catalogue lookup')), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    _, args, model, selected = prepare(argv)
+                self.assertEqual((Path(model), selected.ref, selected.serve_as),
+                                 (dest, ref, 'Inkling-2-Mini'))
+                self.assertEqual(args.max_num_batched_tokens, 4096 if method == 'dspark' else 8192)
+                if method == 'dspark':
+                    self.assertEqual(Path(args.dflash), dest / 'dspark')
+                else:
+                    self.assertIsNone(args.dflash)
+
     def test_old_cli_shorthand_pulls_and_serves_the_same_profile(self):
         from snowllm.cli import prepare
         short = 'Q3-K-XL-UD3.1'
