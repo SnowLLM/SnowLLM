@@ -537,8 +537,16 @@ function renderUpdate(update) {
 }
 function selectedModel() { return currentChatModel || status?.default_model || status?.model; }
 function selectedAlias() { return aliases.find(item => item.id === selectedModel()); }
+function hasChatModelName(row, name) {
+  return row.id === name || row.aliases?.includes(name);
+}
+function resolveSavedChatModel(name, models) {
+  if (!name || models.some(row => hasChatModelName(row, name))) return name;
+  const matches = models.filter(row => row.source === name);
+  return matches.length === 1 && matches[0].state === 'ready' ? matches[0].id : name;
+}
 function chatModelReady(name = selectedModel()) {
-  return (status?.models || []).some(row => row.state === 'ready' && (row.id === name || row.aliases?.includes(name)))
+  return (status?.models || []).some(row => row.state === 'ready' && hasChatModelName(row, name))
     || !status?.models?.length && status?.state === 'ready' && name === status.model;
 }
 function chatBlockReason() {
@@ -723,8 +731,11 @@ function renderStatus(next) {
     aliases = []; aliasRequest++;
     if (hadAliases) updateThinkingLevels();
   }
-  const legacy = (next.models || []).filter(row => row.source === currentChatModel);
-  if (legacy.length === 1 && legacy[0].id !== currentChatModel) { currentChatModel = legacy[0].id; saveConversation(); }
+  const model = resolveSavedChatModel(currentChatModel, next.models || []);
+  if (model !== currentChatModel) {
+    currentChatModel = model;
+    saveConversation();
+  }
   renderChatModels();
   controls();
 }

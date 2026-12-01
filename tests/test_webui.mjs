@@ -53,6 +53,20 @@ test('thinking options offer On only when there is no enabling effort level', ()
   }
 });
 
+test('saved chat IDs and aliases take precedence over legacy model sources', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function hasChatModelName('), app.indexOf('function chatModelReady(')), context);
+  const resolve = context.resolveSavedChatModel;
+  const helper = {source: 'Small', id: 'helper', aliases: ['helper', 'Small'], state: 'ready'};
+  assert.equal(resolve('Small', [helper]), 'Small');
+  const legacy = {...helper, aliases: ['helper']};
+  assert.equal(resolve('Small', [legacy]), 'helper');
+  assert.equal(resolve('Small', [{...legacy, state: 'loading'}]), 'Small');
+  assert.equal(resolve('Small', [legacy, {...legacy, id: 'second'}]), 'Small');
+  assert.equal(resolve('Small', [legacy, {id: 'Small', source: 'other', state: 'draining'}]), 'Small');
+});
+
 test('extra inference options preserve Windows paths and quoted spaces', () => {
   assert.deepEqual(parseOptions('--device-map auto --dflash "C:\\Models\\Draft Model"'), ['--device-map', 'auto', '--dflash', 'C:\\Models\\Draft Model']);
   assert.deepEqual(parseOptions("--served-model-name 'model name' --num-spec 2"), ['--served-model-name', 'model name', '--num-spec', '2']);
