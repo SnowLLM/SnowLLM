@@ -344,10 +344,37 @@ time.sleep({self.delay})
         self.assertIsNone(self.worker_app.state.benchmark.owner)
         self.manager.ensure_no_benchmark()
 
+    async def test_lost_reserve_reply_restores_inference_and_next_benchmark(self):
+        @self.worker_app.post('/v1/chat/completions')
+        async def infer():
+            return {'ok': True}
+
+        jobs = self.manager.benchmarks
+        worker = jobs.worker
+
+        async def lose_reply(backend, endpoint, **payload):
+            result = await worker(backend, endpoint, **payload)
+            if endpoint == 'reserve':
+                raise httpx.ReadError('lost reservation reply')
+            return result
+
+        with patch.object(jobs, 'worker', side_effect=lose_reply):
+            first = await self.start()
+            await asyncio.wait_for(jobs.task, 10)
+        self.assertEqual(jobs.summary(first.json()['id'])['state'], 'failed')
+        self.assertIsNone(self.worker_app.state.benchmark.owner)
+        response = await self.manager.client.post('/v1/chat/completions', json={'model': 'main'})
+        self.assertEqual(response.status_code, 200)
+        second = await self.api.post('/daemon/benchmarks', json=dict(model_id='main', isl=[1024]))
+        await asyncio.wait_for(jobs.task, 10)
+        self.assertEqual(jobs.summary(second.json()['id'])['state'], 'completed')
+
     async def test_reservation_failure_does_not_release_another_owner(self):
         self.worker_app.state.benchmark.reserve('other', 'main')
-        response = await self.start()
-        await asyncio.wait_for(self.manager.benchmarks.task, 10)
+        with patch.object(self.manager.benchmarks, 'lease_status') as status:
+            response = await self.start()
+            await asyncio.wait_for(self.manager.benchmarks.task, 10)
+            status.assert_not_called()
         record = self.manager.benchmarks.detail(response.json()['id'])
         self.assertEqual(record['state'], 'failed')
         self.assertEqual(self.worker_app.state.benchmark.owner, 'other')
@@ -382,9 +409,16 @@ time.sleep({self.delay})
         run_id = 'a'*32
         path = self.manager.benchmarks.path(run_id)
         path.mkdir(parents=True)
-        write_json(path/'run.json', dict(id=run_id, state='running', created_at='2026-01-01', config={}))
+        write_json(path/'run.json', dict(id=run_id, state='running', created_at='2026-01-01', config={'model_id': '模型'}))
         write_json(path/'results.json', [{'decode_tok_s': 4}])
-        recovered = BenchmarkJobs(self.manager).detail(run_id)
+        read_text = Path.read_text
+        def ascii_default(path, encoding=None):
+            return read_text(path, encoding=encoding or 'ascii')
+
+        with patch.object(Path, 'read_text', ascii_default):
+            jobs = BenchmarkJobs(self.manager)
+            self.assertEqual(jobs.list()[0]['config']['model_id'], '模型')
+            recovered = jobs.detail(run_id)
         self.assertEqual(recovered['state'], 'interrupted')
         self.assertEqual(recovered['rows'], [{'decode_tok_s':4}])
         response = await self.api.get('/daemon/benchmarks/not-an-id')
@@ -502,6 +536,20 @@ class BenchmarkCLITests(unittest.TestCase):
             self.assertEqual(cli.main(['run', '--model-id','main','--workload','file-edit','--isl','1k,8k','--out',str(out)]), 0)
             self.assertEqual(json.loads(out.read_text()), [{'decode_tok_s':12}])
         self.assertEqual([request.method for request in calls], ['POST','GET'])
+
+    def test_unsuccessful_run_preserves_previous_export(self):
+        from snowllm.benchmark import cli
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'rows.json'
+            out.write_bytes(b'[{"decode_tok_s":12}]\n')
+            for state in ('failed', 'cancelled', 'interrupted'):
+                with self.subTest(state=state), patch.object(cli.httpx, 'Client') as client, \
+                        patch('sys.stdout', new=io.StringIO()), patch('sys.stderr', new=io.StringIO()):
+                    request = client.return_value.__enter__.return_value.request
+                    request.return_value.json.side_effect = [
+                        {'id': 'run', 'state': 'queued'}, {'state': state, 'rows': []}]
+                    self.assertEqual(cli.main(['run', '--model-id', 'main', '--out', str(out)]), 1)
+                    self.assertEqual(out.read_bytes(), b'[{"decode_tok_s":12}]\n')
 
     def test_keyboard_interrupt_requests_cancellation(self):
         from snowllm.benchmark import cli

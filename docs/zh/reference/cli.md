@@ -185,7 +185,7 @@ snowllm bench cancel RUN_ID
 snowllm bench export RUN_ID --out result.json
 ```
 
-测试 WebUI 服务中已加载的模型。`--conc` 支持逗号分隔的并发档位，`--thinking` 支持 `auto|on|off`；`--detach` 后台运行，`--out` 在等待测试结束后导出标准结果行。`export --results-only` 仅导出结果行，否则导出完整记录。上述子命令支持 `--admin-host`、`--admin-port`、`--admin-url` 和 `--admin-api-key-file`。默认配置、独占行为和指标口径见 [Web UI 性能测试](../webui#benchmark)。原有 `benchmarks/bench_context.py`、`run.sh` 和 `perf_sweep.sh` 入口继续可用。
+测试 WebUI 服务中已加载的模型。`--conc` 支持逗号分隔的并发档位，`--thinking` 支持 `auto|on|off`；`--detach` 后台运行，`--out` 在测试成功完成后导出标准结果行。`export --results-only` 仅导出结果行，否则导出完整记录。上述子命令支持 `--admin-host`、`--admin-port`、`--admin-url` 和 `--admin-api-key-file`。默认配置、独占行为和指标口径见 [Web UI 性能测试](../webui#benchmark)。原有 `benchmarks/bench_context.py`、`run.sh` 和 `perf_sweep.sh` 入口继续可用。
 
 直接测试普通推理服务或外部 HTTP 服务时，可使用安装包自带的标准客户端：
 

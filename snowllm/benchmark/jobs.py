@@ -9,6 +9,8 @@ import subprocess
 import sys
 import uuid
 
+import httpx
+
 from .config import BenchmarkConfig
 from .provenance import model_identity, source_identity
 from ..auth import ADMIN_KEY_ENV, API_KEY_ENV
@@ -36,7 +38,7 @@ class BenchmarkJobs:
         self.cancel_requested = False
         for path in self.directory.glob('*/run.json'):
             try:
-                record = json.loads(path.read_text())
+                record = json.loads(path.read_text(encoding='utf-8'))
                 if record['state'] not in TERMINAL:
                     record.update(state='interrupted', finished_at=now(), error='service stopped during the benchmark')
                     write_json(path, record)
@@ -57,7 +59,7 @@ class BenchmarkJobs:
         if not (path / 'run.json').is_file():
             raise LookupError('unknown benchmark ID')
         result = (dict(self.current) if self.current and self.current['id'] == run_id
-                  else json.loads((path / 'run.json').read_text()))
+                  else json.loads((path / 'run.json').read_text(encoding='utf-8')))
         result['outdated'] = (path / 'results.json.outdated').exists()
         return result
 
@@ -76,7 +78,7 @@ class BenchmarkJobs:
     def detail(self, run_id):
         result = self.summary(run_id)
         path = self.path(run_id)
-        result['rows'] = json.loads((path / 'results.json').read_text()) if (path / 'results.json').exists() else []
+        result['rows'] = json.loads((path / 'results.json').read_text(encoding='utf-8')) if (path / 'results.json').exists() else []
         result['events'] = []
         if (path / 'events.jsonl').exists():
             for line in (path / 'events.jsonl').read_text(encoding='utf-8').splitlines():
@@ -191,12 +193,18 @@ class BenchmarkJobs:
         response = await self.manager.client.post(backend + '/worker/benchmark/' + endpoint,
                                                   json={'id': self.current['id'], **payload})
         if not response.is_success:
-            raise RuntimeError(response.json().get('detail', 'benchmark reservation failed'))
+            raise httpx.HTTPStatusError(response.json().get('detail', 'benchmark reservation failed'),
+                                        request=response.request, response=response)
+        return response.json()
+
+    async def lease_status(self, backend):
+        response = await self.manager.client.get(backend + '/worker/benchmark/status', timeout=5)
+        response.raise_for_status()
         return response.json()
 
     async def execute(self, config, backend):
         path = self.path(self.current['id'])
-        reserved = False
+        reserved = None
         try:
             await self.worker(backend, 'reserve', model_id=config.model_id,
                               instance=self.current['model'].get('instance'))
@@ -204,9 +212,7 @@ class BenchmarkJobs:
             while True:
                 if self.cancel_requested:
                     raise asyncio.CancelledError
-                response = await self.manager.client.get(backend + '/worker/benchmark/status', timeout=5)
-                response.raise_for_status()
-                if response.json()['idle']:
+                if (await self.lease_status(backend))['idle']:
                     break
                 await asyncio.sleep(.1)
             row = await self.worker(backend, 'begin')
@@ -245,6 +251,8 @@ class BenchmarkJobs:
         except asyncio.CancelledError:
             self.current['state'] = 'cancelled'
         except Exception as exc:
+            if reserved is None and isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409:
+                reserved = False
             self.current.update(state='failed', error=str(exc))
         finally:
             self.current['state_before_cleanup'] = self.current['state']
@@ -257,6 +265,9 @@ class BenchmarkJobs:
             await self.manager.stop_process(self.process)
             self.process = None
             try:
+                # The worker may have granted the reservation before its reply was lost.
+                if reserved is None:
+                    reserved = (await self.lease_status(backend))['id'] == self.current['id']
                 if reserved:
                     await self.worker(backend, 'release')
             except Exception as exc:

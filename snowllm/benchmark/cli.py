@@ -34,7 +34,7 @@ def parser():
             cmd.add_argument('--thinking', choices=('auto', 'on', 'off'), default='auto')
             cmd.add_argument('--label', default='')
             cmd.add_argument('--detach', action='store_true', help='return immediately with the run ID')
-            cmd.add_argument('--out', type=Path, help='export standard result rows after completion')
+            cmd.add_argument('--out', type=Path, help='export standard result rows after a successful run')
         if name == 'export':
             cmd.add_argument('--out', type=Path, required=True)
             cmd.add_argument('--results-only', action='store_true')
@@ -85,7 +85,7 @@ def main(argv=None):
                             previous = message
                         if result['state'] not in TERMINAL:
                             time.sleep(.5)
-                    if a.out:
+                    if a.out and result['state'] == 'completed':
                         a.out.parent.mkdir(parents=True, exist_ok=True)
                         a.out.write_text(json.dumps(result['rows'], indent=2) + '\n', encoding='utf-8')
             elif a.action == 'list':

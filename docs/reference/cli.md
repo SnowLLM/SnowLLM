@@ -191,7 +191,7 @@ snowllm bench cancel RUN_ID
 snowllm bench export RUN_ID --out result.json
 ```
 
-Tests models loaded in the Web UI service. `--conc` accepts comma-separated concurrency levels; `--thinking` accepts `auto|on|off`. `--detach` starts a background task; `run --out` exports standard result rows after waiting for completion. `export --results-only` exports rows instead of the full record. These subcommands accept `--admin-host`, `--admin-port`, `--admin-url` and `--admin-api-key-file`. See [Web UI benchmarks](../webui#benchmark) for defaults, exclusive execution and metrics. The existing `benchmarks/bench_context.py`, `run.sh` and `perf_sweep.sh` entries remain available.
+Tests models loaded in the Web UI service. `--conc` accepts comma-separated concurrency levels; `--thinking` accepts `auto|on|off`. `--detach` starts a background task; `run --out` exports standard result rows after a successful run. `export --results-only` exports rows instead of the full record. These subcommands accept `--admin-host`, `--admin-port`, `--admin-url` and `--admin-api-key-file`. See [Web UI benchmarks](../webui#benchmark) for defaults, exclusive execution and metrics. The existing `benchmarks/bench_context.py`, `run.sh` and `perf_sweep.sh` entries remain available.
 
 For an ordinary inference server or an external HTTP server, use the packaged standard client directly:
 
