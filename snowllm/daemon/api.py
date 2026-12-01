@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 
 from .host_metrics import host_sample
-from .manager import DaemonManager
+from .manager import DaemonManager, ModelDirectoryConflict
 from ..auth import authorized, inference_auth_failure, is_loopback, unauthorized
 from ..targets import Target
 from ..loading import LoadBatch, serving_model_row
@@ -240,11 +240,11 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
             raise HTTPException(400, str(exc))
 
     @app.get("/daemon/directories")
-    async def directories(path: str | None = None):
+    async def directories(path: str | None = None, nearest: bool = False):
         def browse():
             current = Path(path or manager.models_dir).expanduser().resolve()
             # A not-yet-created model root opens at its closest existing parent.
-            if path is None:
+            if path is None or nearest:
                 while not current.exists() and current.parent != current:
                     current = current.parent
             if not current.is_dir():
@@ -338,6 +338,8 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
     async def delete_model(body: ModelPath):
         try:
             return await manager.delete_model(body.path)
+        except ModelDirectoryConflict as exc:
+            return JSONResponse(status_code=409, content=dict(detail=str(exc), template=exc.template, paths=exc.paths))
         except (ValueError, OSError) as exc:
             raise HTTPException(409, str(exc))
 
@@ -346,6 +348,8 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
         try:
             changes = body.model_dump(exclude_unset=True)
             return manager.configure(changes.pop("models_dir", None), **changes)
+        except ModelDirectoryConflict as exc:
+            return JSONResponse(status_code=400, content=dict(detail=str(exc), template=exc.template, paths=exc.paths))
         except (OSError, ValueError) as exc:
             raise HTTPException(400, str(exc))
 

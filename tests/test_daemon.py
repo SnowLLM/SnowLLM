@@ -153,6 +153,18 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.manager.state, 'ready')
             self.assertEqual(self.manager.model, 'second')
 
+    async def test_directory_picker_can_start_at_existing_parent_of_missing_storage(self):
+        parent = Path(self.tmp.name).resolve()
+        missing = parent / 'new storage' / 'models'
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
+            response = await client.get('/daemon/directories', params={'path': str(missing), 'nearest': True})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['path'], str(parent))
+            response = await client.get('/daemon/directories', params={'path': str(missing)})
+            self.assertEqual(response.status_code, 400)
+        self.assertFalse(missing.parent.exists())
+
     async def test_offload_directory_save_override_and_clear(self):
         from snowllm.checkpoint.expert_cache import ExpertDiskCache
         from snowllm.config import disk_offload_directory

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 import json
 import io
 import os
 from contextlib import redirect_stdout
 from pathlib import Path
+import shutil
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -349,6 +352,103 @@ class ModelDirectoryManagerTests(unittest.IsolatedAsyncioTestCase):
             response = await client.put('/daemon/config', json={'models_dir': paths[1]})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()['models_dirs'], [paths[1]])
+
+    async def test_nested_roots_rejected_before_saving(self):
+        parent = self.roots[0]
+        alias = self.root / 'alias'
+        alias.symlink_to(parent, target_is_directory=True)
+        nested = alias / 'Tiny' / 'archive'
+        previous = self.manager.config_path.read_bytes()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(self.manager)),
+                                     base_url='http://127.0.0.1') as client:
+            for paths in ([parent, nested], [nested, parent]):
+                response = await client.put('/daemon/config', json={'models_dirs': list(map(str, paths))})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()['paths'], [str(nested.resolve()), str(parent)])
+                self.assertEqual(self.manager.config_path.read_bytes(), previous)
+                self.assertFalse(nested.exists())
+            siblings = [str(parent), str(parent) + '-backup']
+            response = await client.put('/daemon/config', json={'models_dirs': siblings})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['models_dirs'], siblings)
+
+    async def test_legacy_nested_root_blocks_only_ancestor_deletion(self):
+        root = self.roots[0]
+        target = root / 'Tiny'
+        nested = target / 'archive'
+        nested.mkdir(parents=True)
+        (target / 'model.gguf').touch()
+        kept = nested / 'weights.gguf'
+        kept.write_bytes(b'weights')
+        other = root / 'Other'
+        other.mkdir()
+        (other / 'model.gguf').touch()
+        paths = [str(root), str(nested)]
+        config.write_config(self.manager.config_path, {'models_dirs': paths})
+        manager = DaemonManager(self.manager.config_path)
+        self.addAsyncCleanup(manager.client.aclose)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(manager)),
+                                     base_url='http://127.0.0.1') as client:
+            self.assertEqual((await client.get('/daemon/status')).json()['models_dirs'], paths)
+            response = await client.post('/daemon/models/delete', json={'path': str(target)})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()['paths'], [str(target), str(nested)])
+            self.assertEqual(kept.read_bytes(), b'weights')
+            response = await client.post('/daemon/models/delete', json={'path': str(other)})
+            self.assertEqual(response.status_code, 200)
+            nested.rename(self.roots[1] / 'archive')
+            response = await client.put('/daemon/config', json={'models_dirs': list(map(str, self.roots))})
+            self.assertEqual(response.status_code, 200)
+            response = await client.post('/daemon/models/delete', json={'path': str(target)})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual((self.roots[1] / 'archive' / kept.name).read_bytes(), b'weights')
+
+    async def test_override_preserves_saved_roots_and_their_ancestors(self):
+        target = self.roots[0] / 'Tiny'
+        archive = target / 'archive'
+        archive.mkdir(parents=True)
+        weights = target / 'model.gguf'
+        weights.touch()
+        for settings in ({'models_dir': 'fast/Tiny'}, {'models_dirs': ['archive', 'fast/Tiny/archive']}):
+            config.write_config(self.manager.config_path, settings)
+            for override in (str(self.roots[0]), None):
+                with self.subTest(settings=settings, override=override), patch.dict(
+                        os.environ, SNOWLLM_MODELS=str(self.roots[0])):
+                    manager = DaemonManager(self.manager.config_path, models_dir=override)
+                    self.addAsyncCleanup(manager.client.aclose)
+                    with self.assertRaises(ValueError):
+                        await manager.delete_model(str(target))
+                    self.assertTrue(weights.exists())
+                    self.assertTrue(archive.exists())
+
+    async def test_configure_during_model_deletion(self):
+        target = self.roots[0] / 'Tiny'
+        target.mkdir()
+        (target / 'model.gguf').touch()
+        entered, resume = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        rmtree = shutil.rmtree
+
+        def paused_delete(path):
+            loop.call_soon_threadsafe(entered.set)
+            if not resume.wait(5):
+                raise TimeoutError('test did not release deletion')
+            rmtree(path)
+
+        with patch('snowllm.daemon.manager.shutil.rmtree', side_effect=paused_delete):
+            deletion = asyncio.create_task(self.manager.delete_model(str(target)))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                previous = self.manager.config_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'deletion'):
+                    self.manager.configure(str(target / 'new-root'))
+                self.assertFalse((target / 'new-root').exists())
+                self.assertEqual(self.manager.config_path.read_bytes(), previous)
+            finally:
+                resume.set()
+                await deletion
+        self.assertFalse(target.exists())
+        self.manager.configure(str(self.roots[1]))
 
     async def test_spawn_propagates_roots_to_children(self):
         with patch('snowllm.daemon.manager.subprocess.Popen') as spawn:

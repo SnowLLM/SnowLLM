@@ -1,4 +1,6 @@
 {
+  "Cannot save. Model directory \"{0}\" is inside \"{1}\". Choose separate directories.": "Cannot save. Model directory \"{0}\" is inside \"{1}\". Choose separate directories.",
+  "Cannot delete \"{0}\". It contains the configured model directory \"{1}\". To keep that directory, move it outside \"{0}\" and update the model directory settings.": "Cannot delete \"{0}\". It contains the configured model directory \"{1}\". To keep that directory, move it outside \"{0}\" and update the model directory settings.",
   "{0} legacy": "{0} legacy",
   "Exit fullscreen": "Exit fullscreen",
   "GPU power": "GPU power",

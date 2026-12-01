@@ -19,6 +19,7 @@ let status = null, recipes = [], recipeTypes = {}, localModels = [], page = 'wor
 const pages = {workspace: 'Overview', models: 'Models', chat: 'Chat', benchmark: 'Benchmark', tasks: 'Tasks', settings: 'Settings'};
 let bundleCatalog = false;
 let toastTimer, directoryTarget = '', directoryData = null;
+let directoryRequest = 0;
 let polling = false, catalogLoading = false, modelRoot = null, lastDownloadExit = null;
 let catalogRequest = 0;
 let logRequest = 0;
@@ -373,7 +374,11 @@ async function api(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...options.headers } });
   if (!response.ok) {
     let detail = t("Request failed ({0})", response.status);
-    try { const value = await response.json(); detail = typeof value.detail === 'string' ? value.detail : JSON.stringify(value.detail || value.error || value); } catch { /* Non-JSON upstream. */ }
+    try {
+      const value = await response.json();
+      if (value.template && Array.isArray(value.paths)) detail = t(value.template, ...value.paths);
+      else detail = typeof value.detail === 'string' ? value.detail : JSON.stringify(value.detail || value.error || value);
+    } catch { /* Non-JSON upstream. */ }
     throw new Error(detail);
   }
   return response.json();
@@ -1295,23 +1300,38 @@ async function storageSpace() {
   try { const data = await api('/daemon/directories'); $('disk-free').textContent = bytes(data.free_bytes); }
   catch { $('disk-free').textContent = t("Unavailable"); }
 }
-async function browseDirectory(path) {
-  $('directory-error').hidden = true; $('select-directory').disabled = true;
+async function browseDirectory(path, nearest = false) {
+  const request = ++directoryRequest;
+  directoryData = null;
+  $('directory-up').disabled = true;
+  $('select-directory').disabled = true;
+  $('directory-error').hidden = true;
+  $('directory-path').value = path || '';
+  $('directory-list').replaceChildren();
+  $('directory-space').textContent = '';
+  const query = new URLSearchParams();
+  if (path) query.set('path', path);
+  if (nearest) query.set('nearest', 'true');
   try {
-    directoryData = await api('/daemon/directories' + (path ? `?path=${encodeURIComponent(path)}` : ''));
+    const data = await api('/daemon/directories?' + query);
+    if (request !== directoryRequest) return;
+    directoryData = data;
     $('directory-path').value = directoryData.path; $('directory-space').textContent = t("{0} free", bytes(directoryData.free_bytes));
-    $('directory-up').disabled = directoryData.parent === directoryData.path; $('directory-list').replaceChildren();
+    $('directory-up').disabled = directoryData.parent === directoryData.path;
     for (const folder of directoryData.directories) { const button = element('button', '', `▱  ${folder.name}`); button.addEventListener('click', () => browseDirectory(folder.path)); $('directory-list').append(button); }
     if (!directoryData.directories.length) $('directory-list').append(element('p', 'empty-state', t("No subdirectories.")));
     $('select-directory').disabled = false;
-  } catch (error) { $('directory-error').hidden = false; $('directory-error').textContent = error.message; }
+  } catch (error) {
+    if (request !== directoryRequest) return;
+    $('directory-error').hidden = false; $('directory-error').textContent = error.message;
+  }
 }
 function storagePaths(value) { return value.split(/\r?\n/).map(path => path.trim()).filter(Boolean); }
 function openDirectory(target) {
   directoryTarget = target;
   const field = $(target === 'models-dir-add' ? 'models-dir' : target);
   const value = target.startsWith('models-dir') ? storagePaths(field.value)[0] : field.value;
-  $('directory-dialog').showModal(); browseDirectory(value || undefined);
+  $('directory-dialog').showModal(); browseDirectory(value, target.startsWith('models-dir'));
 }
 function storeChatDrafts() {
   try {

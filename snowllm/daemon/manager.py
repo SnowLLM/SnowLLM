@@ -25,6 +25,13 @@ from ..config import (models_directory, models_directories, normalize_model_dire
 from .tasks import TaskQueue
 
 
+class ModelDirectoryConflict(ValueError):
+    def __init__(self, template, *paths):
+        self.template = template
+        self.paths = list(map(str, paths))
+        super().__init__(template.format(*self.paths))
+
+
 class DaemonManager:
     def __init__(self, config: Path, load_timeout: float = 600,
                  models_dir: str | list[str] | None = None):
@@ -145,6 +152,8 @@ class DaemonManager:
         updated = dict(self.config)
         directories = settings.pop('models_dirs', None)
         if directories is not None or directory is not None:
+            if self.storage_busy:
+                raise ValueError("wait for model deletion to finish before changing model directories")
             if directories is not None and not isinstance(directories, list):
                 raise ValueError('models_dirs must be a list of paths')
             paths = normalize_model_directories(directories if directories is not None else directory,
@@ -152,7 +161,13 @@ class DaemonManager:
             if directories is not None and directory is not None and normalize_model_directories(
                     directory, self.config_path.parent)[0] != paths[0]:
                 raise ValueError('models_dir must match the first models_dirs entry')
+            roots = set(paths)
             for path in paths:
+                for parent in path.parents:
+                    if parent in roots:
+                        raise ModelDirectoryConflict(
+                            'Cannot save. Model directory "{0}" is inside "{1}". Choose separate directories.',
+                            path, parent)
                 if path.exists() and not path.is_dir():
                     raise ValueError(f'model directory is not a directory: {path}')
             path = paths[0]
@@ -649,9 +664,17 @@ class DaemonManager:
             roots = [Path(value).resolve() for value in self.models_dirs]
             root = roots[0]
             target = Path(path).expanduser().absolute()
-            if target.is_symlink() or target.resolve().parent not in roots or target.resolve() in roots:
+            saved = self.config.get('models_dirs') or self.config.get('models_dir') or '~/models'
+            protected = set(roots).union(normalize_model_directories(saved, self.config_path.parent))
+            if target.is_symlink() or target.resolve().parent not in roots or target.resolve() in protected:
                 raise ValueError("only model directories directly inside model storage can be deleted; symlinks are excluded")
             target = target.resolve()
+            for storage in sorted(protected):
+                if target in storage.parents:
+                    raise ModelDirectoryConflict(
+                        'Cannot delete "{0}". It contains the configured model directory "{1}". '
+                        'To keep that directory, move it outside "{0}" and update the model directory settings.',
+                        target, storage)
             if self.config_path == target or target in self.config_path.parents:
                 raise ValueError("the daemon configuration directory cannot be deleted")
             if not target.is_dir():

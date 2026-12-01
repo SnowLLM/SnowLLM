@@ -1,4 +1,6 @@
 {
+  "Cannot save. Model directory \"{0}\" is inside \"{1}\". Choose separate directories.": "无法保存。模型库“{0}”位于另一个模型库“{1}”内。请选择互不包含的目录。",
+  "Cannot delete \"{0}\". It contains the configured model directory \"{1}\". To keep that directory, move it outside \"{0}\" and update the model directory settings.": "无法删除“{0}”。其中包含已配置的模型库“{1}”。如需保留该库，请先将它移出“{0}”，再更新模型库设置。",
   "{0} legacy": "{0} 旧版",
   "Exit fullscreen": "退出全屏",
   "GPU power": "GPU 功耗",

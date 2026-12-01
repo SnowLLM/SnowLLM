@@ -21,6 +21,7 @@ export function setLanguage(value) {
 }
 export function t(key, ...values) {
   const text = packs[locale()]?.[key] ?? packs.en?.[key] ?? key;
+  if (!values.length) return text;
   return text.replace(/\{(\d+)\}/g, (_, index) => String(values[Number(index)] ?? ''));
 }
 export function translatePage() {
