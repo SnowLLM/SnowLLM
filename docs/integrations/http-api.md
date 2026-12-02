@@ -30,7 +30,13 @@ flags, key files and HTTPS.
 
 ## First request
 
-Load a model first. Replace `model` with its ID from `GET /v1/models`.
+Once your model is ready, list the IDs on the inference port:
+
+```sh
+curl http://127.0.0.1:8000/v1/models
+```
+
+Copy the desired `id` from the `data` array into the request's `model` field, preserving its spelling and case. For example, the `qwen3.8-flash-next-q3-k-xl` recipe serves `Qwen3.8-Flash-Next` by default:
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -38,6 +44,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen3.8-Flash-Next","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
+For a complete client configuration, see [OpenCode](./opencode).
 
 ## YaRN model aliases
 

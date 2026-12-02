@@ -18,6 +18,7 @@ function docsTheme(messages: Record<string, string>, prefix = ''): DefaultTheme.
       ] },
       { text: text('integrations'), items: [
         { text: 'pi.dev', link: prefix + '/integrations/pi' },
+        { text: 'OpenCode', link: prefix + '/integrations/opencode' },
         item('httpApi', '/integrations/http-api'),
         { text: 'MinerU', link: prefix + '/integrations/mineru' },
       ] },

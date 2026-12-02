@@ -26,7 +26,13 @@
 
 ## 第一个请求 {#first-request}
 
-先加载模型，再将 `model` 替换为 `GET /v1/models` 返回的模型 ID。
+模型就绪后，在推理端口查询可用的模型 ID：
+
+```sh
+curl http://127.0.0.1:8000/v1/models
+```
+
+从返回的 `data` 数组中找到要用的模型，将它的 `id` 原样填入请求的 `model` 字段，保留大小写。例如，用 `qwen3.8-flash-next-q3-k-xl` 配方启动时，默认模型 ID 是 `Qwen3.8-Flash-Next`：
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -34,6 +40,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen3.8-Flash-Next","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
+完整的客户端配置示例见 [OpenCode](./opencode)。
 
 ## YaRN 模型别名 {#yarn-model-aliases}
 
