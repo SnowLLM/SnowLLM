@@ -2,6 +2,8 @@
 import asyncio
 import gc
 import logging
+import os
+import sys
 import time
 import traceback
 import uuid
@@ -465,6 +467,13 @@ class ModelRegistry:
             p, args, path, recipe = cli.prepare([source, *options], managed=True)
         except SystemExit as exc:
             raise ValueError('invalid model load options') from exc
+        if (args.enable_profiler and sys.platform == 'linux' and torch.version.hip
+                and os.environ.get('HSA_TOOLS_DISABLE_REGISTER') == '1'):
+            raise ValueError(
+                'ROCm profiling requires tool registration at worker startup. '
+                'Unload all models and load the model with profiling enabled first, '
+                'or restart the Web UI with HSA_TOOLS_DISABLE_REGISTER=0.'
+            )
         if recipe and getattr(recipe, 'runtime', 'llm') == 'mineru' and any(
             item.state and getattr(item.state.engine, 'mineru', None) is not None
             for item in self.records.values()

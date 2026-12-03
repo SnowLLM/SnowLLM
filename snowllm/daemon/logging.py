@@ -14,7 +14,7 @@ class PollingAccessFilter(logging.Filter):
         if not isinstance(path, str) or not isinstance(status, int) or method != 'GET' or not 200 <= status < 300:
             return True
         path = path.partition('?')[0]
-        return (path not in {'/daemon/status', '/daemon/host-metrics', '/daemon/metrics', '/daemon/logs', '/worker/status', '/health', '/metrics',
+        return (path not in {'/daemon/status', '/daemon/host-metrics', '/daemon/resource-history', '/daemon/metrics', '/daemon/logs', '/worker/status', '/health', '/metrics',
                              '/daemon/benchmarks'}
                 and re.fullmatch(r'/daemon/benchmarks/[a-f0-9]{32}', path) is None)
 

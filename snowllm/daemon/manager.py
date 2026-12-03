@@ -15,13 +15,16 @@ import sys
 import uuid
 
 import httpx
+from .._rocm import profiler_requested
 from ..auth import ADMIN_KEY_ENV, API_KEY_ENV
 from ..updates import Update
 from ..errors import is_capacity_error
+from ..defaults import DEFAULT_PROFILER_DIR
 from ..telemetry import Telemetry, enabled as telemetry_enabled, announce_opt_out
 from ..config import (models_directory, models_directories, normalize_model_directories,
                       read_config, write_config, recipes_source, disk_offload_directory,
                       library_path, bundled_library_path, DEFAULT_RECIPES_URL)
+from .host_metrics import ResourceHistory
 from .tasks import TaskQueue
 
 
@@ -44,6 +47,7 @@ class DaemonManager:
             write_config(self.config_path, self.config)
         self.load_timeout = load_timeout
         self.inference_url = "http://127.0.0.1:8000"
+        self.inference_auth_enabled = False
         self.models_override = models_dir
         self.process = None
         self.download = None
@@ -78,6 +82,10 @@ class DaemonManager:
         self.closing = False
         self.storage_busy = False
         self.telemetry = None
+        self.resource_history = ResourceHistory(
+            self.config.get("record_resource_history", False),
+            path=self.config_path.with_suffix(".resource-history.json"),
+        )
         self.jobs = TaskQueue()
         from ..benchmark.jobs import BenchmarkJobs
         self.benchmarks = BenchmarkJobs(self)
@@ -132,7 +140,7 @@ class DaemonManager:
         return dict(tasks=self.task_snapshot(), benchmark=(dict(id=self.benchmarks.current['id'], state=self.benchmarks.current['state'])
                                if self.benchmarks.busy else None), load_advice=self.load_advice, process_config=self.process_config, memory=self.memory, queues=self.queues, target_errors=self.target_errors, cancel_requested=self.cancel_requested, models=self.models, default_model=self.default_model, operation=self.operation, last_load=self.last_load, runtime_config=self.runtime_config, update=asdict(self.update), state=self.state, model=self.model, error=self.error,
                     error_kind="capacity" if self.error and is_capacity_error(self.error) else None,
-                    inference_url=self.inference_url,
+                    inference_url=self.inference_url, inference_auth_enabled=self.inference_auth_enabled,
                     active_requests=self.active, models_dir=str(directory),
                     models_dirs=list(map(str, directories)),
                     disk_offload_dir=str(offload) if offload else None,
@@ -145,6 +153,8 @@ class DaemonManager:
                     saved_recipes_url=self.config.get("recipes_url"),
                     library_path=library or bundled_library_path(), library_path_source=lib_source,
                     saved_library_path=self.config.get("library_path"),
+                    enable_profiler=self.config.get("enable_profiler", False),
+                    profiler_dir_override=os.environ.get("SNOWLLM_TORCH_PROFILER_DIR") or None,
                     pid=self.process.pid if self.process else None,
                     download=(dict(recipe=self.download_recipe, pid=self.download.pid,
                                    exit_code=self.download.poll(), progress=progress, log=str(self.download_log))
@@ -183,6 +193,11 @@ class DaemonManager:
             else:
                 updated['models_dirs'] = list(map(str, paths))
         for key, value in settings.items():
+            if key in ("enable_profiler", "record_resource_history"):
+                if not isinstance(value, bool):
+                    raise ValueError(f"{key} must be a boolean")
+                updated[key] = value
+                continue
             if key == "library_path" and (self.backend or self.jobs.busy) and value != self.config.get(key):
                 raise ValueError("unload all models before changing the kernel library")
             if key not in ("recipes_url", "library_path", "disk_offload_dir"):
@@ -209,6 +224,7 @@ class DaemonManager:
             updated[key] = value
         write_config(self.config_path, updated)
         self.config = updated
+        self.resource_history.set_enabled(updated.get("record_resource_history", False))
         return self.status()
 
     def read_log(self, download=False):
@@ -259,6 +275,9 @@ class DaemonManager:
             env.pop("SNOWLLM_DOWNLOAD_PROGRESS", None)
         command = [sys.executable, "-m", "snowllm.cli", *args]
         if args and args[0] != 'pull':
+            if self.config.get("enable_profiler"):
+                env["SNOWLLM_TORCH_PROFILER_DIR"] = env.get("SNOWLLM_TORCH_PROFILER_DIR") or DEFAULT_PROFILER_DIR
+                env.pop("HSA_TOOLS_DISABLE_REGISTER", None)
             command.append('--managed-worker')
             wrapper = Path.home() / 'withgpu' / 'withgpu'
             if wrapper.is_file():
@@ -547,14 +566,17 @@ class DaemonManager:
               '(hide with SNOWLLM_NO_LOAD_ADVICE=1)', flush=True)
         return self.load_advice
 
-    async def _start_shared_worker(self):
+    async def _start_shared_worker(self, *, enable_profiler=False):
         self.state = 'loading'
         self.shared_worker = False
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         self.backend = f'http://127.0.0.1:{port}'
-        self.process = self.spawn(['--host', '127.0.0.1', '--port', str(port)], self.log_path)
+        args = ['--host', '127.0.0.1', '--port', str(port)]
+        if enable_profiler:
+            args.append('--enable-profiler')
+        self.process = self.spawn(args, self.log_path)
         self._has_inference_log = True
         try:
             deadline = asyncio.get_running_loop().time() + self.load_timeout
@@ -612,7 +634,9 @@ class DaemonManager:
     async def _model_operation(self, kind, payload):
         try:
             if not self.backend or not self.process or self.process.poll() is not None:
-                await self._start_shared_worker()
+                entries = payload.get('models', [payload]) if kind == 'load' else ()
+                await self._start_shared_worker(
+                    enable_profiler=any(profiler_requested(item['options']) for item in entries))
             endpoint = 'load-many' if kind == 'load' and 'models' in payload else kind
             if kind == 'load':
                 payload = {**payload, 'timeout': self.load_timeout}
@@ -732,6 +756,7 @@ class DaemonManager:
 
     async def close(self):
         self.closing = True
+        await self.resource_history.close()
         await self.jobs.close()
         await self.benchmarks.close()
         if self.task and not self.task.done():

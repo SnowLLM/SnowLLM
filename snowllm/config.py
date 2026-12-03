@@ -35,6 +35,9 @@ def read_config(path: Path | None = None) -> dict:
         if not isinstance(values['models_dirs'], list):
             raise ValueError(f'models_dirs in {path} must be a list of paths')
         _model_paths(values['models_dirs'], 'models_dirs')
+    for key in ("enable_profiler", "record_resource_history"):
+        if key in values and not isinstance(values[key], bool):
+            raise ValueError(f"{key} in {path} must be a boolean")
     for key in ("recipes_url", "library_path", "disk_offload_dir"):
         if values.get(key) is not None and (not isinstance(values[key], str) or not values[key].strip()):
             raise ValueError(f"{key} in {path} must be a non-empty string or null")

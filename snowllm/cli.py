@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from . import term
 from ._version import __version__
 from ._platform import release_device_cache
-from .defaults import DEFAULT_GPU_UTIL, DEFAULT_PREFILL_CHUNK
+from .defaults import DEFAULT_GPU_UTIL, DEFAULT_PREFILL_CHUNK, DEFAULT_PROFILER_DIR
 from .telemetry import enabled as telemetry_enabled
 from .memory_report import current as memory_report, startup_report
 
@@ -582,7 +582,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--enable-profiler", action="store_true", default=bool(profile_dir),
                    help='Enable torch profiling controlled by POST /start_profile and /stop_profile.')
     g.add_argument("--profiler-dir", "--profile-dir", dest="profile_dir", action=_ProfilerDirectory,
-                   default=profile_dir or "~/.cache/snowllm/profiler", metavar="DIR",
+                   default=profile_dir or DEFAULT_PROFILER_DIR, metavar="DIR",
                    help='Directory for traces captured via profiling endpoints.')
     g.add_argument("--stats-interval", type=float, default=10.0, metavar="SECONDS",
                    help='Seconds between throughput logs; 0 disables logs.')

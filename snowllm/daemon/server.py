@@ -54,6 +54,7 @@ async def serve(manager, *, host, port, admin_host, admin_port, api_key=None, ad
                 admin_url=None, browser=None):
     validate_listener_keys(admin_key, api_key)
     manager.inference_url = advertised_url(host, port)
+    manager.inference_auth_enabled = api_key is not None
     log_config = access_log_config()
     servers = [
         Listener(uvicorn.Config(create_inference_app(manager, api_key=api_key), host=host, port=port,
@@ -90,6 +91,7 @@ async def serve(manager, *, host, port, admin_host, admin_port, api_key=None, ad
                 raise RuntimeError("a daemon listener stopped during startup")
             await asyncio.sleep(.01)
         manager.start_telemetry()
+        manager.resource_history.start()
         browser_url = admin_url or advertised_url(admin_host, admin_port)
         print(f"SnowLLM inference API: {manager.inference_url}/v1", flush=True)
         print(f"SnowLLM Web UI / management: {browser_url}", flush=True)

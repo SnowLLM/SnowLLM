@@ -7,6 +7,10 @@ from pathlib import Path
 import sys
 
 
+def profiler_requested(args) -> bool:
+    return any(arg.split('=', 1)[0] in ('--enable-profiler', '--profile-dir') for arg in args)
+
+
 def configure_kpack_search() -> None:
     # ROCm's loader accepts absolute Torch archives via PATH_PREFIX, preserving
     # built-in paths. Mixing other libraries can shadow kernels on older loaders.

@@ -9,6 +9,7 @@ import sys
 from ctypes import POINTER, c_char_p, c_float, c_int, c_int64, c_void_p
 
 from ._platform import HIP_RUNTIME_GLOBS, WINDOWS, WINDOWS_PAGEFILE_HINT, hip_runtimes
+from ._rocm import profiler_requested
 from .errors import SnowLLMError
 
 if sys.platform == "win32":
@@ -19,8 +20,9 @@ if sys.platform == "win32":
 
 _PROFILER_ENV = ("SNOWLLM_TRACE", "SNOWLLM_TORCH_PROFILER_DIR", "HSA_TOOLS_LIB", "ROCP_TOOL_LIBRARIES",
                  "ROCPROFILER_REGISTER_LIBRARY", "ROCPROF_KERNEL_TRACE")
-# Managed workers can enable profiling on a later model load.
-if not (any(a.split('=', 1)[0] in ('--enable-profiler', '--profile-dir', '--managed-worker') for a in sys.argv)
+# ROCr can spin at idle after rocprofiler registers its queue signals.
+if not (profiler_requested(sys.argv)
+        or (sys.platform != 'linux' and '--managed-worker' in sys.argv)
         or any(os.environ.get(v) for v in _PROFILER_ENV)):
     os.environ.setdefault("HSA_TOOLS_DISABLE_REGISTER", "1")
 

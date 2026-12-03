@@ -6,13 +6,14 @@ import { createResourceCharts } from './resource-charts.js';
 import { renderLogs } from './logs.js';
 import { modelLoadCommand } from './commands.js';
 import { writeClipboard } from './clipboard.js';
+import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
 import { createTaskUI } from './tasks.js';
 import { renderMarkdown } from './markdown.js';
 
 const $ = (id) => document.getElementById(id);
 const stateLabels = () => ({ queued: t("Queued"), skipped: t("Not attempted"), unloading: t("Unloading"), idle: t("Idle"), draining: t("Finishing requests"), loading: t("Loading"), ready: t("Ready"), failed: t("Failed") });
-let savedRecipesUrl, savedLibraryPath;
+let savedRecipesUrl, savedLibraryPath, savedProfilerEnabled;
 let benchmarkUI = null;
 let taskUI = null;
 let status = null, recipes = [], recipeTypes = {}, localModels = [], page = 'workspace';
@@ -417,6 +418,36 @@ function newSession() {
 async function copyText(text) {
   try { await writeClipboard(text); toast(t('Copied')); } catch { toast(t('Copy failed')); }
 }
+function copyButton(className, label, text) {
+  const button = element('button', `button secondary icon-button ${className}`);
+  button.type = 'button';
+  button.dataset.icon = 'copy';
+  button.dataset.i18nAriaLabel = label;
+  button.setAttribute('aria-label', t(label));
+  button.addEventListener('click', () => copyText(text));
+  return button;
+}
+function renderClientConfig() {
+  if (!$('client-config-panel').open) return;
+  const ready = (status?.models || []).filter(row => row.state === 'ready');
+  const ids = [...new Set(ready.flatMap(row => row.aliases || []))];
+  const defaultRow = ready.find(row => row.id === status?.default_model);
+  const defaultId = defaultRow?.aliases?.[0] || ids[0];
+  const metadata = new Map(aliases.map(model => [model.id, model]));
+  const client = $('client-config-kind').selectedOptions[0];
+  const config = clientConfig(client.value, {
+    baseURL: $('api-url').value || 'http://127.0.0.1:8000/v1',
+    models: ids.map(id => metadata.get(id) || {id}), defaultId,
+    authenticated: status?.inference_auth_enabled === true,
+  }, t);
+  $('client-config-empty').hidden = ids.length > 0;
+  $('client-config-destination').hidden = !client.dataset.file;
+  $('client-config-file').textContent = client.dataset.file || '';
+  $('client-config-form').hidden = Boolean(client.dataset.file);
+  const output = $('client-config-output');
+  const contents = (typeof config === 'string' ? config : JSON.stringify(config, null, 2)) + '\n';
+  if (output.textContent !== contents) output.textContent = contents;
+}
 function renderEffectiveSettings(container, config) {
   container.replaceChildren();
   if (!config) { container.append(element('div', 'muted', '—')); return; }
@@ -688,15 +719,19 @@ function renderStatus(next) {
     ? t('SNOWLLM_MOE_CACHE_DIRS sets the expert cache location to {0}', next.moe_cache_dirs_override) : '';
   const savedUrl = next.saved_recipes_url ?? (recipeOverride ? $('recipes-url').placeholder : next.recipes_url || '');
   const savedLib = next.saved_library_path || '';
+  const profilerEnabled = Boolean(next.enable_profiler);
   if (document.activeElement !== $('recipes-url') && savedRecipesUrl !== savedUrl) $('recipes-url').value = savedUrl;
   if (document.activeElement !== $('library-path') && savedLibraryPath !== savedLib) $('library-path').value = savedLib;
+  if (savedProfilerEnabled !== profilerEnabled) $('enable-profiler').checked = profilerEnabled;
   $('library-path').placeholder = !libraryOverride && next.library_path_source === 'default' && next.library_path
     ? t("Bundled: {0}", next.library_path) : t("Bundled kernels (default)");
   savedRecipesUrl = savedUrl; savedLibraryPath = savedLib;
+  savedProfilerEnabled = profilerEnabled;
   for (const [id, overridden, source, effective] of [
     ['storage-override', modelOverride, next.models_dir_source === 'environment' ? 'SNOWLLM_MODELS / SNOWLLM_MODEL_DIRS' : '--models-dir / --models-dirs', (next.models_dirs || [next.models_dir]).join('; ')],
     ['recipes-override', recipeOverride, 'SNOWLLM_RECIPES_URL', next.recipes_url],
     ['library-override', libraryOverride, 'SNOWLLM_LIB', next.library_path],
+    ['profiling-override', Boolean(next.profiler_dir_override), 'SNOWLLM_TORCH_PROFILER_DIR', next.profiler_dir_override],
   ]) {
     $(id).hidden = !overridden;
     $(id).textContent = overridden ? t("{0} overrides this setting. Effective value: {1}", source, effective) : '';
@@ -737,6 +772,7 @@ function renderStatus(next) {
     saveConversation();
   }
   renderChatModels();
+  renderClientConfig();
   controls();
 }
 async function refreshStatus() {
@@ -751,6 +787,7 @@ async function refreshAliases() {
     aliases = result.data || [];
     renderChatModels();
     updateThinkingLevels();
+    renderClientConfig();
   } catch { if (request === aliasRequest) { aliases = []; updateThinkingLevels(); } }
 }
 function updateThinkingLevels() {
@@ -771,7 +808,7 @@ function renderChatStats() {
   $('chat-prefill').textContent = rate(metrics?.prefill_tok_s);
   $('chat-decode').textContent = rate(metrics?.decode_tok_s);
 }
-const refreshResources = createResourceCharts($('resource-toggle'), $('resource-charts'), api, t);
+const refreshResources = createResourceCharts($('resource-toggle'), $('resource-charts'), api, t, toast);
 async function refreshMetrics() {
   const ready = status?.state === 'ready';
   let data = null;
@@ -1261,21 +1298,33 @@ function settingValue(key, value, spec) {
   if (typeof value === 'boolean') return t(value ? 'On' : 'Off');
   return String(value);
 }
-let visibleSpecTip;
-function hideSpecTip() {
-  if (visibleSpecTip) visibleSpecTip.hidden = true;
-  visibleSpecTip = null;
+let visibleHelpTip;
+function hideHelpTip() {
+  if (visibleHelpTip) visibleHelpTip.hidden = true;
+  visibleHelpTip = null;
 }
 document.addEventListener('pointerdown', event => {
-  if (!visibleSpecTip?.parentElement.contains(event.target)) hideSpecTip();
+  if (!visibleHelpTip?.parentElement.contains(event.target)) hideHelpTip();
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && visibleSpecTip?.isConnected) {
-    hideSpecTip();
+  if (event.key === 'Escape' && visibleHelpTip?.isConnected) {
+    hideHelpTip();
     event.preventDefault();
     event.stopPropagation();
   }
 }, true);
+function bindHelpTip(group, button, tip) {
+  function show() {
+    hideHelpTip();
+    visibleHelpTip = tip;
+    tip.hidden = false;
+  }
+  for (const event of ['pointerenter', 'focus', 'click']) button.addEventListener(event, show);
+  group.addEventListener('pointerleave', () => {
+    if (visibleHelpTip === tip && document.activeElement !== button) hideHelpTip();
+  });
+  button.addEventListener('blur', () => { if (visibleHelpTip === tip) hideHelpTip(); });
+}
 function specCaption(caption, fieldId, helpKey = caption) {
   const group = element('span', 'spec-caption');
   const label = element('label', '', t(caption));
@@ -1288,16 +1337,7 @@ function specCaption(caption, fieldId, helpKey = caption) {
   tip.setAttribute('role', 'tooltip');
   tip.hidden = true;
   button.setAttribute('aria-describedby', tip.id);
-  function show() {
-    hideSpecTip();
-    visibleSpecTip = tip;
-    tip.hidden = false;
-  }
-  for (const event of ['pointerenter', 'focus', 'click']) button.addEventListener(event, show);
-  group.addEventListener('pointerleave', () => {
-    if (visibleSpecTip === tip && document.activeElement !== button) hideSpecTip();
-  });
-  button.addEventListener('blur', () => { if (visibleSpecTip === tip) hideSpecTip(); });
+  bindHelpTip(group, button, tip);
   group.append(label, button, tip);
   return group;
 }
@@ -1480,12 +1520,7 @@ function messageNode(message, attempt = false) {
   function update() {
     if (renderedContent !== message.content) {
       if (message.role === 'user') content.textContent = message.content;
-      else renderMarkdown(content, message.content, code => {
-        const copy = element('button', 'button secondary code-copy', t('Copy code'));
-        copy.type = 'button';
-        copy.addEventListener('click', () => copyText(code));
-        return copy;
-      });
+      else renderMarkdown(content, message.content, code => copyButton('code-copy', 'Copy code', code));
       renderedContent = message.content;
     }
     if (renderedReasoning !== (message.reasoning || '')) {
@@ -1499,10 +1534,7 @@ function messageNode(message, attempt = false) {
     if (status) result.append(element('p', message.outcome === 'length' ? 'message-notice' : 'message-error', status));
     if (message.stats) result.append(element('div', 'chat-token-line', message.stats));
     if (message.role === 'assistant' && message.content) {
-      const copy = element('button', 'button secondary answer-copy', t('Copy answer'));
-      copy.type = 'button';
-      copy.addEventListener('click', () => copyText(message.content));
-      actions.prepend(copy);
+      actions.prepend(copyButton('answer-copy', 'Copy answer', message.content));
     }
   }
   function markAttempt() {
@@ -1686,6 +1718,9 @@ $('language').addEventListener('change', () => {
 $('api-address').textContent = t("Connecting\u2026"); $('api-url').value = '';
 $('copy-api').addEventListener('click', () => copyApi());
 document.querySelectorAll('[data-copy-api]').forEach(button => button.addEventListener('click', () => copyApi(button.dataset.copyApi)));
+$('client-config-panel').addEventListener('toggle', renderClientConfig);
+$('client-config-kind').addEventListener('input', renderClientConfig);
+$('copy-client-config').addEventListener('click', () => copyText($('client-config-output').textContent));
 window.addEventListener('hashchange', navigate);
 $('open-load-dialog').addEventListener('click', () => openModelLoader());
 $('open-load-from-chat').addEventListener('click', () => openModelLoader());
@@ -1770,6 +1805,15 @@ $('download-logs-button').addEventListener('click', () => action($('download-log
 $('storage-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { const paths = storagePaths($('models-dir').value); const settings = paths.length > 1 ? { models_dirs: paths } : { models_dir: paths[0] || '' }; renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) })); await refreshCatalog(false); toast(['command-line', 'environment'].includes(status.models_dir_source) ? t("Directory saved to JSON. The startup override is still active.") : t("Model directory saved")); }); });
 $('recipes-settings-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ recipes_url: $('recipes-url').value.trim() || null }) })); await refreshCatalog(true); toast(status.recipes_url_source === 'environment' ? t("Catalogue saved. SNOWLLM_RECIPES_URL still overrides it.") : t("Catalogue saved")); }); });
 $('library-settings-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ library_path: $('library-path').value.trim() || null }) })); toast(status.library_path_source === 'environment' ? t("Library saved. SNOWLLM_LIB still overrides it.") : t("Library saved for the next model load")); }); });
+bindHelpTip($('profiling-caption'), $('profiling-help'), $('profiling-tooltip'));
+$('profiling-settings-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  action(event.submitter, async () => {
+    const settings = { enable_profiler: $('enable-profiler').checked };
+    renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) }));
+    toast(t('Profiling setting saved'));
+  });
+});
 $('offload-dir-form').addEventListener('submit', (event) => {
   event.preventDefault();
   action(event.submitter, async () => {

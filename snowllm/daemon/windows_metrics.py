@@ -107,7 +107,7 @@ def _physical_disk(name):
         kernel.CloseHandle(handle)
 
 
-def sample_windows(sample, include_gpu, *, integrated_only=False):
+def sample_windows(sample, include_gpu, *, integrated_only=False, include_disks=True):
     times = sensor_read(psutil.cpu_times) if psutil else None
     if times is not None:
         sample['cpu'] = {'total': times.user + times.system + times.idle, 'idle': times.idle}
@@ -115,7 +115,7 @@ def sample_windows(sample, include_gpu, *, integrated_only=False):
     if memory is not None and memory.ullTotalPhys:
         sample['ram_total_gib'] = memory.ullTotalPhys / 2**30
         sample['ram_used_gib'] = (memory.ullTotalPhys - memory.ullAvailPhys) / 2**30
-    disks = sensor_read(psutil.disk_io_counters, perdisk=True, nowrap=False) if psutil else None
+    disks = sensor_read(psutil.disk_io_counters, perdisk=True, nowrap=False) if psutil and include_disks else None
     for name, counters in (disks or {}).items():
         if sensor_read(_physical_disk, name):
             sample['disks'][name] = {'read': counters.read_bytes, 'write': counters.write_bytes}

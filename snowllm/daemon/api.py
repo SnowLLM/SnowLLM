@@ -46,6 +46,8 @@ class Directory(BaseModel):
     models_dirs: list[str] | None = Field(None, min_length=1)
     recipes_url: str | None = None
     library_path: str | None = None
+    enable_profiler: bool = Field(default=False, strict=True)
+    record_resource_history: bool = Field(default=False, strict=True)
 
 
 class ModelPath(BaseModel):
@@ -371,6 +373,11 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
     @app.get("/daemon/host-metrics")
     def host_metrics(include_gpu: bool = False, integrated_only: bool = False):
         return host_sample(include_gpu, integrated_only=integrated_only)
+
+    @app.get("/daemon/resource-history")
+    async def resource_history(after: float | None = None, instance: str | None = None):
+        history = manager.resource_history.snapshot(after if instance == manager.instance else None)
+        return dict(instance=manager.instance, **history)
 
     @app.get("/daemon/metrics")
     async def metrics(request: Request):

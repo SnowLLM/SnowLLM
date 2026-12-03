@@ -38,7 +38,7 @@ class AccessLogTests(unittest.TestCase):
     def test_polling_successes_are_quiet_and_failures_stay_visible(self):
         access_filter = PollingAccessFilter()
         benchmark = '/daemon/benchmarks/' + 'a1' * 16
-        quiet = ('/daemon/status', '/daemon/logs?download=false', '/daemon/metrics?format=json',
+        quiet = ('/daemon/status', '/daemon/resource-history?after=1', '/daemon/logs?download=false', '/daemon/metrics?format=json',
                  '/worker/status', '/health', '/metrics?format=json', '/daemon/benchmarks', benchmark)
         other = (benchmark + '/export?results_only=true', benchmark + '/cancel', '/daemon/benchmarks/invalid')
         for path in (*quiet, *other):
@@ -477,6 +477,72 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(env["SNOWLLM_CONFIG"], str(self.manager.config_path))
             self.assertEqual(env["SNOWLLM_MODELS"], self.manager.models_dir)
             self.assertEqual(env["SNOWLLM_NO_UPDATE_CHECK"], "1")
+
+    async def test_first_model_load_selects_worker_profiling(self):
+        for options, enabled in (
+            ([], False),
+            (['--profiler-dir=traces'], False),
+            (['--enable-profiler'], True),
+            (['--profile-dir=traces'], True),
+        ):
+            with self.subTest(options=options), \
+                 patch.object(self.manager, 'spawn', side_effect=self.spawn) as spawn, \
+                 patch.object(self.manager.client, 'post', return_value=httpx.Response(200, json={})):
+                await self.manager.add_model('first', options)
+                await self.manager.task
+                self.assertEqual('--enable-profiler' in spawn.call_args.args[0], enabled)
+                self.assertIsNone(self.manager.process)
+
+    async def test_saved_profiling_setting_only_configures_new_model_workers(self):
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
+            with patch.dict(os.environ, HSA_TOOLS_DISABLE_REGISTER='1', SNOWLLM_TORCH_PROFILER_DIR=''), \
+                 patch('subprocess.Popen') as popen:
+                status = await client.get('/daemon/status')
+                self.assertFalse(status.json()['enable_profiler'])
+                response = await client.put('/daemon/config', json={'enable_profiler': 'true'})
+                self.assertEqual(response.status_code, 422)
+                self.manager.spawn(['first'], self.manager.log_path)
+                old_env = popen.call_args.kwargs['env']
+                response = await client.put('/daemon/config', json={'enable_profiler': True})
+                self.assertTrue(response.json()['enable_profiler'])
+                self.assertTrue(json.loads(self.manager.config_path.read_text())['enable_profiler'])
+                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(old_env['HSA_TOOLS_DISABLE_REGISTER'], '1')
+
+                self.manager.spawn(['second'], self.manager.log_path)
+                env = popen.call_args.kwargs['env']
+                self.assertEqual(env['SNOWLLM_TORCH_PROFILER_DIR'], '~/.cache/snowllm/profiler')
+                self.assertNotIn('HSA_TOOLS_DISABLE_REGISTER', env)
+                self.manager.spawn(['pull', 'recipe'], self.manager.log_path)
+                self.assertEqual(popen.call_args.kwargs['env']['SNOWLLM_TORCH_PROFILER_DIR'], '')
+
+                response = await client.put('/daemon/config', json={'enable_profiler': False})
+                self.assertFalse(response.json()['enable_profiler'])
+                self.manager.spawn(['third'], self.manager.log_path)
+                self.assertEqual(popen.call_args.kwargs['env']['HSA_TOOLS_DISABLE_REGISTER'], '1')
+
+    async def test_resource_history_is_shared_and_retained_while_disabled(self):
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        base = 'http://127.0.0.1'
+        async with httpx.AsyncClient(transport=transport, base_url=base) as first:
+            self.assertFalse((await first.get('/daemon/resource-history')).json()['enabled'])
+            response = await first.put('/daemon/config', json={'record_resource_history': True})
+            self.assertEqual(response.status_code, 200)
+            timestamp = time.monotonic()
+            self.manager.resource_history.samples.append({'time': timestamp, 'ram_used_gib': 2.5})
+        async with httpx.AsyncClient(transport=transport, base_url=base) as second:
+            history = (await second.get('/daemon/resource-history')).json()
+            self.assertTrue(history['enabled'])
+            self.assertEqual(history['samples'][0]['ram_used_gib'], 2.5)
+            params = {'instance': history['instance'], 'after': timestamp}
+            self.assertEqual((await second.get('/daemon/resource-history', params=params)).json()['samples'], [])
+            response = await second.put('/daemon/config', json={'record_resource_history': False})
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(json.loads(self.manager.config_path.read_text())['record_resource_history'])
+            paused = (await second.get('/daemon/resource-history')).json()
+            self.assertFalse(paused['enabled'])
+            self.assertEqual(paused['samples'], history['samples'])
 
     async def test_proxy_cleanup_before_stream_iteration(self):
         from starlette.requests import Request
