@@ -64,7 +64,12 @@ class _RowCopy(ctypes.Structure):
 @operator
 def index_copy(out, dim, indices, value):
     if not (out.is_meta or indices.is_meta or value.is_meta):
-        out.index_copy_(dim, indices, value)
+        if dim == 0 and value.dtype != out.dtype:
+            job = _copy_descriptor(out, value, dst_index=indices)
+            # Multimodal features and the residual stream have disjoint storage.
+            check(lib.snowllm_row_copy(ctypes.byref(job), None, 0, _stream()), 'index_copy')
+        else:
+            out.index_copy_(dim, indices, value)
     return out
 
 

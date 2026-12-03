@@ -62,21 +62,7 @@ def pack_router(reader, name, weight):
     from ...ops.gemm import gemm_bf16_shuffle_b
 
     experts, hidden = weight.shape
-    if experts % 128 or hidden % 32:
-        return None
-    tensor = reader.gguf[name]
-    if tensor.quant.name == "F32":
-        # Inspect the checkpoint so the allocation planner and real load select the same layout.
-        payload = bytearray()
-        for path, offset, size in reader.gguf.ranges(name):
-            with path.open("rb") as fp:
-                fp.seek(offset)
-                payload.extend(fp.read(size))
-        if len(payload) != tensor.nbytes:
-            raise OSError(f"short read for {name}")
-        if any(payload[0::4]) or any(payload[1::4]):
-            return None
-    elif tensor.quant.name != "BF16":
+    if experts % 128 or hidden % 32 or not reader.gguf.is_bf16_exact(name):
         return None
     return gemm_bf16_shuffle_b(weight.bfloat16(), experts, hidden)
 

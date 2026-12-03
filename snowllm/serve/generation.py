@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Iterable, Iterator
 from dataclasses import dataclass
@@ -18,23 +19,30 @@ from ..loading import match_model_name
 from ..engine.mtp_lookup import tool_lookup_passages
 from ..models import multimodal
 from . import tool_parser
-from .protocol import Common, CompletionRequest
+from .protocol import ChatRequest, Common, CompletionRequest, ResponsesRequest
 from .state import Alias, serving
 
 if TYPE_CHECKING:
     from PIL import Image
 
 
-async def prepare_prompt(function, messages):
+async def prepare_prompt(req: Common, messages, kwargs, tools):
     state = serving()
+    function = partial(prompt_with_images, messages, kwargs, tools)
     contents = [message.get('content') if isinstance(message, dict) else message.content for message in messages]
     images = any(part.get('type') in ('image', 'image_url')
                  for content in contents if isinstance(content, list) for part in content if isinstance(part, dict))
     if images and getattr(state, 'processor', None) is not None:
         if (runtime := getattr(state.engine, 'mineru', None)) is not None:
-            return await state.engine.call(lambda: runtime.gpu_call(function))
-        return await state.engine.call(function)
-    return function()
+            function = partial(runtime.gpu_call, function)
+        prompt, mm = await state.engine.call(function)
+    else:
+        prompt, mm = function()
+    if prefix := req._tool_call_prefix:
+        if thinking_open(prompt):
+            prefix = reasoning_tags(state)[1] + prefix
+        prompt = prompt + state.tokenizer.encode(prefix, add_special_tokens=False)
+    return prompt, mm
 
 
 def new_id(prefix: str) -> str:
@@ -110,11 +118,18 @@ def usage(prompt: list[int], r: Request | None) -> dict:
             "timings": r.timing.snapshot() if r is not None else {}}
 
 
-THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+THINK_TAGS = ("<think>", "</think>")
+
+
+def reasoning_tags(st) -> tuple[str, str] | None:
+    return getattr(st.tokenizer, "reasoning_tags", THINK_TAGS if st.think_open_id is not None else None)
 
 
 def thinking_open(ids: list[int]) -> bool:
     st = serving()
+    if tags := getattr(st.tokenizer, "reasoning_tags", None):
+        opening = st.tokenizer.encode(tags[0], add_special_tokens=False)
+        return ids[-len(opening):] == opening
     o, c = st.think_open_id, st.think_close_id
     if o is None or c is None:
         return False
@@ -127,7 +142,8 @@ def thinking_open(ids: list[int]) -> bool:
 
 
 class ReasoningSplitter:
-    def __init__(self, in_reasoning: bool, *, detect_open: bool = False) -> None:
+    def __init__(self, in_reasoning: bool, *, detect_open: bool = False, tags=THINK_TAGS) -> None:
+        self.open, self.close = tags
         self.in_reasoning = in_reasoning
         self.detect_open = detect_open and not in_reasoning
         self.pending = ""
@@ -137,10 +153,10 @@ class ReasoningSplitter:
         if self.detect_open:
             self.pending += delta
             head = self.pending.lstrip()
-            if head.startswith(THINK_OPEN):
-                delta = head[len(THINK_OPEN):]
+            if head.startswith(self.open):
+                delta = head[len(self.open):]
                 self.pending, self.in_reasoning = "", True
-            elif THINK_OPEN.startswith(head):
+            elif self.open.startswith(head):
                 return "", ""
             else:
                 delta, self.pending = self.pending, ""
@@ -151,14 +167,14 @@ class ReasoningSplitter:
                 self.strip = delta == ""
             return "", delta
         self.pending += delta
-        i = self.pending.find(THINK_CLOSE)
+        i = self.pending.find(self.close)
         if i >= 0:
-            reasoning, rest = self.pending[:i], self.pending[i + len(THINK_CLOSE):]
+            reasoning, rest = self.pending[:i], self.pending[i + len(self.close):]
             self.pending, self.in_reasoning, self.strip = "", False, True
             content = rest.lstrip("\n")
             self.strip = content == ""
             return reasoning, content
-        emit, self.pending = tool_parser.holdback(self.pending, THINK_CLOSE)
+        emit, self.pending = tool_parser.holdback(self.pending, self.close)
         return emit, ""
 
     def finish(self) -> tuple[str, str]:
@@ -269,10 +285,15 @@ async def _run(
 async def generate(prompt: list[int], req: Common, *, reasoning: bool,
                    types: dict | None, mm: dict | None = None) -> AsyncIterator[object]:
     model = getattr(serving(), "model", None)
-    split = ReasoningSplitter(reasoning, detect_open=not isinstance(req, CompletionRequest)
-                              and serving().think_open_id is not None)
+    tags = reasoning_tags(serving()) if not isinstance(req, CompletionRequest) else None
+    split = ReasoningSplitter(reasoning, detect_open=bool(tags), tags=tags or THINK_TAGS)
     native_tools = types if getattr(model, "tool_invoke_id", None) is not None else None
-    tp = tool_parser.StreamingToolParser(types) if types is not None and native_tools is None else None
+    gemma_tools = types is not None and is_gemma4()
+    tp = (tool_parser.StreamingToolParser(types, gemma=gemma_tools)
+          if types is not None and native_tools is None else None)
+    forced = req._tool_call_prefix
+    if forced:
+        tp.push(forced)
     idx = 0
     parallel_tool_calls = getattr(req, "parallel_tool_calls", True)
     r: Request | None = None
@@ -281,9 +302,11 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
         nonlocal idx
         for event in events:
             if isinstance(event, str):
-                if event:
+                if event and (not forced or idx):
                     yield ContentDelta(event)
                 continue
+            if gemma_tools and event.name not in types:
+                raise HTTPException(502, "The model called a function outside the allowed tools.")
             if idx and not parallel_tool_calls:
                 continue
             try:
@@ -320,6 +343,9 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
             yield ev
 
     fr = (r.finish_reason if r else "stop") or "stop"
+    if forced and not idx and fr == "stop" and r is not None and r.stop_sequence is None:
+        raise HTTPException(502, "The model did not complete a tool call matching tool_choice "
+                                 f"before generation ended ({fr}).")
     if idx and fr == "stop":
         fr = "tool_calls"
     yield Finish(r, fr)
@@ -521,6 +547,20 @@ def prompt_with_images(messages: list[dict], kwargs: dict,
     return prompt, mm or None
 
 
+def is_gemma4() -> bool:
+    cfg = getattr(getattr(serving(), "model", None), "config", None)
+    return isinstance(cfg, dict) and cfg.get("model_type") == "gemma4"
+
+
+def template_options(req: ChatRequest | ResponsesRequest) -> dict:
+    if is_gemma4():
+        from .thinking import gemma4_thinking_switch
+        options = req.template_kwargs(gemma4=True)
+        gemma4_thinking_switch(options)
+        return options
+    return req.template_kwargs()
+
+
 def check_unsupported(req: Common) -> None:
     st = serving()
     if getattr(getattr(st, "model", None), "thinking_required", False):
@@ -539,8 +579,33 @@ def check_unsupported(req: Common) -> None:
         raise HTTPException(400, "logprobs are unsupported")
 
 
-def check_tool_choice(tool_choice: str | dict) -> bool:
-    if tool_choice in ("auto", "none") or tool_choice is None:
-        return tool_choice != "none"
-    raise HTTPException(400, f"tool_choice={tool_choice!r} is unsupported; only 'auto' and 'none' "
-                            f"work without grammar-constrained decoding")
+def select_tools(req: Common, choice: str | dict, tools: list[dict] | None) -> list[dict] | None:
+    if choice == "none":
+        return None
+    if tools and is_gemma4() and any(isinstance(fn := t.get("function"), dict) and fn.get("strict") for t in tools):
+        raise HTTPException(400, "Strict tool argument schemas are unsupported.")
+    if choice in ("auto", None):
+        return tools
+    if not is_gemma4():
+        raise HTTPException(400, f"tool_choice={choice!r} is unsupported for this model; "
+                                 "choose 'auto' or 'none'.")
+    functions = [t for t in tools or [] if t.get("type") == "function" and isinstance(t.get("function"), dict)]
+    if len(functions) != len(tools or []):
+        raise HTTPException(400, "Forced tool_choice requires function tools.")
+    if isinstance(choice, dict) and choice.get("type") == "function":
+        fn = choice.get("function", choice)
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or not name:
+            raise HTTPException(400, "Named tool_choice needs a function name.")
+        functions = [t for t in functions if t["function"].get("name") == name]
+    elif choice != "required":
+        raise HTTPException(400, "Expected 'auto', 'none', 'required' or a named function tool_choice.")
+    if not functions:
+        raise HTTPException(400, "tool_choice requires a matching declared function.")
+    names = [t["function"].get("name") for t in functions]
+    if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in names):
+        raise HTTPException(400, "Forced tool_choice requires named function tools.")
+    req._tool_call_prefix = tool_parser.GEMMA_OPEN + "call:"
+    if len(names) == 1:
+        req._tool_call_prefix += names[0] + "{"
+    return functions

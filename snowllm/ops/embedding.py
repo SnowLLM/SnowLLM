@@ -41,6 +41,25 @@ def gather_embedding_q4_k(input_ids: torch.Tensor, weight: torch.Tensor, out: to
           weight.shape[0], hidden, _stream()), "gather_embedding_q4_k")
 
 
+@operator
+def gather_embedding_packed_q6_k(ids, weight, vocab, hidden, scale):
+    from .allocation import empty
+    from .gemm import kquant_bytes
+    _chk(ids, "packed Q6_K embedding ids", torch.int64)
+    if ids.ndim != 1 or weight.fmt != 6 or vocab <= 0 or vocab % 32 or hidden <= 0 or hidden % 256:
+        raise SnowLLMError("invalid packed Q6_K embedding shape or format")
+    codes, metadata, _ = kquant_bytes(6, vocab, hidden)
+    _chk(weight.quant, "packed Q6_K embedding codes", torch.uint8, codes)
+    _chk(weight.meta, "packed Q6_K embedding scales", torch.uint8, metadata)
+    if ids.device != weight.quant.device or ids.device != weight.meta.device:
+        raise SnowLLMError("packed Q6_K embedding tensors must share a device")
+    out = empty(ids.numel(), hidden, dtype=torch.float32, device=ids.device)
+    if not ids.is_meta:
+        check(lib.snowllm_gather_embedding_packed_q6_k(_p(ids), _p(weight.quant), _p(weight.meta),
+              _p(out), ids.numel(), vocab, hidden, scale, _stream()), "gather_embedding_packed_q6_k")
+    return out
+
+
 lm_head_scratch_bytes = _passthru("lm_head_scratch_bytes")
 
 

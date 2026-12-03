@@ -24,6 +24,23 @@ class BundledRecipeTests(unittest.TestCase):
         self.assertIs(recipes.find(book[0].ref, book), book[0])
         self.assertIn(recipes.BUNDLE_HELP, stderr.getvalue().splitlines()[0])
 
+    def test_gemma4_sidecars_match_draft_and_vision_selection(self):
+        book = recipes.catalogue(bundle=True)
+        base = 'b/gemma-4-26b-a4b-it:q4-k-m'
+        for suffix, width, adaptive in (('', 0, False), (':mtp', 3, False), (':mtp-adaptive', 15, True)):
+            recipe = recipes.find(base + suffix, book)
+            image = recipes.find(base + suffix + ':vision=bf16', book)
+            self.assertEqual(recipe.defaults['num_spec'], width)
+            self.assertEqual(bool(recipe.defaults.get('mtp_adaptive')), adaptive)
+            if width:
+                self.assertEqual(recipe.raw['parameters']['num_spec']['max'], 15)
+            self.assertEqual(bool(recipe.defaults.get('mtp_prompt_lookup')), adaptive)
+            self.assertEqual(bool(recipe.defaults.get('mtp_tool_draft')), adaptive)
+            self.assertEqual(len([f for f in recipe.raw['include'] if f.startswith('mtp-')]), int(width > 0))
+            self.assertEqual(image.bytes - recipe.bytes, 1194828000)
+            self.assertEqual(recipe.raw['vision_file'], 'none')
+            self.assertEqual(image.raw['vision_file'], 'vision/mmproj-google_gemma-4-26B-A4B-it-bf16.gguf')
+
     def test_json_output_stays_parseable_and_has_the_same_canonical_ids(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as root, \

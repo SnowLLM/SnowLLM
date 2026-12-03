@@ -141,11 +141,22 @@ async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common
         _invalid("Use stop_sequences rather than stop")
     if any(not s for s in req.stop_sequences):
         _invalid("stop_sequences must not contain empty strings")
+    kwargs = {}
     if req.output_config:
-        _invalid("output_config is unsupported; no constrained decoding or effort control")
+        if set(req.output_config) != {"effort"} or not gen.is_gemma4():
+            _invalid("Unsupported output_config for this model")
+        from .thinking import gemma4_thinking_switch
+        enabled = gemma4_thinking_switch({"reasoning_effort": req.output_config["effort"]})
+        if enabled is not None:
+            kwargs["enable_thinking"] = kwargs["thinking"] = enabled
     choice = req.tool_choice or {"type": "auto"}
-    if choice.get("type") not in ("auto", "none"):
-        _invalid("Only tool_choice types auto and none are supported")
+    policy = choice.get("type")
+    if policy == "any":
+        policy = "required"
+    elif policy == "tool":
+        policy = {"type": "function", "name": choice.get("name")}
+    elif policy not in ("auto", "none"):
+        _invalid("Unknown tool_choice type")
     if choice.get("disable_parallel_tool_use"):
         _invalid("disable_parallel_tool_use is unsupported")
     tools = []
@@ -160,8 +171,6 @@ async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common
         tools.append({"type": "function", "function": {
             "name": tool["name"], "description": tool.get("description", ""),
             "parameters": tool["input_schema"]}})
-    tools = tools if tools and choice["type"] != "none" else None
-    kwargs = {}
     if req.thinking is not None:
         kind = req.thinking.get("type")
         if kind not in ("enabled", "disabled", "adaptive"):
@@ -171,10 +180,11 @@ async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common
         kwargs["enable_thinking"] = kwargs["thinking"] = kind != "disabled"
     messages = _messages(req)
     gen.resolve_alias(req.model)
-    prompt, mm = await gen.prepare_prompt(lambda: gen.prompt_with_images(messages, kwargs, tools), messages)
     common = Common(**{k: getattr(req, k) for k in Common.model_fields
                        if k in req.model_fields_set and k != "stop"},
                     stop=req.stop_sequences)
+    tools = gen.select_tools(common, policy, tools or None)
+    prompt, mm = await gen.prepare_prompt(common, messages, kwargs, tools)
     return prompt, mm, common, tool_parser.tool_types(tools)
 
 

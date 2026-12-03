@@ -53,7 +53,8 @@ class ToolDraftTests(unittest.TestCase):
         for model, marker, header in (
                 ('deepseek_v4', '<｜DSML｜ calls>\n', '<｜DSML｜ invoke name="list_names">\n'),
                 ('deepseek_v4', '<｜DSML｜tool_calls>\n', '<｜DSML｜invoke name="list_names">\n'),
-                ('lfm2_moe', '<|tool_call_start|>', '[list_names(')):
+                ('lfm2_moe', '<|tool_call_start|>', '[list_names('),
+                ('gemma4', '<|tool_call>', 'call:list_names{')):
             fmt = module.TOOL_DRAFT_FORMATS[model](self.tok, self.tools, ())
             state = fmt.new_state()
             ids = self.enc(marker)

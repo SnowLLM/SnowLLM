@@ -11,7 +11,8 @@ def main():
     torch.manual_seed(1743)
     ck = _harness.Checks(65)
     for rows, vocab, offset in [(b, 248320, 0) for b in (1, 3, 5, 8, 9, 16, 17)] + [
-            (3, 248320, 1), (3, 1027, 0), (3, 31, 0), (0, 248320, 0)]:
+            (1, 262144, 0), (9, 262144, 0), (3, 248320, 1), (3, 1027, 0),
+            (3, 31, 0), (0, 248320, 0)]:
         storage = torch.randn(rows * vocab + offset, device='cuda')
         logits = storage[offset:].view(rows, vocab)
         allocation = torch.full((rows + 32,), -73, dtype=torch.int64, device='cuda')

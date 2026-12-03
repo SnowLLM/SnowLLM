@@ -5,10 +5,10 @@ from functools import lru_cache
 import torch
 
 from .._capi import SnowLLMError, check, lib
-from ._common import KQuantProjWeight, _chk, _chk_rows, _p, _stream, empty_bytes, empty_shaped
+from ._common import KQuantProjWeight, _chk, _chk_rows, _overlaps, _p, _stream, empty_bytes, empty_shaped
 from .allocation import empty
 from .metadata import copy_rows
-from .operation import operator
+from .operation import operator, workspace_capacity
 
 
 def converted(x, dtype):
@@ -87,13 +87,25 @@ def sigmoid_gate(x, gate):
 
 
 @operator
-def add_residual(x, y, dtype):
-    if (x.dtype, dtype) not in ((torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32)) or y.device != x.device:
+def add_residual(x, y, dtype, *, scale=None, inplace=False):
+    if (x.dtype, dtype) not in ((torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32),
+                                (torch.float32, torch.float32)) or y.device != x.device:
         raise SnowLLMError("invalid Inkling residual precision or device")
     _chk(x, "Inkling residual", x.dtype)
     _chk(y, "Inkling residual addend", torch.bfloat16, *x.shape)
-    out = empty(x.shape, dtype=dtype, device=x.device)
-    if not x.is_meta:
+    if inplace and (dtype != x.dtype or _overlaps(x, y) or (scale is not None and _overlaps(x, scale))):
+        raise SnowLLMError("in-place residual requires matching precision and independent addend and scale")
+    out = x if inplace else empty(x.shape, dtype=dtype, device=x.device)
+    if scale is not None:
+        _chk(scale, "residual scale", torch.float32, 1)
+        if x.dtype != torch.float32 or dtype != torch.float32:
+            raise SnowLLMError("scaled residual requires FP32 input and output")
+        if not x.is_meta:
+            if scale.device != x.device:
+                raise SnowLLMError("residual scale must share the input device")
+            check(lib.snowllm_residual_add_scaled(_p(x), _p(y), _p(scale), _p(out),
+                                                  x.numel(), _stream()), "residual_add_scaled")
+    elif not x.is_meta:
         check(lib.snowllm_inkling_add(_p(x), _p(y), _p(out), x.numel(), x.dtype == torch.float32,
               dtype == torch.float32, _stream()), "inkling_add")
     return out
@@ -312,10 +324,11 @@ def packed_logits(x, weight, n, compact=None):
             check(lib.snowllm_inkling_q8_logits(_p(x), _p(packed), _p(meta), _p(out),
                   rows, n, k, _stream()), "inkling_q8_logits")
         return out
-    size = lib.snowllm_inkling_logits_workspace_bytes(rows, n, k)
+    size = workspace_capacity(("inkling_logits", n, k), rows,
+                              lambda m: lib.snowllm_inkling_logits_workspace_bytes(m, n, k))
     if size < 0:
         raise SnowLLMError("incompatible Inkling packed logits tensors")
-    workspace = empty(size, dtype=torch.uint8, device=x.device) if size else None
+    workspace = empty(size, dtype=torch.uint8, device=x.device)
     out = empty(rows, n, dtype=torch.float32, device=x.device)
     if not x.is_meta:
         check(lib.snowllm_inkling_logits(_p(x), _p(weight), _p(out), _p(workspace), rows, n, k,

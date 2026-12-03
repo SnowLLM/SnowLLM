@@ -238,9 +238,9 @@ async def chat_completions(req: ChatRequest, raw: Request) -> StreamingResponse 
                                  "decoding. Ask for JSON in the prompt instead.")
     if req.max_completion_tokens is not None:
         req.max_tokens = req.max_completion_tokens
-    tools = req.tools if gen.check_tool_choice(req.tool_choice) else None
+    tools = gen.select_tools(req, req.tool_choice, req.tools)
     msgs = _parse_tool_args([m.model_dump(exclude_none=True) for m in req.messages])
-    prompt, mm = await gen.prepare_prompt(lambda: gen.prompt_with_images(msgs, req.template_kwargs(), tools), msgs)
+    prompt, mm = await gen.prepare_prompt(req, msgs, gen.template_options(req), tools)
     return await _serve(raw, prompt, req, chat=True, reasoning=gen.thinking_open(prompt),
                         types=tool_parser.tool_types(tools), mm=mm)
 

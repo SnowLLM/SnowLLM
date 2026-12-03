@@ -198,6 +198,7 @@ class GGUF:
         self.kv: dict = {}
         self.tensors: dict[str, Tensor] = {}
         self._vq_layouts = {}
+        self._bf16_exact = {}
         self.data_start: list[int] = []
         self._part: dict[str, int] = {}
         for i, p in enumerate(self.parts[:1] if self.byte_ranges else self.parts):
@@ -308,6 +309,16 @@ class GGUF:
                 raise SnowLLMError(f"{path.name}: truncated tensor {name}")
             result.extend(data)
         return bytes(result)
+
+    def is_bf16_exact(self, name: str) -> bool:
+        quant = self[name].quant.name
+        if quant != "F32":
+            return quant == "BF16"
+        if name not in self._bf16_exact:
+            # Use the same checkpoint bits for format selection during planning and loading.
+            payload = self.read(name)
+            self._bf16_exact[name] = not (any(payload[0::4]) or any(payload[1::4]))
+        return self._bf16_exact[name]
 
     def vq_layout(self, name):
         from ..vq import VQBlob

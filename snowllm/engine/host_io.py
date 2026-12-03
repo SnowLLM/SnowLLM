@@ -141,14 +141,10 @@ class HostArena:
             self.buffers[key] = MappedBuffer(dtype)
         self.buffers[key].reserve(n)
 
-    def q_plan(self, name, lengths):
-        from .._capi import lib
-        n = len(lengths)
-        lens = (ctypes.c_int32*n)(*lengths)
-        total = lib.snowllm_prefill_q_blocks(lens,n)
-        values = (ctypes.c_int32*(total*2))()
-        lib.snowllm_prefill_q_block_map(lens,n,values)
-        return total,self.tensor(name,values,torch.int32)
+    def q_plan(self, name, lengths, tile=None):
+        from ..ops.attention_full import prefill_q_host_map
+        total, values = prefill_q_host_map(lengths, tile)
+        return total, self.tensor(name, values, torch.int32)
 
     def used(self):
         stream = torch.cuda.current_stream()

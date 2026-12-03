@@ -5,6 +5,7 @@ There is no standard thinking-level field in model config.json. Read template
 expressions instead of maintaining a model-name registry. Only advertise values
 that the template both names and accepts when rendering a user message.
 """
+from fastapi import HTTPException
 from jinja2 import TemplateError, nodes
 from transformers.utils.chat_template_utils import _compile_jinja_template
 
@@ -102,6 +103,22 @@ def thinking_capabilities(tokenizer, *, required: bool = False) -> dict:
             continue
         result["levels"].append(value)
     return result
+
+
+def gemma4_thinking_switch(options: dict) -> bool | None:
+    levels = set()
+    for name in ("thinking_level", "reasoning_effort"):
+        value = options.get(name)
+        if value is None:
+            continue
+        level = value.strip().lower() if isinstance(value, str) else ""
+        if level not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            raise HTTPException(400, f"Unknown Gemma 4 {name} {value!r}. Use none to disable thinking, "
+                                     "or minimal, low, medium, high, xhigh or max to enable it.")
+        levels.add(level)
+    if len(levels) > 1:
+        raise HTTPException(400, "thinking_level and reasoning_effort disagree")
+    return levels != {"none"} if levels else None
 
 
 def thinking_disabled(options: dict) -> bool:

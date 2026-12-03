@@ -11,6 +11,7 @@ from ..errors import SnowLLMError
 from . import recipes
 
 MODELS_JSON = "~/.pi/agent/models.json"
+PI_DEFAULT_MAX_TOKENS = 16384
 
 # Fold Pi's level names onto what each template reads: Qwen3.8 xhigh/medium/low, DeepSeek max.
 QWEN38_LEVELS = {"minimal": "low", "low": "low", "medium": "medium",
@@ -92,6 +93,20 @@ def main(cmd: str, argv: list[str]) -> int:
     providers = data.get("providers")
     if not isinstance(providers, dict):
         providers = data["providers"] = {}
+    previous = providers.get("snowllm")
+    caps = {}
+    if isinstance(previous, dict) and isinstance(previous.get("models"), list):
+        for item in previous["models"]:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                cap = item.get("maxTokens")
+                if type(cap) is int and cap > 0:
+                    caps[item["id"]] = cap
+    for model in models:
+        if model["id"] in caps:
+            model["maxTokens"] = caps[model["id"]]
+        elif model["contextWindow"] <= PI_DEFAULT_MAX_TOKENS:
+            # Pi sends its output cap on each request. Leave room for the agent's input.
+            model["maxTokens"] = max(1, model["contextWindow"] // 2)
     providers["snowllm"] = {"baseUrl": f"http://{a.host}:{a.port}/v1",
                             "api": a.api,
                             "apiKey": "snowllm",

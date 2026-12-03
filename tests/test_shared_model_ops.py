@@ -11,16 +11,17 @@ class SharedModelOpsTests(unittest.TestCase):
     def test_index_copy_replay_keeps_unselected_embeddings(self):
         values = torch.randn(3, 896, device="cuda", dtype=torch.bfloat16)
         indices = torch.tensor([4, 0, 6], device="cuda")
-        original = torch.randn(8, 896, device="cuda", dtype=values.dtype)
-        output = original.clone()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            ops.index_copy(output, 0, indices, values)
-        values.neg_()
-        graph.replay()
-        expected = original.clone()
-        expected[indices] = values
-        self.assertTrue(torch.equal(output, expected))
+        for dtype in (torch.bfloat16, torch.float32):
+            original = torch.randn(8, 896, device="cuda", dtype=dtype)
+            output = original.clone()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                ops.index_copy(output, 0, indices, values)
+            values.neg_()
+            graph.replay()
+            expected = original.clone()
+            expected[indices] = values.to(dtype)
+            self.assertTrue(torch.equal(output, expected))
 
     def test_vision_rope_with_class_token(self):
         positions = torch.cartesian_prod(torch.arange(4), torch.arange(6))

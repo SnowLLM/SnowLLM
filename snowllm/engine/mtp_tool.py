@@ -272,6 +272,7 @@ TOOL_DRAFT_FORMATS = {
                      'qwen3_5_moe', 'qwen3_5_moe_text', 'minicpmv4_7'), MtpToolFormat.from_tools),
     'inkling2_loop': partial(_headers, 'inkling'),
     'glm5_next': partial(_headers, 'glm'),
+    'gemma4': partial(_headers, (('<|tool_call>', 'call:{name}{{'),)),
     'lfm2_moe': partial(_headers, (('<|tool_call_start|>', '[{name}('),)),
     'deepseek_v4': partial(_headers, (('<｜DSML｜tool_calls>\n', '<｜DSML｜invoke name="{name}">\n'),
                                       ('<｜DSML｜ calls>\n', '<｜DSML｜ invoke name="{name}">\n'))),

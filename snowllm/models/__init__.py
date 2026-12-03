@@ -12,6 +12,8 @@ _MODELS = {
     "PPFormulaNetModel": ("mineru.pp_formulanet", "load_weights"),
     "PPDocLayoutV2Model": ("mineru.pp_doclayout_v2", "load_weights"),
     "Qwen2VLForConditionalGeneration": ("mineru.qwen2_vl", "load_weights"),
+    "Gemma4ForConditionalGeneration": ("gemma4", None),
+    "Gemma4ForCausalLM": ("gemma4", None),
     "Inkling2LoopForConditionalGeneration": ("inkling2", None),
     "Lfm2MoeForCausalLM": ("lfm2", "load_weights"),
     "MiniCPMV4_7ForConditionalGeneration": ("minicpmv", "load_weights"),

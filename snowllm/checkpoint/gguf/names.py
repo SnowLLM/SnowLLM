@@ -11,7 +11,7 @@ from . import deepseek4
 from . import dspark
 from . import qwen4exp
 from . import GGUF, optional_int
-from . import glm5_next, inkling2, lfm2
+from . import gemma4, glm5_next, inkling2, lfm2
 
 ARCH_MOE = "qwen35moe"
 ARCH_DENSE = "qwen35"
@@ -21,6 +21,8 @@ ARCHITECTURES_DENSE = ["Qwen3_5ForConditionalGeneration"]
 
 
 def config(g: GGUF) -> dict:
+    if g.arch == gemma4.ARCH:
+        return gemma4.config(g)
     if g.arch == inkling2.ARCH:
         return inkling2.config(g)
     if g.arch == lfm2.ARCH:
@@ -37,7 +39,7 @@ def config(g: GGUF) -> dict:
     if g.arch not in (ARCH_MOE, ARCH_DENSE):
         raise SnowLLMError(f"{g.path.name} is a {g.arch!r} checkpoint; SnowLLM's GGUF support is "
                            f"for {ARCH_MOE!r} (Qwen3.6-35B-A3B), {ARCH_DENSE!r} (Qwen3.6-27B), "
-                           f"{deepseek4.ARCH!r} (DeepSeek-V4-Flash) and "
+                           f"{gemma4.ARCH!r} (Gemma 4 26B-A4B), {deepseek4.ARCH!r} (DeepSeek-V4-Flash) and "
                            f"{qwen4exp.ARCH!r} (Qwen3.8-Flash-Next)")
     moe = g.arch == ARCH_MOE
     n_layer = int(g.need("{arch}.block_count")) - nextn_layers(g)

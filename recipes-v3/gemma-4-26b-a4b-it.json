@@ -1,0 +1,55 @@
+{
+  "schema": 3,
+  "id": "gemma-4-26b-a4b-it",
+  "model": "Gemma 4 26B-A4B IT",
+  "type": "gemma",
+  "family": "Gemma",
+  "serve_as": "Gemma-4-26B-A4B-it",
+  "recommended": {"mode": "fixed", "preset": "q4-k-m"},
+  "presets": {
+    "q4-k-m": {
+      "summary": "Gemma 4 26B-A4B instruction-tuned text model in Bartowski's Q4_K_M format.",
+      "variant": "q4-k-m",
+      "draft": "none",
+      "draft_params": {},
+      "inference": {
+        "max_model_len": 8192,
+        "max_num_seqs": 1,
+        "max_num_batched_tokens": 8192,
+        "kv_cache_dtype": "bf16"
+      }
+    }
+  },
+  "sources": {
+    "gguf": {"repo": "bartowski/google_gemma-4-26B-A4B-it-GGUF"}
+  },
+  "defaults": {"max_model_len": 8192, "max_num_seqs": 1, "max_num_batched_tokens": 8192, "kv_cache_dtype": "bf16"},
+  "vision_heads": {
+    "gguf": {"BF16": {"file": "mmproj-google_gemma-4-26B-A4B-it-bf16.gguf", "bytes": 1194828000}}
+  },
+  "variants": {
+    "q4-k-m": {
+      "precision": "Q4_K_M",
+      "dir": "Gemma-4-26B-A4B-it-Q4_K_M",
+      "modalities": ["text"],
+      "specs": ["mtp", "mtp-adaptive"],
+      "source": "gguf",
+      "revision": "10f3b41bcf8d3047f4e136e7197ffc2dd1654c9d",
+      "include": ["google_gemma-4-26B-A4B-it-Q4_K_M.gguf"],
+      "download_bytes": {"none": 17035039872, "mtp": 17496825472, "mtp-adaptive": 17496825472}
+    }
+  },
+  "specs": {
+    "none": {"defaults": {"num_spec": 0}},
+    "mtp": {
+      "include": ["mtp-google_gemma-4-26B-A4B-it-Q8_0.gguf"],
+      "defaults": {"num_spec": 3, "mtp_adaptive": false},
+      "parameters": {"num_spec": {"type": "integer", "min": 1, "max": 15}}
+    },
+    "mtp-adaptive": {
+      "include": ["mtp-google_gemma-4-26B-A4B-it-Q8_0.gguf"],
+      "defaults": {"num_spec": 15, "mtp_adaptive": true, "mtp_prompt_lookup": true, "mtp_tool_draft": true},
+      "parameters": {"num_spec": {"type": "integer", "min": 1, "max": 15}}
+    }
+  }
+}

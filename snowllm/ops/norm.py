@@ -1,11 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+from .allocation import empty
 from .operation import operator
 import torch
 
 from .._capi import SnowLLMError, check, lib
 from ._common import _chk, _chk_norm_x, _p, _stream
+
+
+@operator
+def rmsnorm_f32_rows(x, weight, eps):
+    rows, width = x.shape
+    _chk(x, "FP32 RMSNorm input", torch.float32)
+    _chk(weight, "FP32 RMSNorm weight", torch.float32, width)
+    out = empty(rows, width, dtype=x.dtype, device=x.device)
+    if not x.is_meta:
+        if weight.device != x.device:
+            raise SnowLLMError("RMSNorm weight must share the input device")
+        check(lib.snowllm_rmsnorm_f32_rows(_p(x), _p(weight), _p(out), rows, width, eps,
+                                           _stream()), "rmsnorm_f32_rows")
+    return out
 
 
 @operator

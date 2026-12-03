@@ -49,15 +49,17 @@ class PiTests(unittest.TestCase):
         self.assertEqual([m['id'] for m in models],
                          ['DeepSeek-V4.1-Flash-1017', 'Qwen3.8-Flash-Next', 'directory-model'])
         self.assertEqual([m['contextWindow'] for m in models], [4096, 8192, recipes.DEFAULT_CONTEXT])
+        self.assertEqual([m.get('maxTokens') for m in models], [2048, 4096, None])
         self.assertEqual(models[0]['thinkingLevelMap'], pi.DEEPSEEK_LEVELS)
         self.assertEqual(models[1]['thinkingLevelMap'], pi.QWEN38_LEVELS)
 
     def test_endpoint_api_vision_and_other_provider_settings_are_preserved(self):
         existing = {'settings': {'keep': True}, 'providers': {
-            'other': {'baseUrl': 'https://example.com/v1'}, 'snowllm': {'models': []}}}
+            'other': {'baseUrl': 'https://example.com/v1'}, 'snowllm': {
+                'models': [{'id': 'Qwen3.8-Flash-Next', 'maxTokens': 128}]}}}
         code, data, error = self.configure([
             dict(id='qwen', repo='test/qwen', serve_as='Qwen3.8-Flash-Next',
-                 include=['weights.gguf', 'mmproj.gguf'])],
+                 defaults=dict(max_model_len=8192), include=['weights.gguf', 'mmproj.gguf'])],
             ('--host', '192.0.2.1', '--port', '9000', '--api', 'openai-completions'), existing)
         self.assertEqual(code, 0, error)
         self.assertEqual(data['settings'], existing['settings'])
@@ -66,6 +68,7 @@ class PiTests(unittest.TestCase):
         self.assertEqual(provider['baseUrl'], 'http://192.0.2.1:9000/v1')
         self.assertEqual(provider['api'], 'openai-completions')
         model = provider['models'][0]
+        self.assertEqual(model['maxTokens'], 128)
         self.assertEqual(model['input'], ['text', 'image'])
         self.assertEqual(model['compat'], dict(supportsDeveloperRole=False,
             thinkingFormat='qwen', supportsReasoningEffort=True))

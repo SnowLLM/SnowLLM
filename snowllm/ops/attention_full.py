@@ -535,14 +535,25 @@ def kv_scale_bytes(num_blocks: int, block_size: int) -> tuple[int, int]:
     return k.value, v.value
 
 
-@operator
-def prefill_q_plan(query_lens: list[int]) -> tuple[int, torch.Tensor]:
+def prefill_q_host_map(query_lens, tile=None):
     import ctypes
     B = len(query_lens)
     lens = (ctypes.c_int32 * B)(*query_lens)
-    total = lib.snowllm_prefill_q_blocks(lens, B)
+    if tile is None:
+        total = lib.snowllm_prefill_q_blocks(lens, B)
+    else:
+        total = lib.snowllm_prefill_q_map_for(lens, B, tile, None)
     buf = (ctypes.c_int32 * (total * 2))()
-    lib.snowllm_prefill_q_block_map(lens, B, buf)
+    if tile is None:
+        lib.snowllm_prefill_q_block_map(lens, B, buf)
+    else:
+        lib.snowllm_prefill_q_map_for(lens, B, tile, buf)
+    return total, buf
+
+
+@operator
+def prefill_q_plan(query_lens: list[int], tile=None) -> tuple[int, torch.Tensor]:
+    total, buf = prefill_q_host_map(query_lens, tile)
     return total, torch.frombuffer(memoryview(buf), dtype=torch.int32).clone().cuda()
 
 
@@ -557,9 +568,27 @@ def paged_window_view(block_tables: torch.Tensor, ends: torch.Tensor, sinks: int
     lens = empty(B, dtype=torch.int32, device="cuda")
     check(lib.snowllm_paged_window_view_shifted(_p(block_tables),block_tables.shape[1],_p(ends),
           {torch.int32:0,torch.int64:1}.get(ends.dtype,-1),end_offset,B,sinks,window,
-          _p(out),w,_p(lens),block_size,_stream()),
-          "paged_window_view")
+          _p(out),w,_p(lens),block_size,_stream()), "paged_window_view")
     return out, lens
+
+
+@operator
+def paged_ring_window(states, lengths, cu, rows, ring_pages, window, page):
+    batch = lengths.numel()
+    _chk(states, "ring state slots", torch.int32, batch)
+    _chk(lengths, "ring sequence lengths", torch.int32, batch)
+    if cu is not None:
+        _chk(cu, "cumulative query lengths", torch.int32, batch + 1)
+    elif rows != batch:
+        raise SnowLLMError("single-token ring decode requires one row per request")
+    width = lib.snowllm_paged_window_blocks(0, window, page)
+    table = empty(batch, width, dtype=torch.int32, device=lengths.device)
+    visible = empty(batch, dtype=torch.int32, device=lengths.device)
+    slots = empty(rows, dtype=torch.int32, device=lengths.device)
+    check(lib.snowllm_paged_ring_window_view(_p(states), ring_pages, _p(lengths), _p(cu),
+          batch, window, _p(table), width, _p(visible), _p(slots), page, _stream()),
+          "paged_ring_window_view")
+    return slots, table, visible
 
 
 PAGED_DECODE_MAX_Q_TOKENS = lib.snowllm_paged_decode_max_q_tokens()

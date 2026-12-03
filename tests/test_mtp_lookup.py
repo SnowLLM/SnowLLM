@@ -5,6 +5,7 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from snowllm.engine.gemma4_spec import Gemma4SpecDecoder
 from snowllm.engine.mtp_lookup import MtpLookup, tool_lookup_passages
 from snowllm.engine.qwen4exp_spec import Qwen4ExpSpecDecoder
 from snowllm.engine.request import Request, SamplingParams
@@ -229,7 +230,12 @@ class MtpLookupTests(unittest.TestCase):
         self.assertEqual(match([31] * 15, end=[]), [31] * 3)
 
     def test_lookup_source_transitions(self):
-        spec = Qwen4ExpSpecDecoder.__new__(Qwen4ExpSpecDecoder)
+        for decoder in (Qwen4ExpSpecDecoder, Gemma4SpecDecoder):
+            with self.subTest(decoder=decoder.__name__):
+                self.check_lookup_source_transitions(decoder)
+
+    def check_lookup_source_transitions(self, decoder):
+        spec = object.__new__(decoder)
         spec.runner = SimpleNamespace(geo=SimpleNamespace(vocab_size=256))
         spec.verify_hist = [0] * 8
         spec.tool_states = weakref.WeakKeyDictionary()

@@ -9,6 +9,8 @@ snowllm pi --host 192.168.1.10 --port 8000
 
 命令将 recipe 目录中的所有模型写入 `~/.pi/agent/models.json`，无需提前启动服务或加载模型。上下文使用 recipe 的 `max_model_len`，未设置时使用默认值。`--host` 默认为 `localhost`，端口应使用推理服务端口。
 
+上下文不超过 16,384 tokens 时，SnowLLM 将 Pi 的输出上限设为上下文的一半。8,192 tokens 的上下文可容纳最多 4,096 tokens 的提示，并为输出预留 4,096 tokens。再次运行命令会保留各模型已有的 `maxTokens`。
+
 局域网访问可通过 `--host 0.0.0.0` 启动推理服务。模型管理使用独立监听端口，见 [Web UI](../webui)。
 
 ## 手动验证 agent 完成任务
