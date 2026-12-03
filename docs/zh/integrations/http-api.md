@@ -40,7 +40,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen3.8-Flash-Next","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
-完整的客户端配置示例见 [OpenCode](./opencode)。
+完整的客户端配置示例见 [Harness](./harness)。
 
 ## YaRN 模型别名 {#yarn-model-aliases}
 
@@ -139,4 +139,6 @@ curl -f -X POST http://127.0.0.1:8000/stop_profile
 可以重复开关，采集多个窗口。未启用 profiling、重复开始、
 未开始就停止均返回 HTTP 400。多模型服务使用默认模型的配置启动采集，覆盖其共享
 GPU worker 上的工作；即使默认模型改变，停止接口仍会结束正在运行的采集。
-通过管理服务加载模型时，把上述参数放入模型加载请求的 `options`。
+在 Web UI 的**设置 → 开发者设置**中启用性能分析并保存。卸载全部模型后重新加载，
+新模型进程就会应用已保存的设置。向管理端口发送 `POST /daemon/profile/start` 和
+`POST /daemon/profile/stop` 可控制采集。也可以通过模型加载请求的 `options` 显式启用 profiling。

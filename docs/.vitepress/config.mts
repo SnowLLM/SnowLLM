@@ -17,8 +17,7 @@ function docsTheme(messages: Record<string, string>, prefix = ''): DefaultTheme.
         item('performance', '/guides/performance'), item('windowsPagefile', '/guides/windows-pagefile'), item('faq', '/faq'),
       ] },
       { text: text('integrations'), items: [
-        { text: 'pi.dev', link: prefix + '/integrations/pi' },
-        { text: 'OpenCode', link: prefix + '/integrations/opencode' },
+        { text: 'Harness', link: prefix + '/integrations/harness' },
         item('httpApi', '/integrations/http-api'),
         { text: 'MinerU', link: prefix + '/integrations/mineru' },
       ] },

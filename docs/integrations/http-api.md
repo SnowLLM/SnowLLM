@@ -44,7 +44,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen3.8-Flash-Next","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
-For a complete client configuration, see [OpenCode](./opencode).
+For complete client configurations, see [Harness](./harness).
 
 ## YaRN model aliases
 
@@ -144,4 +144,7 @@ Extract the JSON before opening it in a trace viewer. Repeat start/stop to captu
 Disabled profiling, duplicate starts, and stops without an active profile return HTTP 400.
 With multiple models, start uses the default model's configuration and captures work
 on its shared GPU worker; stop ends the active recording even if the default model changes.
-Pass the flags as model load `options` when using the management service.
+For the Web UI, enable profiling in **Settings → Developer settings** and save.
+Unload all models and load them again to start a new model worker with the saved setting.
+Use `POST /daemon/profile/start` and `POST /daemon/profile/stop` on the management port to control recording.
+Model load `options` can also enable profiling explicitly.

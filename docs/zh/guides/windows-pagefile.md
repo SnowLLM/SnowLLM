@@ -21,7 +21,11 @@
 
 ## BIOS UMA 设置 {#bios-uma}
 
+<div class="warning custom-block">
+
 **395/495 一般默认已将 GPU 内存设为最大值，因此无需特别设置。** 使用**其他 APU** 时，请重点检查 BIOS 中的 UMA 分配；默认分配过低可能限制推理可用的显存。
+
+</div>
 
 显存不足时，将 UMA 调到厂商允许的最大值。常见 BIOS 路径为：
 

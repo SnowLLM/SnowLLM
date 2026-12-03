@@ -21,7 +21,11 @@ After restarting, check **Task Manager → Performance → Memory → Committed*
 
 ## BIOS UMA settings {#bios-uma}
 
+<div class="warning custom-block">
+
 **395/495 systems generally default to the maximum GPU memory allocation, so no special configuration is needed.** On **other APUs**, pay particular attention to BIOS UMA allocation: a low default can limit the GPU memory available for inference.
+
+</div>
 
 If GPU memory is insufficient, increase UMA to the manufacturer's supported maximum. A common BIOS path is:
 

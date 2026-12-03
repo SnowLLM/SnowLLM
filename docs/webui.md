@@ -12,6 +12,8 @@ snowllm webui --no-browser                     # terminal/headless use
 
 Running `snowllm` with no arguments shows the available entry points.
 
+In **Settings → Client configuration templates**, copy configurations for OpenCode v1/v2, Pi, DeepSeek Harness, Codewhale (formerly DeepSeek TUI), Qwen Code, and OpenClaw. WorkBuddy shows the values to enter in its custom model settings. Templates use the current inference address and loaded model IDs, and include context and thinking settings where the client format supports them. Merge file-based templates into the file shown next to the copy button. When inference authentication is enabled, templates refer to `SNOWLLM_API_KEY`.
+
 ## Manage models
 
 From another terminal:
@@ -49,7 +51,7 @@ Deletion requires confirmation. Loaded models, their drafters and symlinks are p
 
 ## Monitoring
 
-**Overview → Resource history** is off by default. When enabled, the visible Web UI samples every two seconds and retains ten minutes, even with no model loaded. It shows CPU and integrated GPU utilization and temperature, integrated GPU power, and used host RAM and integrated GPU memory. The legend shows current readings. Hover or touch to inspect history; ≈ marks interpolated values. Each metric has its own ten-minute chart. Select **Fullscreen** to expand it, then press Esc or **Exit fullscreen** to return.
+**Overview → Resource history** is off by default. When enabled, the Web UI server samples every two seconds, even with no model loaded or browser open. It saves the last ten minutes beside the Web UI configuration every 30 seconds and on a normal shutdown, then restores the unexpired samples at startup. Turning recording off pauses sampling, and existing samples remain visible until they age out. It shows CPU and integrated GPU utilization and temperature, integrated GPU power, and used host RAM and integrated GPU memory. Hover or touch to inspect history. The ≈ symbol marks interpolated values. Select **Expand** to open a larger chart. Press Esc, click ×, or click outside the chart to close it.
 
 GPU curves require an AMD integrated adapter identified by the Linux amdgpu or Windows AMD driver. New chats default to a maximum output of 32,768 tokens.
 

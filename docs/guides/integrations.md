@@ -4,7 +4,6 @@ Connect applications through the OpenAI- and Anthropic-compatible inference APIs
 
 | Integration | Use |
 | --- | --- |
-| [pi.dev](../integrations/pi) | Write the model catalogue to Pi configuration |
-| [OpenCode](../integrations/opencode) | Find the model ID and configure a SnowLLM provider |
+| [Harness](../integrations/harness) | Connect coding and desktop agents to SnowLLM |
 | [HTTP API](../integrations/http-api) | Chat Completions, Responses, Messages and SnowLLM extensions |
 | [MinerU](../integrations/mineru) | Connect native document parsing to SnowLLM model inference |
