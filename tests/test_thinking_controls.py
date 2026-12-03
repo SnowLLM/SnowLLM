@@ -36,6 +36,27 @@ def state(required=True):
 
 
 class ThinkingControlsTests(unittest.TestCase):
+    def test_gemma4_level_alias_uses_binary_switch_and_rejects_unknown_efforts(self):
+        gemma = state(False)
+        gemma.model.config = {"model_type": "gemma4"}
+        with patch.object(gen, "serving", return_value=gemma):
+            for value, enabled in (("NONE", False), (" minimal ", True), ("low", True), ("HIGH", True)):
+                for req in (ChatRequest(messages=[], thinking_level=value),
+                            ChatRequest(messages=[], chat_template_kwargs={"thinking_level": value}),
+                            ResponsesRequest(input="Hello", thinking_level=value),
+                            ResponsesRequest(input="Hello", reasoning={"effort": value})):
+                    self.assertIs(gen.template_options(req)["enable_thinking"], enabled)
+            for req in (ChatRequest(messages=[], thinking_level="nonsense"),
+                        ResponsesRequest(input="Hello", reasoning={"effort": 42}),
+                        ChatRequest(messages=[], thinking_level="high", reasoning_effort="none")):
+                with self.assertRaises(HTTPException) as error:
+                    gen.template_options(req)
+                self.assertEqual(error.exception.status_code, 400)
+
+        self.assertEqual(ChatRequest(messages=[], thinking_level="high").template_kwargs(), {})
+        native = {"thinking_level": "high"}
+        self.assertEqual(ChatRequest(messages=[], chat_template_kwargs=native).template_kwargs(), native)
+
     def test_template_receives_boolean_thinking_switch(self):
         for value, enabled in (({"type": "adaptive"}, True), ({"type": "enabled"}, True),
                                ({"type": "disabled"}, False), ("off", False), (0, False)):

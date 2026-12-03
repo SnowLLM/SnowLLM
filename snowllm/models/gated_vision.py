@@ -56,6 +56,8 @@ def gated_projection(a, x, gate, up, down, limit, out):
 
 
 class GatedVisionTower:
+    rope_dim = 64
+
     @classmethod
     def attach(cls, model, rd, **options):
         model.visual = cls(rd, **options)
@@ -188,7 +190,12 @@ class GatedVisionTower:
             a.release()
             release_device_cache()
 
+    def image_delimiters(self, tokenizer):
+        return (), ()
+
     def prepare_images(self, tokenizer, messages, images, marker, **kwargs):
+        if len(images) > self.max_images:
+            raise ValueError(f"this model allows up to {self.max_images} images per request")
         grids = [self.image_grid(im) for im in images]
         ids = tokenizer.apply_chat_template(
             messages, tokenize=True, return_dict=True, add_generation_prompt=True, **kwargs
@@ -197,19 +204,22 @@ class GatedVisionTower:
             raise ValueError("expected one image placeholder per supplied image")
         sizes = [self.token_count(*self.merged_grid(h, w)) for h, w in grids]
         total = sum(sizes)
-        if len(ids) - len(images) + total >= tokenizer.model_max_length:
+        before, after = self.image_delimiters(tokenizer)
+        if len(ids) + (len(before) + len(after) - 1) * len(images) + total >= tokenizer.model_max_length:
             raise ValueError("the text and image tokens fill the model context")
         prompt, indices = [], []
         counts = iter(sizes)
         for token in ids:
             if token == marker:
                 count = next(counts)
+                prompt.extend(before)
                 indices.extend(range(len(prompt), len(prompt) + count))
                 prompt.extend([token] * count)
+                prompt.extend(after)
             else:
                 prompt.append(token)
         check_vision_room(total * self.out_hidden * 2)
-        embeds = self.post.new_empty(total, self.out_hidden)
+        embeds = self.blocks[0].attn_norm.new_empty(total, self.out_hidden)
         offset = 0
 
         batch = []
@@ -226,7 +236,7 @@ class GatedVisionTower:
                 preprocessing = self.preprocessing_bytes(im, w, rgb_bytes)
                 patch_bytes = rgb_bytes * self.temporal_planes * self.pixel_dtype.itemsize
                 # The two-axis int64 coordinates coexist with FP32 angles, cosine and sine.
-                rope_bytes = (h + w) * 8 + rows * (2 * 8 + 3 * 64 * 4) + 16 * 4 + 2 * 4
+                rope_bytes = (h + w) * 8 + rows * (2 * 8 + 3 * self.rope_dim * 4) + (self.rope_dim // 4) * 4 + 2 * 4
                 host_bytes = max(preprocessing, patch_bytes + rope_bytes)
                 try:
                     reserve_host(host_bytes)

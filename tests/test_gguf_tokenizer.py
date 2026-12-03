@@ -3,7 +3,7 @@ import json
 import unittest
 
 from tokenizers import Tokenizer
-from snowllm.checkpoint.gguf.tokenizer import build, tokenizer_json
+from snowllm.checkpoint.gguf.tokenizer import build, stop_token_ids, tokenizer_json
 
 
 class Metadata(dict):
@@ -23,6 +23,27 @@ def tokenizer(arch, pre, section_order=None):
 
 
 class GGUFTokenizerTests(unittest.TestCase):
+    def test_gemma4_spaces_bytes_chat_bos_and_stops(self):
+        g = Metadata({
+            "tokenizer.ggml.model": "gemma4",
+            "tokenizer.ggml.tokens": ["<pad>", "<eos>", "<bos>", "<unk>", "▁", "a", "▁a",
+                                      "<turn|>", "<|tool_response>", "<0xC3>", "<0xA9>"],
+            "tokenizer.ggml.token_type": [3, 3, 3, 3, 1, 1, 1, 3, 4, 6, 6],
+            "tokenizer.ggml.merges": ["▁ a"],
+            "tokenizer.ggml.bos_token_id": 2, "tokenizer.ggml.unknown_token_id": 3,
+            "tokenizer.ggml.eos_token_id": 1, "tokenizer.ggml.padding_token_id": 0,
+            "tokenizer.ggml.add_bos_token": True,
+            "tokenizer.chat_template": "{{ bos_token }}{{ messages[0].content }}<turn|>",
+        })
+        g.arch = "gemma4"
+        tok = build(g)
+        self.assertEqual(tok.encode(" aé"), [2, 6, 9, 10])
+        self.assertEqual(tok.decode([6, 9, 10]), " aé")
+        chat = tok.apply_chat_template([{"role": "user", "content": " aé"}], return_dict=True)
+        self.assertEqual(chat["input_ids"], [2, 6, 9, 10, 7])
+        self.assertEqual(tok.decode([7, 8], skip_special_tokens=True), "<|tool_response>")
+        self.assertEqual(stop_token_ids(g), (1, 7, 8))
+
     def test_minicpm_tokenizer_preserves_multimodal_ids(self):
         g = metadata("qwen35moe", "qwen35", "zyxt")
         markers = {"image_token": "<|image_pad|>", "video_token": "<|video_pad|>",

@@ -35,7 +35,8 @@ def _validate(req: ResponsesRequest) -> None:
                                  "decoding. Ask for JSON in the prompt instead.")
 
 
-def _to_chat_tools(tools: list[dict] | None) -> list[dict]:
+def _to_chat_tools(tools: list[dict] | None, *, gemma: bool = False) -> list[dict]:
+    fields = ("name", "description", "parameters") + (("strict",) if gemma else ())
     out = []
     for t in tools or []:
         if t.get("type") != "function":
@@ -46,8 +47,7 @@ def _to_chat_tools(tools: list[dict] | None) -> list[dict]:
             out.append(t)
         else:
             out.append({"type": "function",
-                        "function": {k: t[k] for k in ("name", "description", "parameters")
-                                     if k in t}})
+                        "function": {k: t[k] for k in fields if k in t}})
     return out
 
 
@@ -156,18 +156,20 @@ def _reasoning_tokens(tokens: list[int], reasoning: bool) -> int:
                 count += 1
         return count
 
-    if not reasoning and st.think_open_id is None:
+    tags = gen.reasoning_tags(st)
+    if not reasoning and tags is None:
         return 0
+    opening, closing = tags or gen.THINK_TAGS
     ids = [t for t in tokens if t not in stop_ids]
     decode = st.tokenizer.decode
     text = decode(ids)
     start = 0
     if not reasoning:
         head = text.lstrip()
-        if not head.startswith(gen.THINK_OPEN):
+        if not head.startswith(opening):
             return 0
-        start = len(text) - len(head) + len(gen.THINK_OPEN)
-    close = text.find(gen.THINK_CLOSE, start)
+        start = len(text) - len(head) + len(opening)
+    close = text.find(closing, start)
     end = len(text) if close < 0 else close
     if end == start:
         return 0
@@ -232,11 +234,11 @@ def _function_item(call_id: str, name: str, arguments: str,
 @router.post("/v1/responses", response_model=None)
 async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingResponse | dict:
     _validate(req)
-    expose = gen.check_tool_choice(req.tool_choice)
-    chat_tools = _to_chat_tools(req.tools) if expose else None
+    chat_tools = None if req.tool_choice == "none" else _to_chat_tools(req.tools, gemma=gen.is_gemma4())
+    chat_tools = gen.select_tools(req, req.tool_choice, chat_tools)
     messages = _input_to_messages(req.input, req.instructions)
     model = gen.resolve_alias(req.model)[0]
-    prompt, mm = await gen.prepare_prompt(lambda: gen.prompt_with_images(messages, req.template_kwargs(), chat_tools), messages)
+    prompt, mm = await gen.prepare_prompt(req, messages, gen.template_options(req), chat_tools)
     reasoning = gen.thinking_open(prompt)
     types = tool_parser.tool_types(chat_tools)
 

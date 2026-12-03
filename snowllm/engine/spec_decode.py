@@ -305,7 +305,8 @@ class SpecDecoder:
             r.drafts += [r.last] * (k - len(r.drafts))
         ids = [t for r in batch for t in [r.last] + r.drafts[:k]]
         at = [(r, c[i] + t) for i, r in enumerate(batch) for t in range(T)]
-        sidx = [s for r in batch for s in self.slots.name(r, T)]
+        state_rows = 1 if self.runner.slots_per_request == 1 else T
+        sidx = [s for r in batch for s in self.slots.name(r, state_rows)]
         offsets = [i * T for i in range(B + 1)]
         d_ids, pos, drafts, cs, pds, slots, seq, d_sidx, cu, ones = self.stage(
             (ids, [q + r.pos_delta for r, q in at] * 3,
@@ -323,7 +324,8 @@ class SpecDecoder:
             state_indices=d_sidx,
             num_accepted=ones if k else None,
             cu_seqlens=cu if k else None,
-            total_q_blocks=self.messages.q_plan(("verify",B,T),[T]*B)[0] if k else 0,
+            total_q_blocks=(self.messages.q_plan(("verify", B, T), [T] * B)[0]
+                            if k and self.runner.plan_query_tiles else 0),
             chunk_decode=bool(k),
             prev_ids=self._ngram_context(batch, T),
             host_ids=ids, host_cu_seqlens=offsets,
@@ -348,7 +350,7 @@ class SpecDecoder:
         drafted = self.d_drafts[:B, :next_k].tolist() if next_k else None
         for i, r in enumerate(batch):
             kept = self._accept(r, got[i], acc[i])
-            r.state_head = sidx[i * T + kept - 1]
+            r.state_head = sidx[i * state_rows + min(kept, state_rows) - 1]
             r.drafts = drafted[i] if drafted is not None and not r.done else []
 
     def _may_finish(self, r, k):

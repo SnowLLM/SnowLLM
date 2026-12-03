@@ -163,6 +163,25 @@ def gemm_kquant_a(fmt: int, a: torch.Tensor, quant: torch.Tensor, meta: torch.Te
                                     _stream()), "gemm_kquant_a")
 
 
+class _PackedProjection(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_void_p) for n in ("weight", "meta", "out")] + [
+        (n, ctypes.c_int) for n in ("fmt", "n", "stride")]
+
+
+@operator
+def project_kquant_fanout(x, weights, outputs, workspace):
+    rows, k = x.shape
+    _chk(x, "fanout input", torch.bfloat16, rows, k)
+    _chk(workspace, "fanout workspace", torch.uint8, gemm_kquant_a_ws_bytes(rows, k))
+    jobs = (_PackedProjection * len(weights))()
+    for i, (weight, out) in enumerate(zip(weights, outputs, strict=True)):
+        n = out.shape[1]
+        _chk(out, "fanout output", torch.bfloat16, rows, n)
+        jobs[i] = _PackedProjection(_p(weight.quant), _p(weight.meta), _p(out), weight.fmt, n, n)
+    check(lib.snowllm_gemm_kquant_fanout(_p(x), jobs, len(jobs), rows, k, _p(workspace),
+                                        workspace.nbytes, _stream()), "gemm_kquant_fanout")
+
+
 def projection_workspace_bytes(weight, rows, k):
     if isinstance(weight, KQuantProjWeight):
         return gemm_kquant_a_ws_bytes(rows, k)

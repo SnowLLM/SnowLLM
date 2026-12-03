@@ -12,6 +12,12 @@ TOOL_OPEN = "<tool_call>"
 TOOL_CLOSE = "</tool_call>"
 DSML_OPEN = "<｜DSML｜tool_calls>"
 LFM_OPEN = "<|tool_call_start|>"
+GEMMA_OPEN = "<|tool_call>"
+GEMMA_CLOSE = "<tool_call|>"
+_GEMMA_QUOTE = '<|"|>'
+_GEMMA_MARKER = re.compile(re.escape(_GEMMA_QUOTE) + "|" + re.escape(GEMMA_CLOSE))
+_GEMMA_CALL = re.compile(r"call:\s*([\w.:-]+)\s*(\{.*\})", re.DOTALL)
+_GEMMA_KEY = re.compile(r'"(?:\\.|[^"\\])*"|(?<=[{,])(?P<key>[^{}\[\],:"]+)(?=:)')
 
 _FUNC = re.compile(r"<function=(.*?)>", re.DOTALL)
 _PARAM = re.compile(r"<parameter=(?P<name>.*?)>\n(?P<value>.*?)\n</parameter>", re.DOTALL)
@@ -24,7 +30,8 @@ _DSML_PARAM = re.compile(r"<(?:｜DSML｜ ?)?parameter name=\"(?P<name>.*?)\" "
                          r"string=\"(?P<string>true|false)\">(?P<value>.*?)"
                          r"</(?:｜DSML｜ ?)?parameter>", re.DOTALL)
 _CLOSERS = {TOOL_OPEN: TOOL_CLOSE, DSML_OPEN: "</｜DSML｜tool_calls>",
-            "<｜DSML｜ calls>": "</｜DSML｜ calls>", LFM_OPEN: "<|tool_call_end|>"}
+            "<｜DSML｜ calls>": "</｜DSML｜ calls>", LFM_OPEN: "<|tool_call_end|>", GEMMA_OPEN: GEMMA_CLOSE}
+_NON_GEMMA_OPENINGS = tuple(marker for marker in _CLOSERS if marker != GEMMA_OPEN)
 _FORMATS = ((_DSML_FUNC, _DSML_PARAM), (_FUNC, _PARAM), (_TAGGED_FUNC, _TAGGED_PARAM))
 
 
@@ -172,6 +179,18 @@ def _literal(node: ast.AST) -> object:
 def _parse_calls(body: str, types: dict[str, dict[str, str]] | None,
                  opening: str) -> list[ToolCall]:
     try:
+        if opening == GEMMA_OPEN:
+            match = _GEMMA_CALL.fullmatch(body.strip())
+            if not match:
+                return []
+            parts = match[2].split(_GEMMA_QUOTE)
+            if len(parts) % 2 == 0:
+                return []
+            # Literal strings can contain newlines, quotes and arbitrary JSON punctuation.
+            for i, part in enumerate(parts):
+                parts[i] = json.dumps(part) if i % 2 else _GEMMA_KEY.sub(
+                    lambda m: json.dumps(m["key"].strip()) if m["key"] else m[0], part)
+            return [ToolCall(match[1], _load_finite_json("".join(parts)))]
         if opening != LFM_OPEN:
             call = _parse_block(body, types)
             return [call] if call else []
@@ -209,19 +228,36 @@ def parse_tool_calls(text: str, types: dict[str, dict[str, str]] | None) -> tupl
 
 
 class StreamingToolParser:
-    def __init__(self, types: dict[str, dict[str, str]] | None) -> None:
+    def __init__(self, types: dict[str, dict[str, str]] | None, *, gemma: bool | None = None) -> None:
         self.types = types
+        self.openings = _CLOSERS.keys()
+        if gemma is not None:
+            self.openings = (GEMMA_OPEN,) if gemma else _NON_GEMMA_OPENINGS
         self.buf = ""
         self.opening = ""
+        self.gemma_scanned = 0
+        self.gemma_quoted = False
+
+    def _gemma_frame(self) -> tuple[str, str, str]:
+        # Find a closing marker outside quoted arguments across arbitrary stream boundaries.
+        for marker in _GEMMA_MARKER.finditer(self.buf, self.gemma_scanned):
+            self.gemma_scanned = marker.end()
+            if marker[0] == _GEMMA_QUOTE:
+                self.gemma_quoted = not self.gemma_quoted
+            elif not self.gemma_quoted:
+                self.gemma_scanned = 0
+                return self.buf[:marker.start()], GEMMA_CLOSE, self.buf[marker.end():]
+        self.gemma_scanned = max(self.gemma_scanned, len(self.buf) - len(GEMMA_CLOSE) + 1)
+        return self.buf, "", ""
 
     def events(self, delta: str) -> Iterator[str | ToolCall]:
         self.buf += delta
         while self.buf:
             if not self.opening:
-                i, opening = min(((i, o) for o in _CLOSERS if (i := self.buf.find(o)) >= 0),
+                i, opening = min(((i, o) for o in self.openings if (i := self.buf.find(o)) >= 0),
                                  default=(-1, ""))
                 if i < 0:
-                    visible, self.buf = holdback(self.buf, *_CLOSERS)
+                    visible, self.buf = holdback(self.buf, *self.openings)
                     if visible:
                         yield visible
                     return
@@ -229,8 +265,11 @@ class StreamingToolParser:
                     yield self.buf[:i]
                 self.buf = self.buf[i + len(opening):]
                 self.opening = opening
-            body, close, rest = self.buf.partition(_CLOSERS[self.opening])
-            if self.opening in (TOOL_OPEN, LFM_OPEN):
+            if self.opening == GEMMA_OPEN:
+                body, close, rest = self._gemma_frame()
+            else:
+                body, close, rest = self.buf.partition(_CLOSERS[self.opening])
+            if self.opening in (TOOL_OPEN, LFM_OPEN, GEMMA_OPEN):
                 if not close:
                     return
                 yield from _parse_calls(body, self.types, self.opening)
@@ -256,6 +295,8 @@ class StreamingToolParser:
     def finish(self) -> tuple[str, list[ToolCall]]:
         tail, opening = self.buf, self.opening
         self.buf = self.opening = ""
+        self.gemma_scanned = 0
+        self.gemma_quoted = False
         if opening == LFM_OPEN:
             return "", _parse_calls(tail, self.types, opening)
         return ("" if opening else tail), []

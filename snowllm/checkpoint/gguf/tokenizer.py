@@ -50,18 +50,37 @@ BYTE_LEVEL = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": Fa
               "use_regex": False}
 
 
+def _gemma4_json(g: GGUF, vocab: dict[str, int], added: list[dict]) -> dict:
+    tokens = g.need("tokenizer.ggml.tokens")
+    a = {"Sequence": {"id": "A", "type_id": 0}}
+    b = {"Sequence": {"id": "B", "type_id": 1}}
+    prefix, specials = [], {}
+    if g.get("tokenizer.ggml.add_bos_token", True):
+        bos_id = g.need("tokenizer.ggml.bos_token_id")
+        bos = tokens[bos_id]
+        prefix.append({"SpecialToken": {"id": bos, "type_id": 0}})
+        specials[bos] = {"id": bos, "ids": [bos_id], "tokens": [bos]}
+    return {
+        "version": "1.0", "added_tokens": added,
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+        "pre_tokenizer": {"type": "Split", "pattern": {"String": " "},
+                          "behavior": "MergedWithPrevious", "invert": False},
+        "post_processor": {"type": "TemplateProcessing", "single": [*prefix, a],
+                           "pair": [*prefix, a, b], "special_tokens": specials},
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"}]},
+        "model": {"type": "BPE", "unk_token": tokens[g.need("tokenizer.ggml.unknown_token_id")],
+                  "fuse_unk": True, "byte_fallback": True, "vocab": vocab,
+                  "merges": g.need("tokenizer.ggml.merges")},
+    }
+
+
 def tokenizer_json(g: GGUF) -> dict:
     model = g.need("tokenizer.ggml.model")
-    if model != "gpt2":
+    if model not in ("gpt2", "gemma4"):
         raise SnowLLMError(f"{g.path.name} uses the {model!r} tokenizer; SnowLLM's GGUF reader "
-                           f"builds byte-level BPE ('gpt2') tokenizers only")
-    pre = str(g.get("tokenizer.ggml.pre", ""))
-    rule = PRE_TOKENIZER.get("qwen2" if pre == "qwen35" and minicpmv.is_model(g) else pre)
-    if rule is None:
-        raise SnowLLMError(
-            f"{g.path.name} declares the {pre!r} pre-tokenizer, whose splitting rule SnowLLM does "
-            f"not know. Guessing one would tokenize most text correctly and some of it silently "
-            f"wrong, so it will not; known ones are {', '.join(sorted(PRE_TOKENIZER))}.")
+                           "supports 'gpt2' and 'gemma4'")
 
     tokens = g.need("tokenizer.ggml.tokens")
     types = g.get("tokenizer.ggml.token_type")
@@ -80,11 +99,22 @@ def tokenizer_json(g: GGUF) -> dict:
     normal = [i for i, k in enumerate(types) if k == NORMAL]
     if not normal:
         raise SnowLLMError(f"{g.path.name} marks no token as normal, so it has no BPE vocabulary")
-    vocab = {t: i for i, t in enumerate(tokens[:normal[-1] + 1])}
+    vocab = {t: i for i, t in enumerate(tokens if model == "gemma4" else tokens[:normal[-1] + 1])}
 
     added = [{"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
               "normalized": False, "special": k == CONTROL}
              for i, (t, k) in enumerate(zip(tokens, types)) if k in (CONTROL, USER_DEFINED)]
+
+    if model == "gemma4":
+        return _gemma4_json(g, vocab, added)
+
+    pre = str(g.get("tokenizer.ggml.pre", ""))
+    rule = PRE_TOKENIZER.get("qwen2" if pre == "qwen35" and minicpmv.is_model(g) else pre)
+    if rule is None:
+        raise SnowLLMError(
+            f"{g.path.name} declares the {pre!r} pre-tokenizer, whose splitting rule SnowLLM does "
+            f"not know. Guessing one would tokenize most text correctly and some of it silently "
+            f"wrong, so it will not; known ones are {', '.join(sorted(PRE_TOKENIZER))}.")
 
     return {
         "version": "1.0",
@@ -120,13 +150,16 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
         return None if i is None else tokens[int(i)]
 
     extras = {}
+    if g.get("tokenizer.ggml.model") == "gemma4":
+        extras["unk_token"] = named("tokenizer.ggml.unknown_token_id")
+        extras["mask_token"] = named("tokenizer.ggml.mask_token_id")
     if minicpmv.is_model(g):
         extras["extra_special_tokens"] = minicpmv.SPECIAL_TOKENS
     cls = PreTrainedTokenizerFast
     if g.get("{arch}.variant") == "v41_flash":
         from ..tokenizer.deepseek_v41 import DeepSeekV41Tokenizer
         cls = DeepSeekV41Tokenizer
-    return cls(
+    tok = cls(
         tokenizer_object=Tokenizer.from_str(json.dumps(tokenizer_json(g))),
         chat_template=g.get("tokenizer.chat_template"),
         eos_token=named("tokenizer.ggml.eos_token_id"),
@@ -137,6 +170,9 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
         clean_up_tokenization_spaces=False,
         **extras,
     )
+    if g.get("tokenizer.ggml.model") == "gemma4":
+        tok.reasoning_tags = ("<|channel>thought\n", "<channel|>")
+    return tok
 
 
 EXTRA_STOPS = ("<|endoftext|>",)
@@ -147,7 +183,7 @@ IMAGE_TOKEN = "<|image_pad|>"
 
 def image_token_id(g: GGUF) -> int | None:
     tokens = g.need("tokenizer.ggml.tokens")
-    marker = {"inkling2_loop": "<|unused_200054|>", "glm5-next": "<|image|>"}.get(g.arch, IMAGE_TOKEN)
+    marker = {"inkling2_loop": "<|unused_200054|>", "glm5-next": "<|image|>", "gemma4": "<|image|>"}.get(g.arch, IMAGE_TOKEN)
     if g.arch == "deepseek4" and g.get("{arch}.variant") == "v41_flash":
         marker = "<｜deepseek_image｜>"
     try:
@@ -166,7 +202,8 @@ def stop_token_ids(g: GGUF) -> tuple[int, ...]:
         if (i := g.get(key)) is not None and int(i) not in out:
             out.append(int(i))
     index = {t: i for i, t in enumerate(tokens)}
-    for name in (() if g.arch == "inkling2_loop" else EXTRA_STOPS):
+    extra = {"inkling2_loop": (), "gemma4": ("<turn|>", "<|tool_response>")}.get(g.arch, EXTRA_STOPS)
+    for name in extra:
         if (i := index.get(name)) is not None and i not in out:
             out.append(i)
     if not out:

@@ -11,7 +11,7 @@ from ..errors import SnowLLMError
 from .cache import tensor
 from .cache_resources import QwenResources
 from .inputs import synthetic_batch
-from .prefix_cache import Residue
+from .prefix_cache import Residue, copy_window
 from .qwen_runner import QwenRunner
 from .resources import ActivationReservation, ResourceSet, draft_pool_bytes
 
@@ -32,29 +32,17 @@ class InklingResidue(Residue):
         self.positions = {}
         self.copy = torch.Tensor.copy_ if history.device.type == "cpu" else ops.copy_tensor
 
-    def _copy_window(self, source, snapshot, start, count, restore):
-        start %= source.size(2)
-        first = min(count, source.size(2) - start)
-        for offset, ring, rows in ((0, start, first), (first, 0, count - first)):
-            if rows:
-                live = source.narrow(2, ring, rows)
-                saved = snapshot.narrow(2, offset, rows)
-                if restore:
-                    self.copy(live, saved)
-                else:
-                    self.copy(saved, live)
-
     def _window(self, i, slot, position, restore):
         if self.windows is not None:
             source = self.sliding[:, :, slot].flatten(2, 3)
             snapshot = self.windows[i]
             count = min(position, snapshot.size(2))
-            self._copy_window(source, snapshot, position-count, count, restore)
+            copy_window(source, snapshot, position-count, count, restore, self.copy)
         if self.draft_windows is not None:
             # Draft K and V have distinct layouts within a page, so copy whole pages.
             end = (position+self.page_size-1)//self.page_size
             start = max(0, position-self.draft_lookback)//self.page_size
-            self._copy_window(self.draft_ring[:,:,slot], self.draft_windows[i], start, end-start, restore)
+            copy_window(self.draft_ring[:,:,slot], self.draft_windows[i], start, end-start, restore, self.copy)
 
     def bytes_each(self):
         return self.history[0].nbytes + sum(x[0].nbytes for x in (self.windows,self.draft_windows) if x is not None)

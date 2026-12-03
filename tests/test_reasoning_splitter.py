@@ -43,6 +43,16 @@ class ReasoningSplitterTests(unittest.TestCase):
     def test_prompt_already_opened_thinking(self):
         self.check_chunks("reason</think>\nanswer", ("reason", "answer"), in_reasoning=True)
 
+    def test_gemma4_thought_channel_in_prompt_or_generation(self):
+        tags = ("<|channel>thought\n", "<channel|>")
+        tokenizer = SimpleNamespace(reasoning_tags=tags, encode=lambda text, **kw: [100, 45518, 107])
+        state = SimpleNamespace(tokenizer=tokenizer, think_open_id=None, think_close_id=None)
+        with patch("snowllm.serve.generation.serving", return_value=state):
+            self.assertTrue(thinking_open([101, 100, 45518, 107]))
+            self.assertFalse(thinking_open([100, 45518, 107, 101]))
+        self.check_chunks("<|channel>thought\nwork<channel|>Paris", ("work", "Paris"),
+                          in_reasoning=False, detect_open=True, tags=tags)
+
     def test_raw_completions_preserve_tags(self):
         text = "<think>reason</think>answer"
         self.check_chunks(text, ("", text), in_reasoning=False)

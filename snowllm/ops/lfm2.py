@@ -2,13 +2,8 @@
 from .operation import operator
 from ._common import _p, _stream, _chk
 from .._capi import SnowLLMError, check, lib
-import ctypes
+from .gemm import _PackedProjection as _Projection
 import torch
-
-
-class _Projection(ctypes.Structure):
-    _fields_ = [(n, ctypes.c_void_p) for n in ("weight", "meta", "out")] + [
-        (n, ctypes.c_int) for n in ("fmt", "n", "stride")]
 
 
 @operator

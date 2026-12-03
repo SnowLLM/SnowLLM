@@ -164,7 +164,7 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
     tower = find_mmproj(root, vision_head)
     if tower is not None:
         g = GGUF(tower)
-        if (g.get("clip.vision.projector_type") == "inkling2v" or g.get("clip.projector_type") == "glm5v"
+        if (g.get("clip.vision.projector_type") in ("inkling2v", "gemma4v") or g.get("clip.projector_type") == "glm5v"
                 or g.get("{arch}.sidecar") == "vision" and g.get("{arch}.variant") == "v41_flash"):
             return tok
         if g.get("clip.projector_type") == "minicpmv4_7":
@@ -629,6 +629,9 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
         vision_budgets = {}
         from ..models.vision_layers import RESIDENT_VISION
         def visual(weights):
+            if rd.gguf.arch == "gemma4":
+                from ..models.gemma4.vision import Gemma4Vision
+                return Gemma4Vision(vrd, weights, (kv or {}).get("max_images", 4), vision_budgets)
             if raw.get("model_type") == "inkling2_loop":
                 from ..models.inkling2.vision import InklingVision
                 return InklingVision(vrd, vc, weights)
@@ -653,8 +656,12 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                     vision_cache = VisionWeightCache(vrd.gguf, vision_cls)
             else:
                 from .gguf import minicpmv
-                vc = (minicpmv.vision_config if raw.get('model_type') == 'minicpmv4_7'
-                      else vision_config)(vrd.gguf)
+                if rd.gguf.arch == 'gemma4':
+                    if vrd.gguf.get('clip.vision.projector_type') != 'gemma4v':
+                        raise SnowLLMError('Gemma 4 requires a gemma4v vision projector')
+                else:
+                    vc = (minicpmv.vision_config if raw.get('model_type') == 'minicpmv4_7'
+                          else vision_config)(vrd.gguf)
                 if vision_placement != 'gpu':
                     from .vision_cache import TowerWeightCache
                     tower_cache = TowerWeightCache(vrd.gguf.parts, raw.get('model_type'), visual)
@@ -679,6 +686,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                               disk_offload=offload) if cache_experts or offload else {})
                 if getattr((kv or {}).get("draft_geo"), "inkling", False) and (kv or {}).get("dflash_adaptive") and cfg.get("model_type") == "inkling2_loop":
                     extra["fast_draft"] = True
+                if cfg.get("model_type") == "gemma4":
+                    extra["mtp_rd"] = mtp_rd
                 m = reads_raw(rd, cfg, want, device_map=dmap, mtp=mtp, **extra)
             else:
                 m = load_weights(GGUFWeightSource(rd, cfg, mtp_rd), cfg, want, False, mtp,

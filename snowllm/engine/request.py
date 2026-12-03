@@ -77,6 +77,7 @@ class Request:
     pos_delta: int = 0
     embeds: torch.Tensor | None = None
     embed_rows: list[int] = field(default_factory=list)
+    whole_image_ranges: tuple[tuple[int, int], ...] = ()
     tool_draft: "MtpToolFormat | ToolHeaders | None" = field(default=None, repr=False)
     tool_state: "ToolDraft | None" = field(default=None, init=False, repr=False)
     lookup_passages: tuple[list[int], ...] = field(default=(), repr=False)

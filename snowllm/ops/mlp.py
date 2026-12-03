@@ -1,12 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+from .allocation import empty
 from .operation import operator
 import torch
 
 from .._capi import SnowLLMError, check, lib
-from ._common import (geo, KQuantProjWeight, _chk, _p, _proj_shuffle_kquant, _shuffle,
+from ._common import (geo, KQuantProjWeight, _chk, _chk_rows, _p, _proj_shuffle_kquant, _shuffle,
                       _passthru, _stream)
+
+
+@operator
+def geglu(gate, up):
+    dense = gate.is_contiguous() and up.is_contiguous()
+    validate = _chk if dense else _chk_rows
+    validate(gate, "GEGLU gate", torch.bfloat16)
+    validate(up, "GEGLU values", torch.bfloat16)
+    if gate.device != up.device or gate.shape != up.shape:
+        raise SnowLLMError("GEGLU tensors must share a shape and device")
+    out = empty(*gate.shape, dtype=gate.dtype, device=gate.device)
+    if gate.is_meta:
+        return out
+    if dense:
+        check(lib.snowllm_mlp_geglu(_p(gate), _p(up), _p(out), gate.numel(), _stream()), "mlp_geglu")
+    else:
+        check(lib.snowllm_mlp_geglu_rows(_p(gate), _p(up), _p(out), *gate.shape,
+                                        gate.stride(0), up.stride(0), _stream()), "mlp_geglu_rows")
+    return out
 
 
 @operator

@@ -13,6 +13,7 @@ from .._capi import SnowLLMError
 from .._platform import gpu_mem_info, release_device_cache
 from ..context import validate_rope_factor
 from ..defaults import DEFAULT_GPU_UTIL, DEFAULT_MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK
+from ..models.gemma4.model import Gemma4Geometry
 from ..models.geometry import DeepSeekV4Geometry, DFlashGeometry, Glm5NextGeometry, ModelGeometry, Qwen4ExpGeometry
 from .block_manager import BlockAllocator, StateSlots
 from .mtp_lookup import MtpLookup
@@ -143,6 +144,8 @@ def _draft_geometry(path: str) -> DFlashGeometry:
 
 def _check_dflash_target(model: "TargetModel", draft: DraftGeometry) -> None:
     geo = model.geo
+    if getattr(model, "config", {}).get("model_type") == "gemma4":
+        raise SnowLLMError("Gemma 4 text inference does not support speculative drafts")
     if getattr(draft,'target_model_type','') and draft.target_model_type!=model.config.get('model_type'):
         raise SnowLLMError(f'this DSpark draft requires a {draft.target_model_type} target')
     if len(set(draft.tap_layers)) != len(draft.tap_layers):
@@ -325,6 +328,9 @@ def _runner_for(model: "TargetModel") -> type[BaseRunner]:
     if getattr(model, 'multimodal_type', None) == 'qwen2_vl':
         from .qwen2_runner import Qwen2Runner
         return Qwen2Runner
+    if getattr(model, "config", {}).get("model_type") == "gemma4":
+        from .gemma4_runner import Gemma4Runner
+        return Gemma4Runner
     if getattr(model, "config", {}).get("model_type") == "inkling2_loop":
         from .inkling_runner import InklingRunner
         return InklingRunner
@@ -392,7 +398,7 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
 def _spec_options(model, num_spec, draft_path, *, adaptive=None, lookup=False, tools=False, adaptive_draft=False):
     flash_next = isinstance(model.geo, Qwen4ExpGeometry)
     native_mtp = not draft_path and num_spec > 0 and getattr(model, "mtp", None) is not None
-    supports_adaptive = native_mtp and isinstance(model.geo, (ModelGeometry, Glm5NextGeometry))
+    supports_adaptive = native_mtp and isinstance(model.geo, (ModelGeometry, Glm5NextGeometry, Gemma4Geometry))
     if adaptive is None:
         adaptive = supports_adaptive and (tools or (flash_next and lookup))
     if adaptive and not supports_adaptive:
@@ -500,7 +506,8 @@ class Engine:
                 self.runner.load_peak_bytes = 0
                 self.runner.reserve_bytes = (self.dflash.workspace_bytes()
                                              if isinstance(self.dflash, DFlashDecoder) else 0)
-            self._flash_next_adaptive = mtp_adaptive and isinstance(model.geo, Qwen4ExpGeometry)
+            decoder = getattr(self.runner, "spec_decoder_type", SpecDecoder)
+            self._adaptive_sources = mtp_adaptive and getattr(decoder, "adaptive_sources", False)
             self.mtp_adaptive = mtp_adaptive
             self.mtp_prompt_lookup = mtp_prompt_lookup
             model_type = model.config.get('model_type')
@@ -509,15 +516,15 @@ class Engine:
                 print(f"[snowllm] Disabling --spec-tool-draft: no tool format registered for {model_type!r}.", flush=True)
             self.mtp_tool_draft = mtp_tool_draft and self.tool_format is not None
             spec_options = {'adaptive': True} if mtp_adaptive else {}
-            if self._flash_next_adaptive:
+            if self._adaptive_sources:
                 spec_options['prompt_lookup'] = mtp_prompt_lookup
             self.spec = self.dflash or (
-                getattr(self.runner,"spec_decoder_type",SpecDecoder)(self.runner, self.sampler, self.slots, self.tables, self.stage,
+                decoder(self.runner, self.sampler, self.slots, self.tables, self.stage,
                             num_spec=self.num_spec, window=mtp_window, sinks=mtp_sinks,
                             **spec_options)
                 if self.num_spec else None)
             if mtp_prompt_lookup:
-                self._prompt_lookups = self.spec.lookups if self._flash_next_adaptive else {}
+                self._prompt_lookups = self.spec.lookups if self._adaptive_sources else {}
 
             self.waiting: deque[Request] = deque()
             self.running: list[Request] = []
@@ -712,13 +719,20 @@ class Engine:
             raise SnowLLMError(f"prompt {len(prompt)} + {p.max_new_tokens} new > {self.max_model_len}")
         if not 0 <= system_prefix_len <= len(prompt):
             raise ValueError('system_prefix_len must be within the prompt')
+        whole_image_ranges = ()
+        if embed_rows and getattr(self.runner.model.visual, "whole_image_prefill", False):
+            from ..models.deepseek_v4.image_processing import image_ranges
+            whole_image_ranges = image_ranges(embed_rows)
+            if any(end - start > self.prefill_chunk for start, end in whole_image_ranges):
+                raise ValueError("prefill chunk must hold every soft token of one Gemma image")
         if tool_draft is not None and not self.mtp_tool_draft:
             raise ValueError('tool_draft requires mtp_tool_draft=True')
         r = Request(prompt=list(prompt), params=p, rope_factor=rope_factor, mrope=mrope,
                     pos_delta=pos_delta, embeds=embeds, embed_rows=list(embed_rows or []),
+                    whole_image_ranges=whole_image_ranges,
                     system_prefix_len=system_prefix_len, tool_draft=tool_draft,
                     lookup_passages=lookup_passages)
-        if tool_draft is not None and not self._flash_next_adaptive:
+        if tool_draft is not None and not self._adaptive_sources:
             r.tool_state = ToolDraft(tool_draft)
         if queue:
             self.waiting.append(r)
@@ -991,6 +1005,9 @@ class Engine:
                 aligned = hi // self.cache.pages.align * self.cache.pages.align
                 if aligned > lo:
                     hi = aligned
+            for start, stop in r.whole_image_ranges:
+                if start < hi < stop:
+                    return start
             return hi
 
         lo = r.num_prefilled
@@ -1137,7 +1154,7 @@ class Engine:
                     return 0, 0
                 capacity = self.max_model_len - max(r.num_cached for r in batch)
                 width = max(1, self.spec.verify_rows(len(batch)))
-                if self.mtp_tool_draft and not self._flash_next_adaptive:
+                if self.mtp_tool_draft and not self._adaptive_sources:
                     for r in batch:
                         if r.tool_state is not None:
                             limit = min(width - 1, capacity - 1, r.params.max_new_tokens - len(r.out) - 1)
@@ -1174,7 +1191,7 @@ class Engine:
             if T:
                 batch = self._decodable_batch(self.spec.rows_needed(T))
         if T:
-            if not self._flash_next_adaptive and (self.mtp_prompt_lookup or self.mtp_tool_draft):
+            if not self._adaptive_sources and (self.mtp_prompt_lookup or self.mtp_tool_draft):
                 self._apply_draft_overlays(batch, T)
             if draft_limit is None:
                 self.spec.verify_step(batch, T)

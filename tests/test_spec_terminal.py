@@ -302,7 +302,7 @@ class SpecTerminalTests(unittest.TestCase):
             with self.subTest(decoder=kind.__name__):
                 engine = Engine.__new__(Engine)
                 engine.max_model_len = 32
-                engine.mtp_adaptive = engine._flash_next_adaptive = False
+                engine.mtp_adaptive = engine._adaptive_sources = False
                 engine.mtp_prompt_lookup = engine.mtp_tool_draft = False
                 decoder = engine.spec = engine.dflash = object.__new__(kind)
                 decoder.p_min, decoder.block, decoder.width = .5, 3, 4

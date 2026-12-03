@@ -791,6 +791,66 @@ if hasattr(lib, "snowllm_lfm2_qkv_project"):
 if hasattr(lib, "snowllm_sampling_mask_tokens"):
     _SIGS.append(("snowllm_sampling_mask_tokens", c_int, [P, P, c_int, c_int, S]))
 
+if hasattr(lib, "snowllm_gather_embedding_packed_q6_k"):
+    _SIGS.append(("snowllm_gather_embedding_packed_q6_k", c_int, [P]*4 + [c_int64]*3 + [c_float, S]))
+
+if hasattr(lib, "snowllm_gemma4_route_bf16"):
+    _SIGS.extend([
+        ("snowllm_gemma4_route_workspace_bytes", c_int64, [c_int]),
+        ("snowllm_gemma4_route_bf16", c_int, [P]*6 + [c_int, S]),
+    ])
+
+if hasattr(lib, "snowllm_gemma4_pack_expert_weights"):
+    _SIGS.extend([
+        ("snowllm_gemma4_packed_expert_bytes", ctypes.c_size_t, [c_int]),
+        ("snowllm_gemma4_pack_expert_weights", c_int, [P, P, c_int, S]),
+    ])
+
+if hasattr(lib, "snowllm_gemma4_grouped_experts"):
+    _SIGS.extend([
+        ("snowllm_gemma4_expert_plan_ints", c_int, [c_int] * 5),
+        ("snowllm_gemma4_grouped_experts", c_int, [P] * 7 + [c_int] * 2 + [S]),
+    ])
+if hasattr(lib, "snowllm_rmsnorm_f32_rows"):
+    _SIGS.extend([
+        ("snowllm_rmsnorm_f32_rows", c_int, [P]*3 + [c_int, c_int, c_float, S]),
+        ("snowllm_residual_add_scaled", c_int, [P]*4 + [c_int64, S]),
+        ("snowllm_moe_topk_scaled", c_int, [P]*4 + [c_int]*3 + [S]),
+        ("snowllm_mlp_geglu", c_int, [P]*3 + [c_int64, S]),
+        ("snowllm_rope_cos_sin_half", c_int, [P]*4 + [c_int64, c_int, S]),
+    ])
+
+if hasattr(lib, "snowllm_gemma4_post_norm_residual"):
+    _SIGS.append(("snowllm_gemma4_post_norm_residual", c_int, [P]*7 + [c_int, c_int, c_float, S]))
+
+if hasattr(lib, "snowllm_gemma4_verify_attention"):
+    _SIGS.extend([
+        ("snowllm_gemma4_verify_workspace", c_int64, [c_int]*3),
+        ("snowllm_gemma4_verify_attention", c_int, [P]*8 + [c_int]*6 + [S]),
+    ])
+
+if hasattr(lib, "snowllm_gemma4_image_prefill_oproj"):
+    _SIGS.extend([
+        ("snowllm_gemma4_image_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [P, S]),
+        ("snowllm_gemma4_image_attention", c_int, [P]*9 + [c_int]*5 + [P, S]),
+    ])
+
+if hasattr(lib, "snowllm_gemma4_prefill_oproj"):
+    _SIGS.extend([
+        ("snowllm_gemma4_prefill_oproj_workspace", c_int64, [c_int, c_int]),
+        ("snowllm_gemma4_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [S]),
+    ])
+
+if hasattr(lib, "snowllm_gemma4_attention_layout"):
+    _SIGS.extend([
+        ("snowllm_gemma4_heads", c_int, [P]*11 + [c_int]*4 + [c_int64, c_float, S]),
+        ("snowllm_gemma4_attention", c_int, [P]*9 + [c_int]*5 + [S]),
+        ("snowllm_gemma4_attention_layout", c_int, [c_int, c_int, P]),
+        ("snowllm_gemma4_decode_plan", c_int, [P]*2 + [c_int]*3 + [S]),
+        ("snowllm_prefill_q_map_for", c_int64, [P, c_int64, c_int64, P]),
+        ("snowllm_paged_ring_window_view", c_int, [P,c_int64,P,P,c_int64,c_int64,P,c_int64,P,P,c_int64,S]),
+    ])
+
 if hasattr(lib, "snowllm_inkling_norm_rows"):
     _SIGS.extend([
         ("snowllm_inkling_norm_rows", c_int, [P]*5 + [c_int]*7 + [c_float]*3 + [S]),
@@ -975,8 +1035,15 @@ if hasattr(lib, 'snowllm_paged_attention_prepare'):
         ('snowllm_paged_attention_prepared_bytes', c_int64, [c_int64,c_int64,c_int64,c_int]),
         ('snowllm_paged_attention_prepare', c_int, [P,P,c_int64,c_int64,c_int64,c_int64,S]),
     ]
+if hasattr(lib, 'snowllm_mlp_geglu_rows'):
+    _SIGS.append(('snowllm_mlp_geglu_rows', c_int, [P]*3 + [c_int64]*4 + [S]))
+if hasattr(lib, 'snowllm_gemm_kquant_fanout'):
+    _SIGS.append(('snowllm_gemm_kquant_fanout', c_int, [P, P, c_int, c_int, c_int, P, c_int64, S]))
 if hasattr(lib, 'snowllm_qsa_prefill_metadata'):
     _SIGS.append(('snowllm_qsa_prefill_metadata', c_int, [P]*9+[c_int64]*7+[c_float,P,P,S]))
+if hasattr(lib, 'snowllm_gemma4_vision_attention'):
+    _SIGS.append(('snowllm_gemma4_vision_attention', c_int, [P]*4 + [c_int64, S]))
+
 if hasattr(lib, 'snowllm_vision_attention_mapped'):
     _SIGS += [
         ('snowllm_vision_attention_tile_count', c_int64, [c_int64,c_int64]),

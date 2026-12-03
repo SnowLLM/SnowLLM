@@ -10,6 +10,21 @@ from ._common import empty_bytes, empty_shaped, empty_shaped_like, _chk, _p, _pa
 
 
 @operator
+def topk_scaled(logits, scale, topk):
+    rows, experts = logits.shape
+    _chk(logits, "router logits", torch.float32)
+    _chk(scale, "expert scales", torch.float32, experts)
+    ids = empty(rows, topk, device=logits.device, dtype=torch.int32)
+    weights = empty(rows, topk, device=logits.device, dtype=logits.dtype)
+    if not logits.is_meta:
+        if scale.device != logits.device:
+            raise SnowLLMError("expert scales must share the router device")
+        check(lib.snowllm_moe_topk_scaled(_p(logits), _p(scale), _p(weights), _p(ids),
+                                          rows, experts, topk, _stream()), "moe_topk_scaled")
+    return ids, weights
+
+
+@operator
 def moe_shuffle_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     ne, I, H = gate.shape
     _chk(gate, "moe gate", torch.bfloat16, ne, I, H)

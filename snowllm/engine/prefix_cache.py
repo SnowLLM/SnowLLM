@@ -21,6 +21,19 @@ if TYPE_CHECKING:
 Pair = tuple[object, list[int]]
 
 
+def copy_window(source, snapshot, start, count, restore, copy):
+    start %= source.size(2)
+    first = min(count, source.size(2) - start)
+    for offset, ring, rows in ((0, start, first), (first, 0, count - first)):
+        if rows:
+            live = source.narrow(2, ring, rows)
+            saved = snapshot.narrow(2, offset, rows)
+            if restore:
+                copy(live, saved)
+            else:
+                copy(saved, live)
+
+
 def checkpoints(lo: int, hi: int) -> list[int]:
     return list(range((lo // CKPT_EVERY + 1) * CKPT_EVERY, hi + 1, CKPT_EVERY))
 

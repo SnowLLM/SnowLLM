@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+from .allocation import empty
 from .operation import operator
 import torch
 
@@ -19,6 +20,22 @@ def vision_rope_table(positions, inv_freq, *, cls_token=False):
     if cls_token:
         angles = torch.nn.functional.pad(angles, (0, 0, 1, 0))
     return angles.cos(), angles.sin()
+
+
+@operator
+def rope_cos_sin_half(positions, inv_freq):
+    rows, = positions.shape
+    half, = inv_freq.shape
+    _chk(positions, "positions", torch.int64)
+    _chk(inv_freq, "inverse frequencies", torch.float32)
+    angles = empty(2, rows, half, dtype=inv_freq.dtype, device=positions.device)
+    cos, sin = angles.unbind()
+    if not positions.is_meta:
+        if positions.device != inv_freq.device:
+            raise ValueError("RoPE positions and frequencies must share a device")
+        check(lib.snowllm_rope_cos_sin_half(_p(positions), _p(inv_freq), _p(cos), _p(sin),
+                                            rows, 2 * half, _stream()), "rope_cos_sin_half")
+    return cos, sin
 
 
 @operator

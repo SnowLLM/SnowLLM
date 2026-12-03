@@ -16,6 +16,7 @@ class VllmOptions(BaseModel):
 
 
 class Common(BaseModel):
+    _tool_call_prefix: str = ""
     model: str | None = None
     max_tokens: int | None = Field(None, ge=1)
     temperature: float = 1.0
@@ -73,18 +74,22 @@ class ChatRequest(Common):
     enable_thinking: bool | None = None
     thinking: object = None
     reasoning_effort: object = None
+    thinking_level: str | None = None
     preserve_thinking: object = None
     tools: list[dict] | None = None
     tool_choice: str | dict = "auto"
     parallel_tool_calls: bool = True
     response_format: dict | None = None
 
-    def template_kwargs(self) -> dict:
+    def template_kwargs(self, *, gemma4: bool = False) -> dict:
         kw = dict(self.chat_template_kwargs)
         for f in THINK_FIELDS:
             v = getattr(self, f, None)
             if v is not None:
                 kw.setdefault(f, v)
+        if gemma4 and (level := kw.get("thinking_level", self.thinking_level)) is not None:
+            kw["thinking_level"] = level
+            kw.setdefault("reasoning_effort", level.strip().lower() if isinstance(level, str) else level)
         # enable_thinking and thinking name one switch; an effort sets it too ("none" off).
         switch = thinking_switch(kw.get("enable_thinking", kw.get("thinking")))
         if isinstance(effort := kw.get("reasoning_effort"), str) and effort.strip().lower() == "none":
@@ -110,6 +115,7 @@ class ResponsesRequest(Common):
     chat_template_kwargs: dict = Field(default_factory=dict)
     store: bool | None = None
     reasoning: dict | None = None
+    thinking_level: str | None = None
     text: dict | None = None
     previous_response_id: str | None = None
     background: bool | None = None
