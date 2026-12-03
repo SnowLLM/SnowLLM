@@ -289,7 +289,7 @@ with patch.object(recipes, 'recipes_source', side_effect=AssertionError('server 
                                             cwd=base, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual({r['id'] for r in json.loads(result.stdout)},
-                                     {i for m in expected.values() for i in m['legacy_ids']} |
+                                     {i for m in expected.values() for i in m.get('legacy_ids', {})} |
                                      {m['id'] + ':' + k for m in expected.values() for k in m['presets']})
 
 
