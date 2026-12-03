@@ -308,11 +308,12 @@ def main() -> None:
             src["url"] = url_of(src["repo"], src.get("revision", "main"))
     stamp = updated()
     # Released v3 clients read the effective list directly from each variant.
-    for model in models:
+    public_models = [model for model in models if not model.get('bundled_only')]
+    for model in public_models:
         model['specs'] = draft_specs(model)
         for variant in model['variants'].values():
             variant['specs'] = variant_specs(model['specs'], variant)
-    OUT.with_name("recipe-v3.json").write_text(json.dumps(payload, indent=2) + "\n")
+    OUT.with_name("recipe-v3.json").write_text(json.dumps({"schema": SCHEMA, "models": public_models}, indent=2) + "\n")
     OUT.write_text(json.dumps({"schema": 2, "version": VERSION, "updated": stamp,
                                "recipe_types": RECIPE_TYPES, "recipes": book}, indent=2) + "\n")
     destination = OUT.parent / "recipes"

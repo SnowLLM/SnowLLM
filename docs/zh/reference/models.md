@@ -17,7 +17,7 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 | Qwen3.8-Flash-Next | PLE 查找表按需从磁盘读取，请保留在本地 SSD。 |
 | DeepSeek V4 / V4.1 | V4 支持文本。V4.1 Flash 1017 可选用随配方下载的 BF16 视觉头接收图片，匹配的 Engram 表需保留在本地 SSD。 |
 | GLM-5.3-Flash | 配方默认加载文本模型，选择 BF16 视觉头后可接收图片。 |
-| Gemma 4 26B-A4B IT | `b/gemma-4-26b-a4b-it:q4-k-m` 使用 BF16 KV，默认单槽，8,192 token 上下文和 prefill chunk。添加 `:mtp` 或 `:mtp-adaptive` 使用独立 Q8_0 assistant，固定模式默认提议 3 个 token，自适应模式默认最多提议 15 个，并可复用匹配的提示词续文和工具调用头。添加 `:vision=bf16` 接收图片，可与两种 MTP 模式组合。多请求可使用 `--max-num-seqs 4 --batch-prefill`，共享 KV 容量由 `--max-model-len` 设置。启用 MTP 后，调度器按请求执行 prefill，合批执行投机 decode。需要带 Gemma 4 内核的 SnowLLM-Kernels。 |
+| Gemma 4 26B-A4B IT | `b/gemma-4-26b-a4b-it:q4-k-m` 使用 BF16 KV，默认单槽，8,192 token 上下文和 prefill chunk。添加 `:mtp` 或 `:mtp-adaptive` 使用独立 Q8_0 assistant，固定模式默认提议 3 个 token，自适应模式默认最多提议 15 个，并可复用匹配的提示词续文和工具调用头。添加 `:vision=bf16` 接收图片，可与两种 MTP 模式组合。多请求可使用 `--max-num-seqs 4 --batch-prefill`，共享 KV 容量由 `--max-model-len` 设置。启用 MTP 后，调度器按请求执行 prefill，合批执行投机 decode。源码中提供此内置 recipe，需要搭配带 Gemma 4 内核的 SnowLLM-Kernels 构建。 |
 | Inkling-2-Mini（GGUF） | Q4 和 Q8 视觉配方支持在聊天请求中用 `image_url` 传入一张或多张图片。文本推理使用 BF16 KV，支持多请求批处理。Q4_K_M 和 Q8_K_XL 的 DSpark 配方均搭配 Q8_0 草稿，默认启用提示词查找。单请求贪心解码时，草稿先筛选候选词表块，目标模型自适应选择验证宽度，每轮含锚点最多验证 8 个位置。采样草稿使用全词表打分和拒绝采样。需要降低显存占用时可用 `--no-dflash-adaptive --dflash-block 4`。 |
 | MiniCPM-V 4.7 | 支持单图、多图和高分辨率切片；暂不支持视频和 LES 专家流式加载。 |
 | LFM2.5-8B-A1B | 必须开启 thinking，关闭时 API 返回 HTTP 400。 |

@@ -382,6 +382,9 @@ class RecipeCompatibilityTests(unittest.TestCase):
                 builder.main()
             current = json.loads(path.read_text())
             models = json.loads(path.with_name('recipe-v3.json').read_text())['models']
+            bundled = [json.loads(path.read_text()) for path in (ROOT / 'recipes-v3').glob('*.json')]
+            self.assertEqual({model['id'] for model in models},
+                             {model['id'] for model in bundled if not model.get('bundled_only')})
             for model in models:
                 for preset in model['presets'].values():
                     self.assertIn(preset['draft'], model['variants'][preset['variant']]['specs'])
