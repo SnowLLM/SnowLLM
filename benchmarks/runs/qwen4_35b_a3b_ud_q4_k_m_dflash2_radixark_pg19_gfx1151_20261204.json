@@ -1,0 +1,222 @@
+[
+  {
+    "label": "qwen4_35b_a3b_ud_q4_k_m_dflash2_radixark_pg19_gfx1151_20261204",
+    "workload": "pg19",
+    "isl_target": 8192,
+    "input_length_mode": "chat_template_exact",
+    "isl": 8192,
+    "osl": 256,
+    "conc": 1,
+    "reps": 4,
+    "warm": 1,
+    "ttft_s": 2.6701746539911255,
+    "ttft_s_reps": [
+      2.6701746539911255,
+      0.5890866809932049,
+      0.4082215410016943,
+      2.665664767002454
+    ],
+    "decode_tok_s": 61.80797755316513,
+    "decode_tok_s_user": null,
+    "prefill_tok_s": 3067.9641077992296,
+    "edge_before_c": 39,
+    "edge_after_c": 55,
+    "accept_unit": "AL",
+    "accept_mean": 1.756588901373074,
+    "accept_stdev": 0.1240578845501253,
+    "accept_reps": [
+      1.5740740740740742,
+      1.8345323741007193,
+      1.8345323741007193,
+      1.7832167832167831
+    ],
+    "step_s": 0.029053045670214814,
+    "step_s_reps": [
+      0.027984601679045342,
+      0.0291099649208695,
+      0.029533258338187478,
+      0.028996126419560123
+    ],
+    "step_time_source": "http_al_over_decode_rate",
+    "loop_period_reps": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "text_tails": [
+      "r.\n\nEncouraged by the work, Mrs. Gerhardt asks the hotel clerk to direct her to a guest who might give her laundry to do. The clerk sends her to Senator Brander",
+      " family's remaining money on medicine.\n\nAt the hotel, mother and daughter are overwhelmed by the grandeur of their surroundings. While scrubbing the stairs they",
+      " visits Senator Brander's room to ask for his laundry. He is kind and gives them work, but is visibly disturbed — and captivated — by Jennie.\n\n**Chapter II** is",
+      "ve also introduces Sebastian (\"Bass\"), the eldest son, who is ashamed of his family and tells Jennie not to acknowledge him publicly, and paints a vivid picture"
+    ],
+    "measurement": "http_stream_usage_tokens",
+    "decode_token_count": "usage.completion_tokens_minus_first",
+    "aggregation": "decode median; TTFT and prefill first retained request",
+    "thinking": "off",
+    "thinking_requested": "auto",
+    "thinking_capabilities": {
+      "switch": true,
+      "levels": [
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "source": "model_encoding"
+    },
+    "output_cap": 256,
+    "ttft_s_median": 1.6273757239978295,
+    "ttft_s_p95": 2.6701746539911255,
+    "decode_tok_s_reps": [
+      56.24786416927024,
+      63.020768973359615,
+      62.11750674759136,
+      61.498448358738905
+    ],
+    "osl_reps": [
+      256,
+      256,
+      256,
+      256
+    ],
+    "samples": [
+      {
+        "ttft_s": 2.6701746539911255,
+        "decode_tok_s": 56.24786416927024,
+        "decode_seconds": 4.533505472005345,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 7.2036801259964705,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 8192,
+          "prefill_seconds": 2.65342815805343,
+          "decode_tokens": 255,
+          "decode_seconds": 4.512832987005822,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 3087.3268511666424,
+          "decode_tok_s": 56.505525627525515
+        },
+        "loop_period": 0,
+        "text_tail": "r.\n\nEncouraged by the work, Mrs. Gerhardt asks the hotel clerk to direct her to a guest who might give her laundry to do. The clerk sends her to Senator Brander"
+      },
+      {
+        "ttft_s": 0.5890866809932049,
+        "decode_tok_s": 63.020768973359615,
+        "decode_seconds": 4.04628512400086,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 4.635371804994065,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 1536,
+          "prefill_seconds": 0.5774621390155517,
+          "decode_tokens": 255,
+          "decode_seconds": 4.0290362801461015,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 2659.914644133291,
+          "decode_tok_s": 63.29056932462101
+        },
+        "loop_period": 0,
+        "text_tail": " family's remaining money on medicine.\n\nAt the hotel, mother and daughter are overwhelmed by the grandeur of their surroundings. While scrubbing the stairs they"
+      },
+      {
+        "ttft_s": 0.4082215410016943,
+        "decode_tok_s": 62.11750674759136,
+        "decode_seconds": 4.10512290900806,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 4.513344450009754,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 1024,
+          "prefill_seconds": 0.3964078309945762,
+          "decode_tokens": 255,
+          "decode_seconds": 4.088486330321757,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 2583.1982113744134,
+          "decode_tok_s": 62.37027090168403
+        },
+        "loop_period": 0,
+        "text_tail": " visits Senator Brander's room to ask for his laundry. He is kind and gives them work, but is visibly disturbed — and captivated — by Jennie.\n\n**Chapter II** is"
+      },
+      {
+        "ttft_s": 2.665664767002454,
+        "decode_tok_s": 61.498448358738905,
+        "decode_seconds": 4.146446077997098,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 6.812110844999552,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 8192,
+          "prefill_seconds": 2.648280988971237,
+          "decode_tokens": 255,
+          "decode_seconds": 4.128396202984732,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 3093.3273448382456,
+          "decode_tok_s": 61.76732742260568
+        },
+        "loop_period": 0,
+        "text_tail": "ve also introduces Sebastian (\"Bass\"), the eldest son, who is ashamed of his family and tells Jennie not to acknowledge him publicly, and paints a vivid picture"
+      }
+    ],
+    "runtime_config": {
+      "moe_cache_experts": 0,
+      "moe_cache_mode": "all",
+      "stats_exact": true,
+      "device_map": "auto",
+      "vision_placement": "disk",
+      "disk_offload_gpu_cache_experts": 0,
+      "gpu_arch": "gfx1151",
+      "gpu_name": "AMD Radeon 8060S Graphics",
+      "host_total_bytes": 32727891968,
+      "version": "0.4.1.dev1",
+      "max_disk_mem_gib": null,
+      "disk_offloaded_weight_bytes": 0,
+      "host_offload": null,
+      "host_alloc": false,
+      "max_model_len": 226304,
+      "kv_capacity_tokens": 226304,
+      "model_context_limit": 1048576,
+      "max_num_seqs": 1,
+      "kv_cache_dtype": "bf16",
+      "max_gpu_mem_util": null,
+      "max_gpu_mem_gib": 40.0,
+      "max_gpu_mem_bytes": 42949672960,
+      "max_host_mem_util": null,
+      "automatic_host_weight_offload": false,
+      "max_host_mem_gib": null,
+      "max_host_mem_bytes": null,
+      "offload_ratio": 0.0,
+      "num_spec": 0,
+      "mtp_adaptive": false,
+      "mtp_head_shortlist": false,
+      "mtp_prompt_lookup": true,
+      "mtp_tool_draft": true,
+      "dflash_block": 8,
+      "prefix_memory_ratio": 0.08,
+      "batch_prefill": false,
+      "mtp_window": 0,
+      "mtp_sinks": 64,
+      "dflash_p_min": 0.0,
+      "dspark_adaptive": false,
+      "dflash_adaptive": true,
+      "enforce_eager": false,
+      "prefill_chunk": 2048
+    },
+    "corpus_sha256": "1b415671ce0e7723773b80c0c160395390d52e31d60edb64168eebb5022395d7",
+    "platform": "gfx1151",
+    "version": "0.4.1.dev1",
+    "hardware": "Ryzen AI Max+ 395 / Radeon 8060S",
+    "commit": "3995acd4cb327aa2a390d94a030c1c013d2d6eee"
+  }
+]
