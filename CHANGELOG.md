@@ -1,6 +1,22 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.1 — 2026-12-04
+
+- Add Qwen4 and Gemma 4 support and fix high idle CPU usage on affected ROCm versions.
+  新增 Qwen4 和 Gemma 4 支持，修复部分 ROCm 版本在模型空闲时仍占用 CPU 的问题。
+
+- Add Qwen4-35B-A3B UD-Q4_K_M with image input, native adaptive MTP and an optional Q8_0 DFlash2 draft. On Radeon 8060S at 8K input, PG-19 decode reached 54.70 tok/s without speculation, 66.92 with adaptive MTP and 61.81 with DFlash2.
+  新增 Qwen4-35B-A3B UD-Q4_K_M，支持图像输入、原生自适应 MTP 和可选的 Q8_0 DFlash2 草稿。在 Radeon 8060S 上，8K 输入的 PG-19 解码吞吐分别为普通模式 54.70、自适应 MTP 66.92、DFlash2 61.81 tok/s。
+- Add Gemma 4 26B-A4B IT Q4_K_M with optional vision and fixed or adaptive MTP. Both Gemma 4 and Qwen4 are available through bundled recipes.
+  新增 Gemma 4 26B-A4B IT Q4_K_M，支持可选视觉头、固定深度和自适应 MTP。Gemma 4 和 Qwen4 均可通过内置配方加载。
+- Keep profiling off by default. On affected systems, polling GPU events could keep a CPU core busy even without requests. Enable profiling in WebUI developer settings when starting a worker for a trace.
+  性能分析现默认关闭。此前部分环境会持续轮询 GPU 事件，即使没有请求也可能占用一个 CPU 核心。需要采集性能数据时，可在 WebUI 开发者设置中开启，对新启动的模型进程生效。
+- Add client configuration templates and resource history to the WebUI. Report inference worker exits, retry failed instances and restore pending batch settings.
+  WebUI 新增客户端配置模板和资源历史曲线。推理进程退出时会显示状态，支持重试失败实例并恢复待加载的批量设置。
+- Protect nested model directories during deletion, verify resumed downloads and preserve installed files during forced downloads. Concurrent benchmarks report their timing mode and retain exports after failed runs.
+  删除模型时保护嵌套的模型库，断点续传会校验文件，强制下载会保留已安装文件。并发基准测试会标明计时方式，失败后保留导出结果。
+
 ## 0.4.1.dev1 — 2026-12-01
 
 - Reject nested model storage directories when saving settings. With existing configurations, block deletion of a model that contains another configured storage directory and explain how to move it safely.
