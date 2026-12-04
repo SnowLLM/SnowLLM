@@ -16,6 +16,8 @@ In the response’s `data` array, copy the `id` of the model you want, including
 
 With inference authentication enabled, set `SNOWLLM_API_KEY` for the client or enter its value in WorkBuddy.
 
+The DeepSeek Harness, Codewhale, Qwen Code and OpenClaw examples use `Qwen3.8-Flash-Next` with a 32K context on the same machine as the client. Use the `id` and `context_length` reported by your server. If the client runs on another machine, replace `127.0.0.1` with the inference server’s address.
+
 ## OpenCode {#opencode}
 
 Add the configuration for your OpenCode version to `opencode.json` in your project root. If the ID you copied differs from the example, replace `Qwen3.8-Flash-Next` in both the `models` key and the top-level `model` value. Keep the `snowllm/` prefix in the top-level value.
@@ -111,20 +113,126 @@ When you generate this configuration with `snowllm pi --bundle`, the CLI sets `m
 
 ## DeepSeek Harness {#deepseek-harness}
 
-Merge the YAML snippet into `$DSH_HOME/cordis.patch.yml`. The default home is `~/.dsh`. In **Settings → Models**, select a model from the **SnowLLM** provider. The `dsh-tui` frontend uses that same provider configuration. [Provider guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md)
+Merge the YAML snippet into `$DSH_HOME/cordis.patch.yml`. The default home is `~/.dsh`. In **Settings → Models**, select a model from the **SnowLLM** provider. The `dsh-tui` frontend uses that same provider configuration.
+
+```yaml
+- insert:
+    - id: llm-pi-ai-snowllm
+      name: "@deepseek-ai/dsh-llm-pi-ai/provider"
+      config:
+        provider: snowllm
+        displayName: SnowLLM
+        api: openai-completions
+        baseURL: "http://127.0.0.1:8000/v1"
+        headers: {Authorization: "Bearer snowllm"}
+        compat: {supportsDeveloperRole: false, maxTokensField: max_tokens}
+        models:
+          - id: "Qwen3.8-Flash-Next"
+            contextWindow: 32768
+            reasoningEfforts: {"off":"none","low":"low","medium":"medium","xhigh":"xhigh"}
+```
+
+If inference authentication is enabled, replace the `headers` line with `apiKeyEnv: SNOWLLM_API_KEY`. [Provider guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md)
 
 ## Codewhale (formerly DeepSeek TUI) {#codewhale}
 
-Merge the TOML snippet into `~/.codewhale/config.toml`. The template uses the default model selected in SnowLLM. [Codewhale configuration](https://github.com/codewhale-hq/Codewhale/blob/main/docs/CONFIGURATION.md)
+Merge the TOML snippet into `~/.codewhale/config.toml`. Codewhale opens new sessions with the model named in `default_text_model`.
+
+```toml
+provider = "snowllm"
+default_text_model = "Qwen3.8-Flash-Next"
+
+[providers.snowllm]
+base_url = "http://127.0.0.1:8000/v1"
+auth_mode = "none"
+context_window = 32768
+```
+
+If inference authentication is enabled, replace `auth_mode = "none"` with `api_key_env = "SNOWLLM_API_KEY"`. [Codewhale configuration](https://github.com/codewhale-hq/Codewhale/blob/main/docs/CONFIGURATION.md)
 
 ## WorkBuddy {#workbuddy}
 
-In **Settings → Models → Custom model**, enter the API URL and one of the model names from the template. Add a separate entry for each model you use. If inference authentication is enabled, enter the value of your SnowLLM inference key in the API Key field. [Tencent's model configuration guide](https://cloud.tencent.cn/document/product/1831/134445)
+In **Settings → Models → Custom model**, choose **Custom** and add one entry per model.
+
+| Field | Example value |
+| --- | --- |
+| API URL | `http://127.0.0.1:8000/v1` |
+| Model name | `Qwen3.8-Flash-Next` |
+| API Key | Use the SnowLLM inference key when authentication is enabled. For a local server without authentication, use `snowllm` if the field is required. |
+| Custom protocol | Off (default). WorkBuddy appends `/chat/completions`. |
+
+[Tencent's model configuration guide](https://cloud.tencent.cn/document/product/1831/134445)
 
 ## Qwen Code {#qwen-code}
 
-Merge the JSON snippet into `~/.qwen/settings.json`. Add the SnowLLM entries to the existing `modelProviders.openai` list, then use `/model` to select one. [Model provider guide](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/model-providers/)
+Merge the JSON snippet into `~/.qwen/settings.json`. Add the SnowLLM entries to the existing `modelProviders.openai` list, then use `/model` to select one.
+
+```json
+{
+  "env": {
+    "SNOWLLM_LOCAL_KEY": "snowllm"
+  },
+  "security": {
+    "auth": {"selectedType": "openai"}
+  },
+  "model": {
+    "name": "Qwen3.8-Flash-Next"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "Qwen3.8-Flash-Next",
+        "name": "Qwen3.8-Flash-Next",
+        "baseUrl": "http://127.0.0.1:8000/v1",
+        "envKey": "SNOWLLM_LOCAL_KEY",
+        "generationConfig": {"contextWindowSize": 32768},
+        "capabilities": {
+          "reasoning": {
+            "profile": "openai-effort",
+            "efforts": ["low", "medium", "xhigh"],
+            "defaultEffort": "medium"
+          }
+        }
+      }
+    ]
+  }
+}
+```
+
+If inference authentication is enabled, remove the example’s top-level `env` entry and set `envKey` to `SNOWLLM_API_KEY`. [Model provider guide](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/model-providers/)
 
 ## OpenClaw {#openclaw}
 
-Merge the JSON snippet into `~/.openclaw/openclaw.json`. It registers a `snowllm` provider and selects the current SnowLLM default model for new chats. [Custom provider guide](https://docs.openclaw.ai/gateway/config-tools/custom-providers)
+Merge the JSON snippet into `~/.openclaw/openclaw.json`. It registers a `snowllm` provider and selects `snowllm/Qwen3.8-Flash-Next` for new chats.
+
+```json
+{
+  "agents": {
+    "defaults": {"model": {"primary": "snowllm/Qwen3.8-Flash-Next"}}
+  },
+  "models": {
+    "providers": {
+      "snowllm": {
+        "baseUrl": "http://127.0.0.1:8000/v1",
+        "api": "openai-completions",
+        "auth": "none",
+        "models": [
+          {
+            "id": "Qwen3.8-Flash-Next",
+            "name": "Qwen3.8-Flash-Next",
+            "contextWindow": 32768,
+            "reasoning": true,
+            "compat": {
+              "supportsDeveloperRole": false,
+              "supportedReasoningEfforts": ["none", "low", "medium", "xhigh"],
+              "reasoningEffortMap": {"off": "none"}
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+If inference authentication is enabled, replace `"auth": "none"` with `"apiKey": "${SNOWLLM_API_KEY}"`. [Custom provider guide](https://docs.openclaw.ai/gateway/config-tools/custom-providers)

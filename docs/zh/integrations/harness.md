@@ -16,6 +16,8 @@ curl http://127.0.0.1:8000/v1/models
 
 启用推理认证时，请为客户端设置 `SNOWLLM_API_KEY`。WorkBuddy 在界面中填写它的值。
 
+DeepSeek Harness、Codewhale、Qwen Code 和 OpenClaw 的示例假设客户端与 SnowLLM 在同一台机器上，加载的模型为 `Qwen3.8-Flash-Next`，上下文为 32K。请按 `/v1/models` 返回的 `id` 和 `context_length` 填写。客户端在另一台机器上时，将 `127.0.0.1` 换成推理服务器的地址。
+
 ## OpenCode {#opencode}
 
 按 OpenCode 版本选择下方配置，写入项目根目录的 `opencode.json`。如果查到的 ID 与示例不同，请替换两处 `Qwen3.8-Flash-Next`：一处是 `models` 下的键，另一处是顶层 `model` 的值。顶层的值保留 `snowllm/` 前缀。
@@ -111,20 +113,126 @@ curl http://127.0.0.1:8000/v1/models
 
 ## DeepSeek Harness {#deepseek-harness}
 
-将 YAML 合并到 `$DSH_HOME/cordis.patch.yml`，默认目录为 `~/.dsh`。在 **设置 → 模型**中选择 **SnowLLM** 提供的模型。`dsh-tui` 共用这份 provider 配置。[模型提供商文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md)
+将 YAML 合并到 `$DSH_HOME/cordis.patch.yml`，默认目录为 `~/.dsh`。在 **设置 → 模型** 中选择 **SnowLLM** 提供的模型。`dsh-tui` 共用这份 provider 配置。
+
+```yaml
+- insert:
+    - id: llm-pi-ai-snowllm
+      name: "@deepseek-ai/dsh-llm-pi-ai/provider"
+      config:
+        provider: snowllm
+        displayName: SnowLLM
+        api: openai-completions
+        baseURL: "http://127.0.0.1:8000/v1"
+        headers: {Authorization: "Bearer snowllm"}
+        compat: {supportsDeveloperRole: false, maxTokensField: max_tokens}
+        models:
+          - id: "Qwen3.8-Flash-Next"
+            contextWindow: 32768
+            reasoningEfforts: {"off":"none","low":"low","medium":"medium","xhigh":"xhigh"}
+```
+
+启用推理认证时，将 `headers` 这一行换成 `apiKeyEnv: SNOWLLM_API_KEY`。 [模型提供商文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md)
 
 ## Codewhale（原 DeepSeek TUI） {#codewhale}
 
-将 TOML 合并到 `~/.codewhale/config.toml`。模板会选用 SnowLLM 当前的默认模型。[Codewhale 配置文档](https://github.com/codewhale-hq/Codewhale/blob/main/docs/CONFIGURATION.md)
+将 TOML 合并到 `~/.codewhale/config.toml`。Codewhale 启动会话时使用 `default_text_model` 指定的模型。
+
+```toml
+provider = "snowllm"
+default_text_model = "Qwen3.8-Flash-Next"
+
+[providers.snowllm]
+base_url = "http://127.0.0.1:8000/v1"
+auth_mode = "none"
+context_window = 32768
+```
+
+启用推理认证时，将 `auth_mode = "none"` 换成 `api_key_env = "SNOWLLM_API_KEY"`。 [Codewhale 配置文档](https://github.com/codewhale-hq/Codewhale/blob/main/docs/CONFIGURATION.md)
 
 ## WorkBuddy {#workbuddy}
 
-在 **设置 → 模型 → 自定义模型**中填入模板给出的接口地址和一个模型名称。使用多个模型时，逐个添加。推理服务启用认证时，在 API Key 一栏填入 SnowLLM 推理 Key 的值。[腾讯模型配置文档](https://cloud.tencent.cn/document/product/1831/134445)
+在 **设置 → 模型 → 自定义模型** 中选择 **自定义**，每个模型单独添加一条。
+
+| 字段 | 示例值 |
+| --- | --- |
+| API 地址 | `http://127.0.0.1:8000/v1` |
+| 模型名称 | `Qwen3.8-Flash-Next` |
+| API Key | 启用认证时填 SnowLLM 推理密钥。若本地服务未启用认证且界面要求必填，可填 `snowllm`。 |
+| 自定义协议 | 保持关闭（默认），WorkBuddy 会自动补全 `/chat/completions`。 |
+
+[腾讯模型配置文档](https://cloud.tencent.cn/document/product/1831/134445)
 
 ## Qwen Code {#qwen-code}
 
-将 JSON 合并到 `~/.qwen/settings.json`。把 SnowLLM 模型添加到已有的 `modelProviders.openai` 列表，再用 `/model` 选择模型。[模型提供商文档](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/model-providers/)
+将 JSON 合并到 `~/.qwen/settings.json`。把 SnowLLM 模型添加到已有的 `modelProviders.openai` 列表，再用 `/model` 选择模型。
+
+```json
+{
+  "env": {
+    "SNOWLLM_LOCAL_KEY": "snowllm"
+  },
+  "security": {
+    "auth": {"selectedType": "openai"}
+  },
+  "model": {
+    "name": "Qwen3.8-Flash-Next"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "Qwen3.8-Flash-Next",
+        "name": "Qwen3.8-Flash-Next",
+        "baseUrl": "http://127.0.0.1:8000/v1",
+        "envKey": "SNOWLLM_LOCAL_KEY",
+        "generationConfig": {"contextWindowSize": 32768},
+        "capabilities": {
+          "reasoning": {
+            "profile": "openai-effort",
+            "efforts": ["low", "medium", "xhigh"],
+            "defaultEffort": "medium"
+          }
+        }
+      }
+    ]
+  }
+}
+```
+
+启用推理认证时，删除示例顶层的 `env`，并把 `envKey` 的值改为 `SNOWLLM_API_KEY`。 [模型提供商文档](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/model-providers/)
 
 ## OpenClaw {#openclaw}
 
-将 JSON 合并到 `~/.openclaw/openclaw.json`。模板会注册 `snowllm` provider，并将 SnowLLM 当前默认模型设为新对话使用的模型。[自定义提供商文档](https://docs.openclaw.ai/gateway/config-tools/custom-providers)
+将 JSON 合并到 `~/.openclaw/openclaw.json`。模板会注册 `snowllm` provider，新对话默认使用 `snowllm/Qwen3.8-Flash-Next`。
+
+```json
+{
+  "agents": {
+    "defaults": {"model": {"primary": "snowllm/Qwen3.8-Flash-Next"}}
+  },
+  "models": {
+    "providers": {
+      "snowllm": {
+        "baseUrl": "http://127.0.0.1:8000/v1",
+        "api": "openai-completions",
+        "auth": "none",
+        "models": [
+          {
+            "id": "Qwen3.8-Flash-Next",
+            "name": "Qwen3.8-Flash-Next",
+            "contextWindow": 32768,
+            "reasoning": true,
+            "compat": {
+              "supportsDeveloperRole": false,
+              "supportedReasoningEfforts": ["none", "low", "medium", "xhigh"],
+              "reasoningEffortMap": {"off": "none"}
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+启用推理认证时，将 `"auth": "none"` 换成 `"apiKey": "${SNOWLLM_API_KEY}"`。 [自定义提供商文档](https://docs.openclaw.ai/gateway/config-tools/custom-providers)
