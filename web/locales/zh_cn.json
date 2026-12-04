@@ -40,7 +40,7 @@
   "home.fileEdit": "文件编辑",
   "home.runDetails": "跑分明细（CSV）",
   "home.runLimits": "文件编辑测试要求模型在单轮对话中修改代码里的名称。Qwen3.8、Qwen4 和 Inkling 的输出上限为 1,024 个 token，MiniCPM 为 256 个。",
-  "home.ramNote": "Inkling Q8 和 LFM 的推荐内存为估算值，两者的实测机器分别配有 128 GiB 和 32 GiB 内存。",
+  "home.ramNote": "Qwen4 的推荐内存为 64 GiB，表中数据测自 128 GiB 机器。Inkling Q8 和 LFM 的推荐内存为估算值，两者的实测机器分别配有 128 GiB 和 32 GiB 内存。",
   "home.prefillRate": "tok/s 预填充",
   "home.decodeRate": "tok/s 解码",
   "home.radeon8060sTest": "Radeon 8060S 实测",
