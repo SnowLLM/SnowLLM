@@ -15,11 +15,13 @@ SnowLLM is fast with:
 
 ## Recent News
 
-- **2026-11-25** — **SnowLLM 0.3.27 stable** adds adaptive DSpark and prompt lookup for Inkling 2 Mini Q4 and Q8. [Release notes](CHANGELOG.md#0327--2026-11-25).
-- **2026-11-23** — **SnowLLM 0.3.25 stable** adds adaptive MTP recipes for Qwen3.8-Flash-Next UD3.1. [Release notes](CHANGELOG.md#0325--2026-11-23).
-- **2026-11-21** — **SnowLLM 0.3.24 stable** improves MiniCPM-V 4.7 long-context DSpark decoding and reduces draft KV memory use. [Release notes](CHANGELOG.md#0324--2026-11-21).
-- **2026-11-20** — **SnowLLM 0.3.23 stable**: faster prefill for Qwen3.8-Flash-Next and Qwen3.5 MoE, plus WebUI benchmarking and improvements to chat and the dashboard. [Release notes](https://github.com/SnowLLM/SnowLLM/releases/tag/v0.3.23).
-- **2026-11-10** — **SnowLLM 0.3.22 stable**: multi-model serving, MinerU document parsing, improved Flash-Next compatibility, and a refreshed Web UI with thinking controls, response throughput, fullscreen logs and copyable loading commands. [Release notes](https://github.com/SnowLLM/SnowLLM/releases/tag/v0.3.22).
+- **2026-12-04** — **Qwen4-35B-A3B** and **Gemma 4 26B-A4B IT** support image input and adaptive MTP. Qwen4 decodes PG-19 at **64.8 tok/s** with 32K input on Ryzen AI Max+ 395. [Benchmarks](https://snowllm.dev/benchmark/recommendations.csv).
+- **2026-11-30** — Choose model weights, a draft model and a vision head in the Web UI.
+- **2026-11-25** — **Inkling 2 Mini** Q4 and Q8 now use adaptive DSpark with prompt lookup.
+- **2026-11-23** — **Qwen3.8-Flash-Next UD3.1** can draft up to seven tokens per step with adaptive MTP.
+- **2026-11-21** — **MiniCPM-V 4.7** with DSpark decodes PG-19 at **74.9 tok/s** with 128K input on Ryzen AI Max+ 395. [Measurements](CHANGELOG.md#0324--2026-11-21).
+- **2026-11-20** — Faster prefill for **Qwen3.8-Flash-Next** and **Qwen3.5 MoE**. Run PG-19 benchmarks from the Web UI.
+- **2026-11-10** — Serve multiple models at one API endpoint. Parse documents with **MinerU**.
 - **2026-10-29** — **MiniCPM-V 4.7 on Ryzen 9 7940HS (RDNA 3)**: 132K context capacity on a 32 GiB Windows machine. [Benchmarks](https://snowllm.dev/docs/development/benchmarks#radeon-780m).
 - **2026-10-26** — **DeepSeek V4.1 Flash support**, including embedded DSpark decoding.
 - **2026-10-21** — **MiniCPM-V 4.7 support** with adaptive DSpark: **63.7 tok/s at 8K input** on Ryzen AI Max+ 395.
