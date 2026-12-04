@@ -332,6 +332,8 @@ function mountSeriesPicker(container, series, opts) {
     });
   }
 
+  var linkedModel = new URLSearchParams(window.location.search).get("model");
+  if (models.includes(linkedModel)) selSeries = byModel[linkedModel].map(function (s) { return s.key; });
   if (!selSeries.length && models.length) selSeries = comparisonKeys(models[0]);
 
   var groups = [];

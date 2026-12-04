@@ -34,7 +34,6 @@
   "home.modelsHeading": "Recommended models by system memory",
   "home.flashRun": "UD3.1 UD-IQ4_XS · 32K input · adaptive MTP (up to 7)",
   "home.qwen4Run": "UD-Q4_K_M · 32K input · adaptive MTP (up to 31)",
-  "home.qwen4Benchmark": "Radeon 8060S measurements (CSV)",
   "home.inklingQ8Run": "UD-Q8_K_XL · 8K input · adaptive DSpark block 8 + prompt lookup",
   "home.inklingQ4Run": "UD-Q4_K_M · 8K input · adaptive DSpark block 8 + prompt lookup",
   "home.fileEdit": "File Edit",

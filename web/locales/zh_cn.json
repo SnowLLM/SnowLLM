@@ -34,7 +34,6 @@
   "home.modelsHeading": "按系统内存推荐模型",
   "home.flashRun": "UD3.1 UD-IQ4_XS · 32K 输入 · 自适应 MTP（最多 7 个草稿 token）",
   "home.qwen4Run": "UD-Q4_K_M · 32K 输入 · 自适应 MTP（最多 31）",
-  "home.qwen4Benchmark": "Radeon 8060S 实测数据（CSV）",
   "home.inklingQ8Run": "UD-Q8_K_XL · 8K 输入 · 自适应 DSpark block 8 + 提示词查找",
   "home.inklingQ4Run": "UD-Q4_K_M · 8K 输入 · 自适应 DSpark block 8 + 提示词查找",
   "home.fileEdit": "文件编辑",

@@ -194,6 +194,12 @@ for quant, precision in (("q3_k_xl", "UD-Q3_K_XL"), ("iq4_xs", "UD-IQ4_XS")):
             key = f"qwen3_8_flash_next_ud31_{quant}_{method}_{workload}_gfx1151_20261126"
             ARMS[key] = ("SnowLLM", f"Qwen3.8-Flash-Next UD3.1 {precision}", f"{title} · {spec}")
 
+for method, spec in (("none", "None"), ("mtp_adaptive", "Adaptive MTP (up to 31)"),
+                     ("dflash2_radixark", "DFlash2 (adaptive, block ≤8)")):
+    for workload, title in (("pg19", "PG-19"), ("file_edit", "File-edit")):
+        key = f"qwen4_35b_a3b_ud_q4_k_m_{method}_{workload}_gfx1151_20261204"
+        ARMS[key] = ("SnowLLM", "Qwen4-35B-A3B UD-Q4_K_M", f"{title} · {spec}", 0 if method == "none" else None)
+
 
 def al_of(row: dict, n_max: int | None) -> tuple[float | None, bool]:
     if row.get("accept_length_mean") is not None:
