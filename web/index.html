@@ -175,6 +175,26 @@
         </div>
       </li>
       <li>
+        <p class="home-model-memory">128 GiB</p>
+        <div>
+          <h3>Qwen4-35B-A3B</h3>
+          <p class="note" data-i18n="home.qwen4Run">UD-Q4_K_M · 32K input · adaptive MTP (up to 31)</p>
+        </div>
+        <div>
+          <p class="home-model-rates">
+            <b>PG-19</b>
+            <span><strong>2,837.5</strong> <span data-i18n="home.prefillRate">tok/s prefill</span></span>
+            <span><strong>64.83</strong> <span data-i18n="home.decodeRate">tok/s decode</span></span>
+          </p>
+          <p class="home-model-rates">
+            <b data-i18n="home.fileEdit">File Edit</b>
+            <span><strong>2,849.3</strong> <span data-i18n="home.prefillRate">tok/s prefill</span></span>
+            <span><strong>188.43</strong> <span data-i18n="home.decodeRate">tok/s decode</span></span>
+          </p>
+          <a href="/benchmark/recommendations.csv" data-i18n="home.qwen4Benchmark">Radeon 8060S measurements (CSV)</a>
+        </div>
+      </li>
+      <li>
         <p class="home-model-memory">64 GiB</p>
         <div>
           <h3>MiniCPM-V 4.7 35B-A3B</h3>
@@ -266,7 +286,7 @@
       </li>
     </ul>
     <p class="note">
-      <span data-i18n="home.runLimits">File Edit measures a single-turn code rename. Output caps are 1,024 tokens for Qwen3.8 and Inkling, and 256 for MiniCPM.</span>
+      <span data-i18n="home.runLimits">File Edit measures a single-turn code rename. Output caps are 1,024 tokens for Qwen3.8, Qwen4, and Inkling, and 256 for MiniCPM.</span>
       <span data-i18n="home.ramNote">Inkling Q8 and LFM use estimated memory tiers. Their test systems had 128 GiB and 32 GiB of RAM, respectively.</span>
       <a href="/benchmark/recommendations.csv" data-i18n="home.runDetails">Benchmark measurements (CSV)</a>
     </p>

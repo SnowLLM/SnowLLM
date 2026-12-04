@@ -15,6 +15,8 @@ Inkling 2 Mini,UD-Q8_K_XL,Radeon 8060S,Adaptive DSpark block 8 + prompt lookup,f
 Inkling 2 Mini,UD-Q8_K_XL,Radeon 8060S,Adaptive DSpark block 8 + prompt lookup,file-edit,225280,225280,1024,700.8,44.42,321.484,4,940 912 906 974,226304,0.3.27.dev8 / kernels 0.3.17.dev19,gfx1151-q8-file-edit
 Inkling 2 Mini,UD-Q4_K_M,Radeon 780M,Adaptive DSpark block 8 + prompt lookup,pg19,8192,8192,256,617.6,18.86,13.265,4,256 256 256 256,33792,0.3.27.dev8 / kernels 0.3.17.dev19,gfx1103-q4-pg19
 Inkling 2 Mini,UD-Q4_K_M,Radeon 780M,Adaptive DSpark block 8 + prompt lookup,file-edit,8192,8192,1024,614.8,35.20,13.325,4,924 1024 930 933,33792,0.3.27.dev8 / kernels 0.3.17.dev19,gfx1103-q4-file-edit
+Qwen4-35B-A3B,UD-Q4_K_M,Radeon 8060S,Adaptive MTP (up to 31),pg19,32768,32768,256,2837.5,64.83,11.548,4,256 256 256 256,226304,0.4.1.dev1,qwen4_35b_a3b_ud_q4_k_m_mtp_adaptive_pg19_gfx1151_20261204
+Qwen4-35B-A3B,UD-Q4_K_M,Radeon 8060S,Adaptive MTP (up to 31),file-edit,32768,32768,1024,2849.3,188.43,11.500,4,296 296 296 296,226304,0.4.1.dev1,qwen4_35b_a3b_ud_q4_k_m_mtp_adaptive_file_edit_gfx1151_20261204
 MiniCPM-V 4.7 35B-A3B,Q4_K_M,Radeon 8060S,Adaptive DSpark block 8,pg19,8192,8192,256,4323.9,63.69,1.895,4,,227328,0.3.11,minicpm_v4_7_35b_a3b_q4_k_m_dspark_block8_adaptive_snowllm_http
 MiniCPM-V 4.7 35B-A3B,Q4_K_M,Radeon 8060S,Adaptive DSpark block 8,pg19,225280,225280,256,1257.3,18.04,179.182,4,,227328,0.3.11,minicpm_v4_7_35b_a3b_q4_k_m_dspark_block8_adaptive_snowllm_http
 MiniCPM-V 4.7 35B-A3B,mix_q3gud_im,Radeon 780M,DSpark block 8,pg19,8192,8192,256,1194.9,23.00,6.856,4,256 256 256 256,135168,0.3.25 local fix / kernels 0.3.17.dev6,minicpm-780m-gpu-first-standard
