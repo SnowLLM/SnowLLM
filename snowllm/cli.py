@@ -164,7 +164,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
           offload_ratio: float | None = None, host_alloc: bool = False, scheduler=None,
           mtp_adaptive: bool | None = None,
           mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
-          dflash_adaptive: bool = False, vision_head: str | None = None, vision_placement: str = "auto") -> "ServerState":
+          dflash_adaptive: bool = False, vision_head: str | None = None, vision_placement: str = "auto",
+          mtp_head_shortlist: bool = False) -> "ServerState":
     from .capacity import MemoryBudget, configure, placement_options
     limits = MemoryBudget(max_gpu_mem_util, max_host_mem_util, max_host_mem_gib,
                           max_gpu_mem_gib=max_gpu_mem_gib, max_disk_mem_gib=max_disk_mem_gib)
@@ -244,7 +245,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                            moe_cache_mode=moe_cache_mode, host_offload=host_offload,
                            mtp=bool(num_spec) and not dflash, vision=vision_head != 'none',
                            vision_head=vision_head if vision_head != 'none' else None, kv=kv,
-                           vision_placement=vision_placement)
+                           vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist)
 
     def start(model):
         nonlocal num_spec
@@ -360,7 +361,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                                  max_host_mem_bytes=limits.host_limit(host_total()),
                                  offload_ratio=actual_offload,
                                  num_spec=0 if engine.dflash else engine.num_spec,
-                                 mtp_adaptive=engine.mtp_adaptive,
+                                 mtp_adaptive=engine.mtp_adaptive, mtp_head_shortlist=mtp_head_shortlist,
                                  mtp_prompt_lookup=engine.mtp_prompt_lookup,
                                  mtp_tool_draft=engine.mtp_tool_draft,
                                  dflash_path=str(pathlib.Path(dflash).resolve()) if dflash else None,
@@ -540,6 +541,8 @@ def parser() -> argparse.ArgumentParser:
                    help='MTP draft tokens per step; 0 disables MTP.')
     g.add_argument("--mtp-adaptive", action=argparse.BooleanOptionalAction, default=None,
                    help='Adapt native MTP depth from verification feedback, up to a positive --num-spec.')
+    g.add_argument("--mtp-head-shortlist", action=argparse.BooleanOptionalAction, default=False,
+                   help="use a Q4_K candidate projection and rerank with the original Q8_0 draft head (Qwen4-35B-A3B)")
     g.add_argument("--mtp-prompt-lookup", action=argparse.BooleanOptionalAction, default=False,
                    help='Reuse matching request text and tool results with MTP, DFlash or DSpark.')
     g.add_argument("--spec-tool-draft", "--mtp-tool-draft", dest="mtp_tool_draft", action=argparse.BooleanOptionalAction, default=False,
@@ -705,6 +708,8 @@ def prepare(argv, *, managed=False):
                 given.mtp_adaptive is False or given.num_spec == 0 or given.dflash is not unset):
             for key in ('mtp_adaptive', 'mtp_prompt_lookup', 'mtp_tool_draft'):
                 used.pop(key, None)
+        if given.num_spec == 0 or given.dflash is not unset:
+            used.pop('mtp_head_shortlist', None)
         for group in (('max_gpu_mem_util', 'max_gpu_mem_gib'),
                       ('max_host_mem_util', 'max_host_mem_gib')):
             if any(getattr(given, key) is not unset for key in group):
@@ -789,6 +794,7 @@ def _build_prepared(a, model, recipe, scheduler=None):
               enforce_eager=a.enforce_eager, num_spec=a.num_spec,
               mtp_window=a.mtp_window, mtp_sinks=a.mtp_sinks, mtp_adaptive=getattr(a, 'mtp_adaptive', None),
               mtp_prompt_lookup=getattr(a, 'mtp_prompt_lookup', False), mtp_tool_draft=getattr(a, 'mtp_tool_draft', False),
+              mtp_head_shortlist=getattr(a, 'mtp_head_shortlist', False),
               served_names=a.served_model_name,
               dflash=a.dflash, dflash_block=a.dflash_block,
               dflash_p_min=a.dflash_p_min,

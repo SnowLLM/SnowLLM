@@ -133,8 +133,10 @@ async def models() -> dict:
     rows = []
     for st in states:
         thinking = thinking_capabilities(st.tokenizer, required=getattr(st.model, "thinking_required", False))
+        accepts_images = getattr(st, "processor", None) is not None and st.limit_mm_per_prompt > 0
         rows.extend({"id": name, "object": "model", "owned_by": "snowllm",
                      "created": st.created, "thinking": thinking,
+                     "input_modalities": ["text", "image"] if accepts_images else ["text"],
                      "context_length": st.aliases[name].ctx}
                     for name in sorted(st.aliases))
     return {"object": "list", "data": rows}

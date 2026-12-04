@@ -14,6 +14,8 @@ from .mtp_adaptive import AdaptiveMtpDecoder, MtpDepth
 class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
     def __init__(self, runner, sampler, slots, tables, stage, **kwargs):
         super().__init__(runner, sampler, slots, tables, stage, **kwargs)
+        if runner.geo.hidden == 2048:
+            self.max_native_depth = 7
         self.indexer = getattr(runner.model.mtp.layer.attn, 'indexer', None)
         first_scratch = runner.dummy_slot + 1
         self.scratch_states = i32(list(range(first_scratch, first_scratch + runner.max_num_seqs)))
@@ -30,13 +32,26 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
             runner.mtp_proposer = weakref.proxy(self)
 
     @staticmethod
-    def graph_key(batch, width):
-        return ('mtp-proposals', batch, width)
+    def graph_key(batch, width, depth=None):
+        key = ('mtp-proposals', batch, width)
+        return key if depth is None or depth == width - 1 else (*key, depth)
 
-    def graph_case(self, shape):
+    def _graph_depths(self, batch, width):
+        depth = width - 1
+        if depth > self._native_limit(depth):
+            # Long copied spans resume with one learned proposal.
+            return (1,) if batch == 1 else ()
+        if self.adaptive and batch == 1:
+            return (depth, *(d for d in (1, 2) if d < depth))
+        return (depth,)
+
+    def graph_cases(self, shape):
         if not self.use_graphs or shape.lengths or shape.T <= 1:
-            return None
+            return
         batch, width = shape.B, shape.T
+        depths = self._graph_depths(batch, width)
+        if not depths:
+            return
         rows = batch * width
         self.d_tokens.zero_()
         self.d_accept.fill_(1)
@@ -48,10 +63,12 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
         inputs = GraphInputs(dict(positions=pos, seq_lens=seq, block_tables=table, cu_seqlens=cu,
                                   state_indices=states))
         total = ops.prefill_q_plan([width] * batch)[0]
-        return GraphCase(self.graph_key(batch, width), f'MTP proposals graph B={batch} T={width}',
-                         lambda: self._run_proposals(batch, width, width - 1, pos, cu, total,
-                                                     seq, table, states),
-                         inputs, draft=True)
+        for depth in depths:
+            yield GraphCase(self.graph_key(batch, width, depth),
+                            f'MTP proposals graph B={batch} T={width} K={depth}',
+                            lambda depth=depth: self._run_proposals(batch, width, depth, pos, cu,
+                                                                   total, seq, table, states),
+                            inputs, draft=True)
 
     def _run_proposals(self, batch, width, draft_k, pos, cu, total, seq, table, states):
         rows = batch * width
@@ -83,6 +100,7 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
 
     def _first_proposal(self, batch, source, selected):
         batch.last_row = selected
+        batch.greedy_draft = True
         logits, hidden = self.runner.mtp_draft(source, batch.input_ids, batch)
         B = batch.batch_size
         self._store_draft_tokens(logits, self.d_drafts[:B, 0])
@@ -144,8 +162,8 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
     def propose_first(self, batch, pos, cu, total_q_blocks, k, tokens, accepted, seq,
                       states, draft_k):
         B, width = len(batch), k + 1
-        graph = (self.runner.graphs.get(self.graph_key(B, width))
-                 if self.use_graphs and draft_k == k else None)
+        graph = (self.runner.graphs.get(self.graph_key(B, width, draft_k))
+                 if self.use_graphs else None)
         with self.runner._input_scope():
             rows = tokens.numel()
             if tokens.data_ptr() != self.d_tokens.data_ptr():

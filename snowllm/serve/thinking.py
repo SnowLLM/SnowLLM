@@ -126,4 +126,4 @@ def thinking_disabled(options: dict) -> bool:
         if thinking_switch(options.get(name)) is False:
             return True
     effort = options.get("reasoning_effort")
-    return isinstance(effort, str) and effort.strip().lower() == "none"
+    return isinstance(effort, str) and effort.strip().lower() in ("none", "off")

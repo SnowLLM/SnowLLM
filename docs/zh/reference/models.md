@@ -14,6 +14,7 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 
 | 模型 | 需要注意 |
 | --- | --- |
+| Qwen4-35B-A3B | 内置配方 `b/qwen4-35b-a3b` 加载 Unsloth UD-Q4_K_M 和 BF16 视觉投影器，需要配套支持 Qwen4 的 SnowLLM-Kernels。默认单请求、8,192 token 上下文和 2,048 token prefill chunk。两个 GGUF 分片均应放在本地 SSD，供 PLE 按需读取。选择 `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive` 可启用同一权重内的 MTP 预测层。每轮最多验证 31 个复制草稿，逐个运行 MTP 预测时最多生成 7 个。可用 `--num-spec 7` 减少状态快照的显存占用。可选配方 `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-shortlist` 启动时从 Q8_0 输出权重构建 Q4_K 候选投影，增加 273 MiB 常驻显存。草稿先筛选候选，再用原 Q8_0 权重精排。主模型验证与采样使用完整 Q8_0 词表。 |
 | Qwen3.8-Flash-Next | PLE 查找表按需从磁盘读取，请保留在本地 SSD。 |
 | DeepSeek V4 / V4.1 | V4 支持文本。V4.1 Flash 1017 可选用随配方下载的 BF16 视觉头接收图片，匹配的 Engram 表需保留在本地 SSD。 |
 | GLM-5.3-Flash | 配方默认加载文本模型，选择 BF16 视觉头后可接收图片。 |

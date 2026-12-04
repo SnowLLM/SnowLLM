@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -15,6 +16,29 @@ from snowllm.models.qwen4exp.ple import PleTable
 
 
 class PleRowIOTests(unittest.TestCase):
+    def test_dense_iq4_gather_uses_the_same_bf16_values_from_host_and_device_rows(self):
+        import torch
+        from snowllm import ops
+        from snowllm.engine.host_io import MappedBuffer
+        if not ops.ple_iq4nl_available() or not torch.cuda.is_available():
+            self.skipTest("requires the native IQ4_NL row conversion")
+        table = PleTable.__new__(PleTable)
+        table.quant, table.rows, table.file_stream = 'IQ4_NL', 16, None
+        table._staging, table._copied = MappedBuffer(torch.uint8), torch.cuda.Event()
+        rows = np.tile(np.arange(16, dtype=np.int64), (3, 1))
+        rng = np.random.default_rng(9)
+        for width in (128, 160):
+            table.geo = SimpleNamespace(ple_head_dim=width)
+            table.row_bytes = width // 32 * 18
+            blocks = rng.integers(256, size=(rows.size * width // 32, 18), dtype=np.uint8)
+            blocks[:, :2] = rng.normal(size=(len(blocks), 1)).astype(np.float16).view(np.uint8)
+            reference = table.gather(rows, raw=blocks)
+            out = torch.empty_like(reference)
+            for raw in (blocks, torch.from_numpy(blocks).cuda()):
+                self.assertIs(table.gather(rows, raw=raw, out=out), out)
+                self.assertTrue(torch.equal(out.view(torch.int16), reference.view(torch.int16)))
+        table.close()
+
     def test_page_hints_cover_exactly_the_requested_file_pages(self):
         for width in (90, mmap.PAGESIZE + 23):
             with self.subTest(width=width), tempfile.TemporaryDirectory() as directory:

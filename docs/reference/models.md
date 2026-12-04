@@ -14,6 +14,7 @@ Expand **Recipes** to see recipe IDs. See [Model downloads](../guides/models) fo
 
 | Model | Notes |
 | --- | --- |
+| Qwen4-35B-A3B | The bundled recipe `b/qwen4-35b-a3b` loads Unsloth UD-Q4_K_M and the BF16 image projector with a Qwen4-capable SnowLLM-Kernels build. It defaults to one request, an 8,192-token context and a 2,048-token prefill chunk. Keep both GGUF shards on a local SSD for on-demand PLE reads. Select `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive` to use the MTP head in the same checkpoint. It can verify up to 31 copied tokens per round and generate up to 7 learned proposals. Use `--num-spec 7` to reduce state snapshot memory. The optional `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-shortlist` recipe adds 273 MiB of resident weights. At startup it derives a Q4_K projection from the bundled Q8_0 output head. The drafter uses it to select candidates and scores them again with Q8_0. Target verification and sampling use the full Q8_0 vocabulary. |
 | Qwen3.8-Flash-Next | PLE lookup tables are read on demand; keep them on a local SSD. |
 | DeepSeek V4 / V4.1 | V4 serves text. V4.1 Flash 1017 accepts images with the BF16 vision head included in the download. Keep its matching Engram tables on a local SSD. |
 | GLM-5.3-Flash | Select the BF16 vision head to accept images. The recipes default to text. |

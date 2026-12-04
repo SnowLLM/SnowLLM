@@ -36,6 +36,11 @@ class ContextCapacityTests(unittest.TestCase):
         model.config['max_position_embeddings'] = 2 << 20
         self.assertEqual(ContextCapacity.for_model(model, 2 << 20).per_request, 1_000_000)
 
+    def test_qwen4_35b_uses_its_full_native_context(self):
+        model = SimpleNamespace(config=dict(model_type='qwen4_moe_text', max_position_embeddings=1 << 20))
+        plan = ContextCapacity.for_model(model, 2 << 20)
+        self.assertEqual((plan.per_request, plan.original, plan.rope_factor), (1 << 20, 1 << 20, 1.))
+
     def test_other_models_keep_their_configured_context_and_rope(self):
         for kind in ('deepseek_v4', 'glm5_next', 'other'):
             model = SimpleNamespace(config=dict(model_type=kind, max_position_embeddings=65536,

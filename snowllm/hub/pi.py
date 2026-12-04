@@ -13,9 +13,10 @@ from . import recipes
 MODELS_JSON = "~/.pi/agent/models.json"
 PI_DEFAULT_MAX_TOKENS = 16384
 
-# Fold Pi's level names onto what each template reads: Qwen3.8 xhigh/medium/low, DeepSeek max.
 QWEN38_LEVELS = {"minimal": "low", "low": "low", "medium": "medium",
                  "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
+QWEN4_LEVELS = {"minimal": "low", "low": "low", "medium": "high",
+                "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 DEEPSEEK_LEVELS = {"max": "max"}
 
 
@@ -62,6 +63,8 @@ def main(cmd: str, argv: list[str]) -> int:
                  "compat": {"supportsDeveloperRole": False}}
         if model_id.startswith("Qwen3.8"):
             model["thinkingLevelMap"] = QWEN38_LEVELS
+        elif model_id == "Qwen4-35B-A3B":
+            model["thinkingLevelMap"] = QWEN4_LEVELS
         elif model_id.startswith("DeepSeek"):
             model["thinkingLevelMap"] = DEEPSEEK_LEVELS
         if _has_vision(r):

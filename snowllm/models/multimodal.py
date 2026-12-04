@@ -45,9 +45,12 @@ def prepare(model: object, processor: object, messages: list[dict], images: list
     if images and getattr(model, "multimodal_type", None) == "minicpmv4_7":
         from .minicpmv.processing import prepare as mini_prepare
         return mini_prepare(model, processor, messages, images, **template_kwargs)
-    text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
-                                         **template_kwargs)
-    enc = processor(text=[text], images=images or None, return_tensors="pt")
+    if hasattr(processor, "encode_images"):
+        enc = processor.encode_images(messages, images, **template_kwargs)
+    else:
+        text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
+                                             **template_kwargs)
+        enc = processor(text=[text], images=images or None, return_tensors="pt")
     ids = [int(t) for t in enc["input_ids"][0]]
     if not images:
         return {"prompt": ids}

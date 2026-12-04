@@ -144,6 +144,16 @@ class ThinkingControlsTests(unittest.TestCase):
 
 
 class ThinkingHTTPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_listed_image_support_requires_processor_and_prompt_allowance(self):
+        st = state()
+        with patch.object(api, "serving", return_value=st):
+            for processor, limit, expected in ((None, 4, ["text"]), (object(), 0, ["text"]),
+                                               (object(), 1, ["text", "image"])):
+                with self.subTest(limit=limit, has_processor=processor is not None):
+                    st.processor, st.limit_mm_per_prompt = processor, limit
+                    model, = (await api.models())["data"]
+                    self.assertEqual(model["input_modalities"], expected)
+
     async def test_all_protocols_reject_before_prompt_or_streaming_starts(self):
         calls = [("/v1/chat/completions", dict(messages=[{"role": "user", "content": "Hi"}], **fields))
                  for fields in DISABLED]

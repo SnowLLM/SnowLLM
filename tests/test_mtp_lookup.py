@@ -373,6 +373,7 @@ class MtpLookupTests(unittest.TestCase):
 
     def test_tool_exit_limits_last_native_width_to_available_budget(self):
         spec = object.__new__(Qwen4ExpSpecDecoder)
+        spec.adaptive = Mock()
         spec.tool_states = weakref.WeakKeyDictionary()
         spec.lookups = None
         spec.runner = SimpleNamespace(mtp_h=['selected'])

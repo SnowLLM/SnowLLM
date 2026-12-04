@@ -12,6 +12,18 @@ from ._common import _chk, _chk_dense, _chk_rows, _p, _stream
 from .attention_full import _PagedAttentionStep
 
 
+def ple_iq4nl_available():
+    return hasattr(lib, 'snowllm_ple_iq4nl_to_bf16')
+
+
+@operator
+def ple_iq4nl_to_bf16(raw, out):
+    _chk(raw, 'PLE IQ4_NL input', torch.uint8, out.numel() // 32 * 18)
+    _chk(out, 'PLE BF16 output', torch.bfloat16)
+    check(lib.snowllm_ple_iq4nl_to_bf16(_p(raw), raw.nbytes, _p(out), out.numel(), _stream()),
+          'ple_iq4nl_to_bf16')
+
+
 @operator
 def qwen4exp_ple_gate(key: torch.Tensor, query: torch.Tensor, value: torch.Tensor,
                       gated: torch.Tensor, gate: torch.Tensor | None = None) -> None:

@@ -106,7 +106,8 @@ class PleTable:
         return np.frombuffer(data, dtype=np.uint8).reshape(len(rows), -1)
 
     def gather(self, rows: np.ndarray, device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
-               *, packed_out: torch.Tensor | None = None, raw: np.ndarray | torch.Tensor | None = None) -> torch.Tensor:
+               *, out: torch.Tensor | None = None, packed_out: torch.Tensor | None = None,
+               raw: np.ndarray | torch.Tensor | None = None) -> torch.Tensor:
         if self._staging is None:
             raise SnowLLMError('PLE table is closed')
         idx = np.asarray(rows, dtype=np.int64)
@@ -114,10 +115,16 @@ class PleTable:
         flat = idx.reshape(-1)
         if flat.min() < 0 or flat.max() >= self.rows:
             raise ValueError(f"row {flat.min()}..{flat.max()} is outside {self.rows}")
+        from ... import ops
+        if out is not None and (out.shape != (t, heads * self.geo.ple_head_dim) or
+                                out.dtype != dtype or packed_out is not None):
+            raise ValueError('incompatible dense PLE output')
+        direct = (out is not None and out.is_cuda and dtype == torch.bfloat16 and
+                  self.quant == 'IQ4_NL' and ops.ple_iq4nl_available())
         values = None
         if isinstance(raw, torch.Tensor):
             q = raw.reshape(-1)
-            values = self.file_stream.values
+            values = self.file_stream.values if self.file_stream is not None else None
         else:
             n = flat.size * self.row_bytes
             self._copied.synchronize()
@@ -127,16 +134,27 @@ class PleTable:
                 self.reader.read(flat, target)
             else:
                 np.copyto(target, raw.reshape(-1))
-            q = self._staging.host[:n].to(device, non_blocking=True)
-            self._copied.record()
+            if direct:
+                q = self._staging.device[:n]
+            else:
+                q = self._staging.host[:n].to(device, non_blocking=True)
+                self._copied.record()
+        if direct:
+            ops.ple_iq4nl_to_bf16(q, out)
+            if not isinstance(raw, torch.Tensor):
+                # The GPU reads the pinned bytes in place.
+                self._copied.record()
+            return out
         w = dequantize(q, self.quant, flat.size * self.geo.ple_head_dim, torch.float32,
                        iq4_values=values)
         result = w.reshape(t, heads * self.geo.ple_head_dim)
         if packed_out is not None:
             if dtype != torch.bfloat16:
                 raise ValueError('packed PLE output requires bf16 storage')
-            from ... import ops
             # Pack before returning so FP32 intermediates retain the row path's lifetime.
             ops.ple_pack_fp32(result, packed_out, 0, t)
             return packed_out
+        if out is not None:
+            ops.copy_rows(out, result.to(dtype))
+            return out
         return result.to(dtype)

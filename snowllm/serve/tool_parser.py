@@ -102,6 +102,33 @@ async def inkling_tool_frames(tokens, channels, invoke_id, decode, tools, stops)
         yield buffered
 
 
+async def qwen4_tool_frames(tokens, frame_ids, reasoning, think_close, decode, tools, stops):
+    opening, closing = frame_ids
+    frame = []
+    async for token in tokens:
+        if reasoning:
+            reasoning = token != think_close
+            yield token
+        elif not frame and token != opening:
+            yield token
+        elif frame and token == closing:
+            text = decode(frame[1:])
+            valid = (text.startswith("\n<function=") and text.endswith("</function>\n")
+                     and not any(s and s in text for s in stops))
+            calls = _parse_calls(text, tools, TOOL_OPEN) if valid else []
+            if len(calls) == 1 and calls[0].name in tools:
+                yield calls[0]
+            else:
+                for buffered in frame:
+                    yield buffered
+                yield closing
+            frame.clear()
+        else:
+            frame.append(token)
+    for buffered in frame:
+        yield buffered
+
+
 def holdback(buf: str, *markers: str) -> tuple[str, str]:
     keep = max((k for m in markers for k in range(1, len(m)) if buf.endswith(m[:k])), default=0)
     return (buf[:-keep], buf[-keep:]) if keep else (buf, "")

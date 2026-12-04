@@ -4,10 +4,10 @@
 import torch
 
 from ... import ops
-from ..._capi import GEO_QWEN38_FLASH_NEXT, SnowLLMError
+from ..._capi import GEO_QWEN38_FLASH_NEXT, GEO_QWEN4_35B_A3B, SnowLLMError
 from .. import placement
 from ..geometry import Qwen4ExpGeometry, pad_gemm_n
-from ..qwen3_5.layers import VocabEmbedding
+from ..qwen3_5.layers import LMHead, VocabEmbedding
 from ..qwen3_5.qwen3_5_weights import (
     BAKED,
     BAKED_MOE,
@@ -237,10 +237,10 @@ def load_mtp(w: object, stg: Staging, geo: Qwen4ExpGeometry, at: int) -> Qwen4Ex
 
 
 def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
-                 device_map: placement.DeviceMap | None = None
+                 device_map: placement.DeviceMap | None = None, *, mtp_head_shortlist: bool = False
                  ) -> Qwen4ExpForConditionalGeneration:
     if fp8:
-        raise SnowLLMError("Qwen3.8-Flash-Next is a GGUF-only port; there is no fp8 checkpoint")
+        raise SnowLLMError("qwen4exp requires GGUF weights")
     geo = Qwen4ExpGeometry.from_config(cfg)
     stg = Staging(geo, kquant=True)
     layers = []
@@ -252,7 +252,18 @@ def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
            if with_mtp and w.has("mtp.fc.weight") else None)
     del stg
 
-    lm_head = load_lm_head(w, device_map)
+    if mtp_head_shortlist:
+        if mtp is None or geo.hidden != 2048 or w.kquant_format("lm_head.weight") != 8:
+            raise SnowLLMError("MTP head shortlisting requires Qwen4-35B-A3B with a Q8_0 output head and MTP")
+        with placement.place(device_map, "head"):
+            raw, = w.blocks("lm_head.weight")
+            lm_head = LMHead(ops.lm_head_kquant_shuffle_weight(raw, 8))
+            proxy = ops.mtp_head_proxy_q4(raw, geo.hidden, geo.vocab_size)
+            del raw
+            mtp.shortlist_head = LMHead(ops.lm_head_kquant_shuffle_weight(proxy, 4))
+            del proxy
+    else:
+        lm_head = load_lm_head(w, device_map)
     head = HcHead(_hyper(w, PREFIX + "hyper_connection_mixer.", geo, False))
     model = Qwen4ExpModel(layers, VocabEmbedding(w.read(PREFIX + "embed_tokens.weight")),
                           head, inv_freq(cfg), geo)
@@ -263,7 +274,14 @@ def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
 
 
 def select_geometry(cfg: dict) -> None:
-    ops.select_geometry(GEO_QWEN38_FLASH_NEXT)
+    geometries = {2048: (GEO_QWEN4_35B_A3B, 256), 2560: (GEO_QWEN38_FLASH_NEXT, 320)}
+    width = cfg["hidden_size"]
+    if width not in geometries:
+        raise SnowLLMError(f"unsupported qwen4exp hidden width {width}")
+    geometry, rank = geometries[width]
+    if (cfg["hc_count"], cfg["hc_lowrank"]) != (4, rank):
+        raise SnowLLMError(f"qwen4exp width {width} requires four HC streams of rank {rank}")
+    ops.select_geometry(geometry)
 
 
 def validate_config(cfg: dict) -> None:

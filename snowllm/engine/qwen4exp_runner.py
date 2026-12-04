@@ -39,9 +39,7 @@ class Qwen4ExpRunner(QwenRunner):
         yield from super()._graph_cases(shape)
         proposer = getattr(self, 'mtp_proposer', None)
         if proposer is not None:
-            case = proposer.graph_case(shape)
-            if case is not None:
-                yield case
+            yield from proposer.graph_cases(shape)
 
     def set_rope(self, inv_freq: torch.Tensor, mscale: float) -> None:
         if mscale != 1.0 and not self.supports_scaled_rope:
@@ -55,6 +53,9 @@ class Qwen4ExpRunner(QwenRunner):
         self.ple_mods: list[Ple] = []
         self.ple_table = self.model.ple_table
         super()._configure()
+        if self.num_spec and self.model.mtp is not None:
+            self._plan_short_drafts = ops.paged_attention_uses_prepared(
+                self.max_num_seqs, self.num_spec + 1, False)
         self.tap_at = {layer: j for j, layer in enumerate(self.tap_layers)}
         if self.tap_layers:
             # PLE history and QSA carry select the snapshot after the accepted token.
@@ -142,11 +143,19 @@ class Qwen4ExpRunner(QwenRunner):
     def _activation_cases(self, chunk, decode):
         yield from super()._activation_cases(chunk,decode)
         if self.num_spec and self.model.mtp is not None:
-            selected = self._probe_batch(decode, False)
-            selected.last_row = i64(list(range(0, decode, selected.tokens_per_req)))
-            yield ActivationProbe(mtp_tail.HEAD_PLAN, decode,
-                lambda: self.mtp_draft(self._mtp_input(decode), selected.input_ids, selected),
-                lifetimes='uses' if self.plan_activations else 'references')
+            probes = [(decode, True, mtp_tail.HEAD_PLAN)]
+            if self._plan_short_drafts:
+                short, _ = self._unprepared_probe(decode)
+                probes += [(short, False, (*PLAN_MTP_DECODE, 'unprepared')),
+                           (short, True, (*mtp_tail.HEAD_PLAN, 'unprepared'))]
+            for rows, head, key in probes:
+                batch = self._probe_batch(rows, False)
+                batch.greedy_draft = True
+                if head:
+                    batch.last_row = i64(list(range(0, rows, batch.tokens_per_req)))
+                yield ActivationProbe(key, rows, lambda b=batch, n=rows:
+                    self.mtp_draft(self._mtp_input(n), b.input_ids, b),
+                    lifetimes='uses' if self.plan_activations else 'references')
         rows = mtp_tail.supported_rows(self.model.mtp, 1, self.kv_int8)
         if not rows or chunk < rows:
             return
@@ -154,6 +163,7 @@ class Qwen4ExpRunner(QwenRunner):
         batch=synthetic_batch([rows],self.max_blocks_per_seq,
             state_indices=[0],has_state=[0],last_row=[rows - 1],is_prefill=True,
             need_logits=True,total_q_blocks=total,q_block_map=qmap)
+        batch.greedy_draft = True
         def walk():
             with mtp_tail.planning():
                 return self.mtp_draft(self._mtp_input(rows),batch.input_ids,batch)
@@ -168,6 +178,9 @@ class Qwen4ExpRunner(QwenRunner):
         if not b.is_prefill:
             if draft:
                 plan_key = PLAN_MTP_DECODE if b.last_row is None else mtp_tail.HEAD_PLAN
+                if self._plan_short_drafts and not ops.paged_attention_uses_prepared(
+                        b.batch_size, b.tokens_per_req, b.varlen_attn):
+                    plan_key = (*plan_key, 'unprepared')
             else:
                 plan_key = self._decode_plan_key(b)
         # Prefill already carries its ragged offsets in Batch. Equal-width row
@@ -283,7 +296,7 @@ class Qwen4ExpRunner(QwenRunner):
                     source=self.ple_table.gather(rows[at:at+n],dtype=torch.float32, raw=data)
                     ops.ple_pack_fp32(source,destination,offset,prepared_rows)
             else:
-                ops.copy_rows(self.ple_emb[lo+at:lo+at+n],self.ple_table.gather(rows[at:at+n], raw=data))
+                self.ple_table.gather(rows[at:at+n], out=self.ple_emb[lo+at:lo+at+n], raw=data)
 
     def _probe_batch(self, rows: int, prefill: bool) -> Batch:
         if not prefill:

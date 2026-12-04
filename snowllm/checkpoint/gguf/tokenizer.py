@@ -44,6 +44,7 @@ PRE_TOKENIZER = {
     )),
 }
 
+PRE_TOKENIZER["qwen4"] = Pre(NO_NORM, PRE_TOKENIZER["qwen35"].splits)
 PRE_TOKENIZER["lfm2"] = PRE_TOKENIZER["glm4"]
 
 BYTE_LEVEL = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
@@ -92,6 +93,10 @@ def tokenizer_json(g: GGUF) -> dict:
     types = types or [NORMAL] * len(tokens)
     if len(types) != len(tokens):
         raise SnowLLMError(f"{g.path.name} has {len(tokens)} tokens but {len(types)} token types")
+    if g.get("tokenizer.ggml.pre") == "qwen4":
+        tokens = [f"<|reserved_token_{i}|>" if kind == UNUSED else token
+                  for i, (token, kind) in enumerate(zip(tokens, types))]
+        types = [USER_DEFINED if kind == UNUSED else kind for kind in types]
 
     if len(set(tokens)) != len(tokens):
         raise SnowLLMError(f"{g.path.name} repeats a token in its vocabulary, so one of the two "
@@ -133,7 +138,7 @@ def tokenizer_json(g: GGUF) -> dict:
             "type": "BPE", "dropout": None, "unk_token": None,
             "continuing_subword_prefix": "", "end_of_word_suffix": "",
             "fuse_unk": False, "byte_fallback": False,
-            "ignore_merges": pre in ("inkling2", "lfm2") or (pre == "glm4" and g.arch == "glm5-next"),
+            "ignore_merges": pre in ("inkling2", "lfm2", "qwen4") or (pre == "glm4" and g.arch == "glm5-next"),
             "vocab": vocab, "merges": list(g.need("tokenizer.ggml.merges")),
         },
     }
@@ -156,7 +161,10 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
     if minicpmv.is_model(g):
         extras["extra_special_tokens"] = minicpmv.SPECIAL_TOKENS
     cls = PreTrainedTokenizerFast
-    if g.get("{arch}.variant") == "v41_flash":
+    if g.get("tokenizer.ggml.pre") == "qwen4":
+        from ..tokenizer.qwen4 import Qwen4Tokenizer
+        cls = Qwen4Tokenizer
+    elif g.get("{arch}.variant") == "v41_flash":
         from ..tokenizer.deepseek_v41 import DeepSeekV41Tokenizer
         cls = DeepSeekV41Tokenizer
     tok = cls(

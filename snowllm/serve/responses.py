@@ -144,6 +144,11 @@ def _reasoning_tokens(tokens: list[int], reasoning: bool) -> int:
     st = serving()
     stop_ids = st.engine.engine.stop_token_ids
     channels = getattr(st.model, "chat_channels", None)
+    if getattr(st.tokenizer, "tool_frame_ids", None):
+        if not reasoning:
+            return 0
+        end = next((i for i, token in enumerate(tokens) if token == st.think_close_id), len(tokens))
+        return sum(t not in stop_ids for t in tokens[:end])
     if channels:
         count = 0
         in_thinking = False

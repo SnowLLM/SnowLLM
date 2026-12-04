@@ -174,7 +174,7 @@ class GGUFReader(FileReader):
 def translator(g: GGUF,
                side: GGUF | None = None) -> Callable[[str, Mtp], tuple[tuple[str, ...], str] | None]:
     if g.arch == qwen4exp_names.ARCH:
-        p = qwen4exp_names.mtp_prefix(side) if side is not None else None
+        p = qwen4exp_names.mtp_prefix(side if side is not None else g)
         return lambda key, _mtp: qwen4exp_names.translate(key, p)
     return translate
 
@@ -183,6 +183,9 @@ class GGUFWeightSource:
     def __init__(self, rd: GGUFReader, cfg: dict, mtp_rd: GGUFReader | None = None) -> None:
         self.rd = rd
         self.mtp_rd = mtp_rd
+        self._side_prefix = (qwen4exp_names.mtp_prefix(mtp_rd.gguf)
+                             if mtp_rd is not None and rd.gguf.arch == qwen4exp_names.ARCH
+                             else None)
         self.mtp = mtp_of(rd.gguf)
         self.translate = translator(rd.gguf, mtp_rd.gguf if mtp_rd is not None else None)
         self.n_key = cfg["linear_num_key_heads"]
@@ -195,7 +198,7 @@ class GGUFWeightSource:
         return [r for r in (self.rd, self.mtp_rd) if r is not None]
 
     def _rd(self, name: str) -> GGUFReader | None:
-        if name.startswith(MTP_PREFIX):
+        if name.startswith(MTP_PREFIX) or (self._side_prefix and name.startswith(self._side_prefix)):
             return self.mtp_rd
         if self.mtp_rd is not None and name not in self.rd.gguf:
             return self.mtp_rd

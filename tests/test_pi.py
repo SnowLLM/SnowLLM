@@ -53,6 +53,21 @@ class PiTests(unittest.TestCase):
         self.assertEqual(models[0]['thinkingLevelMap'], pi.DEEPSEEK_LEVELS)
         self.assertEqual(models[1]['thinkingLevelMap'], pi.QWEN38_LEVELS)
 
+    def test_qwen4_maps_pi_efforts_to_supported_levels(self):
+        entry = dict(id='qwen4', repo='test/qwen4', serve_as='Qwen4-35B-A3B',
+                     include=['weights.gguf', 'mmproj-BF16.gguf'])
+        for api in ('openai-completions', 'openai-responses'):
+            with self.subTest(api=api):
+                code, data, error = self.configure([entry], ('--api', api))
+                self.assertEqual(code, 0, error)
+                model, = data['providers']['snowllm']['models']
+                levels = model['thinkingLevelMap']
+                self.assertEqual([levels[k] for k in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')],
+                                 ['low', 'low', 'high', 'high', 'xhigh', 'xhigh'])
+                self.assertEqual(model['input'], ['text', 'image'])
+                if api == 'openai-completions':
+                    self.assertTrue(model['compat']['supportsReasoningEffort'])
+
     def test_endpoint_api_vision_and_other_provider_settings_are_preserved(self):
         existing = {'settings': {'keep': True}, 'providers': {
             'other': {'baseUrl': 'https://example.com/v1'}, 'snowllm': {

@@ -1,0 +1,65 @@
+{
+  "schema": 3,
+  "id": "qwen4-35b-a3b",
+  "model": "Qwen4-35B-A3B",
+  "type": "qwen35moe",
+  "family": "Qwen",
+  "serve_as": "Qwen4-35B-A3B",
+  "bundled_only": true,
+  "recommended": {"mode": "fixed", "preset": "ud-q4-k-m"},
+  "presets": {
+    "ud-q4-k-m": {
+      "summary": "Qwen4-35B-A3B with Unsloth UD-Q4_K_M weights and the BF16 vision projector.",
+      "variant": "ud-q4-k-m",
+      "draft": "none",
+      "draft_params": {},
+      "inference": {
+        "max_model_len": 8192,
+        "max_num_seqs": 1,
+        "max_num_batched_tokens": 2048,
+        "kv_cache_dtype": "bf16"
+      }
+    }
+  },
+  "defaults": {"max_model_len": 8192, "max_num_seqs": 1, "max_num_batched_tokens": 2048, "kv_cache_dtype": "bf16"},
+  "sources": {
+    "gguf": {"repo": "unsloth/Qwen4-35B-A3B-GGUF"},
+    "processor": {
+      "repo": "Qwen/Qwen4-35B-A3B",
+      "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+      "include": ["preprocessor_config.json", "video_preprocessor_config.json"]
+    }
+  },
+  "vision_heads": {
+    "gguf": {"BF16": {"file": "mmproj-BF16.gguf", "bytes": 902822144}}
+  },
+  "variants": {
+    "ud-q4-k-m": {
+      "precision": "UD-Q4_K_M",
+      "dir": "Qwen4-35B-A3B-UD-Q4_K_M",
+      "modalities": ["text", "image"],
+      "source": "gguf",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "include": ["UD-Q4_K_M/*.gguf", "mmproj-BF16.gguf"],
+      "sources": ["processor"],
+      "specs": ["mtp", "mtp-adaptive", "mtp-adaptive-shortlist"],
+      "download_bytes": {"none": 36087410131, "mtp": 36087410131, "mtp-adaptive": 36087410131, "mtp-adaptive-shortlist": 36087410131}
+    }
+  },
+  "specs": {
+    "none": {"defaults": {"num_spec": 0}},
+    "mtp": {
+      "defaults": {"num_spec": 2, "mtp_adaptive": false},
+      "parameters": {"num_spec": {"type": "integer", "min": 1, "max": 7}}
+    },
+    "mtp-adaptive-shortlist": {
+      "summary": "Adaptive MTP with approximate Q4_K candidate selection and original Q8_0 reranking. Adds 273 MiB of resident weights.",
+      "defaults": {"num_spec": 31, "mtp_adaptive": true, "mtp_prompt_lookup": true, "mtp_tool_draft": true, "mtp_head_shortlist": true},
+      "parameters": {"num_spec": {"type": "integer", "min": 1, "max": 31}}
+    },
+    "mtp-adaptive": {
+      "defaults": {"num_spec": 31, "mtp_adaptive": true, "mtp_prompt_lookup": true, "mtp_tool_draft": true},
+      "parameters": {"num_spec": {"type": "integer", "min": 1, "max": 31}}
+    }
+  }
+}

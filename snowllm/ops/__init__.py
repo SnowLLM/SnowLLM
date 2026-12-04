@@ -149,6 +149,7 @@ from .embedding import (
     lm_head,
     lm_head_scratch_bytes,
     lm_head_shuffle_weight,
+    mtp_head_proxy_q4, mtp_head_refine, mtp_head_refine_bytes,
 )
 from .gemm import (
     project_packed,
@@ -259,6 +260,8 @@ from .hyper import (
     qwen4exp_hc_qkv_ws_bytes,
 )
 from .ple import (
+    ple_iq4nl_available,
+    ple_iq4nl_to_bf16,
     qwen4exp_indexer_pool_norm,
     qwen4exp_indexer_q,
     qwen4exp_indexer_rope,

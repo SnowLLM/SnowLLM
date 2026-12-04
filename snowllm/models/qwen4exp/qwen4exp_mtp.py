@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from ... import ops
+from ..._capi import GEO_QWEN4_35B_A3B
 from ...engine.forward_context import Qwen4ExpContext
 from .layers import Dense, HcHead, Qwen4ExpDecoderLayer
 
@@ -54,6 +55,11 @@ class Qwen4ExpMTP(nn.Module):
             from . import mtp_tail
             if mtp_tail.enabled(self,b,M,ctx.kv_int8):
                 return mtp_tail.tail_prefill(self,ctx,streams)
+            if (not b.is_prefill and ctx.max_prefill_seqs == 1 and b.last_row is not None
+                    and b.last_row.numel() == 1 and ops.geometry_id() == GEO_QWEN4_35B_A3B):
+                folded = a.new(1, n_hc, E)
+                self.layer(ctx, streams, selected=(b.last_row, folded))
+                return folded, self.head_fold(ctx, folded)
             self.layer(ctx, streams)
 
             folded = streams

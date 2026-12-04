@@ -4,7 +4,7 @@
 import math
 import re
 
-from ..._capi import SnowLLMError
+from ...errors import SnowLLMError
 from . import GGUF, Tensor, optional_int
 
 ARCH = "qwen4exp"
@@ -34,6 +34,11 @@ def projection_views(g: GGUF) -> None:
             k = int(g.need("{arch}.embedding_length"))
             parts = ((name.replace("_qkv_gate.", "_qkv."), 2 * key + value),
                      (name.replace("_qkv_gate.", "_gate."), value))
+        elif re.fullmatch(r"blk\.\d+\.ssm_beta_alpha\.weight", name):
+            heads = int(g.need("{arch}.ssm.time_step_rank"))
+            k = int(g.need("{arch}.embedding_length"))
+            parts = ((name.replace("_beta_alpha.", "_beta."), heads),
+                     (name.replace("_beta_alpha.", "_alpha."), heads))
         else:
             continue
         want = (sum(rows for _, rows in parts), k)
@@ -75,7 +80,7 @@ def config(g: GGUF) -> dict:
     if g.arch != ARCH:
         raise SnowLLMError(f"{g.path.name} is a {g.arch!r} checkpoint, not {ARCH!r}")
 
-    n_layer = int(g.need("{arch}.block_count"))
+    n_layer = int(g.need("{arch}.block_count")) - int(g.get("{arch}.nextn_predict_layers", 0))
     ratios = _ints(g, "{arch}.attention.compress_ratios")[:n_layer]
     if len(ratios) != n_layer:
         raise SnowLLMError(f"{g.path.name} has {n_layer} layers but names "
@@ -101,10 +106,12 @@ def config(g: GGUF) -> dict:
         raise SnowLLMError(f"{g.path.name} hashes {ngram_heads} n-gram heads but carries "
                            f"{len(vocab_sizes)} vocabulary sizes and {len(offsets)} offsets")
 
+    width = int(g.need("{arch}.embedding_length"))
+    model_type = "qwen4_moe" if width == 2048 else "qwen4_exp"
     text = {
-        "model_type": "qwen4_exp_text",
+        "model_type": model_type + "_text",
         "architectures": ARCHITECTURES,
-        "hidden_size": int(g.need("{arch}.embedding_length")),
+        "hidden_size": width,
         "num_hidden_layers": n_layer,
         "num_attention_heads": int(g.need("{arch}.attention.head_count")),
         "num_key_value_heads": int(g.need("{arch}.attention.head_count_kv")),
@@ -161,7 +168,7 @@ def config(g: GGUF) -> dict:
     }
     return {
         "architectures": ARCHITECTURES,
-        "model_type": "qwen4_exp",
+        "model_type": model_type,
         "text_config": text,
         "image_token_id": optional_int(g, "{arch}.ple.image_token_id"),
         "bos_token_id": optional_int(g, "tokenizer.ggml.bos_token_id"),

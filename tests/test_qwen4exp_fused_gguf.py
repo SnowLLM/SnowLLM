@@ -72,6 +72,28 @@ class FusedProjectionTests(unittest.TestCase):
                     projection_views(g)
                     self.assertEqual(len(g.tensors), 2)
 
+    def test_fused_beta_alpha_and_mtp_source(self):
+        meta = dict(META, **{'qwen4exp.ssm.time_step_rank': 4, 'qwen4exp.block_count': 41,
+                             'qwen4exp.nextn_predict_layers': 1})
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            beta, alpha = payload(8, 4, 256), bytes(TYPES[8].nbytes(4 * 256))
+            fc = 'blk.40.nextn.eh_proj.weight'
+            checkpoint(root / 'base.gguf', [('blk.0.ssm_beta_alpha.weight', (256, 8), 8, beta + alpha),
+                                            (fc, (1,), 0, struct.pack('<f', 1))], meta)
+            checkpoint(root / 'mtp-side.gguf', [(fc, (1,), 0, struct.pack('<f', 2))], meta)
+            with patch('snowllm.checkpoint.gguf.source.FileReader.__init__', return_value=None):
+                main, side = (GGUFReader(root / n) for n in ('base.gguf', 'mtp-side.gguf'))
+            self.assertEqual(main.gguf.read('blk.0.ssm_beta.weight'), beta)
+            self.assertEqual(main.gguf.read('blk.0.ssm_alpha.weight'), alpha)
+            cfg = dict(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=4)
+            for sidecar, expected in ((None, main), (side, side)):
+                weights = GGUFWeightSource(main, cfg, sidecar)
+                names, _ = weights._names('mtp.fc.weight')
+                self.assertEqual(names, (fc,))
+                self.assertIs(weights._rd(fc), expected)
+                self.assertIs(weights._rd('blk.0.ssm_beta.weight'), main)
+
     def test_fused_linear_retains_qkv_and_gate_head_permutations(self):
         for kind in (6, 8, 14, 20, 21, 23):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:

@@ -127,6 +127,7 @@ class MtpDepth:
 
 class AdaptiveMtpDecoder(SpecDecoder):
     adaptive_sources = True
+    max_native_depth = None
 
     def __init__(self, *args, adaptive=False, prompt_lookup=False, **kwargs):
         super().__init__(*args, **kwargs)
@@ -134,8 +135,13 @@ class AdaptiveMtpDecoder(SpecDecoder):
         self.lookups = weakref.WeakKeyDictionary() if prompt_lookup else None
         self.tool_states = weakref.WeakKeyDictionary()
 
+    def _native_limit(self, limit):
+        if self.adaptive is not None and self.max_native_depth is not None:
+            return min(limit, self.max_native_depth)
+        return limit
+
     def _native_rest(self, batch, h, k):
-        super().propose_rest(batch, h, k)
+        super().propose_rest(batch, h, self._native_limit(k))
 
     def _guarded_proposals(self, batch, pos, cu, total, k, tv, nacc, seq, states, cap):
         depth = self.adaptive.select(batch, k, cap)
@@ -199,6 +205,7 @@ class AdaptiveMtpDecoder(SpecDecoder):
                 return 0, nacc.tolist()
             self.propose_first(batch, pos, cu, total, k, tv, nacc, seq, states, k)
             return k, nacc.tolist()
+        draft_limit = self._native_limit(draft_limit)
         greedy_single = len(batch) == 1 and batch[0].params.temperature <= 0
         sources = {}
         if k and (self.tool_states or self.lookups):

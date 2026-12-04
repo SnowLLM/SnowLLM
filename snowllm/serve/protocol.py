@@ -95,7 +95,7 @@ class ChatRequest(Common):
         if isinstance(effort := kw.get("reasoning_effort"), str) and effort.strip().lower() == "none":
             kw["reasoning_effort"] = "none"
         if switch is None and "reasoning_effort" in kw:
-            switch = str(kw["reasoning_effort"]).lower() != "none"
+            switch = str(kw["reasoning_effort"]).lower() not in ("none", "off")
         if switch is not None:
             kw["enable_thinking"] = kw["thinking"] = switch
         return kw

@@ -85,6 +85,7 @@ class Batch:
     v41_microbatches: int = 0
     image_ranges: tuple = ()
     image_lookahead: torch.Tensor | None = None
+    greedy_draft: bool = False
 
     @property
     def batch_size(self) -> int:

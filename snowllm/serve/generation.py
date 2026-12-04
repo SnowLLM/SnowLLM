@@ -226,7 +226,10 @@ async def _run(
     channels = (getattr(getattr(serving(), "model", None), "chat_channels", None)
                 if not isinstance(req, CompletionRequest) else None)
     decode = partial(tok.decode, skip_special_tokens=True) if req.skip_special_tokens else tok.decode
-    in_thinking = False
+    qwen_frames = getattr(tok, "tool_frame_ids", None) if not isinstance(req, CompletionRequest) else None
+    in_thinking = bool(qwen_frames and thinking_open(prompt))
+    if qwen_frames:
+        channels = {serving().think_close_id: "end"}
 
     r = eng.submit(prompt, params(req, max_new(req, len(prompt))),
                    rope_factor=resolve_alias(req.model)[1].factor, **(mm or {}))
@@ -252,14 +255,17 @@ async def _run(
         return delta, hit
 
     stream = eng.stream(r)
-    if native_tools is not None:
+    if native_tools is not None and qwen_frames:
+        stream = tool_parser.qwen4_tool_frames(stream, qwen_frames, in_thinking,
+                                               serving().think_close_id, decode, native_tools, at)
+    elif native_tools is not None:
         stream = tool_parser.inkling_tool_frames(stream, channels, serving().model.tool_invoke_id,
                                                   decode, native_tools, at)
     async for t in stream:
         call = isinstance(t, tool_parser.ToolCall)
         if not call and t in stop_ids:
             continue
-        channel = channels.get(t) if channels and not call else None
+        channel = channels.get(t) if channels and not call and (not qwen_frames or in_thinking) else None
         boundary = call or channel is not None
         if not boundary:
             out.append(t)
@@ -287,7 +293,9 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
     model = getattr(serving(), "model", None)
     tags = reasoning_tags(serving()) if not isinstance(req, CompletionRequest) else None
     split = ReasoningSplitter(reasoning, detect_open=bool(tags), tags=tags or THINK_TAGS)
-    native_tools = types if getattr(model, "tool_invoke_id", None) is not None else None
+    framed = (getattr(model, "tool_invoke_id", None) is not None
+              or getattr(serving().tokenizer, "tool_frame_ids", None))
+    native_tools = types if framed and not isinstance(req, CompletionRequest) else None
     gemma_tools = types is not None and is_gemma4()
     tp = (tool_parser.StreamingToolParser(types, gemma=gemma_tools)
           if types is not None and native_tools is None else None)
@@ -521,6 +529,8 @@ def prompt_with_images(messages: list[dict], kwargs: dict,
                                  f"--limit-mm-per-prompt ({st.limit_mm_per_prompt})")
     model_type = getattr(getattr(st, "model", None), "multimodal_config", {}).get("model_type")
     messages = _developer_as_system(messages, model_type)
+    if n and (normalize := getattr(getattr(st, "tokenizer", None), "normalize_messages", None)):
+        messages = normalize(messages)
     msgs, images = _split_images(messages, preserve_mode=model_type in ("inkling2_loop", "glm5_next"))
     if not images:
         prompt = chat_prompt(msgs, kwargs, tools)

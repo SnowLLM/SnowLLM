@@ -12,6 +12,15 @@ from snowllm.hub import recipes
 
 
 class BundledRecipeTests(unittest.TestCase):
+    def test_qwen4_shortlist_reuses_the_adaptive_checkpoint(self):
+        book = recipes.catalogue(bundle=True)
+        base = 'b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive'
+        dense, shortlist = (recipes.find(name, book) for name in (base, base + '-shortlist'))
+        self.assertEqual(shortlist.defaults, {**dense.defaults, 'mtp_head_shortlist': True})
+        self.assertEqual(shortlist.path(Path('/models')), dense.path(Path('/models')))
+        self.assertEqual(shortlist.raw['include'], dense.raw['include'])
+        self.assertIn('approximate', shortlist.summary)
+
     def test_bundle_ignores_server_config_cache_and_refresh(self):
         stderr = io.StringIO()
         with patch.object(recipes, 'recipes_source', side_effect=AssertionError('config')), \

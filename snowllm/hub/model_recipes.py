@@ -93,7 +93,8 @@ def expand(model):
         raw.update(id=key, precision=v['precision'], dir=alias.get('dir', v['dir']),
                    modalities=v['modalities'], spec=alias.get('spec_label', draft), bytes=v.get('download_bytes', {}).get(draft, 0),
                    defaults={k: value for k, value in defaults.items() if value is not None})
-        raw.update({k: preset[k] for k in ('summary', 'note') if k in preset})
+        for source in (s, preset):
+            raw.update({k: source[k] for k in ('summary', 'note') if k in source})
         raw.update({k: alias[k] for k in ('priority', 'status', 'requires') if k in alias})
         heads = model.get('vision_heads', {}).get(v.get('source'))
         if heads:

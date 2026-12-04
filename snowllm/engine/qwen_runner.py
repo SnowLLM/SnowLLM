@@ -165,6 +165,7 @@ class QwenRunner(GraphRunner):
         for key, rows, prefill, draft in modes:
             batch = self._probe_batch(rows, prefill)
             batch.varlen_decode = key is _UNPREPARED_DECODE and ragged
+            batch.greedy_draft = draft
             def walk():
                 return (self.mtp_draft(self._mtp_input(rows), batch.input_ids, batch) if draft
                         else self._forward_eager(batch))
@@ -212,6 +213,12 @@ class QwenRunner(GraphRunner):
         if not ctx.batch.need_logits and ops.tracing() is None:
             return None, state
         with span("mtp lm_head"):
+            proxy = getattr(self.model.mtp, 'shortlist_head', None)
+            if proxy is not None and ctx.batch.greedy_draft:
+                logits = proxy(head, self.draft_logits)
+                workspace = ctx.arena.workspace(ops.mtp_head_refine_bytes(head.shape[1], logits.shape[1]))
+                ops.mtp_head_refine(head, self.model.lm_head.w, logits, workspace)
+                return logits, state
             return self.model.lm_head(head, self.draft_logits), state
 
     def linear_advance(self, state_indices: torch.Tensor, num_accepted: torch.Tensor, B: int,

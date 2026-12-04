@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 import math
+from dataclasses import replace
 
 import torch
 from torch import nn
@@ -303,7 +304,7 @@ class Qwen4ExpDecoderLayer(DecoderLayerBase):
         attn.hc,attn.post_hc = attn_hc,mlp_hc.w
 
     def forward(self, ctx: ForwardContext, streams: torch.Tensor, activation=None,
-                lowrank=None, input_ready=False) -> bool:
+                lowrank=None, input_ready=False, selected=None) -> bool:
         a = ctx.arena
         if self.ple is not None:
             with span(f"L{self.layer_idx} ple"), a.frame():
@@ -320,6 +321,14 @@ class Qwen4ExpDecoderLayer(DecoderLayerBase):
         blk = ctx.blk[:M]
         with span(self._attn_span), a.frame():
             self.attn(ctx,streams,blk,lo,activation if input_ready else None,mixed,post_lo)
+        if selected is not None:
+            # Attention commits KV and carry for all rows. Only accepted rows feed the next proposal.
+            rows, destination = selected
+            streams = ops.gather_rows(streams, rows, out=destination)
+            mixed = ops.gather_rows(mixed, rows)
+            post_lo = ops.gather_rows(post_lo, rows)
+            blk = blk[:rows.numel()]
+            ctx = replace(ctx, M=rows.numel(), residual=streams, blk=blk, hc_xn=None, xn_live=False)
         with span(self._mlp_span), a.frame():
             self.mlp(ctx,mixed,blk)
             inject = post_lo[:,self.mlp_hc.lowrank:self.mlp_hc.lowrank+self.mlp_hc.n_hc]

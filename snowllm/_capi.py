@@ -31,7 +31,7 @@ os.environ.setdefault("ROCSHMEM_DEBUG_LEVEL", "NONE")
 __all__ = ["SnowLLMError", "build_geometry", "draft_count", "draft_name", "draft_shape", "lib",
            "select_draft", "select_geometry", "geometry_id", "geometry_name", "synchronize",
            "assert_single_hip_runtime", "GEO_QWEN36_35B_A3B", "GEO_QWEN36_27B",
-           "GEO_DEEPSEEK_V4_FLASH", "GEO_QWEN38_FLASH_NEXT", "GEO_GLM53_FLASH", "GEO_DEEPSEEK_V41_FLASH", "GEO_LFM25_8B_A1B", "GEO_MINERU_12B", "GEO_INKLING2_MINI"]
+           "GEO_DEEPSEEK_V4_FLASH", "GEO_QWEN38_FLASH_NEXT", "GEO_GLM53_FLASH", "GEO_DEEPSEEK_V41_FLASH", "GEO_LFM25_8B_A1B", "GEO_MINERU_12B", "GEO_INKLING2_MINI", "GEO_QWEN4_35B_A3B"]
 
 GEO_QWEN36_35B_A3B = 0
 GEO_QWEN36_27B = 1
@@ -42,6 +42,7 @@ GEO_DEEPSEEK_V41_FLASH = 5
 GEO_LFM25_8B_A1B = 6
 GEO_MINERU_12B = 7
 GEO_INKLING2_MINI = 8
+GEO_QWEN4_35B_A3B = 9
 
 
 class BuildGeometry(ctypes.Structure):
@@ -101,7 +102,8 @@ def select_geometry(geo: int) -> None:
             + ", ".join(f"{i} ({geometry_name(i)})"
                         for i in (GEO_QWEN36_35B_A3B, GEO_QWEN36_27B,
                                   GEO_DEEPSEEK_V4_FLASH, GEO_QWEN38_FLASH_NEXT, GEO_GLM53_FLASH,
-                                  GEO_DEEPSEEK_V41_FLASH, GEO_LFM25_8B_A1B, GEO_MINERU_12B, GEO_INKLING2_MINI)
+                                  GEO_DEEPSEEK_V41_FLASH, GEO_LFM25_8B_A1B, GEO_MINERU_12B, GEO_INKLING2_MINI,
+                                  GEO_QWEN4_35B_A3B)
                         if geometry_name(i))
         )
 
@@ -1013,6 +1015,12 @@ if hasattr(lib, 'snowllm_flash_prepare_weight'):
         ('snowllm_flash_prepare_weight', c_int, [c_int]*2+[P]*4+[c_int64]*2+[S]),
     ))
 _SIGS.append(('snowllm_attention_projection_rows',c_int,[P,c_int64,c_int64,P,c_int,c_int64,P,S]))
+if hasattr(lib, 'snowllm_mtp_head_proxy_q4'):
+    _SIGS.extend((
+        ('snowllm_mtp_head_proxy_q4', c_int, [P, P, c_int, c_int, S]),
+        ('snowllm_mtp_head_refine_bytes', c_int64, [c_int]*2),
+        ('snowllm_mtp_head_refine', c_int, [P]*5+[c_int64]+[c_int]*3+[S]),
+    ))
 if hasattr(lib, 'snowllm_mtp_norm_project'):
     _SIGS.append(('snowllm_mtp_norm_project', c_int, [P]*5+[c_int64,c_int64,c_int,c_float,S]))
 if hasattr(lib,'snowllm_mtp_norm_project_step'):
@@ -1020,6 +1028,8 @@ if hasattr(lib,'snowllm_mtp_norm_project_step'):
         ('snowllm_mtp_norm_project_workspace_bytes',c_int64,[c_int64,c_int,c_int64,c_int]),
         ('snowllm_mtp_norm_project_step',c_int,[P]*5+[c_int64,c_int64,c_int,c_int64,c_float,c_int,S]),
     ))
+if hasattr(lib, 'snowllm_ple_iq4nl_to_bf16'):
+    _SIGS.append(('snowllm_ple_iq4nl_to_bf16', c_int, [P, c_int64, P, c_int64, S]))
 if hasattr(lib,'snowllm_ple_plan'):
     _SIGS.append(('snowllm_ple_plan',c_int,[c_int64,c_int64,c_int,c_int,c_int,P]))
 if hasattr(lib,'snowllm_ple_project'):

@@ -31,6 +31,7 @@ function piEffortMap(efforts, canDisable) {
 function piModel(model) {
   const {id, thinking} = model;
   const entry = {id, contextWindow: contextWindow(model)};
+  if (model.input_modalities?.includes('image')) entry.input = ['text', 'image'];
   if (thinking) entry.reasoning = usesThinking(thinking);
   if (entry.reasoning) {
     const {efforts, canDisable} = effortSupport(thinking);

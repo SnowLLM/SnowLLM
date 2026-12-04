@@ -90,3 +90,41 @@ def lm_head(hidden: torch.Tensor, w: torch.Tensor, logits: torch.Tensor,
     _chk(hidden, "hidden", torch.bfloat16)
     check(lib.snowllm_lm_head(_p(hidden), _p(w), _p(logits), hidden.shape[0], _p(scratch),
                               _stream()), "lm_head")
+
+
+@operator
+def mtp_head_proxy_q4(raw: torch.Tensor, hidden: int, vocab: int):
+    if not hasattr(lib, 'snowllm_mtp_head_proxy_q4'):
+        raise SnowLLMError("the native library does not support MTP head shortlisting")
+    _chk(raw, "MTP head Q8_0", torch.uint8, lib.snowllm_kquant_gguf_bytes(8, vocab, hidden))
+    q4 = empty_bytes(lib.snowllm_kquant_gguf_bytes(4, vocab, hidden))
+    if not raw.is_meta:
+        check(lib.snowllm_mtp_head_proxy_q4(_p(raw), _p(q4), hidden, vocab, _stream()),
+              "mtp_head_proxy_q4")
+    return q4
+
+
+def mtp_head_refine_bytes(hidden, vocab):
+    size = lib.snowllm_mtp_head_refine_bytes(hidden, vocab)
+    if size < 0:
+        raise SnowLLMError(f"unsupported MTP head dimensions {vocab} x {hidden}")
+    return size
+
+
+@operator
+def mtp_head_refine(x, target, logits, workspace):
+    rows, hidden = x.shape
+    vocab = logits.shape[1]
+    _chk(x, "MTP head hidden", torch.bfloat16, rows, hidden)
+    _chk(logits, "MTP head logits", torch.float32, rows, vocab)
+    if target.fmt != 8:
+        raise SnowLLMError("MTP head refinement requires packed Q8_0 weights")
+    _chk(target.quant, "MTP head codes", torch.uint8, lib.snowllm_kquant_quant_bytes(8, vocab, hidden))
+    _chk(target.meta, "MTP head scales", torch.uint8, lib.snowllm_kquant_meta_bytes(8, vocab, hidden))
+    _chk(workspace, "MTP head workspace", torch.uint8)
+    if workspace.nbytes < mtp_head_refine_bytes(hidden, vocab):
+        raise SnowLLMError("MTP head refinement workspace is too small")
+    if not x.is_meta:
+        check(lib.snowllm_mtp_head_refine(_p(x), _p(target.quant), _p(target.meta),
+              _p(logits), _p(workspace), workspace.nbytes, rows, hidden, vocab, _stream()),
+              "mtp_head_refine")

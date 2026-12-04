@@ -453,7 +453,7 @@ class SpecDecoder:
                 positions=pos,slot_mapping=slots,
                 block_tables=bt, seq_lens=seq_lens, is_prefill=False, num_tokens=B,
                 state_indices=self._scratch,
-                carry_source_offset=self._draft_source_offset(j),
+                carry_source_offset=self._draft_source_offset(j), greedy_draft=True,
             )
             logits, h = self.runner.mtp_draft(h, ids, cb)
             self._store_draft_tokens(logits, self.d_drafts[:B, j])
@@ -515,7 +515,7 @@ class SpecDecoder:
         nxt = r.tokens[lo + 1:hi] + [sampled] if sampled is not None else r.tokens[lo + 1:hi + 1]
         ids_next=i64(nxt+[0]*(M-len(nxt)))
         return self.runner.mtp_draft(self.runner.last_hidden, ids_next,
-                                     replace(b, input_ids=ids_next))
+                                     replace(b, input_ids=ids_next, greedy_draft=True))
 
     def attn_window(self, batch: list[Request], ends: list[int]) -> tuple[torch.Tensor,
                                                                          torch.Tensor]:

@@ -268,7 +268,8 @@ def _headers(formats, tokenizer, tools, eos_ids):
 
 
 TOOL_DRAFT_FORMATS = {
-    **dict.fromkeys(('qwen4_exp', 'qwen4_exp_text', 'qwen3_5', 'qwen3_5_text',
+    **dict.fromkeys(('qwen4_exp', 'qwen4_exp_text', 'qwen4_moe', 'qwen4_moe_text',
+                     'qwen3_5', 'qwen3_5_text',
                      'qwen3_5_moe', 'qwen3_5_moe_text', 'minicpmv4_7'), MtpToolFormat.from_tools),
     'inkling2_loop': partial(_headers, 'inkling'),
     'glm5_next': partial(_headers, 'glm'),
