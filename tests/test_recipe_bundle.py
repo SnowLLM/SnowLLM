@@ -21,6 +21,21 @@ class BundledRecipeTests(unittest.TestCase):
         self.assertEqual(shortlist.raw['include'], dense.raw['include'])
         self.assertIn('approximate', shortlist.summary)
 
+    def test_qwen4_dflash2_installs_alongside_sharded_target(self):
+        from snowllm.checkpoint.gguf.files import find_gguf
+
+        recipe = recipes.find('b/qwen4-35b-a3b:ud-q4-k-m:dflash2', recipes.catalogue(bundle=True))
+        draft = recipe.sources[-1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'UD-Q4_K_M' / 'Qwen4-35B-A3B-00001-of-00002.gguf'
+            sidecar = root / draft.subdir / draft.include[0]
+            for file in (target, sidecar):
+                file.parent.mkdir(parents=True)
+                file.touch()
+            self.assertEqual(find_gguf(root), target)
+            self.assertEqual(recipe.defaults['dflash'], '@model/' + draft.subdir)
+
     def test_bundle_ignores_server_config_cache_and_refresh(self):
         stderr = io.StringIO()
         with patch.object(recipes, 'recipes_source', side_effect=AssertionError('config')), \

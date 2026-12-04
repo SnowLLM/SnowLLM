@@ -23,6 +23,12 @@
   },
   "defaults": {"max_model_len": 8192, "max_num_seqs": 1, "max_num_batched_tokens": 2048, "kv_cache_dtype": "bf16"},
   "sources": {
+    "dflash2": {
+      "repo": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "include": ["dflash2-Qwen4-35B-A3B-Q8_0.gguf"],
+      "subdir": "drafts/dflash2"
+    },
     "gguf": {"repo": "unsloth/Qwen4-35B-A3B-GGUF"},
     "processor": {
       "repo": "Qwen/Qwen4-35B-A3B",
@@ -43,11 +49,22 @@
       "include": ["UD-Q4_K_M/*.gguf", "mmproj-BF16.gguf"],
       "sources": ["processor"],
       "specs": ["mtp", "mtp-adaptive", "mtp-adaptive-shortlist"],
-      "download_bytes": {"none": 36087410131, "mtp": 36087410131, "mtp-adaptive": 36087410131, "mtp-adaptive-shortlist": 36087410131}
+      "download_bytes": {"none": 36087410131, "mtp": 36087410131, "mtp-adaptive": 36087410131, "mtp-adaptive-shortlist": 36087410131, "dflash2": 36518534643}
     }
   },
   "specs": {
     "none": {"defaults": {"num_spec": 0}},
+    "dflash2": {
+      "checkpoint": "dflash2",
+      "spec_label": "DFlash2@RadixArk",
+      "defaults": {"dflash_block": 8, "dflash_adaptive": true, "mtp_prompt_lookup": true, "mtp_tool_draft": true},
+      "parameters": {
+        "dflash_block": {"type": "integer", "min": 0, "max": 8, "suggestions": [4, 8]},
+        "dflash_adaptive": {"values": [false, true]},
+        "mtp_prompt_lookup": {"values": [false, true]},
+        "mtp_tool_draft": {"values": [false, true]}
+      }
+    },
     "mtp": {
       "defaults": {"num_spec": 2, "mtp_adaptive": false},
       "parameters": {"num_spec": {"type": "integer", "min": 1, "max": 7}}
