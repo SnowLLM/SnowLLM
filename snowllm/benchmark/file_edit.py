@@ -64,16 +64,26 @@ def repository_tokens(tokenizer):
 
 
 def request_at(url, model, isl, rep, osl, warm, tokenizer, lane=0, thinking=False):
-    from .context import _chat_tokens, _fit_excerpt, _tokenizer, stream_chat
+    from .context import _ExactPromptLengthError, _chat_tokens, _fit_excerpt, _tokenizer, stream_chat
     tok = _tokenizer(tokenizer)
     ids = repository_tokens(tokenizer)
     offset = ((1 + rep + 3 * lane + int(warm) * 17) * 997) % len(ids)
 
-    def excerpt(length):
-        repeated = ids * ((offset + length) // len(ids) + 1)
-        return tok.decode(repeated[offset:offset + length])
+    def fit(start):
+        def excerpt(length):
+            repeated = ids * ((start + length) // len(ids) + 1)
+            return tok.decode(repeated[start:start + length])
 
-    text = _fit_excerpt(isl, excerpt, lambda s: _chat_tokens(tok, messages(s), thinking))
+        return _fit_excerpt(isl, excerpt, lambda s: _chat_tokens(tok, messages(s), thinking))
+
+    for shift in (0, 1, 2, 4):
+        try:
+            text = fit((offset + shift) % len(ids))
+        except _ExactPromptLengthError:
+            if shift == 4:
+                raise
+        else:
+            break
     prompt = messages(text)
     row = stream_chat(url, model, prompt, osl, thinking)
     if row["isl"] != isl:

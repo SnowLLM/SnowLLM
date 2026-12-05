@@ -176,6 +176,10 @@ def prompt_of(target_tokens: int, rep: int, tokenizer: str, warm: bool = False,
                         lambda text: _prompt_tokens(tok, text, thinking))
 
 
+class _ExactPromptLengthError(ValueError):
+    pass
+
+
 def _fit_excerpt(target_tokens, excerpt, count):
     minimum = count("")
     if target_tokens < minimum:
@@ -205,8 +209,8 @@ def _fit_excerpt(target_tokens, excerpt, count):
             text = over[1][cut:]
             if count(text) == target_tokens:
                 return text
-    raise ValueError(f"cannot construct an exact {target_tokens}-token chat prompt "
-                     f"last length was {actual}")
+    raise _ExactPromptLengthError(f"cannot construct an exact {target_tokens}-token chat prompt "
+                                  f"last length was {actual}")
 
 
 def loop_period(text: str, min_reps: int = 3, min_span: int = 24, max_period: int = 400) -> int:

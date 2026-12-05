@@ -16,7 +16,7 @@ import httpx
 from fastapi import FastAPI
 
 from snowllm.benchmark.config import BenchmarkConfig, sizes
-from snowllm.benchmark import context
+from snowllm.benchmark import context, file_edit
 from snowllm.benchmark.jobs import BenchmarkJobs, write_json
 from snowllm.benchmark.lease import BenchmarkLease
 from snowllm.daemon.api import create_app, create_inference_app
@@ -73,6 +73,21 @@ from snowllm.checkpoint.gguf.files import find_gguf
 '''
         result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_file_edit_moves_the_excerpt_when_bpe_skips_the_target(self):
+        def count(_tok, messages, _thinking):
+            excerpt = messages[0]['content'].split('\n', 1)[1].split('\n\n', 1)[0]
+            return 7 + len(excerpt) + (len(excerpt) % 2 if excerpt.startswith('2') else 0)
+
+        tok = SimpleNamespace(decode=lambda ids: ''.join(map(str, ids)))
+        with (patch.object(context, '_tokenizer', return_value=tok),
+              patch.object(file_edit, 'repository_tokens', return_value=list(range(5))),
+              patch.object(context, '_chat_tokens', side_effect=count),
+              patch.object(context, 'stream_chat', return_value={'isl': 10}) as stream):
+            row = file_edit.request_at('http://local', 'model', 10, 0, 256, False, 'fixture')
+
+        stream.assert_called_once_with('http://local', 'model', file_edit.messages('340'), 256, False)
+        self.assertIn('prompt_sha256', row)
 
 
 class FakeEngine:
