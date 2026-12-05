@@ -1,0 +1,4 @@
+{
+  "reason": "Superseded by the validated five-length sweep of the same DFlash2 recipe. The original 8K-only measurement is kept for reference.",
+  "replacement": "qwen4_35b_a3b_ud_q4_k_m_dflash2_radixark_pg19_gfx1151_20261205.json"
+}

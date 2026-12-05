@@ -18,6 +18,12 @@ GFX1103_LABELS = {
     "minicpm_mix_q3_dspark8_eager_gfx1103_20261118",
     "minicpm_v4_7_35b_a3b_mix_q3gud_im_dspark8_static_bf16_4k_gfx1103_http",
     "minicpm_mix_q3gud_dspark8_llama_rocm_bf16_ub512_nocache_http",
+    "inkling_2_mini_ud_q4_k_m_dspark_pg19_gfx1103_20261125",
+    "inkling_2_mini_ud_q4_k_m_dspark_file_edit_gfx1103_20261125",
+    "minicpm_v4_7_mix_q3gud_im_dspark_fixed_pg19_gfx1103_20261124",
+    "minicpm_v4_7_mix_q3gud_im_dspark_fixed_file_edit_gfx1103_20261124",
+    "minicpm_v4_7_mix_q3gud_im_dspark_adaptive_pg19_gfx1103_20261205",
+    "minicpm_v4_7_mix_q3gud_im_dspark_adaptive_file_edit_gfx1103_20261205",
 }
 
 
@@ -173,9 +179,9 @@ ARMS = {
     "deepseek_v4_flash_iq2_xxs_nospec_llama":
         ("llama.cpp", "DeepSeek-V4-Flash IQ2_XXS", "no spec, ctx 132096", 0),
     "minicpm_v4_7_35b_a3b_q4_k_m_dspark_block8_fixed_snowllm_http":
-        ("SnowLLM", "MiniCPM-V 4.7 35B-A3B Q4_K_M", "DSpark block 8, fixed, HTTP"),
+        ("SnowLLM", "MiniCPM-V 4.7 35B-A3B Q4_K_M", "DSpark block 8, fixed, HTTP (0.3.11)"),
     "minicpm_v4_7_35b_a3b_q4_k_m_dspark_block8_adaptive_snowllm_http":
-        ("SnowLLM", "MiniCPM-V 4.7 35B-A3B Q4_K_M", "DSpark block 8, adaptive, HTTP"),
+        ("SnowLLM", "MiniCPM-V 4.7 35B-A3B Q4_K_M", "DSpark block 8, adaptive, HTTP (0.3.11)"),
 }
 
 for stem, model, method in (
@@ -185,6 +191,21 @@ for stem, model, method in (
 ):
     for workload, title in (("pg19", "PG-19"), ("file_edit", "File-edit")):
         ARMS[f"{stem}_{workload}_gfx1151_20261128"] = ("SnowLLM", model, f"{title} · {method}")
+
+for workload, title in (("pg19", "PG-19"), ("file_edit", "File-edit")):
+    for platform, quant, precision in (("gfx1151", "q8_k_xl", "UD-Q8_K_XL"), ("gfx1103", "q4_k_m", "UD-Q4_K_M")):
+        key = f"inkling_2_mini_ud_{quant}_dspark_{workload}_{platform}_20261125"
+        ARMS[key] = ("SnowLLM", f"Inkling 2 Mini {precision}", f"{title} · Adaptive DSpark block 8 + prompt lookup")
+
+for workload, arm in (("pg19", "PG-19 · DSpark block 8, GPU-first offload"),
+                      ("file_edit", "File-edit · DSpark block 8, 256-token cap, 5.25 GiB host offload")):
+    key = f"minicpm_v4_7_mix_q3gud_im_dspark_fixed_{workload}_gfx1103_20261124"
+    ARMS[key] = ("SnowLLM", "MiniCPM-V 4.7 35B-A3B mix_q3gud_im", f"{arm} (BF16 fix)")
+
+for workload, arm in (("pg19", "PG-19 · Fixed DFlash block 8, ctx 409600"),
+                      ("file_edit", "File-edit · Fixed DFlash block 8, 256-token cap, ctx 16384")):
+    key = f"qwen3_6_35b_a3b_q4_k_xl_dflash_fixed_{workload}_gfx1151_20261124"
+    ARMS[key] = ("SnowLLM", "Qwen3.6-35B-A3B UD-Q4_K_XL", arm)
 
 for quant, precision in (("q3_k_xl", "UD-Q3_K_XL"), ("iq4_xs", "UD-IQ4_XS")):
     for method, spec in (("none", "None"), ("mtp_adaptive", "Adaptive MTP (up to 7)"),
@@ -199,6 +220,17 @@ for method, spec in (("none", "None"), ("mtp_adaptive", "Adaptive MTP (up to 31)
     for workload, title in (("pg19", "PG-19"), ("file_edit", "File-edit")):
         key = f"qwen4_35b_a3b_ud_q4_k_m_{method}_{workload}_gfx1151_20261204"
         ARMS[key] = ("SnowLLM", "Qwen4-35B-A3B UD-Q4_K_M", f"{title} · {spec}", 0 if method == "none" else None)
+
+for stem, platform, model, spec, width in (
+    ("qwen4_35b_a3b_ud_q4_k_m_dflash2_radixark", "gfx1151", "Qwen4-35B-A3B UD-Q4_K_M", "DFlash2 (adaptive, block ≤8)", None),
+    ("minicpm_v4_7_q4_k_m_dspark_adaptive", "gfx1151", "MiniCPM-V 4.7 35B-A3B Q4_K_M", "Adaptive DSpark block 8", None),
+    ("minicpm_v4_7_mix_q3gud_im_dspark_adaptive", "gfx1103", "MiniCPM-V 4.7 35B-A3B mix_q3gud_im", "Adaptive DSpark block 8, GPU-first offload", None),
+    ("gemma4_26b_a4b_it_q4_k_m_none", "gfx1151", "Gemma 4 26B-A4B IT Q4_K_M", "None", 0),
+    ("gemma4_26b_a4b_it_q4_k_m_mtp_adaptive", "gfx1151", "Gemma 4 26B-A4B IT Q4_K_M", "Adaptive MTP (up to 15)", None),
+):
+    for workload, title in (("pg19", "PG-19"), ("file_edit", "File-edit")):
+        key = f"{stem}_{workload}_{platform}_20261205"
+        ARMS[key] = ("SnowLLM", model, f"{title} · {spec}", width)
 
 
 def al_of(row: dict, n_max: int | None) -> tuple[float | None, bool]:

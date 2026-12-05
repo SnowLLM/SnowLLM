@@ -102,13 +102,38 @@ class BenchmarkPageTests(unittest.TestCase):
             if s["key"] in ("minicpm_mix_q3_dspark8_graph_gfx1103_20261118",
                             "minicpm_mix_q3_dspark8_eager_gfx1103_20261118"):
                 lengths = [1024, 8192]
-            elif s["key"] == "minicpm-780m-gpu-first-standard":
+            elif s["key"] in (
+                "minicpm-780m-gpu-first-standard",
+                "minicpm_v4_7_mix_q3gud_im_dspark_fixed_pg19_gfx1103_20261124",
+            ):
                 lengths = [8192, 131072]
+            elif s["key"] in (
+                "minicpm_v4_7_mix_q3gud_im_dspark_fixed_file_edit_gfx1103_20261124",
+                "minicpm_v4_7_mix_q3gud_im_dspark_adaptive_pg19_gfx1103_20261205",
+                "minicpm_v4_7_mix_q3gud_im_dspark_adaptive_file_edit_gfx1103_20261205",
+            ):
+                lengths = [1024, 8192, 32768, 131072]
+            elif s["model"] == "Inkling 2 Mini UD-Q4_K_M":
+                lengths = [1024, 8192, 32768]
             elif s["model"] == "LFM2.5-8B-A1B Q4_K_M":
                 lengths = [1024, 8192, 32768, 127744]
             else:
                 lengths = [1024, 8192, 32768, 122880]
             self.assertEqual([p["isl_target"] for p in s["points"]], lengths)
+
+    def test_new_8060s_http_sweeps_keep_every_length(self):
+        series, _ = BUILDER["build_series"](BUILDER["merged_rows"]())
+        actual = {s["key"]: [p["isl_target"] for p in s["points"]] for s in series}
+        for workload in ("pg19", "file_edit"):
+            for arm in (
+                "qwen4_35b_a3b_ud_q4_k_m_dflash2_radixark",
+                "minicpm_v4_7_q4_k_m_dspark_adaptive",
+                "gemma4_26b_a4b_it_q4_k_m_none",
+                "gemma4_26b_a4b_it_q4_k_m_mtp_adaptive",
+            ):
+                self.assertEqual(actual[f"{arm}_{workload}_gfx1151_20261205"],
+                                 [1024, 8192, 32768, 131072, 225280])
+            self.assertNotIn(f"qwen4_35b_a3b_ud_q4_k_m_dflash2_radixark_{workload}_gfx1151_20261204", actual)
 
     def test_cached_scripts_can_render_charts_without_removing_hidden_attributes(self):
         parser = ResultsParser()

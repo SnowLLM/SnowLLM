@@ -18,8 +18,8 @@ SnowLLM is fast with:
 - **2026-12-04** — **Qwen4-35B-A3B** and **Gemma 4 26B-A4B IT** support image input and adaptive MTP. Qwen4 decodes PG-19 at **64.8 tok/s** with 32K input on Ryzen AI Max+ 395. [Benchmarks](https://snowllm.dev/benchmark/?model=Qwen4-35B-A3B%20UD-Q4_K_M#benchmarks).
 - **2026-11-30** — Choose model weights, a draft model and a vision head in the Web UI.
 - **2026-11-25** — **Inkling 2 Mini** Q4 and Q8 now use adaptive DSpark with prompt lookup.
+- **2026-11-24** — **MiniCPM-V 4.7** long-context benchmarks were corrected after a BF16 verification bug. [Measurements](https://snowllm.dev/docs/development/benchmarks#radeon-780m).
 - **2026-11-23** — **Qwen3.8-Flash-Next UD3.1** can draft up to seven tokens per step with adaptive MTP.
-- **2026-11-21** — **MiniCPM-V 4.7** with DSpark decodes PG-19 at **74.9 tok/s** with 128K input on Ryzen AI Max+ 395. [Measurements](CHANGELOG.md#0324--2026-11-21).
 - **2026-11-20** — Faster prefill for **Qwen3.8-Flash-Next** and **Qwen3.5 MoE**. Run PG-19 benchmarks from the Web UI.
 - **2026-11-10** — Serve multiple models at one API endpoint. Parse documents with **MinerU**.
 - **2026-10-29** — **MiniCPM-V 4.7 on Ryzen 9 7940HS (RDNA 3)**: 132K context capacity on a 32 GiB Windows machine. [Benchmarks](https://snowllm.dev/docs/development/benchmarks#radeon-780m).
@@ -45,9 +45,9 @@ Each rate pair is **prefill / decode** in tok/s at the indicated input length (1
 | Qwen3.8-Flash-Next | UD3.1 UD-IQ4_XS | Adaptive MTP (up to 7) | 128 GiB | Radeon 8060S | 1,917.6 / 50.36 | 2,054.7 / 84.49 | 1,865.3 / 45.21 | 1,838.6 / 78.10 |
 | Qwen3.8-Flash-Next | UD3.1 UD-Q3_K_XL | Adaptive MTP (up to 7) | 128 GiB | Radeon 8060S | 1,973.6 / 52.05 | 2,091.7 / 86.75 | 1,847.9 / 45.60 | 1,848.6 / 79.83 |
 | Qwen4-35B-A3B | UD-Q4_K_M | Adaptive MTP (up to 31) | 64 GiB* | Radeon 8060S | 3,002.3 / 64.78 | 2,923.4 / 195.94 | 2,551.8 / 59.31 | 2,542.7 / 172.18 |
-| MiniCPM-V 4.7 35B-A3B | Q4_K_M | Adaptive DSpark block 8 | 64 GiB | Radeon 8060S | 4,323.9 / 63.69 | — | 1,257.3 / 18.04 | — |
+| MiniCPM-V 4.7 35B-A3B | Q4_K_M | Adaptive DSpark block 8 | 64 GiB | Radeon 8060S | 4,143.9 / 73.93 | 4,277.8 / 205.47 | 1,313.3 / 42.73 | 1,312.9 / 105.48 |
 | Inkling 2 Mini | UD-Q8_K_XL | Adaptive DSpark block 8 + prompt lookup | 64 GiB* | Radeon 8060S | 1,952.3 / 42.42 | 1,928.1 / 98.40 | 702.7 / 20.78 | 700.8 / 44.42 |
-| MiniCPM-V 4.7 35B-A3B | mix_q3gud_im | DSpark block 8 | 32 GiB | Radeon 780M | 1,194.9 / 23.00 | 1,178.1 / 76.64 | — | — |
+| MiniCPM-V 4.7 35B-A3B | mix_q3gud_im | Adaptive DSpark block 8 | 32 GiB | Radeon 780M | 1,186.2 / 28.35 | 1,174.6 / 73.20 | — | — |
 | Inkling 2 Mini | UD-Q4_K_M | Adaptive DSpark block 8 + prompt lookup | 32 GiB | Radeon 780M | 617.6 / 18.86 | 614.8 / 35.20 | — | — |
 | LFM2.5-8B-A1B | Q4_K_M | DSpark block 9 | 16 GiB* | Radeon 780M | 1,269.4 / 43.38 | — | — | — |
 | DeepSeek-V4.1-Flash | VQ + Q4_K | Adaptive DSpark block 5 | 128 GiB (Linux), 192 GiB (Windows) | Radeon 8060S | 875.3 / 22.33 | 913.8 / 41.56 | 763.5 / 19.78 | 787.4 / 37.83 |
@@ -60,7 +60,7 @@ The GLM and DeepSeek measurements used Linux, 8,192-token prefill chunks, a 16 G
 
 At **32K input**, Qwen3.8-Flash-Next UD3.1 UD-IQ4_XS on the 8060S reached **1,982.9 / 49.61 tok/s** on PG-19 and **1,990.8 / 85.03 tok/s** on File Edit. On the same GPU, Qwen4 with adaptive MTP reached **2,837.5 / 64.83 tok/s** on PG-19 and **2,849.3 / 188.43 tok/s** on File Edit.
 
-File Edit output caps were 1,024 tokens for Qwen3.8, Qwen4 and Inkling, and 256 for MiniCPM and Qwen3.6. On the 780M, MiniCPM used automatic weight placement for PG-19 and a 5.25 GiB host-offload setting for File Edit.
+File Edit output caps were 1,024 tokens for Qwen3.8, Qwen4, Inkling and MiniCPM. The Qwen3.6 File Edit control used 256 tokens. On the 780M, both MiniCPM workloads used GPU-first weight placement with a 5.25 GiB host budget.
 
 \* Qwen4 is recommended for 64 GiB systems. Its measurements used a 128 GiB machine. Inkling Q8’s 64 GiB tier is estimated from the 128 GiB Ryzen AI Max+ 395 run (39.1 GiB of GPU tensors at 220K context). LFM’s 16 GiB tier is estimated for a single 8K request (about 6.6 GiB of device memory). The Ryzen 9 7940HS test machine had 32 GiB of RAM.
 

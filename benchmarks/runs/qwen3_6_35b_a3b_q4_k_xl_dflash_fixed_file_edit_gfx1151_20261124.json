@@ -1,0 +1,218 @@
+[
+  {
+    "label": "qwen3_6_35b_a3b_q4_k_xl_dflash_fixed_file_edit_gfx1151_20261124",
+    "workload": "file-edit",
+    "isl_target": 8192,
+    "input_length_mode": "chat_template_exact",
+    "isl": 8192,
+    "osl": 256,
+    "conc": 1,
+    "reps": 4,
+    "warm": 1,
+    "ttft_s": 1.9414830169989727,
+    "ttft_s_reps": [
+      1.9414830169989727,
+      1.938240643008612,
+      1.9490606599720195,
+      1.9419307610369287
+    ],
+    "decode_tok_s": 206.27807451146194,
+    "decode_tok_s_user": null,
+    "prefill_tok_s": 4219.454884886245,
+    "edge_before_c": 48,
+    "edge_after_c": 62,
+    "accept_unit": "AL",
+    "accept_mean": 7.7272727272727275,
+    "accept_stdev": 0.0,
+    "accept_reps": [
+      7.7272727272727275,
+      7.7272727272727275,
+      7.7272727272727275,
+      7.7272727272727275
+    ],
+    "step_s": 0.037460539121336,
+    "step_s_reps": [
+      0.037512996606175984,
+      0.037408081636496004,
+      0.03762538127325983,
+      0.03738642966544087
+    ],
+    "loop_period_reps": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "text_tails": [
+      "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict",
+      "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict",
+      "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict",
+      "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict"
+    ],
+    "measurement": "http_stream_usage_tokens",
+    "decode_token_count": "usage.completion_tokens_minus_first",
+    "aggregation": "decode median; TTFT and prefill first retained request",
+    "thinking": "off",
+    "thinking_requested": "auto",
+    "thinking_capabilities": {
+      "switch": true,
+      "levels": [],
+      "source": "chat_template"
+    },
+    "output_cap": 256,
+    "ttft_s_median": 1.9417068890179507,
+    "ttft_s_p95": 1.9490606599720195,
+    "decode_tok_s_reps": [
+      205.98921510846566,
+      206.56693391445822,
+      205.37393817094582,
+      206.68656505640163
+    ],
+    "osl_reps": [
+      256,
+      256,
+      256,
+      256
+    ],
+    "samples": [
+      {
+        "ttft_s": 1.9414830169989727,
+        "decode_tok_s": 205.98921510846566,
+        "decode_seconds": 1.2379288880038075,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 3.1794119050027803,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 8192,
+          "prefill_seconds": 1.9297903749975376,
+          "decode_tokens": 255,
+          "decode_seconds": 1.2325249630375765,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 4245.020654126982,
+          "decode_tok_s": 206.89236132917634
+        },
+        "loop_period": 0,
+        "text_tail": "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict",
+        "prompt_sha256": "0197df6a048114f1398b7d9bb05862b85583e58e52060b4e67a97459fce7fd5f"
+      },
+      {
+        "ttft_s": 1.938240643008612,
+        "decode_tok_s": 206.56693391445822,
+        "decode_seconds": 1.234466694004368,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 3.17270733701298,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 8192,
+          "prefill_seconds": 1.9272316959686577,
+          "decode_tokens": 255,
+          "decode_seconds": 1.2302931811427698,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 4250.656533480563,
+          "decode_tok_s": 207.26766912837863
+        },
+        "loop_period": 0,
+        "text_tail": "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict",
+        "prompt_sha256": "9b74e33b961c08371c8c863b3ae44f969db9a58ca892de6efe7009db43dfc9c9"
+      },
+      {
+        "ttft_s": 1.9490606599720195,
+        "decode_tok_s": 205.37393817094582,
+        "decode_seconds": 1.2416375820175745,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 3.190698241989594,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 8192,
+          "prefill_seconds": 1.9387152300332673,
+          "decode_tokens": 255,
+          "decode_seconds": 1.235809238103684,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 4225.478746488947,
+          "decode_tok_s": 206.34252612586926
+        },
+        "loop_period": 0,
+        "text_tail": "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict",
+        "prompt_sha256": "d8f80809ba147df6dbb52a0140c99fe6ea9997d85bdc02a5db1cf592191d314e"
+      },
+      {
+        "ttft_s": 1.9419307610369287,
+        "decode_tok_s": 206.68656505640163,
+        "decode_seconds": 1.2337521789595485,
+        "stream_chunks": 256,
+        "finish_reason": "length",
+        "total_s": 3.175682939996477,
+        "isl": 8192,
+        "osl": 256,
+        "timings": {
+          "prefill_tokens": 8192,
+          "prefill_seconds": 1.931163495988585,
+          "decode_tokens": 255,
+          "decode_seconds": 1.2288256051833741,
+          "queue_seconds": 0.0,
+          "scheduler_wait_seconds": 0.0,
+          "prefill_tok_s": 4242.002304318838,
+          "decode_tok_s": 207.51520714116882
+        },
+        "loop_period": 0,
+        "text_tail": "              \"tokens_per_second\": token_count / elapsed,\n            })\n    return records\n\n\ndef group_by_name(measurements: list[dict]) -> dict[str, list[dict",
+        "prompt_sha256": "d34a5fa0234c97489c1761fc7ee8ea776a045c63db4289624ce059b250825cfc"
+      }
+    ],
+    "runtime_config": {
+      "moe_cache_experts": 0,
+      "moe_cache_mode": "all",
+      "gpu_arch": "gfx1151",
+      "gpu_name": "AMD Radeon 8060S Graphics",
+      "host_total_bytes": 32727912448,
+      "version": "0.3.25",
+      "max_disk_mem_gib": null,
+      "disk_offloaded_weight_bytes": 0,
+      "host_offload": null,
+      "host_alloc": false,
+      "max_model_len": 16384,
+      "kv_capacity_tokens": 16384,
+      "model_context_limit": 1010000,
+      "max_num_seqs": 4,
+      "kv_cache_dtype": "bf16",
+      "max_gpu_mem_util": 0.9,
+      "max_gpu_mem_gib": null,
+      "max_gpu_mem_bytes": 92771293593,
+      "max_host_mem_util": null,
+      "automatic_host_weight_offload": false,
+      "max_host_mem_gib": null,
+      "max_host_mem_bytes": null,
+      "offload_ratio": 0.0,
+      "num_spec": 0,
+      "mtp_adaptive": false,
+      "mtp_prompt_lookup": false,
+      "mtp_tool_draft": false,
+      "dflash_block": 8,
+      "prefix_memory_ratio": 0.08,
+      "batch_prefill": false,
+      "mtp_window": 0,
+      "mtp_sinks": 64,
+      "dflash_p_min": 0.0,
+      "dspark_adaptive": false,
+      "dflash_adaptive": false,
+      "enforce_eager": false,
+      "prefill_chunk": 8192
+    },
+    "corpus_sha256": "0865e8a320149b84eef580faf348cf044b50319599d7561bc7e213b02f9e7d1b",
+    "platform": "gfx1151",
+    "version": "0.3.25 / kernels 0.3.17.dev5",
+    "commit": "6d49a8b58116f3996a2291d951c9ba46d5539d95",
+    "provenance": {
+      "source_result_sha256": "e326600b41341b6300a43b33980ed5b3bb8480728514f71d16e6ac347e03dfcd"
+    }
+  }
+]

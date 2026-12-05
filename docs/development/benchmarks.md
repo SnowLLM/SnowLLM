@@ -14,7 +14,9 @@ ISL=8192 "$HOME/withgpu/withgpu" benchmarks/run.sh snowllm qwen3.6-35b-a3b-q4-k-
 
 ## Workload
 
-The default sweep uses 1K, 8K, 32K, 128K and 220K inputs. At each length, the client sends one request at a time, discards one warm-up and keeps four completed requests. It asks the model to summarize a PG-19 passage at temperature zero with a 256-token output cap. Input length includes the chat template. The input and output cap must fit the configured context.
+The default sweep uses 1K, 8K, 32K, 128K and 220K inputs. At each length, the client sends one request at a time, discards one warm-up and keeps four completed requests. PG-19 asks the model to summarize a passage at temperature zero with a 256-token output cap. File-edit asks for a local rename in `metrics.py` and normally uses a 1,024-token cap. Older file-edit comparisons with a 256-token cap are labeled separately. Input length includes the chat template. The input and output cap must fit the configured context. A missing point means no measurement is shown for that configuration.
+
+File-edit includes excerpts of the benchmark checkout as context. Check the recorded corpus and prompt hashes, actual output lengths and finish reasons before comparing runs across revisions.
 
 ## Metrics
 
@@ -30,15 +32,29 @@ For concurrent SnowLLM runs, step time uses the increase in engine decode second
 
 When llama.cpp reports only an acceptance fraction, the chart estimates AL as `1 + maximum draft width × acceptance fraction`. Shorter proposals make this an upper bound. For historical comparisons, check the measurement field and engine settings. Older HTTP runs may count stream chunks, and runs labeled **Engine** use engine wall time. [HTTP client](https://github.com/SnowLLM/SnowLLM/blob/main/snowllm/benchmark/context.py)
 
+## Radeon 8060S runs {#radeon-8060s}
+
+The December MiniCPM-V 4.7 Q4_K_M retest uses adaptive DSpark block 8 with a 2,048-token draft window, BF16 KV, 8,192-token prefill chunks and four configured slots at single-request concurrency. It covers all five input lengths, with the standard 256-token PG-19 and 1,024-token file-edit output caps. [PG-19 samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/minicpm_v4_7_q4_k_m_dspark_adaptive_pg19_gfx1151_20261205.json) · [File-edit samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/minicpm_v4_7_q4_k_m_dspark_adaptive_file_edit_gfx1151_20261205.json)
+
+Qwen4-35B-A3B UD-Q4_K_M with adaptive DFlash2 (maximum block 8) now has all five lengths for both workloads. The file-edit 1K result came from the first server process. The remaining lengths were run after restarting with the same settings and a client fix that retries the excerpt boundary when its tokenizer skips an exact length. [PG-19 samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/qwen4_35b_a3b_ud_q4_k_m_dflash2_radixark_pg19_gfx1151_20261205.json) · [File-edit samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/qwen4_35b_a3b_ud_q4_k_m_dflash2_radixark_file_edit_gfx1151_20261205.json)
+
+Gemma 4 26B-A4B IT Q4_K_M was measured with no speculation and with adaptive MTP (up to 15), both with 226,304 tokens of context, BF16 KV, an 8,192-token prefill chunk and one slot. At 220K input, decode rose from 26.35 to 33.35 tok/s on PG-19 and from 26.33 to 108.03 tok/s on file-edit. All retained file-edit responses at that length produced 326 tokens in both runs. [MTP PG-19 samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/gemma4_26b_a4b_it_q4_k_m_mtp_adaptive_pg19_gfx1151_20261205.json) · [MTP file-edit samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/gemma4_26b_a4b_it_q4_k_m_mtp_adaptive_file_edit_gfx1151_20261205.json)
+
 ## Radeon 780M runs {#radeon-780m}
 
 ### MiniCPM-V 4.7 35B-A3B
 
-On November 21, the 32 GiB Ryzen 9 7940HS ran the mixed Q3 recipe with a 2,048-token draft window, 64 sink tokens, BF16 KV and automatic weight placement. The PG-19 client ran on the Ryzen AI Max+ 395. At 128K input, prefill reached 473.3 tok/s and decode reached 38.6 tok/s with AL 3.73. One of four outputs contained a repeating passage. On the 395, the Q4_K_M recipe reached 1,883.0 tok/s prefill and 74.9 tok/s decode at 128K with AL 2.68. At 220K, two of four outputs contained a repeating passage.
+The December mixed Q3 retest on the 32 GiB Ryzen 9 7940HS covers 1K, 8K, 32K and 128K in both workloads. It uses adaptive DSpark block 8, a 2,048-token draft window, BF16 KV and GPU-first placement with a 5.25 GiB host budget. At 128K, PG-19 measured 470.7 tok/s prefill and 18.54 tok/s decode. File-edit measured 470.9 tok/s prefill and 49.71 tok/s decode. The client connected over a local SSH tunnel, so TTFT includes transport. [PG-19 samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/minicpm_v4_7_mix_q3gud_im_dspark_adaptive_pg19_gfx1103_20261205.json) · [File-edit samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/minicpm_v4_7_mix_q3gud_im_dspark_adaptive_file_edit_gfx1103_20261205.json)
+
+The November 21 runs on both GPUs were retired because BF16 verification used a stale attention plan. The November 24 BF16-fixed control remains labeled separately. Its file-edit run used a 256-token output cap and fixed host offload.
 
 The November 18 retest on the 32 GiB Ryzen 9 7940HS system uses `mix_q3gud_im`, SnowLLM 0.3.21 and kernels 0.3.13. Both runs use DSpark block 8, BF16 KV, a 135,168-token context, 4,096-token prefill chunks and disabled prefix caching. At 1K and 8K, decode reaches 28.08 and 21.63 tok/s with graphs and 27.50 and 21.18 tok/s in eager mode. [Graph samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/minicpm_v4_7_35b_a3b_mix_q3gud_im_dspark8_graph_gfx1103_20261118_snowllm.json) · [Eager samples](https://github.com/SnowLLM/SnowLLM/blob/main/benchmarks/runs/minicpm_v4_7_35b_a3b_mix_q3gud_im_dspark8_eager_gfx1103_20261118_snowllm.json)
 
 The October 29 SnowLLM eager and llama.cpp runs are shown as separate series, with inputs at 1K, 8K, 32K and 120K. They use the older HTTP timing method. The chart takes llama.cpp AL from the retained requests’ server logs and estimates step time from AL and decode rate.
+
+### Inkling 2 Mini
+
+The November 25 UD-Q4_K_M run on the 32 GiB 780M used adaptive DSpark block 8 with prompt lookup, BF16 KV and 33,792 tokens of configured context. It covers 1K, 8K and 32K in both workloads. The 128K point is absent because the weight, KV and runtime allocations exceeded the available Windows GPU and host-mapping budget for that configuration. UD-Q8_K_XL on the 8060S is a separate run and covers all five input points.
 
 ### LFM2.5-8B-A1B {#lfm25-780m}
 
