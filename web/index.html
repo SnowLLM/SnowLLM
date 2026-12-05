@@ -48,7 +48,7 @@
 }
 </script>
 
-<link rel="stylesheet" href="/site.css?v=stable-picker-1">
+<link rel="stylesheet" href="/site.css?v=home-destinations-1">
 <link rel="stylesheet" href="/site-header.css?v=github-issues-1">
 <script>
 (function () {
@@ -293,9 +293,21 @@
   </section>
 
   <nav class="home-links" aria-label="Resources" data-i18n-aria-label="home.resources">
-    <a href="/benchmark/" data-i18n="home.benchmarkLink">Benchmark</a>
-    <a href="/recipe/" data-i18n="home.recipeLink">Recipes</a>
-    <a href="/docs/" data-i18n="home.docsLink">Docs</a>
+    <a href="/docs/getting-started/quick-start">
+      <span class="eyebrow" aria-hidden="true">01</span>
+      <strong><span data-i18n="home.quickStartLink">Quick start</span> <span aria-hidden="true">↗</span></strong>
+      <span class="home-link-desc" data-i18n="home.quickStartDesc">Install SnowLLM and run your first model.</span>
+    </a>
+    <a href="/recipe/">
+      <span class="eyebrow" aria-hidden="true">02</span>
+      <strong><span data-i18n="home.recipeLink">Models and recipes</span> <span aria-hidden="true">↗</span></strong>
+      <span class="home-link-desc" data-i18n="home.recipeDesc">Choose a model and configure how to run it.</span>
+    </a>
+    <a href="/docs/">
+      <span class="eyebrow" aria-hidden="true">03</span>
+      <strong><span data-i18n="home.docsLink">Docs</span> <span aria-hidden="true">↗</span></strong>
+      <span class="home-link-desc" data-i18n="home.docsDesc">Installation, client integrations, and reference guides.</span>
+    </a>
   </nav>
 
   <div class="rail solo"><b data-i18n="home.demo">Demo</b></div>
@@ -308,36 +320,6 @@
         · <time datetime="2026-10" data-i18n="home.demoDate">October 2026</time> <span data-i18n="home.demoDateLabel">demo</span></span>
     </figcaption>
   </figure>
-
-  <section class="band" id="webui">
-    <div class="rail"><b>Web UI</b></div>
-    <div>
-      <h2 class="webui-tagline" data-i18n="home.webuiTagline">No commands to memorize.</h2>
-      <pre class="block">snowllm webui</pre>
-      <p data-i18n-html="home.webuiDesc">Download models, chat and monitor inference in your browser. <a href="/docs/webui">Web UI guide ↗</a></p>
-    </div>
-  </section>
-
-
-  <section class="band" id="pi">
-    <div class="rail"><b data-i18n="home.integrations">Integrations</b></div>
-    <div>
-      <pre class="block">snowllm pi --port 8000</pre>
-      <p data-i18n-html="home.piDesc">Automatically generates <code>~/.pi/agent/models.json</code> for <a href="https://pi.dev">pi.dev</a>.</p>
-      <p data-i18n-html="home.integrationsDesc">Other tools connect through APIs compatible with OpenAI and Anthropic. <a href="/docs/guides/integrations">Integration guide ↗</a></p>
-    </div>
-  </section>
-
-
-  <section class="band" id="run">
-    <div class="rail"><b data-i18n="home.run">Run</b></div>
-    <div>
-      <pre class="block">snowllm pull qwen3.8-flash-next-iq4-xs-ud3.1
-snowllm qwen3.8-flash-next-iq4-xs-ud3.1</pre>
-      <p data-i18n-html="home.runDesc">Choose a model that fits your memory. <a href="/docs/getting-started/quick-start">Quick start ↗</a> · <a href="/docs/reference/models">Supported models ↗</a> · <a href="/docs/faq#_1-how-do-i-run-a-custom-fine-tuned-model">Custom models (FAQ) ↗</a></p>
-    </div>
-  </section>
-
 
   </main>
 
