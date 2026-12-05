@@ -33,6 +33,7 @@ Linux、Windows 11 或 WSL2，搭配 `gfx1151` APU。目前在 **Ryzen AI Max+ 3
 ## 使用指南 {#guides}
 
 - [Web UI](./webui)：下载、加载与聊天。
+- [磁盘卸载](./disk-offload)：卸载比例对 Qwen3.8 Flash Next 显存占用和推理吞吐的影响。
 - [性能调优](./guides/performance)：内存、上下文与推测解码。
 - [命令行选项](./reference/cli)：参数与默认值。
 - [配置](./reference/configuration)：存储与环境变量。

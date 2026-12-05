@@ -219,6 +219,7 @@
   "docs.httpApi": "HTTP API",
   "docs.changelog": "Changelog",
   "docs.integrations": "Integrations",
+  "docs.diskOffload": "Disk Offload",
   "docs.performance": "Performance tuning",
   "docs.windowsPagefile": "Windows additional settings",
   "docs.faq": "FAQ",

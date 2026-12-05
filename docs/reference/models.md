@@ -4,7 +4,7 @@ import ModelRecipes from './ModelRecipes.vue'
 
 # Supported models {#supported-models}
 
-Expand **Recipes** to see recipe IDs. See [Model downloads](../guides/models) for installation and [Benchmarks](https://snowllm.dev/benchmark/) for measured speed.
+The list follows the bundled v3 recipes. Expand **Presets** for recipe IDs. **Bundle only** models are not in the online recipe feed. Image input is supported by at least one configuration and may require selecting a vision head. See the [model catalogue](https://snowllm.dev/recipe/) for more options and [benchmarks](https://snowllm.dev/benchmark/) for measured speed.
 
 ## Model list {#models}
 

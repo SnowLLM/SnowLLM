@@ -13,7 +13,7 @@ function docsTheme(messages: Record<string, string>, prefix = ''): DefaultTheme.
       { text: text('gettingStarted'), items: [item('overview', '/'), item('installation', '/getting-started/installation'), item('quickStart', '/getting-started/quick-start')] },
       { text: text('guides'), items: [
         item('models', '/guides/models'), item('webui', '/webui'),
-        item('memoryManagement', '/guides/memory-management'),
+        item('memoryManagement', '/guides/memory-management'), item('diskOffload', '/disk-offload'),
         item('performance', '/guides/performance'), item('windowsPagefile', '/guides/windows-pagefile'), item('faq', '/faq'),
       ] },
       { text: text('integrations'), items: [

@@ -219,6 +219,7 @@
   "docs.httpApi": "HTTP API",
   "docs.changelog": "更新日志",
   "docs.integrations": "工具接入",
+  "docs.diskOffload": "磁盘卸载",
   "docs.performance": "性能调优",
   "docs.windowsPagefile": "Windows 额外设置",
   "docs.faq": "常见问题",

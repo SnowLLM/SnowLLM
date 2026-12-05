@@ -33,6 +33,7 @@ Linux, Windows 11 or WSL2 with a `gfx1151` APU. Tested on **Ryzen AI Max+ 395**;
 ## Guides
 
 - [Web UI](./webui): download, load and chat.
+- [Disk Offload](./disk-offload) — how the offload ratio affects VRAM usage and throughput for Qwen3.8 Flash Next.
 - [Performance tuning](./guides/performance): memory, context and speculative decoding.
 - [CLI options](./reference/cli): flags and defaults.
 - [Configuration](./reference/configuration): storage and environment variables.
