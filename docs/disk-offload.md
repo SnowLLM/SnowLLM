@@ -11,7 +11,7 @@ When model weights exceed the available GPU memory, SnowLLM can keep routed expe
 
 SnowLLM loads routed expert weights from SSD into each layer’s GPU cache on demand, evicting the least recently used (LRU) expert outside the current computation when the cache is full.
 
-Models with routed expert disk offload include Qwen MoE, MiniCPM-V 4.7, GLM-5.3-Flash, DeepSeek V4/V4.1, Inkling 2 Mini and LFM2.5-8B-A1B.
+Models with routed expert disk offload include Qwen MoE, Gemma 4 26B-A4B IT, MiniCPM-V 4.7, GLM-5.3-Flash, DeepSeek V4/V4.1, Inkling 2 Mini and LFM2.5-8B-A1B. Gemma 4 requires a SnowLLM-Kernels build with support for its expert offload.
 
 ### Set a GPU memory budget
 
@@ -47,24 +47,26 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\experts;E:\SnowLLM\experts'
 
 :::
 
-Qwen MoE places each layer's cache file in one directory, cycling through the directories so that different drives serve different layers. The persistent cache for non-VQ DeepSeek V4 stripes each expert record across the drives, allowing parallel reads even for a single cache miss. The VQ path reads directly from the original GGUF shards on the drives that hold them.
+Qwen MoE and Gemma 4 place each layer's cache file in one directory, cycling through the directories so that different drives serve different layers. The persistent cache for non-VQ DeepSeek V4 stripes each expert record across the drives, allowing parallel reads even for a single cache miss. The VQ path reads directly from the original GGUF shards on the drives that hold them.
 
 Multiple SSDs can increase available read bandwidth when expert reads limit throughput. The gain depends on the backend and cache hit rate.
 
+In the Web UI, enter the same path list under **Settings → Developer settings → MoE expert cache directories** and save. Unload all models and reload to apply it. An environment value supplied when starting the Web UI takes precedence.
+
 ### How the offload ratio affects performance
 
-Qwen3.8 Flash Next has 512 routed experts per layer. With expert offload enabled, reducing the cache from 512 to 384 slots per layer (25% offload) lowered PG-19 peak VRAM from **81.5 GiB to 67.2 GiB**. Prefill fell from 598 to 275 tok/s and decode from 44.8 to 39.3 tok/s.
+Qwen3.8 Flash Next has 512 routed experts per layer. On PG-19, reducing the active expert cache from 512 to 384 slots per layer (25% offload) lowered peak serving VRAM from **81.5 GiB to 67.2 GiB**. Prefill fell from 1,200 to 449 tok/s and decode from 45.2 to 41.9 tok/s.
 
-**Test configuration**　Radeon 8060S, single PCIe 4.0 SSD. The default `b/qwen3.8-flash-next:iq4-mtp-adaptive` recipe uses a 409,600-token context, four request slots, adaptive MTP and prefix caching enabled at a ratio of 0.08. Both PG-19 and file-edit used one request at a time with 1,024 input tokens.
+**Test configuration**　Radeon 8060S, single PCIe 4.0 SSD. The default `b/qwen3.8-flash-next:iq4-mtp-adaptive` recipe uses a 409,600-token context, four request slots, adaptive MTP and prefix caching enabled at a ratio of 0.08. Both PG-19 and file-edit used one request at a time with 1,024 input tokens. The local kernel build processes mixed-quantization experts in a full prefill batch.
 
 **0% offload comparison**　Both runs kept all experts in GPU memory. The standard runtime uses resident weights directly when all 512 experts per layer fit. To measure the cache mechanism itself, a benchmark build kept the cache path active and filled every slot before timing. Both workloads recorded zero expert cache misses during measurement.
 
 | Expert offload | Workload | Peak VRAM (GiB) | Prefill (tok/s) | Decode (tok/s) |
 | --- | --- | ---: | ---: | ---: |
-| Disabled | PG-19 | 81.60 | 1,417 | 48.6 |
-| Enabled | PG-19 | 81.53 | 598 | 44.8 |
-| Disabled | file-edit | 81.60 | 1,354 | 99.6 |
-| Enabled | file-edit | 81.53 | 576 | 87.3 |
+| Disabled | PG-19 | 81.58 | 1,307 | 50.2 |
+| Enabled | PG-19 | 81.51 | 1,200 | 45.2 |
+| Disabled | file-edit | 81.58 | 1,293 | 100.1 |
+| Enabled | file-edit | 81.51 | 1,210 | 89.5 |
 
 #### Prefill
 
@@ -74,7 +76,7 @@ Qwen3.8 Flash Next has 512 routed experts per layer. With expert offload enabled
 
 ![PG-19 and file-edit decode throughput by serving VRAM](/benchmarks/qwen38-disk-offload/decode.svg)
 
-The horizontal axis shows peak serving VRAM, sampled every 0.2 seconds after subtracting device usage before startup. From left to right, the connected points show 75%, 50%, 25% and 0% offload with the expert cache active. Crosses mark the separate baseline with expert offload disabled. Each workload had one warm-up and four retained requests per configuration. Prefill is the input length divided by time to first token for the first retained request. Decode is the median throughput across the four requests. At 75% offload, file-edit reached the benchmark process group’s 16 GiB host memory limit.
+The horizontal axis shows peak serving VRAM, sampled every 0.2 seconds after subtracting device usage before startup. From left to right, the connected points show 75%, 50%, 25% and 0% offload with the expert cache active. Crosses mark the separate baseline with expert offload disabled. Each workload had one warm-up and four retained requests per configuration. Prefill is the input length divided by time to first token for the first retained request. Decode is the median throughput across the four requests. The benchmark process group had a 16 GiB host memory limit. Some runs triggered memory reclaim.
 
 <a href="./benchmarks/qwen38-disk-offload/curve.csv" download>Download chart data (CSV)</a> · [Configure disk offload](./guides/memory-management#disk-weight-offload)
 

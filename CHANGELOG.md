@@ -1,6 +1,13 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.2.dev1 — 2026-12-05
+
+- Improve prefill throughput with routed expert disk offload, including mixed-quantization experts on Qwen3.8 Flash Next. Add routed expert offload for Gemma 4 26B-A4B IT.
+  提升 MoE 路由专家磁盘卸载时的 prefill 吞吐，覆盖 Qwen3.8 Flash Next 的混合量化专家，并为 Gemma 4 26B-A4B IT 增加路由专家卸载支持。
+- Configure expert cache directories on multiple SSDs in Web UI developer settings. The disk offload guide includes prefill and decode curves for PG-19 and file-edit.
+  Web UI 开发者设置支持指定多块 SSD 上的专家缓存目录。磁盘卸载指南补充了 PG-19 和 file-edit 在不同卸载比例下的 prefill 与 decode 曲线。
+
 ## 0.4.1 — 2026-12-04
 
 - Add Qwen4 and Gemma 4 support and fix high idle CPU usage on affected ROCm versions.

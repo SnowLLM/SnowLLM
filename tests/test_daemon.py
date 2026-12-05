@@ -200,6 +200,36 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(ExpertDiskCache.from_env())
                 self.assertTrue(shard.exists())
 
+    async def test_expert_cache_directories_reach_new_workers(self):
+        from snowllm.config import read_config
+
+        config = self.manager.config_path
+        paths = [config.parent / name for name in ('first SSD', 'second SSD')]
+        value = os.pathsep.join(str(path) for path in paths)
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+            with patch.dict(os.environ, SNOWLLM_MOE_CACHE_DIRS=''), patch('subprocess.Popen') as popen:
+                saved = await client.put('/daemon/config', json={'moe_cache_dirs': os.pathsep.join(p.name for p in paths)})
+                self.assertEqual(saved.status_code, 200, saved.text)
+                self.assertEqual(saved.json()['moe_cache_dirs'], value)
+                self.assertEqual(read_config(config)['moe_cache_dirs'], value)
+                self.assertTrue(all(p.is_dir() for p in paths))
+                self.manager.spawn(['first'], self.manager.log_path)
+                self.assertEqual(popen.call_args.kwargs['env']['SNOWLLM_MOE_CACHE_DIRS'], value)
+                for invalid in (value + os.pathsep, value + os.pathsep + str(paths[0]), str(config)):
+                    response = await client.put('/daemon/config', json={'moe_cache_dirs': invalid})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(read_config(config)['moe_cache_dirs'], value)
+                with patch.dict(os.environ, SNOWLLM_MOE_CACHE_DIRS=str(paths[1])):
+                    self.manager.spawn(['second'], self.manager.log_path)
+                    self.assertEqual(popen.call_args.kwargs['env']['SNOWLLM_MOE_CACHE_DIRS'], str(paths[1]))
+                    self.assertEqual(self.manager.status()['moe_cache_dirs_override'], str(paths[1]))
+                cleared = await client.put('/daemon/config', json={'moe_cache_dirs': None})
+                self.assertEqual(cleared.status_code, 200)
+                self.assertNotIn('moe_cache_dirs', read_config(config))
+                self.manager.spawn(['third'], self.manager.log_path)
+                self.assertFalse(popen.call_args.kwargs['env'].get('SNOWLLM_MOE_CACHE_DIRS'))
+
     async def test_model_storage_deletion_boundaries_and_active_files(self):
         root = Path(self.tmp.name) / "models"
         self.manager.configure(str(root))

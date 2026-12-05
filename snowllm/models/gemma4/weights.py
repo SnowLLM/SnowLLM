@@ -12,7 +12,8 @@ from ...errors import SnowLLMError
 from ...ops.allocation import empty
 from ...ops.embedding import gather_embedding_packed_q6_k
 from ...ops.gemm import project_kquant_fanout
-from ...ops.gemma4 import pack_expert_weights
+from ...ops.disk_moe import OffloadMoE, planning_copy
+from ...ops.gemma4 import bind_disk_experts, pack_expert_weights
 from ...ops.operation import operator
 from ..geometry import pad_gemm_n
 from ..projection import pack_kquant
@@ -92,6 +93,8 @@ class ExpertMatrix:
     data: torch.Tensor
     quant: Quant
     shape: tuple
+    meta: torch.Tensor | None = None
+    slots: int = 0
 
 
 @dataclass
@@ -118,6 +121,7 @@ class Gemma4LayerWeights:
     post_dense_norm: torch.Tensor
     post_expert_norm: torch.Tensor
     output_scale: torch.Tensor
+    expert_cache: OffloadMoE | None = None
 
 
 @dataclass
@@ -141,7 +145,9 @@ class Gemma4Weights:
                     yield from value.weight_tensors()
                 elif isinstance(value, ExpertMatrix):
                     yield value.data
-                elif value is not None:
+                    if value.meta is not None:
+                        yield value.meta
+                elif isinstance(value, torch.Tensor):
                     yield value
 
 
@@ -191,11 +197,11 @@ def _matrix(rd, name, shape, dtype=torch.bfloat16):
     return DenseMatrix(pack_kquant(raw, fmt, n, k), rows, k, dtype)
 
 
-def _experts(rd, name, shape, formats):
+def _experts(rd, name, shape, formats, layer):
     t = _tensor(rd, name, shape)
     if t.quant.name not in formats:
         raise SnowLLMError(f"{name}: expected {' or '.join(formats)}, got {t.quant.name}")
-    return ExpertMatrix(pack_expert_weights(rd.raw(name), t.quant), t.quant, shape)
+    return ExpertMatrix(pack_expert_weights(rd.raw(name), t.quant, layer), t.quant, shape)
 
 
 def _load_layer(rd, cfg, i, dmap):
@@ -238,13 +244,14 @@ def _load_layer(rd, cfg, i, dmap):
     with place(dmap, "shared.down", i):
         down = matrix("ffn_down", hidden, ff)
     with place(dmap, "experts.gate_up", i):
-        gate_up = _experts(rd, p + "ffn_gate_up_exps.weight", (experts, 2 * inter, hidden), ("Q4_K",))
+        gate_up = _experts(rd, p + "ffn_gate_up_exps.weight", (experts, 2 * inter, hidden), ("Q4_K",), i)
     with place(dmap, "experts.down", i):
-        expert_down = _experts(rd, p + "ffn_down_exps.weight", (experts, hidden, inter), ("Q5_0", "Q8_0"))
-    return Gemma4LayerWeights(q, k, v, o, gate, up, down, router, router_scale, expert_scale,
-                              gate_up, expert_down, attn_norm, q_norm, k_norm, post_attn_norm,
-                              ffn_norm, post_ffn_norm, pre_expert_norm, post_dense_norm, post_expert_norm,
-                              output_scale)
+        expert_down = _experts(rd, p + "ffn_down_exps.weight", (experts, hidden, inter), ("Q5_0", "Q8_0"), i)
+    layer = Gemma4LayerWeights(
+        q, k, v, o, gate, up, down, router, router_scale, expert_scale, gate_up, expert_down,
+        attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffn_norm, pre_expert_norm,
+        post_dense_norm, post_expert_norm, output_scale)
+    return bind_disk_experts(layer, i)
 
 
 def _weights(rd, cfg, layers, dmap):
@@ -274,6 +281,6 @@ def load_gguf_weights(rd, cfg, layers, *, device_map=None, mtp=False, mtp_rd=Non
     model = build()
     model.device_map = device_map
     if not model.weights.norm.is_meta:
-        with ops.dry_load():
+        with ops.dry_load(), planning_copy():
             model.planning_model = build()
     return model

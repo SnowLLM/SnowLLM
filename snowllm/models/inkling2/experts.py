@@ -114,8 +114,9 @@ class InklingMoE:
         experts, hidden = self.router.shape
         return expert_plan(ids, experts, hidden, self.intermediate, prefill, packed=packed)
 
-    def activate(self, x, ids, prefill):
+    def activate(self, x, ids, prefill, gate_up=None):
         from ...ops.inkling import softcapped_swiglu
-        plan = self.plan(ids, prefill, self.gate_up.scale is not None or self.down.scale is not None)
-        gate_up = self.gate_up(x[:, None, :], ids, prefill, plan=plan)
+        projection = self.gate_up if gate_up is None else gate_up
+        plan = self.plan(ids, prefill, projection.scale is not None or self.down.scale is not None)
+        gate_up = projection(x[:, None, :], ids, prefill, plan=plan)
         return softcapped_swiglu(gate_up, self.gate_cap, self.up_cap, prefill), plan

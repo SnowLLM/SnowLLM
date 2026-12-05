@@ -22,7 +22,7 @@ from ..errors import is_capacity_error
 from ..defaults import DEFAULT_PROFILER_DIR
 from ..telemetry import Telemetry, enabled as telemetry_enabled, announce_opt_out
 from ..config import (models_directory, models_directories, normalize_model_directories,
-                      read_config, write_config, recipes_source, disk_offload_directory,
+                      read_config, write_config, recipes_source, disk_offload_directory, normalize_expert_cache_dirs,
                       library_path, bundled_library_path, DEFAULT_RECIPES_URL)
 from .host_metrics import ResourceHistory
 from .tasks import TaskQueue
@@ -144,6 +144,7 @@ class DaemonManager:
                     active_requests=self.active, models_dir=str(directory),
                     models_dirs=list(map(str, directories)),
                     disk_offload_dir=str(offload) if offload else None,
+                    moe_cache_dirs=self.config.get("moe_cache_dirs"),
                     moe_cache_dirs_override=os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or None,
                     config_file=str(self.config_path),
                     saved_models_dir=self.config.get("models_dir"),
@@ -200,7 +201,7 @@ class DaemonManager:
                 continue
             if key == "library_path" and (self.backend or self.jobs.busy) and value != self.config.get(key):
                 raise ValueError("unload all models before changing the kernel library")
-            if key not in ("recipes_url", "library_path", "disk_offload_dir"):
+            if key not in ("recipes_url", "library_path", "disk_offload_dir", "moe_cache_dirs"):
                 raise ValueError(f"unknown setting: {key}")
             if value is None or value == "":
                 updated.pop(key, None)
@@ -209,7 +210,13 @@ class DaemonManager:
                 raise ValueError(f"{key} must be a non-empty string")
             value = value.strip()
             # Validate the saved value independently of any environment override.
-            if key != "recipes_url" or not value.startswith(("http://", "https://")):
+            if key == "moe_cache_dirs":
+                value = normalize_expert_cache_dirs(value, self.config_path.parent)
+                for directory in value.split(os.pathsep):
+                    Path(directory).mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryFile(dir=directory):
+                        pass
+            elif key != "recipes_url" or not value.startswith(("http://", "https://")):
                 path = Path(value).expanduser()
                 if not path.is_absolute():
                     path = self.config_path.parent / path
@@ -275,6 +282,8 @@ class DaemonManager:
             env.pop("SNOWLLM_DOWNLOAD_PROGRESS", None)
         command = [sys.executable, "-m", "snowllm.cli", *args]
         if args and args[0] != 'pull':
+            if self.config.get("moe_cache_dirs") and not env.get("SNOWLLM_MOE_CACHE_DIRS"):
+                env["SNOWLLM_MOE_CACHE_DIRS"] = self.config["moe_cache_dirs"]
             if self.config.get("enable_profiler"):
                 env["SNOWLLM_TORCH_PROFILER_DIR"] = env.get("SNOWLLM_TORCH_PROFILER_DIR") or DEFAULT_PROFILER_DIR
                 env.pop("HSA_TOOLS_DISABLE_REGISTER", None)
