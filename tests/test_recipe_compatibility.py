@@ -385,6 +385,15 @@ class RecipeCompatibilityTests(unittest.TestCase):
             bundled = [json.loads(path.read_text()) for path in (ROOT / 'recipes-v3').glob('*.json')]
             self.assertEqual({model['id'] for model in models},
                              {model['id'] for model in bundled if not model.get('bundled_only')})
+            website = json.loads(path.with_name('recipe-catalogue-v3.json').read_text())
+            entries = {row.ref: row for row in recipes.catalogue(bundle=True)
+                       if 'model_id' in row.raw and row.repo != 'TBD'}
+            self.assertEqual(website['schema'], 3)
+            self.assertEqual({row['id'] for row in website['recipes']}, entries.keys())
+            qwen4 = next(row for row in website['recipes'] if row['id'] == 'b/qwen4-35b-a3b:ud-q4-k-m')
+            self.assertNotIn('qwen4-35b-a3b', {model['id'] for model in models})
+            self.assertEqual(qwen4['bytes'], entries[qwen4['id']].bytes)
+            self.assertEqual(qwen4['family'], 'Qwen')
             for model in models:
                 for preset in model['presets'].values():
                     self.assertIn(preset['draft'], model['variants'][preset['variant']]['specs'])

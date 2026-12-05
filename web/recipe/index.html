@@ -31,7 +31,7 @@
 
 
 
-<link rel="stylesheet" href="/site.css?v=recipe-types-1">
+<link rel="stylesheet" href="/site.css?v=recipe-config-1">
 <link rel="stylesheet" href="/site-header.css?v=github-issues-1">
 <script>
 (function () {
@@ -55,11 +55,22 @@
       <h1 data-i18n="recipe.pageHeading">Models</h1>
       <p data-i18n="recipe.description">Find a model that fits your memory, then download and run it locally.</p>
     </div>
-    <a href="/docs/guides/models" data-i18n="recipe.guide">Download guide ↗</a>
+    <div class="catalogue-actions">
+      <label class="recipe-version-bar">
+        <span data-i18n="recipe.versionLabel">Recipe version</span>
+        <select id="recipe-version">
+          <option value="v3" selected>v3 (0.4.0+)</option>
+          <option value="v2">v2</option>
+          <option value="v1">v1 (0.3.13)</option>
+        </select>
+      </label>
+      <a href="/docs/guides/models" data-i18n="recipe.guide">Download guide ↗</a>
+    </div>
   </header>
   <section class="model-library" id="recipes" aria-label="Model catalogue" data-i18n-aria-label="recipe.catalogue">
-    <div class="recipe-catalogue" id="recipes-catalogue" data-src="/recipe-v2.json" data-empty="Loading models&hellip;"></div>
-    <noscript><p>Run <code>snowllm recipes</code> or read <a href="/recipe-v2.json">recipe-v2.json</a>.</p></noscript>
+    <p class="recipe-version-description" id="recipe-version-description" data-i18n="recipe.version.v3">v3 is the current format. It organizes quantizations and decoding options by model. Commands on this tab use built-in v3 recipes.</p>
+    <div class="recipe-catalogue" id="recipes-catalogue" data-src="/recipe-catalogue-v3.json"></div>
+    <noscript><p>Run <code>snowllm recipes</code> or read the JSON catalogue for <a href="/recipe.json">v1</a>, <a href="/recipe-v2.json">v2</a>, or <a href="/recipe-v3.json">v3</a>.</p></noscript>
   </section>
   </main>
 
@@ -74,6 +85,6 @@
 </div>
 
 
-<script type="module" src="/site-shell.js?v=github-issues-1"></script>
+<script type="module" src="/site-shell.js?v=recipe-config-1"></script>
 </body>
 </html>

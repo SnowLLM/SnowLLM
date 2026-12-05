@@ -224,6 +224,24 @@ def url_of(repo: str, revision: str = "main") -> str:
     return f"{ENDPOINT}/{repo}" + (f"/tree/{revision}" if revision and revision != "main" else "")
 
 
+def website_v3(rows) -> dict:
+    entries = []
+    for recipe in rows:
+        raw = recipe.raw
+        if "model_id" not in raw or recipe.repo == "TBD":
+            continue
+        fields = ("model", "family", "type", "precision", "modalities", "summary", "model_id", "variant", "preset",
+                  "recommend_order", "inference", "draft_params", "base_defaults", "defaults", "parameters",
+                  "vision_head", "vision_heads")
+        entry = {key: raw[key] for key in fields if key in raw}
+        entry.update(id=f"b/{recipe.id}", repo=recipe.repo, url=url_of(recipe.repo, recipe.revision),
+                     spec=recipe.spec, spec_label=raw.get("spec_label", recipe.spec), bytes=recipe.bytes,
+                     sources=[dict(repo=source["repo"], url=url_of(source["repo"], source.get("revision", "main")))
+                              for source in raw.get("sources", [])])
+        entries.append(entry)
+    return {"schema": SCHEMA, "version": VERSION, "recipe_types": RECIPE_TYPES, "recipes": entries}
+
+
 def rank(r: dict) -> tuple:
     return recipe_rank(r, VERSION)
 
@@ -314,6 +332,7 @@ def main() -> None:
         for variant in model['variants'].values():
             variant['specs'] = variant_specs(model['specs'], variant)
     OUT.with_name("recipe-v3.json").write_text(json.dumps({"schema": SCHEMA, "models": public_models}, indent=2) + "\n")
+    (OUT.parent / "recipe-catalogue-v3.json").write_text(json.dumps(website_v3(rows), indent=2) + "\n")
     OUT.write_text(json.dumps({"schema": 2, "version": VERSION, "updated": stamp,
                                "recipe_types": RECIPE_TYPES, "recipes": book}, indent=2) + "\n")
     destination = OUT.parent / "recipes"

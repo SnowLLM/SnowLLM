@@ -1,4 +1,5 @@
 import { t, onLanguageChange } from "./i18n.js"
+import { configureRecipe } from "./recipe/configure.js?v=1"
 "use strict";
 
 var LABEL_KEYS = {"Decode": "benchmark.decode", "Prefill": "benchmark.prefill", "Chart": "benchmark.chart", "Table": "benchmark.table", "decode tok/s": "metric.decode.label", "step/s": "metric.steps.label", "ms/step": "metric.ms.label", "AL": "metric.al.label", "prefill tok/s": "metric.prefill.label", "TTFT s": "metric.ttft.label"};
@@ -886,16 +887,44 @@ function needsNewer(requires, have) {
   return false;
 }
 
+var recipeCatalogue = document.getElementById("recipes-catalogue");
+if (recipeCatalogue) {
+  var recipeFeeds = { v1: "/recipe.json", v2: "/recipe-v2.json", v3: recipeCatalogue.dataset.src };
+  var recipeUrl = new URL(window.location.href);
+  var requestedVersion = recipeUrl.searchParams.get("version");
+  var recipeVersion = Object.hasOwn(recipeFeeds, requestedVersion) ? requestedVersion : "v3";
+  recipeCatalogue.dataset.src = recipeFeeds[recipeVersion];
+  var versionSelector = document.getElementById("recipe-version");
+  versionSelector.value = recipeVersion;
+  versionSelector.addEventListener("change", function () {
+    recipeUrl.searchParams.set("version", versionSelector.value);
+    window.location.assign(recipeUrl.href);
+  });
+  var recipeVersionDescription = document.getElementById("recipe-version-description");
+  recipeVersionDescription.dataset.i18n = "recipe.version." + recipeVersion;
+  recipeVersionDescription.textContent = t(recipeVersionDescription.dataset.i18n);
+}
+
 loadTable("recipes-catalogue", function (container, data) {
   var query = "", filters = {};
-  var fields = ["type", "modality"];
-  var types = new Map(Object.entries(data.recipe_types || {}));
-  var legacy = !types.size;
-  if (legacy) data.recipes.forEach(function (recipe) {
-    if (recipe.family) types.set(recipe.family, recipe.family);
+  var v3 = data.schema === 3;
+  var fields = ["group", "modality"];
+  var categories = new Map(v3 ? [] : Object.entries(data.recipe_types || {}));
+  var useFamily = !categories.size;
+  var models = new Map();
+  if (v3) data.recipes.forEach(function (recipe) {
+    if (!models.has(recipe.model_id)) models.set(recipe.model_id, []);
+    models.get(recipe.model_id).push(recipe);
   });
-  types.set("other", "");
-  function typeLabel(type) { return types.get(type) || t("recipe.other"); }
+  var entries = v3 ? Array.from(models.values(), function (rows) {
+    rows.sort(function (a, b) { return (a.recommend_order ?? Infinity) - (b.recommend_order ?? Infinity); });
+    return rows[0];
+  }) : data.recipes;
+  if (useFamily) entries.forEach(function (recipe) {
+    if (recipe.family) categories.set(recipe.family, recipe.family);
+  });
+  categories.set("other", "");
+  function groupLabel(group) { return categories.get(group) || t(v3 ? "recipe.otherModels" : "recipe.other"); }
   function vendorOf(recipe) {
     var owner = (recipe.repo || "").split("/")[0];
     return { unsloth: "Unsloth", openbmb: "OpenBMB" }[owner] || owner;
@@ -911,9 +940,9 @@ loadTable("recipes-catalogue", function (container, data) {
       : needsNewer(recipe.requires, data.version) ? "recipe.newer" : "recipe.supported";
   }
   function valueOf(recipe, field) {
-    if (field === "type") {
-      var type = legacy ? recipe.family : recipe.type;
-      return types.has(type) ? type : "other";
+    if (field === "group") {
+      var group = useFamily ? recipe.family : recipe.type;
+      return categories.has(group) ? group : "other";
     }
     var modalities = recipe.modalities || [];
     if (modalities.some(function (input) { return input !== "text"; })) return "multimodal";
@@ -927,9 +956,15 @@ loadTable("recipes-catalogue", function (container, data) {
     dialog.appendChild(el("div", { class: "recipe-dialog-heading" }, [
       el("h2", { id: "recipe-detail-title", text: recipe.model }), close,
     ]));
+    if (v3) {
+      dialog.classList.add("recipe-config-dialog");
+      configureRecipe(dialog, models.get(recipe.model_id), recipe, { el, humanBytes });
+      dialog.showModal();
+      return;
+    }
     dialog.appendChild(el("p", { class: "recipe-id", text: recipe.id }));
     dialog.appendChild(vendorLine(recipe));
-    dialog.appendChild(el("p", { class: "recipe-summary", text: t("recipe.autoContext") }));
+    if (data.schema !== 3) dialog.appendChild(el("p", { class: "recipe-summary", text: t("recipe.autoContext") }));
     if (recipe.summary) {
       var summaryKey = "recipe.summary." + recipe.id;
       dialog.appendChild(el("p", { class: "recipe-summary", text: t(summaryKey) === summaryKey ? recipe.summary : t(summaryKey) }));
@@ -969,18 +1004,19 @@ loadTable("recipes-catalogue", function (container, data) {
     var status = statusKey(recipe);
     var badge = el("span", { class: "recipe-status" + (status === "recipe.supported" ? " supported" : ""), text: t(status) });
     if (status === "recipe.newer") badge.title = "snowllm " + recipe.requires + "+";
-    var details = el("button", { type: "button", class: "recipe-open", text: t("recipe.actions"), "aria-label": recipe.model + " · " + recipe.precision + " · " + t("recipe.actions") });
+    var action = t(v3 ? "recipe.configure" : "recipe.actions");
+    var details = el("button", { type: "button", class: "recipe-open", text: action, "aria-label": recipe.model + " · " + action });
     details.addEventListener("click", function () { showDetails(recipe); });
     return el("article", { class: "recipe-card", "data-recipe": recipe.id }, [
       el("div", { class: "recipe-card-top" }, [
         el("div", { class: "recipe-tags" }, [
           el("span", { class: "recipe-precision", text: recipe.precision }),
-          el("span", { class: "recipe-spec", text: recipe.spec === "none" ? t("recipe.none") : recipe.spec, title: t("recipe.spec") }),
+          el("span", { class: "recipe-spec", text: recipe.spec === "none" ? t("recipe.none") : recipe.spec_label || recipe.spec, title: t("recipe.spec") }),
           valueOf(recipe, "modality") === "multimodal" ? el("span", { class: "recipe-modality", text: t("recipe.multimodal") }) : null,
         ]), status === "recipe.supported" ? null : badge,
       ]),
       el("h3", { text: recipe.model }),
-      el("div", { class: "recipe-id", text: recipe.id }),
+      el("div", { class: "recipe-id", text: v3 ? "b/" + recipe.model_id : recipe.id }),
       vendorLine(recipe),
       el("div", { class: "recipe-footer" }, [
         el("span", { class: "recipe-size", text: humanBytes(recipe.bytes) || "—", title: t("recipe.size") }), details,
@@ -988,23 +1024,33 @@ loadTable("recipes-catalogue", function (container, data) {
     ]);
   }
   function renderCards() {
-    var visible = data.recipes.filter(function (recipe) {
-      var type = valueOf(recipe, "type");
-      return [recipe.model, recipe.id, recipe.precision, vendorOf(recipe), type, typeLabel(type)].join(" ").toLowerCase().includes(query)
-        && fields.every(function (field) { return !filters[field] || valueOf(recipe, field) === filters[field]; });
+    var visible = entries.filter(function (recipe) {
+      var group = valueOf(recipe, "group");
+      var rows = v3 ? models.get(recipe.model_id) : [recipe];
+      return rows.some(function (row) {
+        return [row.model, row.id, row.precision, vendorOf(row), group, groupLabel(group)].join(" ").toLowerCase().includes(query)
+          && fields.every(function (field) { return !filters[field] || valueOf(row, field) === filters[field]; });
+      });
     });
-    count.textContent = t("recipe.count", { count: visible.length });
+    count.textContent = t(v3 ? "recipe.modelCount" : "recipe.count", { count: visible.length });
     groups.replaceChildren();
-    types.forEach(function (_, type) {
-      var cards = visible.filter(function (recipe) { return valueOf(recipe, "type") === type; });
+    if (!visible.length) {
+      groups.appendChild(el("p", { class: "empty", text: t("recipe.noResults") }));
+      return;
+    }
+    if (v3) {
+      groups.appendChild(el("div", { class: "recipe-grid" }, visible.map(recipeCard)));
+      return;
+    }
+    categories.forEach(function (_, group) {
+      var cards = visible.filter(function (recipe) { return valueOf(recipe, "group") === group; });
       if (!cards.length) return;
-      var label = typeLabel(type);
-      groups.appendChild(el("section", { class: "recipe-group", "data-recipe-type": type, "aria-label": label }, [
+      var label = groupLabel(group);
+      groups.appendChild(el("section", { class: "recipe-group", "data-recipe-type": group, "aria-label": label }, [
         el("h2", { class: "recipe-section-title", text: label }),
         el("div", { class: "recipe-grid" }, cards.map(recipeCard)),
       ]));
     });
-    if (!visible.length) groups.appendChild(el("p", { class: "empty", text: t("recipe.noResults") }));
   }
   function render() {
     container.replaceChildren();
@@ -1014,15 +1060,16 @@ loadTable("recipes-catalogue", function (container, data) {
     count = el("span", { class: "recipe-count", role: "status" });
     var tools = el("div", { class: "recipe-tools" }, [search, count]);
     var controls = el("div", { class: "recipe-filters" });
-    var availableTypes = new Set(data.recipes.map(function (recipe) { return valueOf(recipe, "type"); }));
+    var availableGroups = new Set(entries.map(function (recipe) { return valueOf(recipe, "group"); }));
     fields.forEach(function (field) {
-      var label = t(field === "type" ? "recipe.type" : "recipe.modality");
+      var grouped = field === "group";
+      var label = t(grouped ? (v3 ? "recipe.family" : "recipe.type") : "recipe.modality");
       var select = el("select", { "aria-label": t("common.filter", { label: label }) });
-      select.appendChild(el("option", { value: "", text: t(field === "type" ? "recipe.allTypes" : "recipe.allModalities") }));
-      var values = field === "type" ? Array.from(types.keys()).filter(function (type) { return availableTypes.has(type); })
+      select.appendChild(el("option", { value: "", text: t(grouped ? (v3 ? "recipe.allFamilies" : "recipe.allTypes") : "recipe.allModalities") }));
+      var values = grouped ? Array.from(categories.keys()).filter(function (group) { return availableGroups.has(group); })
         : ["multimodal", "text"];
       values.forEach(function (value) {
-        select.appendChild(el("option", { value: value, text: field === "type" ? typeLabel(value) : t(value === "multimodal" ? "recipe.multimodal" : "recipe.textOnly") }));
+        select.appendChild(el("option", { value: value, text: grouped ? groupLabel(value) : t(value === "multimodal" ? "recipe.multimodal" : "recipe.textOnly") }));
       });
       select.value = filters[field] || "";
       select.addEventListener("change", function () { filters[field] = select.value; renderCards(); });

@@ -494,7 +494,12 @@
   .recipe-page .catalogue-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1.5rem; padding: 2.5rem 0 1.75rem; border: 0; }
   .recipe-page .catalogue-heading h1 { margin: 0 0 .65rem; font-size: 2rem; line-height: 1.2; font-weight: 600; letter-spacing: var(--heading-tracking); }
   .recipe-page .catalogue-heading p { margin: 0; max-width: 46rem; font-size: var(--fs-note); }
-  .catalogue-heading > a { margin-top: .4rem; font-size: var(--fs-note); white-space: nowrap; }
+  .catalogue-actions { display: flex; flex: none; flex-direction: column; align-items: flex-end; gap: .5rem; }
+  .catalogue-actions > a { font-size: var(--fs-note); white-space: nowrap; }
+  .recipe-version-bar { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; font-size: var(--fs-label); font-weight: 600; }
+  .recipe-version-bar select, .recipe-field :is(select, input) { min-width: 0; padding: .45rem .65rem; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--ink); font: inherit; }
+  .recipe-version-bar select { cursor: pointer; }
+  .recipe-version-description { margin: 0 0 1.5rem; color: var(--muted); font-size: var(--fs-note); }
   .recipe-catalogue, .recipe-dialog { font-family: var(--sans); font-size: var(--fs-ui); line-height: var(--lh-ui); }
   .recipe-catalogue { margin-bottom: 1rem; }
   .recipe-section-title { margin: 0 0 1rem; font-size: var(--fs-rail); }
@@ -558,6 +563,21 @@
   .recipe-sources { padding-top: 1rem; border-top: 1px solid var(--hair); font-size: var(--fs-label); }
   .recipe-sources h3 { margin: 0 0 .5rem; font-size: inherit; font-weight: 500; color: var(--muted); }
   .recipe-sources a { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
+  .recipe-config-dialog { width: min(43rem, calc(100vw - 2rem)); box-sizing: border-box; }
+  .recipe-config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem 1rem; }
+  .recipe-field { display: grid; gap: .3rem; color: var(--muted); font-size: var(--fs-label); }
+  .recipe-field[hidden], .recipe-config details[hidden] { display: none; }
+  .recipe-field :is(select, input) { width: 100%; box-sizing: border-box; }
+  .recipe-field [aria-invalid="true"] { border-color: #c3434b; }
+  .recipe-config-summary { overflow-wrap: anywhere; }
+  .recipe-config details { margin: .6rem 0; padding: .65rem .75rem; border: 1px solid var(--line); border-radius: 8px; }
+  .recipe-config summary { cursor: pointer; font-weight: 600; }
+  .recipe-config details .recipe-config-grid { margin-top: .65rem; }
+  .recipe-memory-hint { margin: .65rem 0 0; }
+  .recipe-reset { margin: .25rem 0 0; padding: .4rem .65rem; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--ink); font: inherit; font-size: var(--fs-label); cursor: pointer; }
+  .recipe-config p.recipe-config-error { color: light-dark(#a32835, #ff9aa5); }
+  .recipe-config-error:empty { display: none; }
+  .recipe-command button:disabled { opacity: .5; cursor: default; }
   .recipe-groups > .empty { color: var(--muted); }
   @media (min-width: 960px) {
     .recipe-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -567,7 +587,7 @@
   }
   @media (max-width: 640px) {
     .recipe-page .catalogue-heading { flex-direction: column; gap: .75rem; padding: 1.75rem 0 1.5rem; }
-    .catalogue-heading > a { margin-top: 0; }
+    .catalogue-actions { width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
     .recipe-grid { grid-template-columns: 1fr; }
     .recipe-card { padding: 1.25rem; }
     .recipe-tools input { flex-basis: 100%; max-width: none; }
@@ -576,6 +596,9 @@
     .recipe-filters label { justify-content: space-between; }
     .recipe-filters select { max-width: 70%; }
     .recipe-dialog { padding: 1.25rem; }
+  }
+  @media (max-width: 480px) {
+    .recipe-config-grid { grid-template-columns: 1fr; }
   }
 
   .jstable .empty {

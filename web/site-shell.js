@@ -24,7 +24,7 @@ applyTranslations()
 if (current === '/') await import('./install-ui.js?v=stable-picker-1')
 else if (current === '/status/') await import('./status/status.js?v=stats-clean-1')
 else if (current === '/benchmark/') await import('./site.js?v=benchmark-model-link-1')
-else await import('./site.js?v=recipe-types-1')
+else await import('./site.js?v=recipe-config-1')
 if (current === '/') {
   function legacyAnchor() {
     const destination = { '#benchmarks': '/benchmark/', '#recipes': '/recipe/' }[location.hash]
