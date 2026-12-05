@@ -66,6 +66,8 @@ decode graph 和异步推理 worker 同样使用 host 分配池。host 分配器
 
 `--max-disk-offload` 限制最多可卸载到磁盘的专家权重。GPU 放不下时按需使用 host、disk 预算，放得下则保持 GPU 驻留；超出上限时报错。
 
+显存、主机内存和磁盘卸载上限都接受 `10G` 这类简写，等同于 `10GiB`。如果用十进制单位，请写 `10GB`。
+
 ```bash
 snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 ```

@@ -66,6 +66,8 @@ Explicit command-line allocation/offload choices override conflicting recipe def
 
 `--max-disk-offload` caps expert weights offloaded to disk. Placement uses host and disk budgets only when GPU memory is insufficient; a fitting model remains on the GPU. Exceeding the ceiling is an error.
 
+GPU, host, and disk limits accept binary shorthand such as `10G` for `10GiB`. Use `10GB` to specify a decimal capacity.
+
 ```bash
 snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 ```

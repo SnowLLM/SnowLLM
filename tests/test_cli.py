@@ -299,7 +299,8 @@ class CLITests(unittest.TestCase):
         from snowllm.cli import parser
         recipe = SimpleNamespace(id='local', serve_as='Model name', defaults=dict(
             num_spec=0, max_gpu_mem_gib=16, max_disk_mem_gib=8))
-        for value, expected in (('1B', 1), ('12.5GiB', 25 << 29), ('20GB', 20_000_000_000)):
+        for value, expected in (('1B', 1), ('12.5GiB', 25 << 29), ('20GB', 20_000_000_000),
+                                ('10G', 10 << 30), ('10 GB', 10_000_000_000), ('1.5 g', 3 << 29)):
             with self.subTest(value=value):
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
@@ -314,6 +315,19 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(budget.disk_limit(), expected)
                 self.assertEqual(parsed.served_model_name, ['Model name'])
                 self.assertEqual(parsed.num_spec, 0)
+
+    def test_webui_load_accepts_memory_unit_shorthand(self):
+        from snowllm.cli import prepare
+        from snowllm.hub.recipes import catalogue, find
+        ref = 'b/qwen4-35b-a3b:ud-q4-k-m'
+        recipe = find(ref, catalogue(bundle=True))
+        with patch('snowllm.hub.recipes.locate', return_value=(Path('/example'), recipe)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            _, args, _, _ = prepare([ref, '--max-gpu-mem', '10G', '--max-host-mem', '10 GB',
+                                     '--max-disk-offload', '16G'], managed=True)
+        self.assertEqual(args.max_gpu_mem_gib, 10)
+        self.assertEqual(args.max_host_mem_gib * (1 << 30), 10_000_000_000)
+        self.assertEqual(args.max_disk_mem_gib, 16)
 
     @patch('snowllm.cli.sys.platform', 'linux')
     def test_recipe_without_defaults_prints_equivalent_command(self):

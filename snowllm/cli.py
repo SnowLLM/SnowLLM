@@ -54,6 +54,7 @@ def _memory_limit(x: str, *, capacity_only=False):
         float(x)
     except ValueError:
         try:
+            x = re.sub(r'(?<=\d)\s*([KMGT])\s*$', r'\1iB', x, flags=re.I)
             return None, memory_bytes(x, allow_zero=capacity_only) / (1 << 30)
         except SnowLLMError as exc:
             raise argparse.ArgumentTypeError(str(exc)) from exc

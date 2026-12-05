@@ -262,7 +262,7 @@ test('model load sends explicit spec overrides and inherits recipe defaults', as
   assert.deepEqual(options(), ['--no-mtp-prompt-lookup', '--mtp-tool-draft', '--dflash-block', '4']);
   for (const input of Object.values(specInputs)) input.disabled = true;
   assert.deepEqual(options(), []);
-  for (const value of ['16GiB', '0']) {
+  for (const value of ['16GiB', '16G', '16 GB', '0']) {
     fields['disk-budget'].value = value;
     assert.deepEqual(options(), ['--max-disk-offload', value]);
   }
@@ -273,6 +273,9 @@ test('model load sends explicit spec overrides and inherits recipe defaults', as
     assert.deepEqual(options(), ['--vision-placement', value]);
   }
   fields['vision-placement'].disabled = true;
+  fields['gpu-budget'].value = '10G';
+  assert.deepEqual(options(), ['--max-gpu-mem', '10G']);
+  fields['gpu-budget'].value = '';
   fields['host-budget'].value = '4GiB';
   fields['weight-map'].value = '*=gpu,experts[2]=host,experts[3-5]=disk';
   fields['disk-expert-slots'].value = '316';
