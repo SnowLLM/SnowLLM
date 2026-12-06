@@ -1,6 +1,11 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.2.dev2 — 2026-12-06
+
+- On Linux, SnowLLM falls back to native AIO for weight reads when io_uring is unavailable, including under the default Docker and Podman seccomp profiles.
+  Linux 上无法使用 io_uring 时，SnowLLM 会通过原生 AIO 读取权重，可在 Docker 和 Podman 的默认 seccomp 配置下加载模型。
+
 ## 0.4.2.dev1 — 2026-12-05
 
 - Improve prefill throughput with routed expert disk offload, including mixed-quantization experts on Qwen3.8 Flash Next. Add routed expert offload for Gemma 4 26B-A4B IT.

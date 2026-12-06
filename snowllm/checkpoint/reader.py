@@ -130,7 +130,7 @@ class FileReader:
             create = lib.snowllm_file_reader_create_host if host_only else lib.snowllm_file_reader_create
             self._r = create(queue_depth, chunk_bytes, num_buffers)
             if not self._r:
-                raise SnowLLMError('cannot create asynchronous file reader (io_uring_setup/IOCP)')
+                raise SnowLLMError('cannot create asynchronous file reader (Linux: io_uring_setup or native AIO, Windows: IOCP)')
         except BaseException:
             self.close()
             raise
