@@ -27,14 +27,18 @@ class DiskExpertTests(unittest.TestCase):
                 Store(self.catalog, None, 2, 'all', 0, 13)
 
     @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_materialize'), 'requires whole-layer staging')
-    def test_expert_offload_respects_the_requested_savings(self):
+    def test_full_layer_scratch_is_shared_and_can_yield_to_the_memory_target(self):
         for layer in range(4):
             self.catalog.add(layer, Layout(8, (), (Plane(512),), full_prefill=True))
         with ops.dry_load():
+            wide = Store(self.catalog, None, 2, 'all', 4, None, 8)
+            self.assertEqual(wide.overflow_bytes, 8 * 512)
+            self.assertEqual(wide.disk_saved_bytes, 4 * 4 * 512 - wide.overflow_bytes)
             tight = Store(self.catalog, None, 2, 'all', 0, 4 * 6 * 512, 8)
+            self.assertEqual((tight.capacity, tight.overflow_bytes), (2, 0))
             self.assertEqual(tight.disk_saved_bytes, tight.offload_target)
             fits = Store(self.catalog, None, 2, 'all', 0, 4 * 4 * 512, 2)
-            self.assertGreaterEqual(fits.disk_saved_bytes, fits.offload_target)
+            self.assertEqual((fits.capacity, fits.overflow_bytes), (4, 0))
 
     def test_only_selected_layers_share_disk_cache_and_budget(self):
         from snowllm.models import placement
@@ -279,6 +283,7 @@ class DiskExpertTests(unittest.TestCase):
                 graph = ExpertGraph(store)
                 with capture_graph(graph, pool=torch.cuda.graph_pool_handle()):
                     run(v, y)
+                self.assertEqual(len(graph.steps), 3 if n > cached.cache.graph_rows else 1)
                 for offset in (5, 1, 5):
                     v.copy_(x[offset:offset+n])
                     graph.replay()
@@ -312,6 +317,7 @@ class DiskExpertTests(unittest.TestCase):
                 try:
                     with building(store):
                         cached = load()
+                    self.assertEqual(cached.cache.batch_rows, len(x))
                     for n in (len(x), len(x), 1, 1):
                         results = []
                         for m in (resident, cached):
