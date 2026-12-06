@@ -19,7 +19,7 @@ SnowLLM 默认上报使用统计，仅包含一次性会话 ID、软件版本、
 | `gpu_arch` | AMD GPU 架构，以 `;` 分隔，保留重复值；无法识别时为 `null`。 |
 | `uptime_s` | 服务启动后的秒数。 |
 | `load_count` | 本次会话成功加载模型的次数。 |
-| `model_class` | 当前模型的架构类名，未加载时为 `null`。 |
+| `model_class` | 当前模型的架构类名，未加载时为 `null`。Qwen4-35B-A3B 上报 `Qwen4MoeForConditionalGeneration`，Qwen3.8-Flash-Next 上报 `Qwen4ExpForConditionalGeneration`。 |
 | `prefill_tokens` | 本次加载后累计处理的 prefill token 数，不含前缀缓存命中。 |
 | `decode_tokens` | 本次加载后累计接受的 decode token 数，不含推测解码丢弃的 token。 |
 

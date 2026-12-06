@@ -19,7 +19,7 @@ SnowLLM reports usage statistics by default. Reports only include a one-time ses
 | `gpu_arch` | AMD GPU architectures separated by `;`, preserving duplicates; `null` if unrecognized. |
 | `uptime_s` | Seconds since service startup. |
 | `load_count` | Successful model loads this session. |
-| `model_class` | Current model architecture class; `null` if unloaded. |
+| `model_class` | Current model architecture class, or `null` if unloaded. Qwen4-35B-A3B reports `Qwen4MoeForConditionalGeneration`. Qwen3.8-Flash-Next reports `Qwen4ExpForConditionalGeneration`. |
 | `prefill_tokens` | Cumulative prefill tokens since loading, excluding prefix-cache hits. |
 | `decode_tokens` | Cumulative accepted decode tokens since loading, excluding discarded speculative tokens. |
 
