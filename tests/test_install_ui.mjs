@@ -89,6 +89,7 @@ test('the install selector hides superseded dev and switches its commands to sta
     return { dataset: { value }, setAttribute(name, value) { this[name] = value } }
   }
   for (const [versions, target, expected] of [
+    [['0.4.2', '0.4.1'], 'gfx1152', 'stable'],
     [['0.4.1', '0.4.0'], 'gfx1152', 'stable'],
     [['0.3.19.dev4', '0.3.19'], 'gfx1151', 'stable'],
     [['0.3.9', '0.3.24'], 'gfx1151', 'stable'],
@@ -150,15 +151,16 @@ test('the install selector hides superseded dev and switches its commands to sta
       assert.equal(channels[1]['aria-pressed'], 'true')
       assert.match(context.cmdEl.textContent, /--pre snowllm/)
     }
-    assert.equal(docker.disabled, !versions.includes('0.4.1'))
-    if (versions.includes('0.4.1')) {
+    const imageVersion = versions.find(version => ['0.4.2', '0.4.1'].includes(version))
+    assert.equal(docker.disabled, !imageVersion)
+    if (imageVersion) {
       context.choice.how = 'docker'
       vm.runInContext('renderInstall()', context)
-      assert.match(context.cmdEl.textContent, /^\$ docker pull ghcr\.io\/snowllm\/snowllm:0\.4\.1$/)
+      assert.equal(context.cmdEl.textContent, '$ docker pull ghcr.io/snowllm/snowllm:' + imageVersion)
       assert.equal(versionsById['docker-guide'].hidden, false)
       assert.match(versionsById['start-cmd'].textContent, /^\$ docker run --rm [\\\s]+--device \/dev\/kfd /)
       assert.match(versionsById['start-cmd'].textContent, /-p 127\.0\.0\.1:8000:8000 -p 127\.0\.0\.1:8001:8001/)
-      assert.match(versionsById['start-cmd'].textContent, /0\.4\.1 webui --host 0\.0\.0\.0 --admin-host 0\.0\.0\.0$/)
+      assert.ok(versionsById['start-cmd'].textContent.endsWith(imageVersion + ' webui --host 0.0.0.0 --admin-host 0.0.0.0'))
       for (const os of ['windows', 'wsl2']) {
         context.choice.os = os
         context.choice.how = 'docker'

@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { dockerCommand } from '../../../web/docker-command.mjs'
 const props = defineProps({ zh: Boolean })
 const currentUser = ref(false)
-const command = computed(() => dockerCommand('ghcr.io/snowllm/snowllm:0.4.1', 'linux', currentUser.value))
+const command = computed(() => dockerCommand('ghcr.io/snowllm/snowllm:0.4.2', 'linux', currentUser.value))
 </script>
 
 <template>

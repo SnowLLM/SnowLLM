@@ -75,10 +75,11 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     scriptBtn.disabled = windows || blocked;
     if (windows && choice.how === "script") choice.how = "pip";
 
-    var imageVersion = "0.4.1";
+    var publishedImages = ["0.4.2", "0.4.1"];
+    var imageVersion = choice.version || stable || publishedImages[0];
     var dockerBtn = document.querySelector('.opts[data-axis="how"] .opt[data-value="docker"]');
     dockerBtn.hidden = choice.os !== "linux";
-    dockerBtn.disabled = dockerBtn.hidden || dev || (choice.version || stable || imageVersion) !== imageVersion;
+    dockerBtn.disabled = dockerBtn.hidden || dev || !publishedImages.includes(imageVersion);
     if (choice.how === "docker" && dockerBtn.disabled) choice.how = "pip";
     var docker = choice.how === "docker";
 

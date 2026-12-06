@@ -106,7 +106,7 @@ curl -fsSL https://snowllm.dev/install.sh | sh -s -- --target gfx1150
 Pull the image:
 
 ```sh
-docker pull ghcr.io/snowllm/snowllm:0.4.1
+docker pull ghcr.io/snowllm/snowllm:0.4.2
 ```
 
 Start the Web UI on Linux and open `http://127.0.0.1:8001`.

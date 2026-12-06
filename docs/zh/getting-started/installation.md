@@ -88,7 +88,7 @@ curl -fsSL https://snowllm.dev/install.sh | sh -s -- --target gfx1150
 拉取镜像：
 
 ```sh
-docker pull ghcr.io/snowllm/snowllm:0.4.1
+docker pull ghcr.io/snowllm/snowllm:0.4.2
 ```
 
 在 Linux 上启动 Web UI，打开 `http://127.0.0.1:8001`。
