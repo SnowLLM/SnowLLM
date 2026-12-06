@@ -1,0 +1,42 @@
+name: Bug report / 故障报告
+description: Report an error, crash, or incorrect result. / 报告错误、崩溃或结果异常。
+body:
+  - type: dropdown
+    id: latest-version
+    attributes:
+      label: Does this occur on the latest version? / 最新版本能否复现？
+      description: Please retest on the latest release in your channel (stable or dev) and include the exact version under Environment. / 请使用当前渠道（stable 或 dev）的最新版本复测，并在环境栏填写实际版本号。
+      options:
+        - Reproduced / 可以复现
+        - No longer occurs / 已无法复现
+        - Unable to retest (explain below) / 无法复测（请在下方说明原因）
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: Include the command, recipe, or client that triggers the problem. / 请提供触发问题的命令、recipe 或客户端。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior / 预期与实际表现
+      description: Include the first error message if available. / 如有报错，请附上首次报错的原文。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: Include your OS and SnowLLM version. For installation failures, include the install command. / 请填写操作系统和 SnowLLM 版本。安装失败时请附安装命令。
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional details / 补充信息
+      description: Hardware, driver version, screenshots, or the last working version. / 可提供硬件、驱动版本、截图或上一个可用版本。
+    validations:
+      required: false

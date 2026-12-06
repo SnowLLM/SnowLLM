@@ -1,0 +1,33 @@
+name: Model request / 模型支持请求
+description: Request support for a model, weight variant, or capability. / 请求适配模型、权重变体或模型能力。
+body:
+  - type: textarea
+    id: model
+    attributes:
+      label: Model name and link / 模型名称与链接
+      description: Link the model card or weights. / 请提供模型卡或权重链接。
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why this model? / 为什么需要这个模型？
+      description: |
+        What advantage does this model offer over a model SnowLLM already supports for your task? For example, it may score higher on a relevant benchmark, run with less memory at similar quality, or handle a task that current models struggle with. If available, name the comparison model and share scores, memory figures, or a source.
+        对你的任务来说，这个模型相比 SnowLLM 已支持的模型有什么具体优势？例如，在相关评测上得分更高、效果相近但内存占用更低，或能完成现有模型难以处理的任务。如有对照模型、评测分数、内存占用数据或来源链接，请一并提供。
+    validations:
+      required: true
+  - type: textarea
+    id: capability
+    attributes:
+      label: Requested use / 期望支持的用法
+      description: For example, text generation, image input, tool calling, or an official recipe. / 例如文本生成、图像输入、工具调用或官方 recipe。
+    validations:
+      required: true
+  - type: textarea
+    id: target
+    attributes:
+      label: Weights and hardware / 权重与设备
+      description: Include the quantization, filename, target APU/GPU, or available memory if known. / 可填写量化格式、权重文件名、目标 APU/GPU 或可用内存。
+    validations:
+      required: false

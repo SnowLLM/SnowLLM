@@ -1,0 +1,35 @@
+name: Performance or resource usage / 性能或资源占用
+description: Report slowdowns or unexpected resource usage. / 反馈运行缓慢或资源占用异常。
+body:
+  - type: dropdown
+    id: latest-version
+    attributes:
+      label: Does this occur on the latest version? / 最新版本能否复现？
+      description: Please retest on the latest release in your channel (stable or dev) and include the exact version under Environment. / 请使用当前渠道（stable 或 dev）的最新版本复测，并在环境栏填写实际版本号。
+      options:
+        - Reproduced / 可以复现
+        - No longer occurs / 已无法复现
+        - Unable to retest (explain below) / 无法复测（请在下方说明原因）
+    validations:
+      required: true
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: Observed behavior / 观察到的现象
+      description: When does it happen, and for how long? / 在哪个阶段发生？持续多久？
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Environment and steps / 环境与触发步骤
+      description: Include OS, APU/GPU, SnowLLM version, model or recipe, and launch options. / 请提供系统、APU/GPU、SnowLLM 版本、模型或 recipe 以及启动参数。
+    validations:
+      required: true
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measurements or comparisons / 测量或对照
+      description: Attach timings, resource usage screenshots, or benchmark JSON if available. / 可附耗时、资源占用截图或 benchmark JSON。
+    validations:
+      required: false

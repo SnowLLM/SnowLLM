@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question / 使用提问
+    url: https://github.com/SnowLLM/SnowLLM/discussions/categories/q-a
+    about: Ask about installation, configuration, model loading, or API usage. / 咨询安装、配置、模型加载或 API 用法。

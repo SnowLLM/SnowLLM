@@ -1,0 +1,24 @@
+name: Feature or documentation request / 功能或文档改进
+description: Suggest a feature or a documentation change. / 建议新增功能或改进文档。
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case / 使用场景
+      description: What are you trying to do? For documentation, link the relevant page. / 你想完成什么？涉及文档时可附相关页面链接。
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: Requested change / 希望的改进
+      description: What behavior or explanation would help? / 希望增加什么行为或说明？
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example or workaround / 示例或现有做法
+      description: Share a command, API example, or workaround. / 可附命令、API 示例或当前的替代做法。
+    validations:
+      required: false
