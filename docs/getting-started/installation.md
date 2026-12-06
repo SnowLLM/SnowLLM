@@ -41,6 +41,8 @@ docker pull ghcr.io/snowllm/snowllm:0.4.1
 docker run --rm ghcr.io/snowllm/snowllm:0.4.1 --version
 ```
 
+On x86-64 Windows, Docker Desktop with its WSL2 backend can also run the version check above. AMD GPU inference with this image has been verified on native Linux. Container inference on Windows with WSL2 awaits verification. The device paths below apply to native Linux.
+
 SnowLLM 0.4.1 reads weights with io_uring. Both examples use jq to allow the two required system calls in a runtime-specific seccomp profile. Replace the checkpoint directory and GPU render node with paths on your host.
 
 ### Docker Engine (rootful)

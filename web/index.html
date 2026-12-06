@@ -139,14 +139,22 @@
         </div>
       </div>
       <div class="axis">
-        <span class="axis-label" data-i18n="home.run">Run</span>
+        <span class="axis-label" data-i18n="install.setup">Set up</span>
         <div class="cmd">
           <pre id="install-cmd" aria-live="polite"></pre>
           <button class="copy" type="button" data-copy="panel-install" data-i18n="common.copy">Copy</button>
         </div>
       </div>
+      <div class="axis" id="panel-start">
+        <span class="axis-label" id="start-label">Serve model</span>
+        <div class="cmd">
+          <pre id="start-cmd" aria-live="polite"></pre>
+          <button class="copy" id="copy-start" type="button" data-copy="panel-start" data-i18n="common.copy">Copy</button>
+        </div>
+      </div>
     </div>
 
+    <p class="note"><a href="/docs/getting-started/installation#container" data-i18n="install.dockerGuide">Deploy on Linux with Docker or Podman ↗</a></p>
     <p class="note" id="channel-note" aria-live="polite" hidden></p>
     <p class="note" id="target-note" data-i18n-html="install.targets">Official testing covers Ryzen AI Max+ 395 / Ryzen 9 7940HS only. If you run into problems, please <a href="https://github.com/SnowLLM/SnowLLM/issues">open an issue ↗</a>.</p>
     <p class="note" id="install-note" aria-live="polite" hidden></p>
@@ -331,6 +339,6 @@
 </div>
 
 
-<script type="module" src="/site-shell.js?v=container-install-1"></script>
+<script type="module" src="/site-shell.js?v=container-start-2"></script>
 </body>
 </html>

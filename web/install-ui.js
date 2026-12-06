@@ -78,8 +78,7 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
 
     var imageVersion = "0.4.1";
     var dockerBtn = document.querySelector('.opts[data-axis="how"] .opt[data-value="docker"]');
-    dockerBtn.hidden = choice.os !== "linux";
-    dockerBtn.disabled = dockerBtn.hidden || dev || (choice.version || stable || imageVersion) !== imageVersion;
+    dockerBtn.disabled = dev || (choice.version || stable || imageVersion) !== imageVersion;
     if (choice.how === "docker" && dockerBtn.disabled) choice.how = "pip";
     var docker = choice.how === "docker";
 
@@ -112,11 +111,26 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
       : missing || blocked || pendingPin ? "" : choice.how === "script" ? curl
       : TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + SNOWLLM_LINE + packageSpec;
     copyBtn.disabled = !cmdEl.innerHTML;
+    var image = "ghcr.io/snowllm/snowllm:" + imageVersion;
+    var checkOnly = docker && choice.os !== "linux";
+    var start = windows ? 'snowllm "C:\\models\\checkpoint" --host 127.0.0.1 --port 8000'
+      : 'snowllm "/absolute/path/to/checkpoint" --host 127.0.0.1 --port 8000';
+    if (checkOnly) start = "docker run --rm " + image + " --version";
+    else if (docker) start = [
+      "docker run --rm",
+      "  --device /dev/kfd --device /dev/dri/renderD128",
+      '  --security-opt "seccomp=$PWD/snowllm-seccomp.json"',
+      '  -p 127.0.0.1:8000:8000 -v "/absolute/path/to/checkpoint:/model:ro"',
+      "  " + image + " /model --host 0.0.0.0 --port 8000",
+    ].join(" \\\n");
+    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : start;
+    document.getElementById("copy-start").disabled = copyBtn.disabled;
+    document.getElementById("start-label").textContent = t(checkOnly ? "install.check" : "install.serve");
     channelNoteEl.textContent = docker ? "" : missing ? t("install.noChannelRelease", { channel: dev ? "Dev" : "Stable" })
       : releaseState === "error" ? t(pendingPin ? "install.selectedVersionError" : "install.versionError") : "";
     channelNoteEl.hidden = !channelNoteEl.textContent;
     noteEl.hidden = choice.os === "linux" && !docker;
-    noteEl.innerHTML = docker ? t("install.container") : choice.os === "wsl2" ? t("install.wsl")
+    noteEl.innerHTML = docker ? t(checkOnly ? "install.containerWsl" : "install.container") : choice.os === "wsl2" ? t("install.wsl")
       : windows ? t("install.windows") : "";
     applyTranslations(noteEl);
   }

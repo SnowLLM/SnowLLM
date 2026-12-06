@@ -34,6 +34,8 @@ docker pull ghcr.io/snowllm/snowllm:0.4.1
 docker run --rm ghcr.io/snowllm/snowllm:0.4.1 --version
 ```
 
+Windows x86-64 用户也可通过 Docker Desktop 的 WSL2 后端运行上面的版本检查。此镜像的 AMD GPU 推理已在原生 Linux 验证，Windows + WSL2 的容器推理尚待验证。下面的设备路径适用于原生 Linux。
+
 SnowLLM 0.4.1 使用 io_uring 读取权重。下面两种启动方式都使用 jq，在对应运行时的 seccomp 配置中放行两个系统调用。将示例中的模型目录和 GPU render 节点换成本机路径。
 
 ### Docker Engine (rootful)

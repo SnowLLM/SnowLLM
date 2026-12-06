@@ -102,7 +102,7 @@ test('the install selector hides superseded dev and switches its commands to sta
     const versionsById = Object.fromEntries(['stable', 'dev'].map(channel => [
       channel + '-version', { removeAttribute() {} },
     ]))
-    versionsById['stable-version-row'] = {}
+    for (const id of ['stable-version-row', 'start-cmd', 'start-label', 'copy-start']) versionsById[id] = {}
     const context = vm.createContext({
       releases: installReleases(report(versions)), releaseState: 'ready', supportsTarget,
       choice: { channel: 'dev', os: 'linux', how: 'pip', gpu: target, apu: 'ryzen-ai-max' },
@@ -154,10 +154,22 @@ test('the install selector hides superseded dev and switches its commands to sta
       vm.runInContext('renderInstall()', context)
       assert.match(context.cmdEl.innerHTML, /docker pull ghcr\.io\/snowllm\/snowllm:0\.4\.1$/)
       assert.equal(context.noteEl.hidden, false)
-      context.choice.os = 'wsl2'
-      vm.runInContext('renderInstall()', context)
-      assert.equal(docker.hidden, true)
-      assert.equal(context.choice.how, 'pip')
+      assert.match(versionsById['start-cmd'].textContent, /^docker run --rm \\\n/)
+      assert.match(versionsById['start-cmd'].textContent, /0\.4\.1 \/model --host 0\.0\.0\.0 --port 8000$/)
+      for (const os of ['windows', 'wsl2']) {
+        context.choice.os = os
+        context.choice.how = 'docker'
+        vm.runInContext('renderInstall()', context)
+        assert.equal(docker.disabled, false)
+        assert.equal(context.choice.how, 'docker')
+        assert.equal(versionsById['start-cmd'].textContent, 'docker run --rm ghcr.io/snowllm/snowllm:0.4.1 --version')
+        assert.equal(versionsById['start-label'].textContent, 'install.check')
+        assert.equal(context.noteEl.innerHTML, 'install.containerWsl')
+        context.choice.how = os === 'windows' ? 'pip' : 'script'
+        vm.runInContext('renderInstall()', context)
+        const path = os === 'windows' ? 'C:\\models\\checkpoint' : '/absolute/path/to/checkpoint'
+        assert.equal(versionsById['start-cmd'].textContent, 'snowllm "' + path + '" --host 127.0.0.1 --port 8000')
+      }
     }
   }
 })
