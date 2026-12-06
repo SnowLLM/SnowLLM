@@ -920,6 +920,16 @@ loadTable("recipes-catalogue", function (container, data) {
     rows.sort(function (a, b) { return (a.recommend_order ?? Infinity) - (b.recommend_order ?? Infinity); });
     return rows[0];
   }) : data.recipes;
+  if (v3) {
+    const priority = new Map([
+      ["qwen3.8-flash-next", 0],
+      ["qwen4-35b-a3b", 1],
+      ["inkling-2-mini", 2],
+      ["minicpm-v-4.7-35b-a3b", 3],
+      ["gemma-4-26b-a4b-it", 4],
+    ]);
+    entries.sort((a, b) => (priority.get(a.model_id) ?? priority.size) - (priority.get(b.model_id) ?? priority.size));
+  }
   if (useFamily) entries.forEach(function (recipe) {
     if (recipe.family) categories.set(recipe.family, recipe.family);
   });
