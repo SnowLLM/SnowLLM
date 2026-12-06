@@ -1,10 +1,11 @@
-import { t, onLanguageChange, applyTranslations } from "./i18n.js"
+import { dockerCommand } from "./docker-command.mjs"
+import { t, onLanguageChange } from "./i18n.js"
 import { installReleases, supportsTarget } from "./install-releases.js?v=stable-picker-1"
 
-  var TORCH_LINE = '<span class="p">$</span>python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ '
+  var TORCH_LINE = 'python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ '
     + '"torch[device-gfx1151]==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"\n';
-  var SNOWLLM_LINE = '<span class="p">$</span>python -m pip install --upgrade ';
-  var CURL_LINE = '<span class="p">$</span>curl -fsSL https://snowllm.dev/install.sh | sh';
+  var SNOWLLM_LINE = 'python -m pip install --upgrade ';
+  var CURL_LINE = 'curl -fsSL https://snowllm.dev/install.sh | sh';
 
   var platform = [navigator.userAgentData?.platform, navigator.platform, navigator.userAgent]
     .filter(Boolean).join(" ");
@@ -13,8 +14,6 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
   var releases = { stable: [], dev: null };
   var releaseState = "loading";
   var cmdEl = document.getElementById("install-cmd");
-  var noteEl = document.getElementById("install-note");
-  var channelNoteEl = document.getElementById("channel-note");
   var copyBtn = document.querySelector('[data-copy="panel-install"]');
   var targetEl = document.getElementById("install-target");
   var params = new URLSearchParams(location.search);
@@ -78,7 +77,8 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
 
     var imageVersion = "0.4.1";
     var dockerBtn = document.querySelector('.opts[data-axis="how"] .opt[data-value="docker"]');
-    dockerBtn.disabled = dev || (choice.version || stable || imageVersion) !== imageVersion;
+    dockerBtn.hidden = choice.os !== "linux";
+    dockerBtn.disabled = dockerBtn.hidden || dev || (choice.version || stable || imageVersion) !== imageVersion;
     if (choice.how === "docker" && dockerBtn.disabled) choice.how = "pip";
     var docker = choice.how === "docker";
 
@@ -107,32 +107,21 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     var packageSpec = dev ? "--pre snowllm"
       : stable ? '"snowllm==' + stable + '"' : "snowllm";
     var missing = releaseState === "ready" && !channelVersions[choice.channel];
-    cmdEl.innerHTML = docker ? '<span class="p">$</span>docker pull ghcr.io/snowllm/snowllm:' + imageVersion
+    var install = docker ? 'docker pull ghcr.io/snowllm/snowllm:' + imageVersion
       : missing || blocked || pendingPin ? "" : choice.how === "script" ? curl
       : TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + SNOWLLM_LINE + packageSpec;
-    copyBtn.disabled = !cmdEl.innerHTML;
+    cmdEl.textContent = install.replace(/^(?=.)/gm, "$ ");
+    copyBtn.disabled = !install;
     var image = "ghcr.io/snowllm/snowllm:" + imageVersion;
-    var checkOnly = docker && choice.os !== "linux";
-    var start = windows ? 'snowllm "C:\\models\\checkpoint" --host 127.0.0.1 --port 8000'
-      : 'snowllm "/absolute/path/to/checkpoint" --host 127.0.0.1 --port 8000';
-    if (checkOnly) start = "docker run --rm " + image + " --version";
-    else if (docker) start = [
-      "docker run --rm",
-      "  --device /dev/kfd --device /dev/dri/renderD128",
-      '  --security-opt "seccomp=$PWD/snowllm-seccomp.json"',
-      '  -p 127.0.0.1:8000:8000 -v "/absolute/path/to/checkpoint:/model:ro"',
-      "  " + image + " /model --host 0.0.0.0 --port 8000",
-    ].join(" \\\n");
-    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : start;
+    var options = document.getElementById("docker-options");
+    options.hidden = !docker;
+    var start = docker ? dockerCommand(image, choice.os,
+      document.getElementById("docker-user").checked) : "snowllm webui";
+    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : "$ " + start;
     document.getElementById("copy-start").disabled = copyBtn.disabled;
-    document.getElementById("start-label").textContent = t(checkOnly ? "install.check" : "install.serve");
-    channelNoteEl.textContent = docker ? "" : missing ? t("install.noChannelRelease", { channel: dev ? "Dev" : "Stable" })
-      : releaseState === "error" ? t(pendingPin ? "install.selectedVersionError" : "install.versionError") : "";
-    channelNoteEl.hidden = !channelNoteEl.textContent;
-    noteEl.hidden = choice.os === "linux" && !docker;
-    noteEl.innerHTML = docker ? t(checkOnly ? "install.containerWsl" : "install.container") : choice.os === "wsl2" ? t("install.wsl")
-      : windows ? t("install.windows") : "";
-    applyTranslations(noteEl);
+    document.getElementById("docker-guide").hidden = !docker;
+    document.getElementById("windows-guide").hidden = !windows;
+    document.getElementById("wsl-guide").hidden = choice.os !== "wsl2";
   }
 
   document.querySelectorAll(".opts[data-axis] .opt").forEach(function (button) {
@@ -143,6 +132,8 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
       saveChoice();
     });
   });
+
+  document.getElementById("docker-options").addEventListener("change", renderInstall);
 
   stableEl.addEventListener("change", function () {
     choice.version = stableEl.value;
@@ -162,7 +153,7 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
   document.querySelectorAll(".copy").forEach(function (button) {
     button.addEventListener("click", function () {
       var pre = document.getElementById(button.dataset.copy).querySelector("pre");
-      var text = pre.textContent.replace(/^\$/gm, "").trim();
+      var text = pre.textContent.replace(/^\$ /gm, "").trim();
       function done(label) {
         button.textContent = label;
         setTimeout(function () { button.textContent = t("common.copy"); }, 1600);

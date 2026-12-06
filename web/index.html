@@ -77,7 +77,7 @@
     <div class="selector" id="panel-install">
       <div class="axis">
         <span class="axis-label" data-i18n="install.build">Build</span>
-        <div class="opts" data-axis="channel" aria-describedby="channel-note">
+        <div class="opts" data-axis="channel">
           <button class="opt build-opt" type="button" data-value="stable" aria-pressed="true">Stable</button>
           <button class="opt build-opt" type="button" data-value="dev" aria-pressed="false" hidden><span>Dev</span><span class="build-version" id="dev-version" data-i18n="common.loading">Loading…</span></button>
         </div>
@@ -93,7 +93,7 @@
         <div class="opts" data-axis="os">
           <button class="opt" type="button" data-value="linux" aria-pressed="true">Linux</button>
           <button class="opt" type="button" data-value="windows" aria-pressed="false">Windows</button>
-          <button class="opt" type="button" data-value="wsl2" aria-pressed="false" data-i18n="install.wslLabel">WSL2 (not recommended)</button>
+          <button class="opt" type="button" data-value="wsl2" aria-pressed="false">WSL2</button>
         </div>
       </div>
       <div class="axis">
@@ -145,8 +145,14 @@
           <button class="copy" type="button" data-copy="panel-install" data-i18n="common.copy">Copy</button>
         </div>
       </div>
+      <div class="axis" id="docker-options" hidden>
+        <span class="axis-label">Docker</span>
+        <div>
+          <label><input type="checkbox" id="docker-user"> <span data-i18n="install.dockerUser">Run as current user (rootful Docker)</span></label>
+        </div>
+      </div>
       <div class="axis" id="panel-start">
-        <span class="axis-label" id="start-label">Serve model</span>
+        <span class="axis-label" data-i18n="install.serve">Open Web UI</span>
         <div class="cmd">
           <pre id="start-cmd" aria-live="polite"></pre>
           <button class="copy" id="copy-start" type="button" data-copy="panel-start" data-i18n="common.copy">Copy</button>
@@ -154,10 +160,10 @@
       </div>
     </div>
 
-    <p class="note"><a href="/docs/getting-started/installation#container" data-i18n="install.dockerGuide">Deploy on Linux with Docker or Podman ↗</a></p>
-    <p class="note" id="channel-note" aria-live="polite" hidden></p>
     <p class="note" id="target-note" data-i18n-html="install.targets">Official testing covers Ryzen AI Max+ 395 / Ryzen 9 7940HS only. If you run into problems, please <a href="https://github.com/SnowLLM/SnowLLM/issues">open an issue ↗</a>.</p>
-    <p class="note" id="install-note" aria-live="polite" hidden></p>
+    <p class="note" id="docker-guide" hidden><a href="/docs/getting-started/installation#container" data-i18n="install.dockerGuide">Docker deployment guide ↗</a></p>
+    <p class="note" id="windows-guide" hidden><a href="/docs/guides/windows-pagefile" data-i18n="install.windowsGuide">Additional Windows settings ↗</a></p>
+    <p class="note" id="wsl-guide" hidden><a href="https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html" data-i18n="install.wslGuide">Additional WSL settings ↗</a></p>
   </div>
 
   <section class="home-models" aria-labelledby="home-models-heading">
@@ -339,6 +345,6 @@
 </div>
 
 
-<script type="module" src="/site-shell.js?v=container-start-2"></script>
+<script type="module" src="/site-shell.js?v=container-webui-1"></script>
 </body>
 </html>

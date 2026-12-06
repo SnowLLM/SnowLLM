@@ -1,3 +1,4 @@
+import { dockerCommand } from '../web/docker-command.mjs'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
@@ -102,9 +103,9 @@ test('the install selector hides superseded dev and switches its commands to sta
     const versionsById = Object.fromEntries(['stable', 'dev'].map(channel => [
       channel + '-version', { removeAttribute() {} },
     ]))
-    for (const id of ['stable-version-row', 'start-cmd', 'start-label', 'copy-start']) versionsById[id] = {}
+    for (const id of ['stable-version-row', 'start-cmd', 'copy-start', 'docker-options', 'docker-user', 'docker-guide', 'windows-guide', 'wsl-guide']) versionsById[id] = {}
     const context = vm.createContext({
-      releases: installReleases(report(versions)), releaseState: 'ready', supportsTarget,
+      dockerCommand, releases: installReleases(report(versions)), releaseState: 'ready', supportsTarget,
       choice: { channel: 'dev', os: 'linux', how: 'pip', gpu: target, apu: 'ryzen-ai-max' },
       document: {
         querySelectorAll(selector) {
@@ -116,59 +117,61 @@ test('the install selector hides superseded dev and switches its commands to sta
         getElementById(id) { return versionsById[id] },
       },
       stableEl: { options: versions.map(value => ({ value })) },
-      cmdEl: {}, noteEl: {}, channelNoteEl: {}, copyBtn: {}, targetEl: {},
+      cmdEl: {}, copyBtn: {}, targetEl: {},
       TORCH_LINE: '', SNOWLLM_LINE: 'python -m pip install --upgrade ', CURL_LINE: 'curl | sh',
-      t: key => key, applyTranslations() {},
+      t: key => key,
     })
     vm.runInContext(render + '\nrenderInstall()', context)
+    assert.equal(versionsById['docker-guide'].hidden, true)
     assert.equal(context.choice.channel, expected, versions.join(', '))
     assert.equal(versionsById['stable-version-row'].hidden, expected === 'dev')
     assert.equal(channels[1].hidden, expected !== 'dev')
     if (target === 'gfx1103' && versions.includes('0.3.18')) {
-      assert.equal(context.cmdEl.innerHTML, '')
+      assert.equal(context.cmdEl.textContent, '')
       assert.equal(context.copyBtn.disabled, true)
     } else if (expected === 'stable') {
       assert.equal(channels[0]['aria-pressed'], 'true')
-      assert.match(context.cmdEl.innerHTML, /snowllm==/)
-      assert.doesNotMatch(context.cmdEl.innerHTML, /--pre/)
+      assert.match(context.cmdEl.textContent, /snowllm==/)
+      assert.doesNotMatch(context.cmdEl.textContent, /--pre/)
       if (versions.includes('0.3.9')) {
         context.choice.version = '0.3.9'
         vm.runInContext('renderInstall()', context)
-        assert.equal(context.cmdEl.innerHTML, 'python -m pip install --upgrade "snowllm==0.3.9"')
+        assert.equal(context.cmdEl.textContent, '$ python -m pip install --upgrade "snowllm==0.3.9"')
         context.choice.how = 'script'
         vm.runInContext('renderInstall()', context)
-        assert.equal(context.cmdEl.innerHTML, 'curl | sh -s -- --version 0.3.9')
+        assert.equal(context.cmdEl.textContent, '$ curl | sh -s -- --version 0.3.9')
         context.choice.gpu = 'gfx1103'
         vm.runInContext('renderInstall()', context)
         assert.equal(context.stableEl.value, '0.3.24')
         assert.equal(context.stableEl.options.find(option => option.value === '0.3.9').disabled, true)
-        assert.equal(context.cmdEl.innerHTML, 'curl | sh -s -- --version 0.3.24 --target gfx1103')
+        assert.equal(context.cmdEl.textContent, '$ curl | sh -s -- --version 0.3.24 --target gfx1103')
       }
     } else {
       assert.equal(channels[1]['aria-pressed'], 'true')
-      assert.match(context.cmdEl.innerHTML, /--pre snowllm/)
+      assert.match(context.cmdEl.textContent, /--pre snowllm/)
     }
     assert.equal(docker.disabled, !versions.includes('0.4.1'))
     if (versions.includes('0.4.1')) {
       context.choice.how = 'docker'
       vm.runInContext('renderInstall()', context)
-      assert.match(context.cmdEl.innerHTML, /docker pull ghcr\.io\/snowllm\/snowllm:0\.4\.1$/)
-      assert.equal(context.noteEl.hidden, false)
-      assert.match(versionsById['start-cmd'].textContent, /^docker run --rm \\\n/)
-      assert.match(versionsById['start-cmd'].textContent, /0\.4\.1 \/model --host 0\.0\.0\.0 --port 8000$/)
+      assert.match(context.cmdEl.textContent, /^\$ docker pull ghcr\.io\/snowllm\/snowllm:0\.4\.1$/)
+      assert.equal(versionsById['docker-guide'].hidden, false)
+      assert.match(versionsById['start-cmd'].textContent, /^\$ docker run --rm [\\\s]+--device \/dev\/kfd /)
+      assert.match(versionsById['start-cmd'].textContent, /-p 127\.0\.0\.1:8000:8000 -p 127\.0\.0\.1:8001:8001/)
+      assert.match(versionsById['start-cmd'].textContent, /0\.4\.1 webui --host 0\.0\.0\.0 --admin-host 0\.0\.0\.0$/)
       for (const os of ['windows', 'wsl2']) {
         context.choice.os = os
         context.choice.how = 'docker'
         vm.runInContext('renderInstall()', context)
-        assert.equal(docker.disabled, false)
-        assert.equal(context.choice.how, 'docker')
-        assert.equal(versionsById['start-cmd'].textContent, 'docker run --rm ghcr.io/snowllm/snowllm:0.4.1 --version')
-        assert.equal(versionsById['start-label'].textContent, 'install.check')
-        assert.equal(context.noteEl.innerHTML, 'install.containerWsl')
+        assert.equal(docker.hidden, true)
+        assert.equal(docker.disabled, true)
+        assert.equal(context.choice.how, 'pip')
+        assert.equal(versionsById['docker-guide'].hidden, true)
+        assert.equal(versionsById['windows-guide'].hidden, os !== 'windows')
+        assert.equal(versionsById['wsl-guide'].hidden, os !== 'wsl2')
         context.choice.how = os === 'windows' ? 'pip' : 'script'
         vm.runInContext('renderInstall()', context)
-        const path = os === 'windows' ? 'C:\\models\\checkpoint' : '/absolute/path/to/checkpoint'
-        assert.equal(versionsById['start-cmd'].textContent, 'snowllm "' + path + '" --host 127.0.0.1 --port 8000')
+        assert.equal(versionsById['start-cmd'].textContent, '$ snowllm webui')
       }
     }
   }

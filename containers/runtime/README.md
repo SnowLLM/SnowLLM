@@ -17,7 +17,7 @@ its registry digest in the job summary. The build and package checks run on a CP
 
 ```sh
 docker pull ghcr.io/snowllm/snowllm:0.4.1
-docker run --rm ghcr.io/snowllm/snowllm:0.4.1 --version
+docker run --rm -p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001 -v "$HOME/models:/root/models" -v "$HOME/.config/snowllm:/root/.config/snowllm" ghcr.io/snowllm/snowllm:0.4.1 webui --host 0.0.0.0 --admin-host 0.0.0.0
 ```
 
-See the [installation guide](../../docs/getting-started/installation.md#container) for GPU device access, seccomp configuration and model serving with Docker or Podman.
+See the [installation guide](../../docs/getting-started/installation.md#container) for Docker Web UI startup options.
