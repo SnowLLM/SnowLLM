@@ -1,0 +1,56 @@
+name: Build runtime image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published SnowLLM version on PyPI
+        type: string
+        required: true
+      publish:
+        description: Push the verified image to GHCR
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Select version and image name
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.dev[0-9]+)?$ ]] || exit 1
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION" >> "$GITHUB_ENV"
+
+      - name: Make room for ROCm layers on the hosted runner
+        run: sudo rm -rf /usr/local/lib/android/sdk
+
+      - name: Build runtime image
+        run: |
+          docker buildx build --platform linux/amd64 --load \
+            --build-arg "SNOWLLM_VERSION=$VERSION" -t "$IMAGE" containers/runtime
+
+      - name: Check the installed version and GPU target packages
+        run: |
+          test "$(docker run --rm "$IMAGE" --version)" = "snowllm $VERSION"
+          docker run --rm --entrypoint python "$IMAGE" -c '
+          from importlib.metadata import version
+          for gfx in ("gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153"):
+              print(gfx, version("amd-torch-device-" + gfx), version("rocm-sdk-device-" + gfx))
+          '
+          docker image ls "$IMAGE"
+
+      - name: Publish version to GHCR
+        if: inputs.publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"
