@@ -23,7 +23,7 @@ for (const community of document.querySelectorAll('[data-github-community]')) {
 applyTranslations()
 if (current === '/') await import('./install-ui.js?v=container-install-1')
 else if (current === '/status/') await import('./status/status.js?v=stats-clean-1')
-else if (current === '/benchmark/') await import('./site.js?v=benchmark-model-link-1')
+else if (current === '/benchmark/') await import('./site.js?v=benchmark-selection-1')
 else await import('./site.js?v=recipe-config-1')
 if (current === '/') {
   function legacyAnchor() {

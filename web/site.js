@@ -257,16 +257,33 @@ function mountSeriesPicker(container, series, opts) {
   METRIC_SPECS.forEach(function (m) {
     if (phases.indexOf(m.section) === -1) phases.push(m.section);
   });
-  var phase = opts.state?.phase || phases[0];
+  var url = new URL(window.location.href);
+  var prefix = container.dataset.platform + ".";
+  var params = url.searchParams;
+  var phase = params.get(prefix + "phase");
+  if (!phases.includes(phase)) phase = phases[0];
   var selMetrics = {};
   phases.forEach(function (ph) {
     var available = METRIC_SPECS.filter(function (m) { return m.section === ph; });
-    selMetrics[ph] = (available.find(function (m) { return m.on; }) || available[0]).name;
+    selMetrics[ph] = (available.find(m => m.name === params.get(prefix + ph)) || available.find(function (m) { return m.on; }) || available[0]).name;
   });
-  if (opts.state) selMetrics = opts.state.selMetrics;
-  var view = opts.state?.view || "Chart";
+  var view = params.get(prefix + "view") === "Table" ? "Table" : "Chart";
 
-  function emit() {
+  function emit(save = true) {
+    if (save) {
+      var next = new URL(window.location.href);
+      var query = next.searchParams;
+      query.delete(prefix + "model");
+      query.delete(prefix + "series");
+      groups.forEach(g => {
+        query.append(prefix + "model", g.model);
+        g.keys.forEach(key => query.append(prefix + "series", key));
+      });
+      query.set(prefix + "phase", phase);
+      phases.forEach(ph => query.set(prefix + ph, selMetrics[ph]));
+      query.set(prefix + "view", view);
+      if (next.href !== window.location.href) history.pushState(history.state, "", next);
+    }
     opts.onChange(selSeries.slice(), METRIC_SPECS.filter(function (m) {
       return m.section === phase && selMetrics[phase] === m.name;
     }), view);
@@ -333,7 +350,7 @@ function mountSeriesPicker(container, series, opts) {
     });
   }
 
-  var linkedModel = new URLSearchParams(window.location.search).get("model");
+  var linkedModel = params.get("model");
   if (models.includes(linkedModel)) selSeries = byModel[linkedModel].map(function (s) { return s.key; });
   if (!selSeries.length && models.length) selSeries = comparisonKeys(models[0]);
 
@@ -342,7 +359,13 @@ function mountSeriesPicker(container, series, opts) {
     var selected = byModel[model].filter(function (s) { return selSeries.indexOf(s.key) !== -1; });
     if (selected.length) groups.push({ model: model, keys: selected.map(function (s) { return s.key; }) });
   });
-  if (opts.state) groups = opts.state.groups.map(function (g) { return { model: g.model, keys: g.keys.slice() }; });
+  var linkedGroups = [...new Set(params.getAll(prefix + "model"))].filter(model => models.includes(model));
+  if (linkedGroups.length) {
+    var keys = [...new Set(params.getAll(prefix + "series"))];
+    groups = linkedGroups.map(model => ({
+      model, keys: keys.filter(key => byModel[model].some(s => s.key === key)),
+    }));
+  }
   var modelArea = el("div", { class: "model-selection" });
   var groupList = el("div", { class: "model-groups" });
   var status = el("span", { class: "selection-count", "aria-live": "polite" });
@@ -519,14 +542,15 @@ function mountSeriesPicker(container, series, opts) {
   bar.appendChild(tool(t("benchmark.view"), viewOpts));
 
   container.appendChild(bar);
-  emit();
-  container.stopPickerLocale?.();
-  container.stopPickerLocale = onLanguageChange(function () {
+  emit(false);
+  function remount() {
     document.removeEventListener("click", closeModelMenus);
-    mountSeriesPicker(container, series, Object.assign({}, opts, { state: {
-      groups: groups, phase: phase, selMetrics: selMetrics, view: view,
-    } }));
-  });
+    window.removeEventListener("popstate", remount);
+    container.stopPickerLocale();
+    mountSeriesPicker(container, series, opts);
+  }
+  window.addEventListener("popstate", remount);
+  container.stopPickerLocale = onLanguageChange(remount);
 }
 
 var DASHES = ["", "6,4", "2,3", "9,3,2,3"];
