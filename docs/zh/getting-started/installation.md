@@ -23,7 +23,49 @@
 
 ## 安装方式 {#choose-an-installation-method}
 
-SnowLLM 支持两种安装方式：[pip 安装](#linux-wsl2-manual-installation)适用于 Linux、WSL2 和原生 Windows 11，[安装脚本](#linux-wsl2-install-script)适用于 Linux 和 WSL2。
+Linux 可直接使用[容器镜像](#container)。[pip 安装](#linux-wsl2-manual-installation)适用于 Linux、WSL2 和原生 Windows 11。[安装脚本](#linux-wsl2-install-script)适用于 Linux 和 WSL2。
+
+## Linux 容器镜像 {#container}
+
+同一个 x86-64 镜像包含上表五种 GPU target、Python 3.14 和 ROCm 版 PyTorch。宿主机需要 AMD GPU 驱动，Python 和 PyTorch 由容器提供。
+
+```sh
+docker pull ghcr.io/snowllm/snowllm:0.4.1
+docker run --rm ghcr.io/snowllm/snowllm:0.4.1 --version
+```
+
+SnowLLM 0.4.1 使用 io_uring 读取权重。下面两种启动方式都使用 jq，在对应运行时的 seccomp 配置中放行两个系统调用。将示例中的模型目录和 GPU render 节点换成本机路径。
+
+### Docker Engine (rootful)
+
+```sh
+curl -fsSLo docker-default.json https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3.0/seccomp/default.json
+jq '.syscalls += [{"names":["io_uring_setup","io_uring_enter"],"action":"SCMP_ACT_ALLOW"}]' \
+  docker-default.json > snowllm-seccomp.json
+
+docker run --rm \
+  --device /dev/kfd --device /dev/dri/renderD128 \
+  --security-opt "seccomp=$PWD/snowllm-seccomp.json" \
+  -p 127.0.0.1:8000:8000 -v "/absolute/path/to/checkpoint:/model:ro" \
+  ghcr.io/snowllm/snowllm:0.4.1 /model --host 0.0.0.0 --port 8000
+```
+
+### Podman (rootless)
+
+当前账号需要能访问两个设备。以下命令使用发行版提供的 Podman 默认 seccomp 配置。
+
+```sh
+jq '.syscalls += [{"names":["io_uring_setup","io_uring_enter"],"action":"SCMP_ACT_ALLOW"}]' \
+  /usr/share/containers/seccomp.json > snowllm-seccomp.json
+
+podman run --rm --runtime crun --group-add keep-groups \
+  --device /dev/kfd --device /dev/dri/renderD128 \
+  --security-opt "seccomp=$PWD/snowllm-seccomp.json" \
+  -p 127.0.0.1:8000:8000 -v "/absolute/path/to/checkpoint:/model:ro" \
+  ghcr.io/snowllm/snowllm:0.4.1 /model --host 0.0.0.0 --port 8000
+```
+
+在另一个终端运行 `curl http://127.0.0.1:8000/v1/models`，查看服务加载的模型。
 
 ## 安装脚本 {#linux-wsl2-install-script}
 

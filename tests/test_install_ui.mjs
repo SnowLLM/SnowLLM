@@ -88,6 +88,7 @@ test('the install selector hides superseded dev and switches its commands to sta
     return { dataset: { value }, setAttribute(name, value) { this[name] = value } }
   }
   for (const [versions, target, expected] of [
+    [['0.4.1', '0.4.0'], 'gfx1152', 'stable'],
     [['0.3.19.dev4', '0.3.19'], 'gfx1151', 'stable'],
     [['0.3.9', '0.3.24'], 'gfx1151', 'stable'],
     [['0.3.19.dev4', '0.3.20'], 'gfx1103', 'stable'],
@@ -97,6 +98,7 @@ test('the install selector hides superseded dev and switches its commands to sta
   ]) {
     const channels = ['stable', 'dev'].map(button)
     const script = button('script')
+    const docker = button('docker')
     const versionsById = Object.fromEntries(['stable', 'dev'].map(channel => [
       channel + '-version', { removeAttribute() {} },
     ]))
@@ -110,7 +112,7 @@ test('the install selector hides superseded dev and switches its commands to sta
           assert.equal(selector, '.opts[data-axis]')
           return [{ dataset: { axis: 'channel' }, querySelectorAll() { return channels } }]
         },
-        querySelector() { return script },
+        querySelector(selector) { return selector.includes('data-value="docker"') ? docker : script },
         getElementById(id) { return versionsById[id] },
       },
       stableEl: { options: versions.map(value => ({ value })) },
@@ -145,6 +147,17 @@ test('the install selector hides superseded dev and switches its commands to sta
     } else {
       assert.equal(channels[1]['aria-pressed'], 'true')
       assert.match(context.cmdEl.innerHTML, /--pre snowllm/)
+    }
+    assert.equal(docker.disabled, !versions.includes('0.4.1'))
+    if (versions.includes('0.4.1')) {
+      context.choice.how = 'docker'
+      vm.runInContext('renderInstall()', context)
+      assert.match(context.cmdEl.innerHTML, /docker pull ghcr\.io\/snowllm\/snowllm:0\.4\.1$/)
+      assert.equal(context.noteEl.hidden, false)
+      context.choice.os = 'wsl2'
+      vm.runInContext('renderInstall()', context)
+      assert.equal(docker.hidden, true)
+      assert.equal(context.choice.how, 'pip')
     }
   }
 })

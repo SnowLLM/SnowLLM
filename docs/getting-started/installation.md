@@ -28,9 +28,51 @@ Check the exact target for your processor in [AMD's APU selector](https://rocm.d
 
 | System | Installation method |
 | --- | --- |
-| Linux | Install script or manual installation |
+| Linux | [Container image](#container), install script, or manual installation |
 | WSL2 | Install script or manual installation inside WSL2 |
 | Windows 11 (native) | Manual installation only |
+
+## Linux container image {#container}
+
+One x86-64 image includes all five GPU targets listed above, Python 3.14 and ROCm PyTorch. The host supplies the AMD GPU driver. Python and PyTorch run inside the container.
+
+```sh
+docker pull ghcr.io/snowllm/snowllm:0.4.1
+docker run --rm ghcr.io/snowllm/snowllm:0.4.1 --version
+```
+
+SnowLLM 0.4.1 reads weights with io_uring. Both examples use jq to allow the two required system calls in a runtime-specific seccomp profile. Replace the checkpoint directory and GPU render node with paths on your host.
+
+### Docker Engine (rootful)
+
+```sh
+curl -fsSLo docker-default.json https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3.0/seccomp/default.json
+jq '.syscalls += [{"names":["io_uring_setup","io_uring_enter"],"action":"SCMP_ACT_ALLOW"}]' \
+  docker-default.json > snowllm-seccomp.json
+
+docker run --rm \
+  --device /dev/kfd --device /dev/dri/renderD128 \
+  --security-opt "seccomp=$PWD/snowllm-seccomp.json" \
+  -p 127.0.0.1:8000:8000 -v "/absolute/path/to/checkpoint:/model:ro" \
+  ghcr.io/snowllm/snowllm:0.4.1 /model --host 0.0.0.0 --port 8000
+```
+
+### Podman (rootless)
+
+Your account needs access to both devices. This example uses the default Podman seccomp profile supplied by your distribution.
+
+```sh
+jq '.syscalls += [{"names":["io_uring_setup","io_uring_enter"],"action":"SCMP_ACT_ALLOW"}]' \
+  /usr/share/containers/seccomp.json > snowllm-seccomp.json
+
+podman run --rm --runtime crun --group-add keep-groups \
+  --device /dev/kfd --device /dev/dri/renderD128 \
+  --security-opt "seccomp=$PWD/snowllm-seccomp.json" \
+  -p 127.0.0.1:8000:8000 -v "/absolute/path/to/checkpoint:/model:ro" \
+  ghcr.io/snowllm/snowllm:0.4.1 /model --host 0.0.0.0 --port 8000
+```
+
+In another terminal, run `curl http://127.0.0.1:8000/v1/models` to see the loaded model.
 
 ## Linux / WSL2: install script
 

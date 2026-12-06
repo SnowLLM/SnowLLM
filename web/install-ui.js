@@ -21,7 +21,7 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
   var stableEl = document.getElementById("stable-version");
   choice.version = params.get("version");
   var apus = Array.from(targetEl.options);
-  var axes = { channel: ["stable", "dev"], os: ["linux", "windows", "wsl2"], how: ["script", "pip"],
+  var axes = { channel: ["stable", "dev"], os: ["linux", "windows", "wsl2"], how: ["script", "pip", "docker"],
     gpu: apus.map(function (option) { return option.dataset.target; }) };
   Object.keys(axes).forEach(function (axis) {
     var value = params.get(axis === "gpu" ? "target" : axis);
@@ -76,6 +76,13 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     scriptBtn.disabled = windows || blocked;
     if (windows && choice.how === "script") choice.how = "pip";
 
+    var imageVersion = "0.4.1";
+    var dockerBtn = document.querySelector('.opts[data-axis="how"] .opt[data-value="docker"]');
+    dockerBtn.hidden = choice.os !== "linux";
+    dockerBtn.disabled = dockerBtn.hidden || dev || (choice.version || stable || imageVersion) !== imageVersion;
+    if (choice.how === "docker" && dockerBtn.disabled) choice.how = "pip";
+    var docker = choice.how === "docker";
+
     var versionStatus = t(releaseState === "loading" ? "common.loading"
       : releaseState === "error" ? "install.versionUnavailable" : "install.noRelease");
     document.getElementById("stable-version-row").hidden = dev;
@@ -101,14 +108,15 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     var packageSpec = dev ? "--pre snowllm"
       : stable ? '"snowllm==' + stable + '"' : "snowllm";
     var missing = releaseState === "ready" && !channelVersions[choice.channel];
-    cmdEl.innerHTML = missing || blocked || pendingPin ? "" : choice.how === "script" ? curl
+    cmdEl.innerHTML = docker ? '<span class="p">$</span>docker pull ghcr.io/snowllm/snowllm:' + imageVersion
+      : missing || blocked || pendingPin ? "" : choice.how === "script" ? curl
       : TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + SNOWLLM_LINE + packageSpec;
-    copyBtn.disabled = Boolean(missing || blocked || pendingPin);
-    channelNoteEl.textContent = missing ? t("install.noChannelRelease", { channel: dev ? "Dev" : "Stable" })
+    copyBtn.disabled = !cmdEl.innerHTML;
+    channelNoteEl.textContent = docker ? "" : missing ? t("install.noChannelRelease", { channel: dev ? "Dev" : "Stable" })
       : releaseState === "error" ? t(pendingPin ? "install.selectedVersionError" : "install.versionError") : "";
     channelNoteEl.hidden = !channelNoteEl.textContent;
-    noteEl.hidden = choice.os === "linux";
-    noteEl.innerHTML = choice.os === "wsl2" ? t("install.wsl")
+    noteEl.hidden = choice.os === "linux" && !docker;
+    noteEl.innerHTML = docker ? t("install.container") : choice.os === "wsl2" ? t("install.wsl")
       : windows ? t("install.windows") : "";
     applyTranslations(noteEl);
   }
