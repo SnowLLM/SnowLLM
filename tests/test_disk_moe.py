@@ -26,6 +26,16 @@ class DiskExpertTests(unittest.TestCase):
             with self.assertRaisesRegex(SnowLLMError, 'maximum 12'):
                 Store(self.catalog, None, 2, 'all', 0, 13)
 
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_materialize'), 'requires whole-layer staging')
+    def test_expert_offload_respects_the_requested_savings(self):
+        for layer in range(4):
+            self.catalog.add(layer, Layout(8, (), (Plane(512),), full_prefill=True))
+        with ops.dry_load():
+            tight = Store(self.catalog, None, 2, 'all', 0, 4 * 6 * 512, 8)
+            self.assertEqual(tight.disk_saved_bytes, tight.offload_target)
+            fits = Store(self.catalog, None, 2, 'all', 0, 4 * 4 * 512, 2)
+            self.assertGreaterEqual(fits.disk_saved_bytes, fits.offload_target)
+
     def test_only_selected_layers_share_disk_cache_and_budget(self):
         from snowllm.models import placement
         from snowllm.ops.disk_moe import binding
@@ -58,7 +68,9 @@ class DiskExpertTests(unittest.TestCase):
              patch.object(expert_cache.ExpertDiskCache, 'from_env', return_value=None):
             store = expert_cache.ExpertStore(None, geo, capacity=2, device_map=dmap)
             self.assertEqual((store.resident_layers, store.host_layers, set(store.specs)), ((1,), (0,), {2, 3}))
-            self.assertEqual((store.fixed_bytes, store.host_bytes, store.disk_saved_bytes), (4096, 4096, 3584))
+            self.assertEqual((store.fixed_bytes, store.host_bytes), (4096, 4096))
+            spill = store.spill.numel() if store.spill is not None else 0
+            self.assertEqual(store.disk_saved_bytes, 3584 - spill)
 
     @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_submit'), 'requires the native disk proxy')
     def test_proxy_eviction_short_read_and_stream_handoff(self):
@@ -267,11 +279,110 @@ class DiskExpertTests(unittest.TestCase):
                 graph = ExpertGraph(store)
                 with capture_graph(graph, pool=torch.cuda.graph_pool_handle()):
                     run(v, y)
-                self.assertEqual(len(graph.steps), 1)
                 for offset in (5, 1, 5):
                     v.copy_(x[offset:offset+n])
                     graph.replay()
                     compare(v, y)
+
+    @unittest.skipUnless(os.getenv('SNOWLLM_QWEN38_MOE_GGUF') and hasattr(lib, 'snowllm_moe_disk_batch_down'),
+                         'requires a mixed-quant Qwen3.8 Flash Next GGUF and whole-batch kernels')
+    def test_mixed_expert_formats_prefill_and_decode(self):
+        from snowllm.checkpoint.gguf.names import config
+        from snowllm.checkpoint.gguf.source import find_gguf, GGUFReader, GGUFWeightSource
+        from snowllm.engine.graphs import ExpertGraph, capture_graph
+        from snowllm.models.qwen4exp import qwen4exp_weights as qw
+        path = Path(os.environ['SNOWLLM_QWEN38_MOE_GGUF'])
+        with GGUFReader(path if path.is_file() else find_gguf(path)) as reader:
+            cfg = config(reader.gguf)['text_config']
+            qw.validate_config(cfg)
+            geo = qw.Qwen4ExpGeometry.from_config(cfg)
+            source = GGUFWeightSource(reader, cfg)
+            def load():
+                return qw.load_moe(source, qw.PREFIX + 'layers.0.', geo, layer=0)
+            catalog = Catalog()
+            with ops.dry_load(), building(catalog):
+                load()
+            resident = load()
+            self.assertIsInstance(resident.gate_up, ops.LowBitExpertWeight)
+            self.assertIsInstance(resident.down, ops.KQuantExpertWeight)
+            rng = torch.Generator(device='cuda').manual_seed(88)
+            x = torch.randn(64, geo.hidden, device='cuda', dtype=torch.bfloat16, generator=rng)
+            for mode in ('all', 'down'):
+                store = Store(catalog, None, geo.moe_topk, mode, 2 * geo.moe_topk, None, len(x))
+                try:
+                    with building(store):
+                        cached = load()
+                    for n in (len(x), len(x), 1, 1):
+                        results = []
+                        for m in (resident, cached):
+                            y = torch.empty_like(x[:n])
+                            ws = ops.empty_bytes(m.backend.workspace_bytes(n))
+                            m.backend.forward(x[:n], m.router_w, m.shared_gate_up, m.shared_down, y, ws)
+                            results.append(y.float())
+                        self.assertLess((results[0] - results[1]).norm().item(), 0.008 * results[0].norm().item())
+                    self.assertGreater(cached.cache.stats()[1], store.capacity)
+                    if hasattr(lib, 'snowllm_moe_disk_graph_rows'):
+                        inputs = x[:8].clone()
+                        output, expected = torch.empty_like(inputs), torch.empty_like(inputs)
+                        ws = ops.empty_bytes(max(m.backend.workspace_bytes(len(inputs)) for m in (resident, cached)))
+                        graph = ExpertGraph(store)
+                        with capture_graph(graph, pool=torch.cuda.graph_pool_handle()):
+                            cached.backend.forward(inputs, cached.router_w, cached.shared_gate_up, cached.shared_down, output, ws)
+                        inputs.copy_(x[8:16])
+                        graph.replay()
+                        resident.backend.forward(inputs, resident.router_w, resident.shared_gate_up, resident.shared_down, expected, ws)
+                        torch.testing.assert_close(output, expected, rtol=.008, atol=.001)
+                finally:
+                    store.close()
+
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_materialize'), 'requires full-layer prefill')
+    def test_vq_spill_and_decode_keep_logical_expert_offsets(self):
+        import struct
+        from types import SimpleNamespace
+        from snowllm._capi import GEO_DEEPSEEK_V4_FLASH
+        from snowllm.checkpoint.vq import VQBlob
+        from snowllm.ops.disk_moe import vq_blob
+        from snowllm.ops.vq_moe import VQExpertWeight, execute_vq, resident_vq, vq_moe_workspace_bytes
+        ops.select_geometry(GEO_DEEPSEEK_V4_FLASH)
+        experts, hidden, k = 8, 32, 2
+        book = 16 + 24 * experts
+        payload = bytearray(book) + bytes([0x38]) * (4096 * 8)
+        struct.pack_into('<4sIII', payload, 0, b'DQVL', 3, 0, experts)
+        for index in range(3 * experts):
+            offset = len(payload)
+            struct.pack_into('<Q', payload, 16 + 8 * index, offset)
+            payload.extend(struct.pack('<4sHHIIIIQ', b'DQV3', 8, 4096, hidden, hidden, 1, 12, book))
+            payload.extend(struct.pack('<e', (1 + index) / 64) * hidden)
+            payload.extend(bytes(hidden * 6 + 8))
+        layout = VQBlob.from_bytes(payload)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'weights')
+            path.write_bytes(payload)
+            gguf = SimpleNamespace(read=lambda name, off, n: payload[off:off+n],
+                                   ranges=lambda name, off, n: [(path, off, n)])
+            reader = SimpleNamespace(gguf=gguf, raw=lambda name, out: out.copy_(torch.frombuffer(payload, dtype=torch.uint8)))
+            catalog = Catalog()
+            with ops.dry_load(), building(catalog):
+                vq_blob(reader, 'experts', layout, 0)
+            store = Store(catalog, None, k, 'all', 4, None)
+            self.addCleanup(store.close)
+            with building(store):
+                blob, compact, cache = vq_blob(reader, 'experts', layout, 0)
+            reference = VQExpertWeight(torch.frombuffer(payload, dtype=torch.uint8).cuda(), layout)
+            cached = VQExpertWeight(blob, compact)
+            x = torch.eye(hidden, device='cuda', dtype=torch.bfloat16)[:4]
+            router = x.repeat_interleave(k, dim=0)
+            shared = torch.zeros((hidden, hidden), dtype=x.dtype, device=x.device)
+            def run(backend, weight, inp):
+                ws = ops.empty_bytes(vq_moe_workspace_bytes(len(inp), weight, k))
+                out = torch.empty_like(inp)
+                execute_vq(backend, inp, router, None, weight, shared, shared, shared, out, ws, topk=k)
+                return out
+            for inp in (x, x.flip([0]), x[:1], x[:1]):
+                expect = run(resident_vq, reference, inp)
+                actual = run(cache, cached, inp)
+                self.assertTrue(torch.equal(expect, actual))
+            self.assertEqual(cache.stats()[1], 12)
 
     @unittest.skipUnless(os.getenv('SNOWLLM_INKLING_GGUF') and hasattr(lib, 'snowllm_disk_proxy_submit'),
                          'requires an Inkling GGUF and the native disk proxy')

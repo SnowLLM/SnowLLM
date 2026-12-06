@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 import torch
@@ -38,6 +41,68 @@ class Gemma4ExpertsTest(unittest.TestCase):
             self.assertIs(post_norm_residual(residual, shared, weights[1], eps, routed, weights[2],
                                              weights[3], scale), residual)
             self.assertTrue(torch.equal(residual, expected))
+
+    @unittest.skipUnless(os.getenv("SNOWLLM_GEMMA4_GGUF") and hasattr(lib, "snowllm_gemma4_cached_experts"),
+                         "requires the Gemma 4 Q4_K_M GGUF and cached expert kernels")
+    def test_evicted_experts_match_resident_projections(self):
+        from snowllm.checkpoint.gguf.source import GGUFReader, find_gguf
+        from snowllm.engine.graphs import ExpertGraph, capture_graph
+        from snowllm.models.gemma4.weights import _experts
+        from snowllm.ops.disk_moe import Catalog, Store, building
+        from snowllm.ops.gemma4 import bind_disk_experts
+
+        path = Path(os.environ["SNOWLLM_GEMMA4_GGUF"])
+        starts = torch.tensor([120, 0, 48, 120, 0, 48], device="cuda", dtype=torch.int32)
+        ids = starts[:, None] + torch.arange(8, device="cuda", dtype=torch.int32)
+        rng = torch.Generator(device="cuda").manual_seed(41)
+        x = torch.randn(len(ids), 2816, generator=rng, dtype=torch.bfloat16, device="cuda")
+        weights = torch.rand(len(ids), 8, generator=rng, device="cuda").softmax(dim=1)
+        with GGUFReader(path if path.is_file() else find_gguf(path)) as reader:
+            seen = set()
+            for i in range(30):
+                down_name = f"blk.{i}.ffn_down_exps.weight"
+                fmt = reader.gguf[down_name].quant.name
+                if fmt in seen:
+                    continue
+                seen.add(fmt)
+                gate = _experts(reader, f"blk.{i}.ffn_gate_up_exps.weight", (128, 1408, 2816), ("Q4_K",), i)
+                down = _experts(reader, down_name, (128, 2816, 704), (fmt,), i)
+                baseline = torch.cat([routed_experts(x[j:j+2], ids[j:j+2], weights[j:j+2], gate, down)
+                                      for j in range(0, len(ids), 2)])
+                for mode in ("all", "down"):
+                    with self.subTest(format=fmt, mode=mode):
+                        layer = SimpleNamespace(expert_gate_up=gate, expert_down=down)
+                        catalog = Catalog()
+                        with building(catalog):
+                            bind_disk_experts(layer, i)
+                        store = Store(catalog, None, 8, mode, 16, None)
+                        try:
+                            with building(store):
+                                bind_disk_experts(layer, i)
+                            result = routed_experts(x, ids, weights, layer.expert_gate_up,
+                                                    layer.expert_down, layer.expert_cache)
+                            self.assertTrue(torch.equal(baseline, result))
+                            cache = layer.expert_cache
+                            if hasattr(lib, "snowllm_disk_proxy_materialize"):
+                                self.assertEqual(cache.stats(), (0, 24))
+                                again = routed_experts(x, ids, weights, layer.expert_gate_up, layer.expert_down, cache)
+                                self.assertTrue(torch.equal(baseline, again))
+                                self.assertEqual(cache.stats(), (16, 32))
+                                if mode == "all":
+                                    for graph in (ExpertGraph(store), torch.cuda.CUDAGraph()):
+                                        inputs = ids.clone()
+                                        with capture_graph(graph, pool=torch.cuda.graph_pool_handle()):
+                                            captured = routed_experts(x, inputs, weights, layer.expert_gate_up,
+                                                                      layer.expert_down, cache)
+                                        inputs.copy_(ids.roll(1, 0))
+                                        graph.replay()
+                                        expected = routed_experts(x, inputs, weights, gate, down)
+                                        self.assertTrue(torch.equal(captured, expected))
+                                        store.check_graph()
+                            else:
+                                self.assertEqual(cache.stats(), (16, 32))
+                        finally:
+                            store.close()
 
     def test_packed_gate_and_ragged_down_with_selected_routes(self):
         device = torch.device("cuda")

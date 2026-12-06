@@ -761,11 +761,14 @@ _SIGS += [sig for sig in (
     ("snowllm_disk_proxy_create", P, [c_int, c_int, P, P, c_int64, P, P, c_int64, P]),
     ("snowllm_disk_proxy_layer", c_int, [P, P, P, c_int, P, c_int, P, c_int, c_int64]),
     ("snowllm_disk_proxy_overflow", c_int, [P, c_int, P, c_int, c_int, P]),
+    ("snowllm_disk_proxy_materialize", c_int, [P, c_int, c_int, P, P, c_int, S]),
     ("snowllm_disk_proxy_submit", c_int, [P, c_int, c_int, c_int, S]),
     ("snowllm_disk_proxy_stats", c_int, [P, c_int, P, P]),
     ("snowllm_disk_proxy_destroy", None, [P]),
     ("snowllm_moe_disk_batch_rows", c_int64, [P]),
+    ("snowllm_moe_disk_graph_rows", c_int64, [P, c_int64, c_int]),
     ("snowllm_moe_disk_batch", c_int, [P, c_int] + [P]*9 + [c_int64, c_int64, S]),
+    ("snowllm_moe_disk_batch_down", c_int, [P, c_int] + [P]*9 + [c_int64, c_int64, S]),
     ("snowllm_moe_disk_execute", c_int, [P]*5 + [c_int64, c_int64, c_int, S]),
     ("snowllm_vq_moe_disk", c_int, [P]*10 + [c_int64, P, P, c_int, S]),
     ("snowllm_moe_cache_route", c_int, [P]*6 + [c_int64, S]),
@@ -808,6 +811,12 @@ if hasattr(lib, "snowllm_gemma4_pack_expert_weights"):
     _SIGS.extend([
         ("snowllm_gemma4_packed_expert_bytes", ctypes.c_size_t, [c_int]),
         ("snowllm_gemma4_pack_expert_weights", c_int, [P, P, c_int, S]),
+    ])
+
+if hasattr(lib, "snowllm_gemma4_cached_experts"):
+    _SIGS.extend([
+        ("snowllm_gemma4_expert_planes", c_int, [c_int, P]),
+        ("snowllm_gemma4_cached_experts", c_int, [P] * 10 + [c_int] * 2 + [S]),
     ])
 
 if hasattr(lib, "snowllm_gemma4_grouped_experts"):

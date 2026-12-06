@@ -42,6 +42,7 @@ class SelectModel(BaseModel):
 class Directory(BaseModel):
     model_config = ConfigDict(extra="forbid")
     disk_offload_dir: str | None = None
+    moe_cache_dirs: str | None = None
     models_dir: str | None = Field(None, min_length=1)
     models_dirs: list[str] | None = Field(None, min_length=1)
     recipes_url: str | None = None

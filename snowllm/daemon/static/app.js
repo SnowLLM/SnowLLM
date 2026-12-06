@@ -25,7 +25,7 @@ let polling = false, catalogLoading = false, modelRoot = null, lastDownloadExit 
 let catalogRequest = 0;
 let logRequest = 0;
 let savedRoot;
-let savedOffloadDir;
+let savedOffloadDir, savedMoeCacheDirs;
 let aliases = [], currentChatModel = null;
 const activeChats = new Map();
 let skipChatDeleteConfirmation = false;
@@ -714,9 +714,13 @@ function renderStatus(next) {
   const offloadDir = next.disk_offload_dir || '';
   if (savedOffloadDir !== offloadDir) $('offload-dir').value = offloadDir;
   savedOffloadDir = offloadDir;
-  $('offload-override').hidden = !next.moe_cache_dirs_override;
-  $('offload-override').textContent = next.moe_cache_dirs_override
-    ? t('SNOWLLM_MOE_CACHE_DIRS sets the expert cache location to {0}', next.moe_cache_dirs_override) : '';
+  const cacheDirs = next.moe_cache_dirs || '';
+  if (savedMoeCacheDirs !== cacheDirs) $('moe-cache-dirs').value = cacheDirs;
+  savedMoeCacheDirs = cacheDirs;
+  const effectiveCacheDirs = next.moe_cache_dirs_override || cacheDirs;
+  $('offload-override').hidden = !effectiveCacheDirs;
+  $('offload-override').textContent = effectiveCacheDirs
+    ? t('SNOWLLM_MOE_CACHE_DIRS sets the expert cache location to {0}', effectiveCacheDirs) : '';
   const savedUrl = next.saved_recipes_url ?? (recipeOverride ? $('recipes-url').placeholder : next.recipes_url || '');
   const savedLib = next.saved_library_path || '';
   const profilerEnabled = Boolean(next.enable_profiler);
@@ -731,6 +735,7 @@ function renderStatus(next) {
     ['storage-override', modelOverride, next.models_dir_source === 'environment' ? 'SNOWLLM_MODELS / SNOWLLM_MODEL_DIRS' : '--models-dir / --models-dirs', (next.models_dirs || [next.models_dir]).join('; ')],
     ['recipes-override', recipeOverride, 'SNOWLLM_RECIPES_URL', next.recipes_url],
     ['library-override', libraryOverride, 'SNOWLLM_LIB', next.library_path],
+    ['moe-cache-override', Boolean(next.moe_cache_dirs_override), 'SNOWLLM_MOE_CACHE_DIRS', next.moe_cache_dirs_override],
     ['profiling-override', Boolean(next.profiler_dir_override), 'SNOWLLM_TORCH_PROFILER_DIR', next.profiler_dir_override],
   ]) {
     $(id).hidden = !overridden;
@@ -1812,6 +1817,16 @@ $('profiling-settings-form').addEventListener('submit', (event) => {
     const settings = { enable_profiler: $('enable-profiler').checked };
     renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) }));
     toast(t('Profiling setting saved'));
+  });
+});
+$('moe-cache-settings-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  action(event.submitter, async () => {
+    const settings = { moe_cache_dirs: $('moe-cache-dirs').value.trim() || null };
+    const next = await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) });
+    renderStatus(next);
+    $('moe-cache-dirs').value = next.moe_cache_dirs || '';
+    toast(t('Expert cache directories saved'));
   });
 });
 $('offload-dir-form').addEventListener('submit', (event) => {

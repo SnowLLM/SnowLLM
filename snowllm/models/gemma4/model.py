@@ -72,7 +72,8 @@ class Gemma4TextModel:
         else:
             gate, up = linear_group(dense, layer.gate, layer.up)
         shared = layer.down.linear(geglu(gate, up))
-        routed = routed_experts(inputs, ids, coefficients, layer.expert_gate_up, layer.expert_down)
+        routed = routed_experts(inputs, ids, coefficients, layer.expert_gate_up, layer.expert_down,
+                                layer.expert_cache)
         post_norm_residual(x, shared, layer.post_dense_norm, self.eps,
                            routed, layer.post_expert_norm, layer.post_ffn_norm, layer.output_scale)
 

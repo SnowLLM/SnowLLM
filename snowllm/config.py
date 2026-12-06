@@ -41,7 +41,20 @@ def read_config(path: Path | None = None) -> dict:
     for key in ("recipes_url", "library_path", "disk_offload_dir"):
         if values.get(key) is not None and (not isinstance(values[key], str) or not values[key].strip()):
             raise ValueError(f"{key} in {path} must be a non-empty string or null")
+    if values.get("moe_cache_dirs") is not None:
+        values["moe_cache_dirs"] = normalize_expert_cache_dirs(values["moe_cache_dirs"], path.parent)
     return values
+
+
+def normalize_expert_cache_dirs(value: str, base: Path) -> str:
+    if not isinstance(value, str) or not all(part.strip() for part in value.split(os.pathsep)):
+        raise ValueError("moe_cache_dirs must contain non-empty directory paths")
+    paths = [(base / Path(part.strip()).expanduser()).resolve() for part in value.split(os.pathsep)]
+    if len(set(paths)) != len(paths):
+        raise ValueError("moe_cache_dirs must contain distinct directories")
+    if any(os.pathsep in str(path) for path in paths):
+        raise ValueError(f"expert cache directory paths cannot contain {os.pathsep!r}")
+    return os.pathsep.join(map(str, paths))
 
 
 def _model_paths(value, name):

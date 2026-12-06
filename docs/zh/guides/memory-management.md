@@ -69,7 +69,7 @@ snowllm MODEL --max-gpu-mem 0.9 --max-disk-offload 80GB
 
 使用自动放置和磁盘上限时，如果引擎初始化期间测得显存缺口，SnowLLM 会记录缺少的字节数，释放本次加载的权重，并缩小每层 GPU 专家缓存后重新加载。每次重试仍遵守主机和磁盘上限。显式设置每层专家槽位数会固定缓存大小。
 
-Qwen MoE、MiniCPM-V 4.7、GLM、DeepSeek V4/V4.1、Inkling 2 和 LFM2.5 都可卸载 routed expert。VQ 直接读取 GGUF，其他格式在加载时按层写入进程专用的临时文件，默认位于 `~/.cache/snowllm/experts`。请为所选投影的全部专家记录留足磁盘空间。共享专家保持常驻，磁盘卸载也支持 decode graph 回放。
+专家缓存与多盘配置见[磁盘卸载指南](../disk-offload)。
 
 可用 `SNOWLLM_MOE_CACHE_DIRS` 指定缓存位置。通用后端按层分配目录；DeepSeek V4 非 VQ 支持跨目录的持久化分条缓存。Linux 用 `:` 分隔路径，Windows 用 `;`。
 

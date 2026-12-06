@@ -339,6 +339,14 @@
             <div id="library-override" class="banner" hidden></div>
             <div class="settings-footer"><button class="button primary" type="submit"><span data-i18n="Save">Save</span></button></div>
           </form>
+          <form id="moe-cache-settings-form">
+            <label for="moe-cache-dirs"><span data-i18n="MoE expert cache directories">MoE expert cache directories</span> (<code>SNOWLLM_MOE_CACHE_DIRS</code>)</label>
+            <input id="moe-cache-dirs" aria-describedby="moe-cache-hint">
+            <p id="moe-cache-hint" class="field-hint" data-i18n="Set expert cache directories on separate SSDs. Separate paths with : on Linux or ; on Windows. Clear to use the disk offload cache directory.">Set expert cache directories on separate SSDs. Separate paths with : on Linux or ; on Windows. Clear to use the disk offload cache directory.</p>
+            <p class="field-hint" data-i18n="Applies to new model workers. Unload all models and load them again to apply changes.">Applies to new model workers. Unload all models and load them again to apply changes.</p>
+            <div id="moe-cache-override" class="banner" hidden></div>
+            <div class="settings-footer"><button type="submit" class="button primary" data-i18n="Save">Save</button></div>
+          </form>
           <form id="profiling-settings-form">
             <div id="profiling-caption" class="spec-caption">
               <label class="resource-switch">
