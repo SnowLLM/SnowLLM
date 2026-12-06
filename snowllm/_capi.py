@@ -798,8 +798,11 @@ if hasattr(lib, "snowllm_lfm2_qkv_project"):
 if hasattr(lib, "snowllm_sampling_mask_tokens"):
     _SIGS.append(("snowllm_sampling_mask_tokens", c_int, [P, P, c_int, c_int, S]))
 
-if hasattr(lib, "snowllm_gather_embedding_packed_q6_k"):
-    _SIGS.append(("snowllm_gather_embedding_packed_q6_k", c_int, [P]*4 + [c_int64]*3 + [c_float, S]))
+if hasattr(lib, "snowllm_gather_embedding_packed"):
+    _SIGS.extend([
+        ("snowllm_packed_embedding_supported", c_int, [c_int, c_int64, c_int64]),
+        ("snowllm_gather_embedding_packed", c_int, [c_int] + [P]*4 + [c_int64]*5 + [c_float, S]),
+    ])
 
 if hasattr(lib, "snowllm_gemma4_route_bf16"):
     _SIGS.extend([

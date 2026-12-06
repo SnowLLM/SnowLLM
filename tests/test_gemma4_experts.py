@@ -125,8 +125,8 @@ class Gemma4ExpertsTest(unittest.TestCase):
                 values.random_(0, 256, generator=rng)
                 scales = values.view(torch.float16)
                 scales[..., 0] = .002
-                if fmt.name == "Q4_K":
-                    scales[..., 1] = .001
+                if fmt.name in ("Q4_K", "Q5_1"):
+                    scales[..., 1] = .001 if fmt.name == "Q4_K" else -.017
                 dense[expert] = dequantize(values.flatten(), fmt.name, rows * cols, torch.float32).view(rows, cols)
             return ExpertMatrix(pack_expert_weights(raw, fmt), fmt, (experts, rows, cols)), dense
 
@@ -139,7 +139,7 @@ class Gemma4ExpertsTest(unittest.TestCase):
             activated[expert] = token, slot, mid
         del gate_weights
 
-        for fmt in (TYPES[6], TYPES[8]):
+        for fmt in (TYPES[6], TYPES[7], TYPES[8]):
             with self.subTest(format=fmt.name):
                 down, down_weights = matrix(fmt, hidden, inter)
                 states = torch.zeros(tokens, 8, hidden, dtype=torch.bfloat16, device=device)

@@ -10,7 +10,7 @@ from ...checkpoint.gguf import Quant
 from ...checkpoint.gguf.source import KQUANT_ID
 from ...errors import SnowLLMError
 from ...ops.allocation import empty
-from ...ops.embedding import gather_embedding_packed_q6_k
+from ...ops.embedding import gather_embedding_packed
 from ...ops.gemm import project_kquant_fanout
 from ...ops.disk_moe import OffloadMoE, planning_copy
 from ...ops.gemma4 import bind_disk_experts, pack_expert_weights
@@ -33,7 +33,7 @@ def validate_config(cfg):
     if cfg["layer_types"] != (["sliding_attention"] * 5 + ["full_attention"]) * 5:
         raise SnowLLMError("Gemma 4 26B-A4B requires five sliding layers per global layer")
     required = (
-        "gather_embedding_packed_q6_k", "gemma4_heads", "gemma4_attention", "gemma4_attention_layout",
+        "gather_embedding_packed", "gemma4_heads", "gemma4_attention", "gemma4_attention_layout",
         "gemma4_decode_plan", "prefill_q_map_for", "paged_ring_window_view", "gemma4_pack_expert_weights",
         "gemma4_grouped_experts", "rmsnorm_f32_rows", "residual_add_scaled", "rope_cos_sin_half",
         "moe_topk_scaled", "mlp_geglu",
@@ -67,7 +67,7 @@ class DenseMatrix:
         return compact
 
     def lookup(self, ids, scale):
-        return gather_embedding_packed_q6_k(ids, self.weight, self.rows, self.columns, scale)
+        return gather_embedding_packed(ids, self.weight, self.rows, self.columns, scale)
 
     def weight_tensors(self):
         yield self.weight.quant
@@ -246,7 +246,7 @@ def _load_layer(rd, cfg, i, dmap):
     with place(dmap, "experts.gate_up", i):
         gate_up = _experts(rd, p + "ffn_gate_up_exps.weight", (experts, 2 * inter, hidden), ("Q4_K",), i)
     with place(dmap, "experts.down", i):
-        expert_down = _experts(rd, p + "ffn_down_exps.weight", (experts, hidden, inter), ("Q5_0", "Q8_0"), i)
+        expert_down = _experts(rd, p + "ffn_down_exps.weight", (experts, hidden, inter), ("Q5_0", "Q5_1", "Q8_0"), i)
     layer = Gemma4LayerWeights(
         q, k, v, o, gate, up, down, router, router_scale, expert_scale, gate_up, expert_down,
         attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffn_norm, pre_expert_norm,
@@ -257,8 +257,9 @@ def _load_layer(rd, cfg, i, dmap):
 def _weights(rd, cfg, layers, dmap):
     vocab_shape = cfg["vocab_size"], cfg["hidden_size"]
     with place(dmap, "head"):
-        if rd.gguf["token_embd.weight"].quant.name != "Q6_K":
-            raise SnowLLMError("Gemma 4 26B-A4B requires a Q6_K token embedding")
+        quant = rd.gguf["token_embd.weight"].quant.name
+        if not lib.snowllm_packed_embedding_supported(KQUANT_ID.get(quant, -1), *vocab_shape):
+            raise SnowLLMError(f"unsupported Gemma 4 token embedding format {quant}")
         embed = _matrix(rd, "token_embd.weight", vocab_shape, torch.float32)
         head = embed if cfg["tie_word_embeddings"] else _matrix(rd, "output.weight", vocab_shape, torch.float32)
         norm = _dense(rd, "output_norm.weight", (cfg["hidden_size"],), torch.float32)

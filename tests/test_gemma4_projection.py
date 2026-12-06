@@ -72,7 +72,7 @@ class Gemma4RouterWeightTest(unittest.TestCase):
                         np.testing.assert_array_max_ulp(logits.cpu().numpy(), weight.T.float().numpy(), maxulp=1)
 
 
-@unittest.skipUnless(hasattr(lib, "snowllm_gather_embedding_packed_q6_k"), "requires packed Q6_K lookup")
+@unittest.skipUnless(hasattr(lib, "snowllm_gather_embedding_packed"), "requires packed embedding lookup")
 class Gemma4ProjectionTest(unittest.TestCase):
     def test_router_prefill_plan_serves_shorter_cached_suffix(self):
         hidden, experts = 2816, 128
@@ -103,19 +103,21 @@ class Gemma4ProjectionTest(unittest.TestCase):
                 for a, b in zip(actual, expected):
                     self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
 
-    def test_tied_q6k_head_and_scaled_embedding(self):
+    def test_tied_head_and_scaled_embedding(self):
         generator = torch.Generator().manual_seed(44)
         vocab, hidden = 256, 512
-        raw = torch.randint(256, (vocab, hidden // 256, 210), generator=generator, dtype=torch.uint8)
-        raw[..., -2:].view(torch.float16).fill_(.003)
-        raw = raw.flatten()
-        ref = dequantize(raw, "Q6_K", vocab * hidden).reshape(vocab, hidden).float()
-        matrix = DenseMatrix(pack_kquant(raw.cuda(), 6, vocab, hidden), vocab, hidden, torch.float32)
         ids = torch.tensor([0, 177, 255, 35, 177])
         scale = hidden**.5
-        torch.testing.assert_close(matrix.lookup(ids.cuda(), scale).cpu(), ref[ids] * scale, rtol=0, atol=0)
         x = torch.randn(3, hidden, generator=generator).bfloat16()
-        output = matrix.linear(x.cuda()).cpu()
-        self.assertEqual(output.dtype, torch.float32)
-        expected = x.float() @ ref.T
-        self.assertLess((output - expected).norm().item(), expected.norm().item() * .004)
+        for name, fmt, block, size, scale_offset in (("Q6_K", 6, 256, 210, 208), ("Q8_0", 8, 32, 34, 0)):
+            with self.subTest(format=name):
+                raw = torch.randint(256, (vocab, hidden // block, size), generator=generator, dtype=torch.uint8)
+                raw[..., scale_offset:scale_offset+2].view(torch.float16).fill_(.003)
+                raw = raw.flatten()
+                ref = dequantize(raw, name, vocab * hidden).reshape(vocab, hidden).float()
+                matrix = DenseMatrix(pack_kquant(raw.cuda(), fmt, vocab, hidden), vocab, hidden, torch.float32)
+                torch.testing.assert_close(matrix.lookup(ids.cuda(), scale).cpu(), ref[ids] * scale, rtol=0, atol=0)
+                output = matrix.linear(x.cuda()).cpu()
+                self.assertEqual(output.dtype, torch.float32)
+                expected = x.float() @ ref.T
+                self.assertLess((output - expected).norm().item(), expected.norm().item() * .004)

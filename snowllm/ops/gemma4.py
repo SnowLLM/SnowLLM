@@ -137,8 +137,8 @@ def routed_experts(x, ids, coefficients, gate_up, down, cache=None):
     topk = ids.size(1)
     if columns != hidden or width % 2 or down.shape != (experts, hidden, intermediate):
         raise SnowLLMError("incompatible expert gate/up and down dimensions")
-    if gate_up.quant.name != "Q4_K" or down.quant.name not in ("Q5_0", "Q8_0"):
-        raise SnowLLMError("Gemma 4 requires Q4_K gate/up and Q5_0 or Q8_0 down experts")
+    if gate_up.quant.name != "Q4_K" or down.quant.name not in ("Q5_0", "Q5_1", "Q8_0"):
+        raise SnowLLMError("Gemma 4 requires Q4_K gate/up and Q5_0, Q5_1 or Q8_0 down experts")
     _chk(x, "expert input", torch.bfloat16, tokens, hidden)
     _chk(ids, "expert IDs", torch.int32, tokens, topk)
     for weight in (gate_up, down):
