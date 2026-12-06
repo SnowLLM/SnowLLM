@@ -64,3 +64,7 @@ class Qwen4ExpModel(nn.Module):
 
 class Qwen4ExpForConditionalGeneration(Qwen3_5MoeForCausalLM):
     ple_table: object = None
+
+
+class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    pass

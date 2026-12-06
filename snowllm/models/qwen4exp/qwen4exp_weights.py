@@ -34,7 +34,7 @@ from .layers import (
     Qwen4ExpLinearAttention,
 )
 from .ple import PleTable
-from .qwen4exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel
+from .qwen4exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel, Qwen4MoeForConditionalGeneration
 from .qwen4exp_mtp import Qwen4ExpMTP
 
 PREFIX = "model.language_model."
@@ -267,7 +267,9 @@ def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
     head = HcHead(_hyper(w, PREFIX + "hyper_connection_mixer.", geo, False))
     model = Qwen4ExpModel(layers, VocabEmbedding(w.read(PREFIX + "embed_tokens.weight")),
                           head, inv_freq(cfg), geo)
-    m = Qwen4ExpForConditionalGeneration(model, lm_head, cfg, geo, mtp)
+    model_cls = (Qwen4MoeForConditionalGeneration if cfg.get("model_type") == "qwen4_moe_text"
+                 else Qwen4ExpForConditionalGeneration)
+    m = model_cls(model, lm_head, cfg, geo, mtp)
     m.ple_table = PleTable(w.rd.gguf, geo)
     return m
 
