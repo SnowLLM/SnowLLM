@@ -1,6 +1,17 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.2 — 2026-12-06
+
+- Load Unsloth’s Gemma 4 26B-A4B IT `UD-Q4_K_M` GGUF with Q5_1 routed experts and a shared Q8_0 token embedding and output head.
+  支持加载 Unsloth 的 Gemma 4 26B-A4B IT `UD-Q4_K_M` GGUF，包括 Q5_1 路由专家和输入嵌入与输出头共用的 Q8_0 权重。
+- Load model weights with Linux native AIO when io_uring is unavailable, including under the default Docker and Podman seccomp profiles.
+  Linux 上无法使用 io_uring 时，改用原生 AIO 读取权重，支持 Docker 和 Podman 的默认 seccomp 配置。
+- Improve prefill with routed experts on disk, including mixed-quantization experts on Qwen3.8 Flash Next. Gemma 4 26B-A4B IT also supports expert disk offload. The Web UI can place expert caches on multiple SSDs.
+  提升路由专家磁盘卸载时的 prefill 吞吐，覆盖 Qwen3.8 Flash Next 混合量化专家，并支持 Gemma 4 26B-A4B IT 的专家磁盘卸载。Web UI 可配置多块 SSD 存放专家缓存。
+- Select a v3 model catalogue in the Web UI and distinguish Qwen4-35B-A3B and Qwen3.8 Flash Next in model usage reports.
+  Web UI 支持选择 v3 模型目录，模型使用统计可区分 Qwen4-35B-A3B 和 Qwen3.8 Flash Next。
+
 ## 0.4.2.dev2 — 2026-12-06
 
 - On Linux, SnowLLM falls back to native AIO for weight reads when io_uring is unavailable, including under the default Docker and Podman seccomp profiles.
