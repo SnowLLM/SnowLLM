@@ -5,7 +5,7 @@
   "type": "gemma",
   "family": "Gemma",
   "serve_as": "Gemma-4-26B-A4B-it",
-  "bundled_only": true,
+  "requires": "0.4.1",
   "recommended": {"mode": "fixed", "preset": "q4-k-m"},
   "presets": {
     "q4-k-m": {

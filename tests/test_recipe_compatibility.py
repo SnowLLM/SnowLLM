@@ -426,6 +426,9 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual({row.spec for row in qwen4_rows},
                              {'none', 'mtp', 'mtp-adaptive', 'mtp-adaptive-shortlist', 'dflash2'})
             self.assertEqual({row.requires for row in qwen4_rows}, {'0.4.1'})
+            gemma_rows = [row for row in public if row.raw.get('model_id') == 'gemma-4-26b-a4b-it']
+            self.assertEqual({row.spec for row in gemma_rows}, {'none', 'mtp', 'mtp-adaptive'})
+            self.assertEqual({row.requires for row in gemma_rows}, {'0.4.1'})
             self.assertEqual(qwen4['bytes'], entries[qwen4['id']].bytes)
             self.assertEqual(qwen4['family'], 'Qwen')
             for model in feed.get('models', []):
