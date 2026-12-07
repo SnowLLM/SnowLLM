@@ -31,6 +31,7 @@ snowllm unload
 ## Browser interface
 
 - **Overview:** check the engine, resident models, and current task. Open **Load model** to configure one or more models, then use **View submitted load task** to follow the operation.
+- If a selected recipe has missing files, choose **Download** in the load dialog. Once the download finishes, choose **Load model** to use the settings you entered.
 - **Models:** download recipes, keep multiple checkpoints loaded, choose a default model, save per-model load settings and manage storage. Downloads show progress and can resume after stopping. Each load card has **Copy CLI command** to copy a shell command for loading that model into the current Web UI service with its selected settings.
 - **Chat:** each browser-local session keeps its model, draft and sampling settings. Switch, export or delete conversations in the sidebar. In smaller windows, open **History** in the chat header. Replies keep generating when you switch sessions and can be stopped individually. Retry from the last message after a failure or interruption. Regeneration keeps the previous answer until a replacement finishes. Use the **Thinking** dropdown below the message input to choose a mode supported by the model. Open **Settings** in the chat header for sampling and response metrics.
 - **Language:** English and Simplified Chinese follow the browser language; select manually in Settings.

@@ -32,6 +32,7 @@
       <p id="model-error-detail"></p>
       <p id="model-error-hint" hidden></p>
       <div class="load-error-actions">
+        <button id="download-missing-model" class="button primary" hidden data-i18n="Download">Download</button>
         <button id="adjust-load-settings" class="button secondary"><span data-i18n="Adjust inference settings">Adjust inference settings</span></button>
         <button id="load-error-logs" class="button secondary"><span data-i18n="View logs">View logs</span></button>
       </div>
@@ -108,7 +109,7 @@
         <div class="load-model-heading"><h3 data-role="load-title"></h3><div class="load-model-tools"><label data-for="load-target" data-i18n="Execution target">Execution target</label><select data-field="load-target"><option value="gpu">GPU</option><option value="npu">NPU</option></select><button type="button" class="button secondary danger" data-field="remove-model" data-i18n="Remove">Remove</button></div></div>
         <p data-field="npu-load-hint" class="field-hint" hidden data-i18n="NPU backend integration is pending; dedicated NPU weights are required.">NPU backend integration is pending; dedicated NPU weights are required.</p>
         <div class="segmented" role="group" aria-label="Model source" data-i18n-aria-label="Model source"><button type="button" class="selected" data-source="recipe"><span data-i18n="Recipe">Recipe</span></button><button type="button" data-source="path"><span data-i18n="Local path">Local path</span></button></div>
-        <div data-field="recipe-input"><label data-for="load-model"><span data-i18n="Model">Model</span></label><select data-field="load-model"></select><label data-for="load-recipe"><span data-i18n="Preset">Preset</span></label><select data-field="load-recipe"><option value="" data-i18n="Loading recipes…">Loading recipes…</option></select><p data-field="recipe-description" class="field-hint"></p></div>
+        <div data-field="recipe-input"><label data-for="load-model"><span data-i18n="Model">Model</span></label><select data-field="load-model"></select><label data-for="load-recipe"><span data-i18n="Preset">Preset</span></label><select data-field="load-recipe"><option value="" data-i18n="Loading recipes…">Loading recipes…</option></select><p data-field="recipe-description" class="field-hint" role="status"></p><button type="button" data-field="download-recipe" class="button secondary" hidden data-i18n="Download">Download</button></div>
         <div data-field="path-input" hidden><label data-for="load-path"><span data-i18n="Checkpoint directory">Checkpoint directory</span></label><div class="input-action"><input data-field="load-path" placeholder="/path/to/model or C:\Models\Qwen"><button type="button" data-field="browse-model" class="button secondary"><span data-i18n="Browse">Browse</span></button></div><label data-for="local-model"><span data-i18n="Local model">Local model</span></label><select data-field="local-model"><option value="" data-i18n="Choose a local model…">Choose a local model…</option></select></div>
         <fieldset class="preset-overrides">
           <legend data-field="override-title" data-i18n="Preset overrides" hidden>Preset overrides</legend>

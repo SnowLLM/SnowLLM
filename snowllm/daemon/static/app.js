@@ -21,7 +21,7 @@ const pages = {workspace: 'Overview', models: 'Models', chat: 'Chat', benchmark:
 let bundleCatalog = false;
 let toastTimer, directoryTarget = '', directoryData = null;
 let directoryRequest = 0;
-let polling = false, catalogLoading = false, modelRoot = null, lastDownloadExit = null;
+let polling = false, catalogLoading = false, modelRoot = null, finishedDownloadPid = null;
 let catalogRequest = 0;
 let logRequest = 0;
 let savedRoot;
@@ -182,6 +182,7 @@ function addLoadCard(selection = null) {
     selectLoadModel(card);
   }));
   const fields = card.fields;
+  fields['download-recipe'].addEventListener('click', () => action(fields['download-recipe'], () => startDownload(loadKey(card))));
   fields['load-model'].addEventListener('change', () => {
     renderPresetOptions(card);
     selectLoadModel(card);
@@ -335,11 +336,27 @@ function adjustLoadSettings(pending) {
   return cards[Math.max(0, pending.findIndex(entry => entry.state === 'failed'))];
 }
 async function submitLoad(body) {
+  for (const item of body.models || [body]) {
+    const recipe = recipes.find(row => row.id === item.model);
+    if (!recipe || recipe.loadable !== false) continue;
+    if (!recipe.servable) throw new Error(recipe.requires ? t('Requires {0}', recipe.requires) : t('Coming soon'));
+    if (recipe.repo === 'TBD') throw new Error(t('Local weights only'));
+    if (status?.download?.exit_code === null) throw new Error(t('Downloading {0}', status.download.recipe));
+    if (window.confirm(t('Download the missing files for {0}? You can load the model when the download finishes.', recipe.id))) {
+      await startDownload(recipe.id);
+    }
+    return false;
+  }
   const result = await post('/daemon/models/load', body);
   renderStatus(result);
   const link = $('load-task-link');
   link.hidden = !result.task_id;
   if (result.task_id) link.href = `#tasks/${result.task_id}`;
+  return true;
+}
+async function startDownload(recipe) {
+  renderStatus(await post('/daemon/pull', {recipe}));
+  toast(t('Downloading {0}', recipe));
 }
 function renderLoadAdvice(notice) {
   if (!notice || seenLoadAdvice === notice.id) return;
@@ -533,6 +550,11 @@ function renderLoadError(next) {
   const banner = $('model-error');
   banner.hidden = !next.error;
   $('adjust-load-settings').hidden = !next.last_load;
+  const missing = next.error?.match(/Run `snowllm pull ((?:b\/)?[a-z0-9][a-z0-9.:=_-]*)` to download it\./i)?.[1];
+  const download = $('download-missing-model');
+  download.hidden = !missing || recipes.some(row => row.id === missing && (row.loadable || row.repo === 'TBD' || !row.servable));
+  if (missing) download.dataset.download = missing;
+  else delete download.dataset.download;
   const stopped = next.models?.some(row => row.state === 'skipped' && row.blocked_by);
   const title = stopped ? t('Batch loading stopped after a model failed')
     : next.error_kind === 'capacity' ? t('Not enough memory for these settings') : t('Model failed to load or stopped');
@@ -757,9 +779,12 @@ function renderStatus(next) {
     }
     $('download-state').textContent = download.exit_code === null ? t("Downloading \u00b7 view output for transfer progress") : download.exit_code === 0 ? t("Download complete \u00b7 verified and ready") : t("Download stopped or failed (exit {0}). View output for details; a new download resumes partial files.", download.exit_code);
     $('cancel-download').hidden = download.exit_code !== null;
-    if (download.exit_code !== null && lastDownloadExit === null) refreshCatalog(false);
-    lastDownloadExit = download.exit_code;
-  } else lastDownloadExit = null;
+    if (download.exit_code !== null && finishedDownloadPid !== download.pid) {
+      finishedDownloadPid = download.pid;
+      refreshCatalog(false, true);
+    } else if (download.exit_code === null) finishedDownloadPid = null;
+  }
+  loadCards.forEach(renderLoadAvailability);
   const storageKey = JSON.stringify(next.models_dirs || [next.models_dir]);
   if (modelRoot !== storageKey) { modelRoot = storageKey; refreshCatalog(false); storageSpace(); }
   const signature = JSON.stringify((next.models || []).map(row => [row.id, row.instance, row.state]));
@@ -1255,7 +1280,7 @@ function renderRecipeDetails(card, recipe, preset, method, precision, vision) {
   }
   const download = element('button', `button ${recipe.loadable ? 'secondary' : 'primary'}`, recipe.loadable ? t("Update files") : t("Download"));
   download.dataset.download = recipe.id;
-  download.addEventListener('click', () => action(download, async () => { renderStatus(await post('/daemon/pull', { recipe: recipe.id })); toast(t("Downloading {0}", recipe.id)); }));
+  download.addEventListener('click', () => action(download, () => startDownload(recipe.id)));
   buttons.append(download); footer.append(buttons); card.append(footer);
 }
 function renderLocal() {
@@ -1397,6 +1422,30 @@ function renderSpecFields(card, recipe, defaults, saved) {
     card.specInputs[key] = input;
   }
 }
+function renderLoadAvailability(card) {
+  const recipe = card.source === 'recipe' && recipes.find(row => row.id === loadKey(card));
+  const download = recipe && status?.download?.recipe === recipe.id ? status.download : null;
+  const button = card.fields['download-recipe'];
+  button.hidden = !recipe || recipe.loadable || !recipe.servable || recipe.repo === 'TBD';
+  if (!button.hidden) {
+    button.dataset.download = recipe.id;
+    button.disabled = !status || !$('connection-banner').hidden || Boolean(status.benchmark) || status.download?.exit_code === null;
+  } else delete button.dataset.download;
+  let hint = '';
+  if (recipe) {
+    if (download?.exit_code === null) {
+      hint = t('Downloading {0}', recipe.id);
+      const progress = download.progress;
+      if (progress?.total_bytes > 0) hint += ` · ${Math.min(100, 100 * progress.done_bytes / progress.total_bytes).toFixed(1)}%`;
+    }
+    else if (recipe.loadable) hint = t('Local copy available.');
+    else if (recipe.repo === 'TBD') hint = t('Local weights only');
+    else if (download?.exit_code) hint = t('Download stopped or failed (exit {0}). View output for details; a new download resumes partial files.', download.exit_code);
+    else hint = t(recipe.partial ? 'Partial copy' : 'Not downloaded') + (recipe.bytes ? ' · ' + bytes(recipe.bytes) : '');
+  }
+  const description = card.fields['recipe-description'];
+  if (description.textContent !== hint) description.textContent = hint;
+}
 function renderLoadHints(card, saved) {
   const fields = card.fields;
   const recipe = card.source === 'recipe' ? recipes.find(row => row.id === loadKey(card)) : null;
@@ -1417,8 +1466,7 @@ function renderLoadHints(card, saved) {
   fields['draft-checkpoint'].textContent = checkpoint ? t('Draft checkpoint · {0}',
     checkpoint.replace(/^@model(?=\/|$)/, () => recipe.path || '@model')) : '';
   fields['load-recipe'].classList.toggle('local-selected', Boolean(recipe?.loadable));
-  fields['recipe-description'].textContent = recipe ? t(recipe.loadable ? 'Local copy available.'
-    : recipe.repo === 'TBD' ? 'Local weights only' : 'Download this recipe from Models before loading.') : '';
+  renderLoadAvailability(card);
   fields['context-length'].placeholder = defaults.max_model_len ?? '';
   fields['max-num-seqs'].placeholder = defaults.max_num_seqs ?? '';
   fields['max-num-batched-tokens'].placeholder = defaults.max_num_batched_tokens ?? '';
@@ -1751,8 +1799,7 @@ $('retry-load').addEventListener('click', () => action($('retry-load'), async ()
   const {model, options, id, target, models} = status.last_load;
   const remaining = models && pendingBatchLoads(models, status.models || []).map(entry => entry.item);
   if (remaining && !remaining.length) throw new Error(t('All listed models are already loaded.'));
-  await submitLoad(remaining ? {models: remaining} : {model, options, id, target});
-  toast(t('Load task submitted'));
+  if (await submitLoad(remaining ? {models: remaining} : {model, options, id, target})) toast(t('Load task submitted'));
 }));
 $('dismiss-load-advice').addEventListener('click', () => { $('load-advice').hidden = true; });
 $('model-search').addEventListener('input', renderRecipes); $('installed-only').addEventListener('change', renderRecipes);
@@ -1780,6 +1827,10 @@ $('adjust-load-settings').addEventListener('click', () => {
   openModelLoader(field);
 });
 $('load-error-logs').addEventListener('click', () => action($('load-error-logs'), () => showLogs('inference')));
+$('download-missing-model').addEventListener('click', event => {
+  const button = event.currentTarget;
+  action(button, () => startDownload(button.dataset.download));
+});
 $('load-form').addEventListener('submit', async event => {
   event.preventDefault();
   if ($('load-button').disabled) return;
@@ -1793,7 +1844,7 @@ $('load-form').addEventListener('submit', async event => {
     if (new Set(ids).size !== ids.length) throw new Error(t('Each model needs a unique model ID.'));
     loadCards.forEach(card => saveLoadSettings(card, false));
     submittingLoad = true; controls();
-    await submitLoad({models});
+    if (!await submitLoad({models})) return;
     loadCards.forEach(card => { card.restored = false; });
     $('load-dialog').close();
     if (!$('load-task-link').hidden) $('load-task-link').focus();

@@ -516,3 +516,31 @@ test('vision selection follows the draft and the resolved recipe is the load key
   assert.equal(vision.options.length, 0);
   assert.equal(context.loadKey(card), 'text-only');
 });
+
+test('missing recipe files prompt before a batch load and download the selected configuration', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const row = {id: 'b/example:mtp:vision=bf16', loadable: false, servable: true};
+  const batch = {models: [{model: '/local/checkpoint'}, {model: row.id, options: ['--num-spec', '3']}]};
+  const requests = [];
+  const context = vm.createContext({recipes: [row], status: {}, window: {confirm: () => false},
+    post: async (path, body) => { requests.push([path, body]); return {}; },
+    renderStatus() {}, toast() {}, t: key => key, $: () => ({})});
+  vm.runInContext(app.slice(app.indexOf('async function submitLoad('), app.indexOf('function renderLoadAdvice(')), context);
+  assert.equal(await context.submitLoad(batch), false);
+  assert.equal(requests.length, 0);
+  context.window.confirm = () => true;
+  assert.equal(await context.submitLoad(batch), false);
+  assert.equal(requests[0][0], '/daemon/pull');
+  assert.equal(requests[0][1].recipe, row.id);
+  context.status.download = {recipe: row.id, exit_code: null};
+  await assert.rejects(context.submitLoad(batch), /Downloading/);
+  assert.equal(requests.length, 1);
+  row.loadable = true;
+  context.status.download.exit_code = 0;
+  assert.equal(await context.submitLoad(batch), true);
+  assert.deepEqual(requests[1], ['/daemon/models/load', batch]);
+  row.loadable = false;
+  row.repo = 'TBD';
+  await assert.rejects(context.submitLoad(batch), /Local weights only/);
+  assert.equal(requests.length, 2);
+});

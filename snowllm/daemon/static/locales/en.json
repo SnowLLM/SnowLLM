@@ -254,7 +254,7 @@
   "Use checkpoint": "Use checkpoint",
   "No checkpoints found here. Download a recipe or choose another storage directory.": "No checkpoints found here. Download a recipe or choose another storage directory.",
   "Local copy available.": "Local copy available.",
-  "Download this recipe from Models before loading.": "Download this recipe from Models before loading.",
+  "Download the missing files for {0}? You can load the model when the download finishes.": "Download the missing files for {0}? You can load the model when the download finishes.",
   "Unavailable": "Unavailable",
   "No subdirectories.": "No subdirectories.",
   "Browser storage unavailable · this conversation is temporary": "Browser storage unavailable · this conversation is temporary",
