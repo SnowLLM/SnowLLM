@@ -5,7 +5,7 @@
   "type": "qwen35moe",
   "family": "Qwen",
   "serve_as": "Qwen4-35B-A3B",
-  "bundled_only": true,
+  "requires": "0.4.1",
   "recommended": {"mode": "fixed", "preset": "ud-q4-k-m"},
   "presets": {
     "ud-q4-k-m": {

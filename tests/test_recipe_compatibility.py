@@ -311,7 +311,6 @@ class RecipeCompatibilityTests(unittest.TestCase):
 
     def test_v3_requires_applies_to_presets_combinations_and_aliases(self):
         model = json.loads((ROOT / 'recipes-v3/qwen4-35b-a3b.json').read_text())
-        model.pop('bundled_only')
         variant = 'ud-q4-k-m'
         draft = 'mtp-adaptive-shortlist'
         model['requires'] = '0.4.1'
@@ -423,7 +422,10 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual(website['schema'], 3)
             self.assertEqual({row['id'] for row in website['recipes']}, entries.keys())
             qwen4 = next(row for row in website['recipes'] if row['id'] == 'b/qwen4-35b-a3b:ud-q4-k-m')
-            self.assertNotIn('qwen4-35b-a3b', public_ids)
+            qwen4_rows = [row for row in public if row.raw.get('model_id') == 'qwen4-35b-a3b']
+            self.assertEqual({row.spec for row in qwen4_rows},
+                             {'none', 'mtp', 'mtp-adaptive', 'mtp-adaptive-shortlist', 'dflash2'})
+            self.assertEqual({row.requires for row in qwen4_rows}, {'0.4.1'})
             self.assertEqual(qwen4['bytes'], entries[qwen4['id']].bytes)
             self.assertEqual(qwen4['family'], 'Qwen')
             for model in feed.get('models', []):
