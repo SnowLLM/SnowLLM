@@ -1,6 +1,13 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.3 — 2026-12-07
+
+- The online catalogue includes Qwen4-35B-A3B and Gemma 4 26B-A4B IT. Clients starting with 0.4.1 can select their recipes. Version 0.4.0 shows the required upgrade and continues to list compatible models.
+  在线目录新增 Qwen4-35B-A3B 和 Gemma 4 26B-A4B IT 配方。0.4.1 起可选用这些配方，0.4.0 会显示最低版本要求，其他兼容模型仍可使用。
+- Download missing recipe files directly from the Web UI load dialog or the missing-model error banner. After the download finishes, load the model with the settings you entered.
+  Web UI 加载窗口和缺少模型文件的错误提示都提供下载入口。下载完成后可沿用已填写的设置加载模型。
+
 ## 0.4.2 — 2026-12-06
 
 - Load Unsloth’s Gemma 4 26B-A4B IT `UD-Q4_K_M` GGUF with Q5_1 routed experts and a shared Q8_0 token embedding and output head.
