@@ -80,6 +80,8 @@ downloads directly into that checkpoint directory, overriding the list.
 | 0.3.15–0.3.x | `https://snowllm.dev/recipe-v2.json` |
 | 0.4.0.dev1+ | `https://snowllm.dev/recipe-v3.json` |
 
+A v3 recipe can set a minimum SnowLLM version, such as `"requires": "0.4.1"`, on a model, variant, draft method, preset or legacy alias. Each configuration inherits the highest minimum that applies to it. If only one draft method needs a newer client, set `requires` on its entry in `specs`. With the generated online catalogue, older clients can show the required upgrade for that configuration and continue to use compatible entries.
+
 Version 0.3.15 automatically switches saved default URLs to the new catalogue; custom URLs are preserved. On older clients, run `snowllm recipes --refresh` to clear catalogue errors caused by cached data.
 
 A future release will remove compatibility with 0.3.13 and earlier. Upgrade to 0.3.15 or later.

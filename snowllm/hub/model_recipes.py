@@ -6,6 +6,10 @@ from pathlib import Path
 from ..errors import SnowLLMError
 
 
+def version(v: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", v)[:3])
+
+
 def system_memory_gib():
     from .._platform import WINDOWS, host_total
     if WINDOWS:
@@ -95,7 +99,10 @@ def expand(model):
                    defaults={k: value for k, value in defaults.items() if value is not None})
         for source in (s, preset):
             raw.update({k: source[k] for k in ('summary', 'note') if k in source})
-        raw.update({k: alias[k] for k in ('priority', 'status', 'requires') if k in alias})
+        raw.update({k: alias[k] for k in ('priority', 'status') if k in alias})
+        requirements = [str(source['requires']) for source in (model, v, s, preset, alias) if 'requires' in source]
+        if requirements:
+            raw['requires'] = max(requirements, key=version)
         heads = model.get('vision_heads', {}).get(v.get('source'))
         if heads:
             for key, head in heads.items():

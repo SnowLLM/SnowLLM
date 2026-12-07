@@ -24,7 +24,7 @@ from ..config import models_directory, models_directories, recipes_source
 from ..errors import SnowLLMError
 from .._version import __version__
 from ..defaults import DEFAULT_CONTEXT_TARGET, DEFAULT_MAX_NUM_SEQS
-from .model_recipes import expand, recommended
+from .model_recipes import expand, recommended, version
 from .download import DEFAULT_JOBS, PART_SUFFIX, USER_AGENT, Blob, fetch, held, human
 
 from ..config import DEFAULT_RECIPES_URL
@@ -205,10 +205,6 @@ class Recipe:
     def source(self) -> str:
         named = list(dict.fromkeys(str(s) for s in self.sources))
         return " + ".join(named) if named else "snowllm.dev"
-
-
-def version(v: str) -> tuple[int, ...]:
-    return tuple(int(n) for n in re.findall(r"\d+", v)[:3])
 
 
 def recipe_rank(raw: dict, client: str) -> tuple:

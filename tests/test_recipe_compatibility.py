@@ -309,6 +309,37 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, "not a recipe's to set"):
             recipes.Recipe(recipe(defaults={'future_option': True}))
 
+    def test_v3_requires_applies_to_presets_combinations_and_aliases(self):
+        model = json.loads((ROOT / 'recipes-v3/qwen4-35b-a3b.json').read_text())
+        model.pop('bundled_only')
+        variant = 'ud-q4-k-m'
+        draft = 'mtp-adaptive-shortlist'
+        model['requires'] = '0.4.1'
+        model['variants'][variant]['requires'] = '0.4.2'
+        model['presets'][variant]['requires'] = '0.4.3'
+        model['specs'][draft].update(requires='0.4.10', defaults={'future_option': True})
+        model['legacy_ids'] = {
+            'legacy-preset': {'preset': variant, 'requires': '0.4.1'},
+            'legacy-draft': {'variant': variant, 'spec': draft, 'requires': '0.4.9'},
+        }
+        model_id = model['id']
+        feed = builder.public_catalogue([model])
+        self.assertNotIn('models', feed)  # Released clients prefer models when both forms are present.
+        with patch.object(recipes, '__version__', '0.4.3'):
+            for payload in ({'models': [model]}, feed):
+                book = recipes._catalogue(payload, 'test')
+                for name, minimum, servable in (
+                    (f'{model_id}:{variant}', '0.4.3', True),
+                    (f'{model_id}:{variant}:mtp-adaptive', '0.4.2', True),
+                    (f'{model_id}:{variant}:{draft}', '0.4.10', False),
+                    ('legacy-preset', '0.4.3', True),
+                    ('legacy-draft', '0.4.10', False),
+                ):
+                    entry = recipes.find(name, book)
+                    self.assertEqual((entry.requires, entry.servable), (minimum, servable))
+        model['requires'] = '1.0.0'
+        self.assertTrue(all(row['requires'] == '1.0.0' for row in recipes.expand(model)))
+
     def test_incompatible_catalogue_schema_has_an_upgrade_message(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'recipes.json'
@@ -381,29 +412,29 @@ class RecipeCompatibilityTests(unittest.TestCase):
             with patch.object(builder, 'OUT', path), patch('sys.argv', ['build-recipes.py']):
                 builder.main()
             current = json.loads(path.read_text())
-            models = json.loads(path.with_name('recipe-v3.json').read_text())['models']
+            feed = json.loads(path.with_name('recipe-v3.json').read_text())
+            public = recipes._catalogue(feed, 'test')
+            public_ids = {row.raw['model_id'] for row in public if 'model_id' in row.raw}
             bundled = [json.loads(path.read_text()) for path in (ROOT / 'recipes-v3').glob('*.json')]
-            self.assertEqual({model['id'] for model in models},
-                             {model['id'] for model in bundled if not model.get('bundled_only')})
+            self.assertEqual(public_ids, {model['id'] for model in bundled if not model.get('bundled_only')})
             website = json.loads(path.with_name('recipe-catalogue-v3.json').read_text())
             entries = {row.ref: row for row in recipes.catalogue(bundle=True)
                        if 'model_id' in row.raw and row.repo != 'TBD'}
             self.assertEqual(website['schema'], 3)
             self.assertEqual({row['id'] for row in website['recipes']}, entries.keys())
             qwen4 = next(row for row in website['recipes'] if row['id'] == 'b/qwen4-35b-a3b:ud-q4-k-m')
-            self.assertNotIn('qwen4-35b-a3b', {model['id'] for model in models})
+            self.assertNotIn('qwen4-35b-a3b', public_ids)
             self.assertEqual(qwen4['bytes'], entries[qwen4['id']].bytes)
             self.assertEqual(qwen4['family'], 'Qwen')
-            for model in models:
+            for model in feed.get('models', []):
                 for preset in model['presets'].values():
                     self.assertIn(preset['draft'], model['variants'][preset['variant']]['specs'])
-            flash = next(m for m in models if m['id'] == 'qwen3.8-flash-next')
+            prefix = 'qwen3.8-flash-next:'
             for name in ('dflash2', 'dflash2-san-digital'):
-                spec = flash['specs'][name]
-                self.assertEqual(spec['sources'], [spec['checkpoint']])
-                self.assertEqual(spec['defaults']['dflash'], '@model/' + flash['sources'][spec['checkpoint']]['subdir'])
-            self.assertIn('dflash2', flash['variants']['ud-iq4-xs-ud3.1']['specs'])
-            self.assertNotIn('mtp-adaptive', flash['variants']['q4-fast']['specs'])
+                entry = recipes.find(prefix + 'ud-iq4-xs-ud3.1:' + name, public)
+                self.assertEqual(entry.sources[-1].subdir, name)
+                self.assertEqual(entry.defaults['dflash'], '@model/' + name)
+            self.assertNotIn(prefix + 'q4-fast:mtp-adaptive', {row.id for row in public})
             old = json.loads((path.parent / 'recipes/0.3.13.json').read_text())
             self.assertEqual(current['schema'], 2)
             self.assertEqual(old['schema'], 1)

@@ -11,7 +11,7 @@ from datetime import date
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from snowllm.hub.model_recipes import draft_specs, variant_specs
+from snowllm.hub.model_recipes import draft_specs, expand, variant_specs
 from snowllm.hub.recipes import RECIPE_TYPES, SCHEMA, SETTABLE, _catalogue, recipe_rank, version as parts
 
 SOURCE = ROOT / "recipes"
@@ -293,6 +293,19 @@ def sizes(book: list[dict]) -> None:
         print(f"  {r['id']:<28} {n / 2 ** 30:8.1f} GiB  (was {(was or 0) / 2 ** 30:.1f})")
 
 
+def public_catalogue(models: list[dict]) -> dict:
+    public_models = [model for model in models if not model.get('bundled_only')]
+    entries = [row for model in public_models for row in expand(model)]
+    # Released v3 clients only retain requires on flat entries and legacy aliases.
+    if any('model_id' in row and 'requires' in row for row in entries):
+        return {"schema": SCHEMA, "recipes": entries}
+    for model in public_models:
+        model['specs'] = draft_specs(model)
+        for variant in model['variants'].values():
+            variant['specs'] = variant_specs(model['specs'], variant)
+    return {"schema": SCHEMA, "models": public_models}
+
+
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument("--check", action="store_true")
@@ -325,13 +338,7 @@ def main() -> None:
         for src in r.get("sources", ()):
             src["url"] = url_of(src["repo"], src.get("revision", "main"))
     stamp = updated()
-    # Released v3 clients read the effective list directly from each variant.
-    public_models = [model for model in models if not model.get('bundled_only')]
-    for model in public_models:
-        model['specs'] = draft_specs(model)
-        for variant in model['variants'].values():
-            variant['specs'] = variant_specs(model['specs'], variant)
-    OUT.with_name("recipe-v3.json").write_text(json.dumps({"schema": SCHEMA, "models": public_models}, indent=2) + "\n")
+    OUT.with_name("recipe-v3.json").write_text(json.dumps(public_catalogue(models), indent=2) + "\n")
     (OUT.parent / "recipe-catalogue-v3.json").write_text(json.dumps(website_v3(rows), indent=2) + "\n")
     OUT.write_text(json.dumps({"schema": 2, "version": VERSION, "updated": stamp,
                                "recipe_types": RECIPE_TYPES, "recipes": book}, indent=2) + "\n")
