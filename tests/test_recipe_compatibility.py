@@ -177,6 +177,8 @@ class RecipeCompatibilityTests(unittest.TestCase):
             ('qwen3.8-flash-next', 96, 'q3-mtp-adaptive'),
             ('minicpm-v-4.7-35b-a3b', 64, 'q4-k-m-dspark'),
             ('minicpm-v-4.7-35b-a3b', 32, 'mix-q3gud-im-dspark-32g'),
+            ('gemma-4-26b-a4b-it', 64, 'q4-k-m:mtp-adaptive'),
+            ('qwen4-35b-a3b', 64, 'ud-q4-k-m:mtp-adaptive'),
             ('inkling-2-mini', 64, 'ud-q8-k-xl-dspark'),
             ('inkling-2-mini', 32, 'ud-q4-k-m-dspark'),
             ('lfm2.5-8b-a1b', 16, 'q4-k-m-dspark'),
@@ -187,7 +189,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'system RAM'):
             recipes.find('qwen3.8-flash-next', book, memory_gib=32)
         presets = [r for r in book if 'preset' in r.raw and r.spec != 'none']
-        self.assertEqual(len(presets), 26)
+        self.assertEqual(len(presets), 28)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
                 name = f'{variant}:{draft}'

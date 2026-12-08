@@ -16,6 +16,12 @@ class BundledRecipeTests(unittest.TestCase):
         book = recipes.catalogue(bundle=True)
         base = 'b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive'
         dense, shortlist = (recipes.find(name, book) for name in (base, base + '-shortlist'))
+        self.assertIs(recipes.find('b/qwen4-35b-a3b', book), dense)
+        flash = recipes.find('b/qwen3.8-flash-next:iq4-mtp-adaptive', book)
+        for recipe in (dense, shortlist):
+            self.assertEqual(recipe.raw['parameters'].keys(), flash.raw['parameters'].keys())
+            self.assertEqual(recipe.defaults['num_spec'], 31)
+            self.assertFalse({'max_num_seqs', 'max_model_len', 'max_num_batched_tokens'} & recipe.defaults.keys())
         self.assertEqual(shortlist.defaults, {**dense.defaults, 'mtp_head_shortlist': True})
         self.assertEqual(shortlist.path(Path('/models')), dense.path(Path('/models')))
         self.assertEqual(shortlist.raw['include'], dense.raw['include'])
@@ -54,6 +60,10 @@ class BundledRecipeTests(unittest.TestCase):
         for suffix, width, adaptive in (('', 0, False), (':mtp', 3, False), (':mtp-adaptive', 15, True)):
             recipe = recipes.find(base + suffix, book)
             image = recipes.find(base + suffix + ':vision=bf16', book)
+            self.assertTrue({'max_model_len', 'max_num_seqs', 'max_num_batched_tokens', 'kv_cache_dtype'}.isdisjoint(recipe.defaults))
+            if adaptive:
+                for key in ('mtp_adaptive', 'mtp_prompt_lookup', 'mtp_tool_draft'):
+                    self.assertEqual(recipe.raw['parameters'][key]['values'], [False, True])
             self.assertEqual(recipe.defaults['num_spec'], width)
             self.assertEqual(bool(recipe.defaults.get('mtp_adaptive')), adaptive)
             if width:
@@ -191,6 +201,21 @@ class BundledRecipeTests(unittest.TestCase):
             self.assertIsNone(args.max_host_mem_gib)
             self.assertEqual(args.max_model_len, 8192)
             self.assertTrue(args.dspark_adaptive)
+
+    def test_flash_next_dspark_enables_adaptive_verification_for_tool_drafting(self):
+        from snowllm.cli import prepare
+
+        book = recipes.catalogue(bundle=True)
+        entries = [r for r in book if r.raw.get('model_id') == 'qwen3.8-flash-next' and r.spec == 'dspark']
+        self.assertTrue(entries)
+        for recipe in entries:
+            with self.subTest(recipe=recipe.id):
+                self.assertEqual(recipe.raw['parameters']['dspark_adaptive']['values'], [False, True])
+                with patch.object(recipes, 'locate', return_value=(Path('/example'), recipe)), contextlib.redirect_stdout(io.StringIO()):
+                    _, args, _, _ = prepare([recipe.ref], managed=True)
+                    self.assertTrue(args.dspark_adaptive and args.mtp_tool_draft)
+                    _, args, _, _ = prepare([recipe.ref, '--no-dspark-adaptive'], managed=True)
+                    self.assertFalse(args.dspark_adaptive)
 
     def test_named_dflash_heads_apply_their_own_caps_in_the_cli(self):
         from snowllm.cli import prepare

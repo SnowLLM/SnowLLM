@@ -406,6 +406,7 @@
       "checkpoint": "dspark",
       "defaults": {
         "dflash_block": 7,
+        "dspark_adaptive": true,
         "mtp_prompt_lookup": true,
         "mtp_tool_draft": true
       },
@@ -416,6 +417,12 @@
             1,
             4,
             7
+          ]
+        },
+        "dspark_adaptive": {
+          "values": [
+            false,
+            true
           ]
         },
         "mtp_prompt_lookup": {

@@ -16,9 +16,9 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 
 | 模型 | 需要注意 |
 | --- | --- |
-| Qwen4-35B-A3B | 内置 UD-Q4_K_M 默认带 BF16 视觉头，不启用推测解码。可选自适应 MTP 或 Q8_0 DFlash2 草稿。两个 GGUF 分片应放在本地 SSD，供 PLE 按需读取。需要支持 Qwen4 的 SnowLLM-Kernels。 |
-| Qwen3.8 Flash Next | 默认推荐 UD3.1。已有 UD3 权重时请选对应的旧版配方。PLE 查找表应保留在本地 SSD。 |
-| Gemma 4 26B-A4B IT | Q4_K_M 默认是文本配置。用 `:vision=bf16` 启用图片输入，可与 `:mtp` 或 `:mtp-adaptive` 组合。两种 MTP 都使用独立 Q8_0 助手，默认分别提议 3 个或最多 15 个草稿 token。需要支持 Gemma 4 的 SnowLLM-Kernels。思考只有开启和关闭两种状态，`none` 关闭，其他等级使用同一思考模式。 |
+| Qwen4-35B-A3B | 按模型名加载时默认使用 UD-Q4_K_M、BF16 视觉头和权重自带的自适应 MTP，上下文、并发数和 prefill chunk 继承引擎设置。Radeon 8060S 在 8K 输入下启用自适应 MTP 后，PG-19 的解码速度从 54.67 升至 64.78 tok/s，file-edit 从 55.70 升至 195.94 tok/s。显式选择 `ud-q4-k-m` 可关闭推测解码，也可另选 Q8_0 DFlash2。两个 GGUF 分片应放在本地 SSD，供 PLE 按需读取。需要支持 Qwen4 的 SnowLLM-Kernels。 |
+| Qwen3.8 Flash Next | 默认推荐 UD3.1。已有 UD3 权重时请选对应的旧版配方。PLE 查找表应保留在本地 SSD。选择 DSpark 时，配方启用自适应验证，利用草稿置信度头选择验证长度，并支持工具调用草稿。该草稿模型每轮最多提议 7 个 token。 |
+| Gemma 4 26B-A4B IT | 按模型名加载时使用文本模式，额外下载约 440 MiB 的 Q8_0 自适应 MTP 助手。上下文、并发数和 prefill chunk 继承引擎默认值。在 Radeon 8060S 的 8K 输入测试中，自适应 MTP 每轮最多提议 15 个 token，PG-19 解码从 54.77 提升到 61.86 tok/s，file-edit 从 54.77 提升到 216.50 tok/s。显式选 `:q4-k-m` 使用普通解码，选 `:q4-k-m:mtp` 使用固定 3 个草稿 token。追加 `:vision=bf16` 启用图片。思考支持开启和关闭。需要支持 Gemma 4 的 SnowLLM-Kernels。[性能测试](../development/benchmarks) |
 | DeepSeek V4 / V4.1 Flash | V4 Flash 0731 支持文本。V4.1 Flash 1017 可选 BF16 视觉头，匹配的 Engram 表应放在本地 SSD。 |
 | GLM-5.3-Flash | 默认文本，可选 BF16 视觉头。图片预处理需要提供 `Glm5NextImageProcessorPil` 的 Transformers。 |
 | Inkling 2 Mini | Q4 和 Q8 均有可接收单图、多图的视觉预设。DSpark 预设搭配 Q8_0 草稿。显存紧张时可试 `--no-dflash-adaptive --dflash-block 4`。 |
@@ -27,6 +27,8 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 | MinerU | `b/mineru-vlm` 只提供 VLM。完整文档解析使用 `b/mineru`，见 [MinerU 接入](../integrations/mineru)。 |
 
 Qwen4 的自适应 MTP 预设最多验证 31 个复制草稿 token，预测头逐个生成的草稿最多 7 个。需要降低快照显存占用时，可试 `--num-spec 7`。其他推测配置见[性能调优](../guides/performance#speculative-decoding)。
+
+Qwen4 支持在 `POST /v1/chat/completions` 的 `tools` 字段声明函数。默认 `tool_choice="auto"`，模型发起调用时，结果位于 `choices[0].message.tool_calls`。也可用 `"none"` 禁用工具。强制调用（`"required"` 或指定函数名）会返回 HTTP 400。关闭 MTP 时仍可调用工具，`--spec-tool-draft` 仅加速工具调用标记的生成。内置 WebUI 聊天页的请求不附带工具定义。
 
 ### 视觉头与内存 {#vision-heads-and-memory}
 
