@@ -6,7 +6,7 @@
   <title>SnowLLM</title>
   <link rel="icon" href="/ui/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/ui/style.css?v=7">
-  <script type="module" src="/ui/app.js?v=12"></script>
+  <script type="module" src="/ui/app.js?v=13"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -111,6 +111,8 @@
         <div class="segmented" role="group" aria-label="Model source" data-i18n-aria-label="Model source"><button type="button" class="selected" data-source="recipe"><span data-i18n="Recipe">Recipe</span></button><button type="button" data-source="path"><span data-i18n="Local path">Local path</span></button></div>
         <div data-field="recipe-input"><label data-for="load-model"><span data-i18n="Model">Model</span></label><select data-field="load-model"></select><label data-for="load-recipe"><span data-i18n="Preset">Preset</span></label><select data-field="load-recipe"><option value="" data-i18n="Loading recipes…">Loading recipes…</option></select><p data-field="recipe-description" class="field-hint" role="status"></p><button type="button" data-field="download-recipe" class="button secondary" hidden data-i18n="Download">Download</button></div>
         <div data-field="path-input" hidden><label data-for="load-path"><span data-i18n="Checkpoint directory">Checkpoint directory</span></label><div class="input-action"><input data-field="load-path" placeholder="/path/to/model or C:\Models\Qwen"><button type="button" data-field="browse-model" class="button secondary"><span data-i18n="Browse">Browse</span></button></div><label data-for="local-model"><span data-i18n="Local model">Local model</span></label><select data-field="local-model"><option value="" data-i18n="Choose a local model…">Choose a local model…</option></select></div>
+        <label data-for="served-model-name" data-i18n="API model name (optional)">API model name (optional)</label>
+        <input data-field="served-model-name" maxlength="256" placeholder="Defaults to the model name" data-i18n-placeholder="Defaults to the model name">
         <fieldset class="preset-overrides">
           <legend data-field="override-title" data-i18n="Preset overrides" hidden>Preset overrides</legend>
           <div data-field="precision-row" hidden><label data-for="load-precision" data-i18n="Weight precision">Weight precision</label><select data-field="load-precision"></select></div>
@@ -248,11 +250,35 @@
         <div class="chat-sampling-fields">
           <div>
             <label for="temperature" data-i18n="Temperature">Temperature</label>
-            <input id="temperature" type="number" min="0" max="2" step="any" placeholder="Model default" data-i18n-placeholder="Model default">
+            <input id="temperature" name="temperature" type="number" min="0" max="2" step="any" placeholder="Model default" data-i18n-placeholder="Model default">
           </div>
           <div>
             <label for="max-tokens" data-i18n="Max output tokens">Max output tokens</label>
             <input id="max-tokens" type="number" min="1" value="32768">
+          </div>
+          <div>
+            <label for="top-p">Top P</label>
+            <input id="top-p" name="top_p" type="number" min="0" max="1" step="any" placeholder="Model default" data-i18n-placeholder="Model default">
+          </div>
+          <div>
+            <label for="top-k">Top K</label>
+            <input id="top-k" name="top_k" type="number" min="-1" placeholder="Model default" data-i18n-placeholder="Model default">
+          </div>
+          <div>
+            <label for="presence-penalty" data-i18n="Presence penalty">Presence penalty</label>
+            <input id="presence-penalty" name="presence_penalty" type="number" min="-2" max="2" step="any" placeholder="0">
+          </div>
+          <div>
+            <label for="frequency-penalty" data-i18n="Frequency penalty">Frequency penalty</label>
+            <input id="frequency-penalty" name="frequency_penalty" type="number" min="-2" max="2" step="any" placeholder="0">
+          </div>
+          <div>
+            <label for="repetition-penalty" data-i18n="Repetition penalty">Repetition penalty</label>
+            <input id="repetition-penalty" name="repetition_penalty" type="number" min="0" step="any" placeholder="1">
+          </div>
+          <div>
+            <label for="no-repeat-ngram-size" data-i18n="No-repeat n-gram size">No-repeat n-gram size</label>
+            <input id="no-repeat-ngram-size" name="no_repeat_ngram_size" type="number" min="0" max="1024" placeholder="0">
           </div>
         </div>
         <dl class="runtime-list chat-response-stats">

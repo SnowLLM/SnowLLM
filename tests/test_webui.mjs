@@ -249,12 +249,16 @@ test('benchmark comparisons expose outdated, incomplete and mismatched measureme
 test('model load sends explicit spec overrides and inherits recipe defaults', async () => {
   const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
   const fields = Object.fromEntries(['context-length', 'gpu-budget', 'vision-placement', 'host-budget', 'disk-budget', 'weight-map', 'disk-expert-slots', 'kv-type', 'max-num-seqs',
-    'max-num-batched-tokens', 'load-target', 'load-id', 'extra-options'].map(id => [id, {value: ''}]));
+    'max-num-batched-tokens', 'load-target', 'load-id', 'served-model-name', 'extra-options'].map(id => [id, {value: ''}]));
   const specInputs = {mtp_prompt_lookup: {value: ''}, mtp_tool_draft: {value: ''}, dflash_block: {value: ''}};
   const context = vm.createContext({loadKey: () => 'model', parseOptions: () => []});
   vm.runInContext(app.slice(app.indexOf('const inferenceOptions'), app.indexOf('const loadFieldIds')) +
     app.slice(app.indexOf('function modelLoadRequest('), app.indexOf('function renderLoadCards(')), context);
   const options = () => Array.from(context.modelLoadRequest({fields, specInputs}).options);
+  assert.deepEqual(options(), []);
+  fields['served-model-name'].value = '  local/Qwen model  ';
+  assert.deepEqual(options(), ['--served-model-name=local/Qwen model']);
+  fields['served-model-name'].value = ' ';
   assert.deepEqual(options(), []);
   specInputs.mtp_prompt_lookup.value = 'off';
   specInputs.mtp_tool_draft.value = 'on';
@@ -308,6 +312,24 @@ test('adjusting a failed batch edits the failed and skipped requests in submissi
   const single = {...cards[1].request, options: ['--max-model-len', '8192', '--target', 'gpu']};
   assert.equal(context.adjustLoadSettings([{item: single}]), cards[1]);
   assert.deepEqual(loadCards, [cards[1]]);
+});
+
+test('restoring a load puts the primary API name in the form and preserves additional aliases', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const fields = {};
+  const card = {source: 'path', fields, specInputs: {}};
+  const context = vm.createContext({addLoadCard: () => card, updateTargetSettings() {}, loadKey: () => '/models/qwen', parseOptions});
+  vm.runInContext(app.slice(app.indexOf('const inferenceOptions'), app.indexOf('const specLabels')) +
+    app.slice(app.indexOf('function modelLoadRequest('), app.indexOf('function renderLoadCards(')) +
+    app.slice(app.indexOf('function restoreBatchCard('), app.indexOf('function adjustLoadSettings(')), context);
+  for (const id of vm.runInContext('loadFieldIds', context)) fields[id] = {value: ''};
+  context.restoreBatchCard({model: '/models/qwen', target: 'gpu', options: [
+    '--served-model-name', 'first alias', '--served-model-name=second=2',
+  ]});
+  assert.equal(fields['served-model-name'].value, 'first alias');
+  fields['served-model-name'].value = 'new alias';
+  assert.deepEqual(Array.from(context.modelLoadRequest(card).options),
+    ['--served-model-name=new alias', '--served-model-name=second=2']);
 });
 
 test('batch retry distinguishes implicit service names sharing the same checkpoint', async () => {

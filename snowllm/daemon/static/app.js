@@ -12,6 +12,7 @@ import { createTaskUI } from './tasks.js';
 import { renderMarkdown } from './markdown.js';
 
 const $ = (id) => document.getElementById(id);
+const samplingFields = document.querySelectorAll('.chat-sampling-fields input[name]');
 const stateLabels = () => ({ queued: t("Queued"), skipped: t("Not attempted"), unloading: t("Unloading"), idle: t("Idle"), draining: t("Finishing requests"), loading: t("Loading"), ready: t("Ready"), failed: t("Failed") });
 let savedRecipesUrl, savedLibraryPath, savedProfilerEnabled;
 let benchmarkUI = null;
@@ -41,7 +42,7 @@ const inferenceOptions = {'context-length': 'max-model-len', 'gpu-budget': 'max-
   'vision-placement': 'vision-placement', 'host-budget': 'max-host-mem', 'disk-budget': 'max-disk-offload',
   'weight-map': 'device-map', 'disk-expert-slots': 'disk-offload-gpu-cache-experts',
   'max-num-seqs': 'max-num-seqs', 'max-num-batched-tokens': 'max-num-batched-tokens', 'kv-type': 'kv-cache-dtype'};
-const loadFieldIds = ['load-id', 'load-target', ...Object.keys(inferenceOptions), 'extra-options'];
+const loadFieldIds = ['served-model-name', 'load-id', 'load-target', ...Object.keys(inferenceOptions), 'extra-options'];
 const specLabels = {num_spec: 'MTP depth', mtp_adaptive: 'Adaptive MTP', dflash: 'Draft checkpoint',
   dflash_block: 'Draft block size', dflash_p_min: 'Draft confidence threshold', dflash_adaptive: 'Adaptive verification',
   dspark_adaptive: 'Adaptive DSpark', mtp_window: 'Draft attention window', mtp_sinks: 'Attention sink tokens',
@@ -60,7 +61,7 @@ try {
 try {
   const saved = JSON.parse(localStorage.getItem('snowllm.conversation') || '{}');
   if (Array.isArray(saved.messages)) conversation = saved.messages.filter(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string').slice(-100);
-  $('temperature').value = typeof saved.temperature === 'string' ? saved.temperature : '';
+  restoreChatSampling(saved);
   $('max-tokens').value = typeof saved.maxTokens === 'string' ? saved.maxTokens : $('max-tokens').defaultValue;
   currentChatModel = typeof saved.model === 'string' ? saved.model : null;
   $('system-prompt').value = typeof saved.system === 'string' ? saved.system : '';
@@ -138,6 +139,8 @@ function modelLoadRequest(card) {
   if (!model && card.source === 'recipe' && fields['load-recipe'].value === manualPreset) throw new Error(t('Choose a weight precision…'));
   if (!model) throw new Error(t('Choose a recipe or enter a checkpoint directory.'));
   const options = [];
+  const servedName = fields['served-model-name'].value.trim();
+  if (servedName) options.push('--served-model-name=' + servedName);
   const preset = card.source === 'recipe' && recipes.find(row => row.id === fields['load-recipe'].value);
   if (card.source === 'recipe' && fields['load-recipe'].value === manualPreset) options.push('--no-recipe-preset');
   else if (preset?.inference && preset.id !== model) options.push('--recipe-preset', preset.preset);
@@ -284,6 +287,7 @@ function restoreBatchCard(item) {
   const inputs = new Map(Object.entries(inferenceOptions).map(([id, flag]) => ['--' + flag, fields[id]]));
   inputs.set('--max-ctx-len', fields['context-length']);
   inputs.set('--target', fields['load-target']);
+  inputs.set('--served-model-name', fields['served-model-name']);
   const switches = new Map();
   for (const [key, input] of Object.entries(card.specInputs)) {
     const flag = key.replaceAll('_', '-');
@@ -301,11 +305,13 @@ function restoreBatchCard(item) {
       continue;
     }
     const flag = equals < 0 ? arg : arg.slice(0, equals);
-    const input = inputs.get(flag);
+    const servedName = flag.startsWith('--ser') && '--served-model-name'.startsWith(flag);
+    const input = inputs.get(servedName ? '--served-model-name' : flag);
     const value = equals < 0 ? item.options[i + 1] : arg.slice(equals + 1);
-    if (input && !input.disabled && value && !value.startsWith('--')) {
+    if (input && !input.disabled && value && (equals >= 0 || !value.startsWith('--'))) {
       input.value = value;
       if (input.value === value) {
+        if (servedName) inputs.delete('--served-model-name'); // Keep additional aliases in the extra options.
         if (equals < 0) i++;
         continue;
       }
@@ -419,7 +425,7 @@ function selectSession(id) {
   currentChatModel = item?.model || null;
   $('chat-input').value = chatDrafts.get(sessionId) || '';
   $('system-prompt').value = item?.system || '';
-  $('temperature').value = item?.temperature || '';
+  restoreChatSampling(item);
   $('max-tokens').value = item?.maxTokens ?? $('max-tokens').defaultValue;
   preferredThinkingLevel = item?.thinkingLevel || '';
   updateThinkingLevels(); renderChatModels(); renderConversation(); saveConversation(); controls();
@@ -1526,10 +1532,30 @@ function saveChatDraft(value) {
   else chatDrafts.delete(sessionId);
   storeChatDrafts();
 }
+function restoreChatSampling(item) {
+  for (const input of samplingFields) input.value = item?.[input.name] ?? '';
+}
+function chatSamplingParameters() {
+  const payload = {};
+  const repetition = $('repetition-penalty');
+  repetition.setCustomValidity(repetition.valueAsNumber === 0 ? t('Repetition penalty must be greater than zero.') : '');
+  for (const input of [...samplingFields, $('max-tokens')]) {
+    if (!input.checkValidity()) {
+      $('chat-settings-dialog').showModal();
+      input.reportValidity();
+      return null;
+    }
+    if (!input.value) continue;
+    if (input.name === 'no_repeat_ngram_size') payload.vllm_xargs = {no_repeat_ngram_size: input.valueAsNumber};
+    else payload[input.name || 'max_tokens'] = input.valueAsNumber;
+  }
+  return payload;
+}
 function saveConversation() {
   const item = {id: sessionId, title: conversation.find(message => message.role === 'user')?.content.slice(0, 48) || '',
     messages: conversation.slice(-100), model: currentChatModel, system: $('system-prompt').value,
-    thinkingLevel: preferredThinkingLevel, temperature: $('temperature').value, maxTokens: $('max-tokens').value};
+    thinkingLevel: preferredThinkingLevel, maxTokens: $('max-tokens').value};
+  for (const input of samplingFields) item[input.name] = input.value;
   const index = sessions.findIndex(session => session.id === sessionId);
   if (index >= 0) sessions[index] = item; else sessions.push(item);
   sessions = sessions.filter((item, index) => activeChats.has(item.id) || index >= sessions.length - 50);
@@ -1647,6 +1673,8 @@ async function sendMessage(retrying = false) {
   const replyIndex = retrying ? chatRetryIndex() : conversation.length + 1;
   const text = $('chat-input').value.trim();
   if (replyIndex < 0 || (!retrying && !text)) return;
+  const sampling = chatSamplingParameters();
+  if (!sampling) return;
   currentChatModel = selectedModel();
   const runningSession = sessionId, runningConversation = conversation;
   const previous = conversation[replyIndex];
@@ -1671,9 +1699,7 @@ async function sendMessage(retrying = false) {
   const messages = conversation.slice(0, replyIndex).filter(message => message.role === 'user' || message.content)
     .map(({ role, content }) => ({ role, content }));
   if ($('system-prompt').value.trim()) messages.unshift({ role: 'system', content: $('system-prompt').value.trim() });
-  const payload = { model: currentChatModel, messages, stream: true, stream_options: { include_usage: true } };
-  if ($('max-tokens').value) payload.max_tokens = Number($('max-tokens').value);
-  if ($('temperature').value) payload.temperature = Number($('temperature').value);
+  const payload = { model: currentChatModel, messages, stream: true, stream_options: { include_usage: true }, ...sampling };
   let frame = null;
   try {
     Object.assign(payload, thinkingParameters($('thinking-level').value, selectedAlias()?.thinking));
@@ -1960,7 +1986,7 @@ $('export-chat').addEventListener('click', () => {
   const link = element('a'); link.href = url; link.download = `snowllm-chat-${new Date().toISOString().slice(0, 10)}.txt`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 chatAction.addEventListener('click', () => sendMessage(true));
-$('temperature').addEventListener('change', saveConversation);
+for (const input of samplingFields) input.addEventListener('change', saveConversation);
 $('max-tokens').addEventListener('change', saveConversation);
 $('system-prompt').addEventListener('change', saveConversation);
 $('thinking-level').addEventListener('change', event => { preferredThinkingLevel = event.target.value; saveConversation(); });
