@@ -3,6 +3,7 @@
 
 from collections import deque
 from dataclasses import replace
+from itertools import groupby
 from time import perf_counter
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,19 @@ if TYPE_CHECKING:
 
 def context_len(r: Request) -> int:
     return max(r.num_cached, r.num_prefilled) if r.prefilled else r.num_prefilled
+
+
+def _should_capture_depth(batch: int, depth: int) -> bool:
+    return batch == 1 or depth <= 7
+
+
+def spec_capture_shapes(decoder, max_num_seqs: int) -> list[DecodeShape]:
+    shapes = decoder.decode_shapes(max_num_seqs)
+    planned = []
+    for batch, group in groupby(shapes, key=lambda shape: shape.B):
+        eligible = [shape for shape in group if _should_capture_depth(batch, shape.T - 1)]
+        planned.extend(eligible or [DecodeShape(batch, 1)])
+    return planned
 
 
 class DSparkScheduling:
@@ -866,12 +880,15 @@ class DFlashDecoder(DSparkScheduling):
             self.draft.write_context(feat, pos, ops.resolve_slots(self.d_bt[:B], seq, cache,
                                     self.runner.block_size), **self._local_slots(B, seq, cache))
 
-    def _draft_shapes(self):
+    def _draft_shapes(self, *, capture=False):
+        widths = (self.block,)
+        if self.block_history is not None:
+            widths = (self.block, *range(2, self.block))
         for sampled in ((False, True) if self.geo.inkling else (False,)):
             for batch in range(1, self.runner.max_num_seqs + 1):
-                yield batch, sampled, self.block
-                if self.block_history is not None:
-                    for width in range(2, self.block):
+                for width in widths:
+                    depth = width if self.dspark else width - 1
+                    if not capture or _should_capture_depth(batch, depth):
                         yield batch, sampled, width
 
     def _sample_inkling(self, batch):
@@ -1086,7 +1103,7 @@ class DFlashDecoder(DSparkScheduling):
 
     def capture(self, runner: "GraphRunner") -> list[int]:
         blk = self.block
-        for B, sampled, width in (() if runner.budget.full else self._draft_shapes()):
+        for B, sampled, width in (() if runner.budget.full else self._draft_shapes(capture=True)):
             key = B, sampled, width
             if runner.budget.full:
                 break

@@ -106,6 +106,8 @@ These are planning ceilings, not OS-enforced allocation quotas. Allocator and gr
 | `--mtp-window` | `0` | Recent tokens visible to MTP; 0 uses full context. |
 | `--mtp-sinks` | `64` | Leading tokens retained with --mtp-window. |
 
+During startup, SnowLLM captures speculative graphs for batches of two or more requests up to seven draft tokens per request (eight target verification rows including the anchor). Single-request capture follows the configured depth. Wider batches can still run using eager execution when a matching graph is unavailable.
+
 ## Multimodal
 
 | Option | Default | Description |

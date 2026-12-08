@@ -106,6 +106,8 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | `--mtp-window` | `0` | MTP 可见的最近 token 数；`0` 使用完整上下文。 |
 | `--mtp-sinks` | `64` | 配合 --mtp-window 保留的开头 token 数。 |
 
+启动时，SnowLLM 为两个及以上请求的批次预抓推测解码图，每个请求最多覆盖 7 个草稿 token，加上锚点共 8 行验证。单请求按配置深度预抓。多请求运行时仍可使用更长草稿，缺少匹配图时直接执行（eager）。
+
 ## 多模态 {#multimodal}
 
 | 选项 | 默认值 | 说明 |

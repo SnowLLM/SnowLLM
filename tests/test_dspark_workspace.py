@@ -7,7 +7,7 @@ import torch
 
 import _harness
 from snowllm import ops
-from snowllm.engine.forward_context import Dsv4Walker
+from snowllm.engine.forward_context import DecodeShape, Dsv4Walker
 from snowllm.models.deepseek_v4.dspark import DSparkDraft, Workspace, weight_plan
 from snowllm.models.deepseek_v4.layers import RMSNorm
 from snowllm.models.deepseek_v4.v41 import Linear
@@ -30,7 +30,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
             ensure_capacity=lambda: events.append('placement'),
             capture=lambda shapes: events.append('capture') or [1],
             _discard_pools=lambda: None)
-        draft = SimpleNamespace(decode_shapes=lambda n: [object()], max_blocks_per_seq=2,
+        draft = SimpleNamespace(decode_shapes=lambda n: [DecodeShape(1, 1)], max_blocks_per_seq=2,
                                 capture=lambda r: None, cache_window=0)
 
         def build(engine, *args):

@@ -29,7 +29,7 @@ from .runner import (
 from .resources import DraftWorkspace, allocate_draft_pool, draft_pool_bytes, draft_table_blocks
 from .qwen_runner import QwenRunner
 from .sampler import Sampler
-from .spec_decode import SPEC_MAX_STEP_ROWS, DFlashDecoder, DSparkScheduling, SpecDecoder
+from .spec_decode import SPEC_MAX_STEP_ROWS, DFlashDecoder, DSparkScheduling, SpecDecoder, spec_capture_shapes
 
 MIN_PLE_FIRST_CHUNK = 128
 
@@ -548,7 +548,7 @@ class Engine:
             if self.runner.auto_yarn:
                 self._activate_rope(self.default_rope_factor)
 
-            shapes = (self.spec.decode_shapes(self.runner.max_num_seqs) if self.spec is not None
+            shapes = (spec_capture_shapes(self.spec, self.runner.max_num_seqs) if self.spec is not None
                       else plain_decode_shapes(self.runner.max_num_seqs))
             if not enforce_eager and isinstance(self.dflash, DFlashDecoder):
                 graph_bytes = self.dflash.probe_graph_bytes(self.runner, shapes)

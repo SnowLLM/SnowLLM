@@ -12,10 +12,58 @@ from snowllm.engine.dspark_decode import DSparkDecoder
 from snowllm.engine.qwen4exp_spec import Qwen4ExpSpecDecoder
 from snowllm.engine.request import Request, SamplingParams
 from snowllm.engine.sampler import Sampler
-from snowllm.engine.spec_decode import DFlashDecoder, SpecDecoder
+from snowllm.engine.spec_decode import DFlashDecoder, SpecDecoder, spec_capture_shapes
 
 
 class SpecTerminalTests(unittest.TestCase):
+    def test_batched_spec_graph_depth(self):
+        from snowllm.engine.gemma4_spec import Gemma4SpecDecoder
+        from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder
+
+        for kind in (SpecDecoder, Glm5NextSpecDecoder, Gemma4SpecDecoder, Qwen4ExpSpecDecoder,
+                     DFlashDecoder, DSparkDecoder):
+            decoder = object.__new__(kind)
+            decoder.adaptive = True
+            if isinstance(decoder, SpecDecoder):
+                decoder.num_spec = 31
+            elif isinstance(decoder, DFlashDecoder):
+                decoder.uniform_verification = True
+                decoder.width = 32
+            else:
+                decoder.block = 31
+            with self.subTest(kind=kind.__name__):
+                shapes = spec_capture_shapes(decoder, 4)
+                for batch in range(1, 5):
+                    widths = {s.T for s in shapes if s.B == batch}
+                    self.assertEqual(widths, set(range(1, 33 if batch == 1 else 9)))
+                self.assertTrue(any(s.B == 4 and s.T == 32 for s in decoder.decode_shapes(4)))
+
+        decoder = object.__new__(SpecDecoder)
+        decoder.adaptive = False
+        for depth in (7, 8, 31):
+            decoder.num_spec = depth
+            self.assertEqual([s.T for s in spec_capture_shapes(decoder, 2)],
+                             [depth + 1, depth + 1 if depth <= 7 else 1])
+            self.assertEqual(decoder.verify_rows(2), depth + 1)
+
+    def test_draft_capture_depth_counts_only_proposed_tokens(self):
+        decoder = object.__new__(DFlashDecoder)
+        decoder.runner = SimpleNamespace(max_num_seqs=2)
+        decoder.geo = SimpleNamespace(inkling=False)
+        decoder.dspark, decoder.block, decoder.block_history = False, 16, {}
+        shapes = list(decoder._draft_shapes(capture=True))
+        self.assertIn((1, False, 16), shapes)
+        self.assertEqual({w for b, _, w in shapes if b == 2}, set(range(2, 9)))
+        self.assertIn((2, False, 16), decoder._draft_shapes())
+
+        decoder.dspark, decoder.block_history = True, None
+        for depth in (7, 8):
+            decoder.block = depth
+            shapes = list(decoder._draft_shapes(capture=True))
+            self.assertIn((1, False, depth), shapes)
+            self.assertEqual((2, False, depth) in shapes, depth == 7)
+            self.assertIn((2, False, depth), decoder._draft_shapes())
+
     def test_qwen_state_only_mtp_skips_vocab_projection(self):
         from snowllm.engine.qwen_runner import QwenRunner
 
