@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.4 — 2026-12-08
+
+- The recommended Qwen4-35B-A3B and Gemma 4 26B-A4B IT presets enable adaptive MTP and inherit the engine’s context, concurrency and prefill settings. The Qwen3.8 Flash Next DSpark preset enables adaptive verification.
+  Qwen4-35B-A3B 和 Gemma 4 26B-A4B IT 的推荐预设启用自适应 MTP，上下文、并发和预填充块长沿用引擎设置。Qwen3.8 Flash Next 的 DSpark 预设启用自适应验证。
+- For batches of two or more requests, SnowLLM pre-captures speculative graphs up to seven draft tokens per request. Single-request capture follows the configured depth. Longer drafts can still run during inference.
+  两个及以上请求组批时，推测解码为每个请求预抓最多 7 个草稿 token 的图。单请求按配置深度抓图，推理时仍可验证更长的草稿。
+- Set the API model name when loading a model in the Web UI. Chat settings now support Top P, Top K, presence, frequency and repetition penalties, and no-repeat n-gram size. Clearing a sampling field restores the server default.
+  Web UI 加载模型时可设置 API 模型名称。聊天设置新增 Top P、Top K、出现惩罚、频率惩罚、重复惩罚及禁止重复的 n-gram 长度。清空采样参数即可恢复服务端默认值。
+
 ## 0.4.3 — 2026-12-07
 
 - The online catalogue includes Qwen4-35B-A3B and Gemma 4 26B-A4B IT. Clients starting with 0.4.1 can select their recipes. Version 0.4.0 shows the required upgrade and continues to list compatible models.
