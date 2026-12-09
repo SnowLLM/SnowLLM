@@ -57,6 +57,7 @@
   },
   "variants": {
     "fp8": {
+      "requires": "0.4.5.dev1",
       "precision": "FP8",
       "dir": "Qwen4-35B-A3B-FP8",
       "modalities": ["text", "image"],

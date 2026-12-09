@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.5.dev1 — 2026-12-09
+
+- Run the official Qwen4-35B-A3B FP8 checkpoint with text and image inputs using `b/qwen4-35b-a3b:fp8:mtp-adaptive`. This FP8 variant requires SnowLLM 0.4.5.dev1.
+  使用 `b/qwen4-35b-a3b:fp8:mtp-adaptive` 加载官方 Qwen4-35B-A3B FP8 权重，支持文本和图像输入。此 FP8 变体需要 SnowLLM 0.4.5.dev1。
+- Batch embedding lookups during Qwen4 and Qwen3.8 Flash Next decode. Improve GDR prefill for Qwen4-35B-A3B, Qwen3.6-27B and Qwen3.8-27B on Radeon 8060S.
+  Qwen4 和 Qwen3.8 Flash Next 在解码时批量查找嵌入，Qwen4-35B-A3B、Qwen3.6-27B 和 Qwen3.8-27B 在 Radeon 8060S 上的 GDR 预填充更快。
+- Add GGUF presets for Inkling 2 Mini, Gemma 4 26B-A4B IT, Qwen3.8 Flash Next and Qwen4-35B-A3B with their matching vision and drafting weights.
+  为 Inkling 2 Mini、Gemma 4 26B-A4B IT、Qwen3.8 Flash Next 和 Qwen4-35B-A3B 新增 GGUF 预设，配套使用相应的视觉和草稿权重。
+
 ## 0.4.4 — 2026-12-08
 
 - The recommended Qwen4-35B-A3B and Gemma 4 26B-A4B IT presets enable adaptive MTP and inherit the engine’s context, concurrency and prefill settings. The Qwen3.8 Flash Next DSpark preset enables adaptive verification.
