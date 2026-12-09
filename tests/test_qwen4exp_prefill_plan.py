@@ -2,6 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from snowllm import _capi, ops
@@ -11,6 +12,7 @@ from snowllm.engine.inputs import synthetic_batch
 from snowllm.engine.prefix_cache import LinearResidue, PrefixCache, PrefixStore
 from snowllm.engine.qwen4exp_runner import Qwen4ExpRunner
 from snowllm.engine.qwen_runner import QwenRunner
+from snowllm.models.qwen4exp.ple import ngram_rows
 
 
 class Qwen4ExpPrefillPlanTest(unittest.TestCase):
@@ -76,6 +78,24 @@ class Qwen4ExpPrefillPlanTest(unittest.TestCase):
             feed.assert_not_called()
             self.assertEqual(self.runner._prepare_batch(batch([2, 2]))[1], (2, 2))
             self.assertIsNone(self.runner._prepare_batch(batch([1, 3], is_prefill=True))[1])
+
+    def test_decode_ple_gathers_request_histories_together(self):
+        geo = SimpleNamespace(ngram_size=3, ple_heads=4, ple_eos_token_id=99,
+                              ngram_multipliers=(17, 23, 31), ngram_vocab_sizes=(7, 13, 29, 31),
+                              ngram_offsets=(0, 7, 20, 49))
+        self.runner.geo, self.runner.ple_mods = geo, [object()]
+        ids = [12, 99, 14, 51, 52, 53]
+        for histories in (None, [[], [12], [12, 99], [99, 50], [50, 51], [51, 52]]):
+            batch = SimpleNamespace(is_prefill=False, host_ids=ids, prev_ids=histories)
+            expected = np.concatenate([ngram_rows([token], histories[i] if histories else None, geo)
+                                       for i, token in enumerate(ids)])
+            with patch.object(self.runner, '_ple_layout', return_value=(0, 0, 0)), \
+                    patch.object(self.runner, '_gather') as gather:
+                self.runner._feed_ple(batch)
+                gather.assert_called_once()
+                rows, lo, hi, prepared = gather.call_args.args
+                self.assertEqual((lo, hi, prepared), (0, len(ids), 0))
+                np.testing.assert_array_equal(rows, expected)
 
     def test_unprepared_workspace_and_graphs_use_uniform_decode(self):
         self.runner.attn_q_tokens = 8

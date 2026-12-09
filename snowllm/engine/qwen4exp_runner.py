@@ -7,7 +7,7 @@ import torch
 from .. import ops
 from .._capi import lib
 from ..models.qwen4exp.layers import Ple
-from ..models.qwen4exp.ple import ngram_rows
+from ..models.qwen4exp.ple import decode_ngram_rows, ngram_rows
 from ..models.qwen4exp.ple_stream import PleReadStream
 from ..trace import span
 from .forward_context import (
@@ -248,10 +248,14 @@ class Qwen4ExpRunner(QwenRunner):
             return
         with span("ple gather"):
             ids = b.host_ids if b.host_ids is not None else b.input_ids.tolist()
-            cu = (b.host_cu_seqlens if b.is_prefill and b.host_cu_seqlens is not None else
-                  b.cu_seqlens.tolist() if b.is_prefill and b.cu_seqlens is not None else
-                  list(range(len(ids)+1)))
             _,prepared_bytes,_ = self._ple_layout(len(ids),b.is_prefill)
+            if not b.is_prefill:
+                rows = decode_ngram_rows(ids, b.prev_ids, self.geo)
+                self._gather(rows, 0, len(ids), len(ids) if prepared_bytes else 0)
+                return
+            cu = (b.host_cu_seqlens if b.host_cu_seqlens is not None else
+                  b.cu_seqlens.tolist() if b.cu_seqlens is not None else
+                  list(range(len(ids)+1)))
             for i in range(len(cu) - 1):
                 lo, hi = cu[i], cu[i + 1]
                 if hi <= lo:
@@ -259,7 +263,7 @@ class Qwen4ExpRunner(QwenRunner):
                 past = None if b.prev_ids is None else np.asarray(b.prev_ids[i], dtype=np.int64)
                 rows=ngram_rows(np.asarray(ids[lo:hi],dtype=np.int64),past,self.geo)
                 stream = self.ple_table.file_stream
-                if stream is not None and b.is_prefill and len(cu) == 2:
+                if stream is not None and len(cu) == 2:
                     slot = self._ple_read = stream.take(rows)
                     main = torch.cuda.current_stream()
                     with torch.cuda.stream(stream.stream):
@@ -273,7 +277,7 @@ class Qwen4ExpRunner(QwenRunner):
                     if b.ple_lookahead is not None:
                         stream.prefetch(ngram_rows(*b.ple_lookahead, self.geo))
                     return
-                raw = self.ple_table.take_prefetched(rows) if b.is_prefill else None
+                raw = self.ple_table.take_prefetched(rows)
                 self._gather(rows, lo, hi, len(ids) if prepared_bytes else 0, raw)
             if b.ple_lookahead is not None:
                 self.ple_table.prefetch(*b.ple_lookahead)

@@ -19,7 +19,7 @@ PLE_TABLE = "per_layer_token_embd.weight"
 def ngram_rows(tokens: np.ndarray, history: np.ndarray | None,
                geo: Qwen4ExpGeometry) -> np.ndarray:
     tok = np.asarray(tokens, dtype=np.int64).reshape(-1)
-    n, heads = geo.ngram_size, geo.ple_heads
+    n = geo.ngram_size
     n_prev = n - 1
     hist = np.asarray(history, dtype=np.int64).reshape(-1) if history is not None \
         else np.empty(0, dtype=np.int64)
@@ -32,6 +32,22 @@ def ngram_rows(tokens: np.ndarray, history: np.ndarray | None,
     ctx[:, 0] = tok
     for s in range(1, n):
         ctx[:, s] = full[n_prev - s:n_prev - s + t]
+    return _hash_ngram_context(ctx, geo)
+
+
+def decode_ngram_rows(tokens, histories, geo: Qwen4ExpGeometry) -> np.ndarray:
+    ctx = np.full((len(tokens), geo.ngram_size), -1, dtype=np.int64)
+    ctx[:, 0] = tokens
+    if histories is not None:
+        for row, history in zip(ctx, histories, strict=True):
+            past = history[-(geo.ngram_size - 1):]
+            if len(past):
+                row[1:1 + len(past)] = past[::-1]
+    return _hash_ngram_context(ctx, geo)
+
+
+def _hash_ngram_context(ctx: np.ndarray, geo: Qwen4ExpGeometry) -> np.ndarray:
+    heads, n_prev = geo.ple_heads, geo.ngram_size - 1
     eos = geo.ple_eos_token_id
     stale = (ctx[:, 1:] < 0) | (ctx[:, 1:] == eos)
     ctx[:, 1:] = np.where(np.logical_or.accumulate(stale, axis=1), eos, ctx[:, 1:])
@@ -42,7 +58,7 @@ def ngram_rows(tokens: np.ndarray, history: np.ndarray | None,
     off = np.asarray(geo.ngram_offsets, dtype=np.uint64)
 
     per = heads // n_prev
-    out = np.empty((t, heads), dtype=np.int64)
+    out = np.empty((len(ctx), heads), dtype=np.int64)
     for k in range(n_prev):
         s = slice(k * per, (k + 1) * per)
         out[:, s] = (mixed[:, k + 1, None] % vocab[s] + off[s]).astype(np.int64)
