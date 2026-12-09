@@ -6,8 +6,10 @@ from pathlib import Path
 from ..errors import SnowLLMError
 
 
-def version(v: str) -> tuple[int, ...]:
-    return tuple(int(n) for n in re.findall(r"\d+", v)[:3])
+def version(v: str) -> tuple[tuple[int, ...], bool, int]:
+    release, dev, serial = v.partition(".dev")
+    parts = tuple(int(n) for n in re.findall(r"\d+", release)[:3])
+    return (parts + (0, 0, 0))[:3], not dev, int(serial) if serial.isdecimal() else 0
 
 
 def system_memory_gib():

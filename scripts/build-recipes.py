@@ -132,7 +132,7 @@ def load(path: pathlib.Path) -> dict | None:
         complain(path, f"has a bytes that is not a positive whole number: {r['bytes']!r}")
     if "priority" in r and (isinstance(r["priority"], bool) or not isinstance(r["priority"], int)):
         complain(path, f"has a priority that is not a whole number: {r['priority']!r}")
-    if "requires" in r and not re.fullmatch(r"\d+(\.\d+)*", str(r["requires"])):
+    if "requires" in r and not re.fullmatch(r"\d+(\.\d+)*(?:\.dev\d+)?", str(r["requires"])):
         complain(path, f"has a requires that is not a version: {r['requires']!r}")
     if "sources" in r:
         if not isinstance(r["sources"], list) or not all(isinstance(s, dict) for s in r["sources"]):

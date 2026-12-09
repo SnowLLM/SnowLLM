@@ -968,7 +968,8 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
             raise SnowLLMError(f"cannot apply preset {preset!r} to {recipe.id}")
         draft = base.raw['draft_params'] if base.spec == recipe.spec else {}
         defaults = recipe.raw['base_defaults'] | draft | base.raw['inference']
-        recipe = Recipe({**recipe.raw, 'defaults': defaults}, bundle=recipe.bundle)
+        minimum = max(recipe.requires, base.requires, key=version)
+        recipe = Recipe({**recipe.raw, 'defaults': defaults, 'requires': minimum}, bundle=recipe.bundle)
     if not recipe.servable:
         raise SnowLLMError(why(recipe))
     if directory is not None:

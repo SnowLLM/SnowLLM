@@ -344,6 +344,26 @@ class RecipeCompatibilityTests(unittest.TestCase):
         model['requires'] = '1.0.0'
         self.assertTrue(all(row['requires'] == '1.0.0' for row in recipes.expand(model)))
 
+    def test_dev_minimum_distinguishes_dev_builds_and_stable(self):
+        for client, required, allowed in (('0.4.4', '0.4.5.dev1', False),
+                ('0.4.5.dev1', '0.4.5.dev1', True), ('0.4.5.dev1', '0.4.5', False),
+                ('0.4.5.dev2', '0.4.5.dev10', False), ('0.4.5', '0.4.5.dev10', True)):
+            with self.subTest(client=client, required=required), patch.object(recipes, '__version__', client):
+                self.assertEqual(recipes.Recipe(recipe(requires=required)).servable, allowed)
+
+    def test_explicit_preset_keeps_both_minimum_versions(self):
+        model = json.loads((ROOT / 'recipes-v3/qwen4-35b-a3b.json').read_text())
+        preset = 'ud-q4-k-m:mtp-adaptive'
+        model['presets'][preset].update(requires='0.4.10', inference={'future_option': True})
+        target = model['id'] + ':ud-q4-k-m'
+        with patch.object(recipes, '__version__', '0.4.9'):
+            book = recipes._catalogue(builder.public_catalogue([model]), 'test')
+            self.assertTrue(recipes.find(target, book).servable)
+            with patch.object(recipes, 'catalogue', return_value=book):
+                for ref, overlay in ((target, preset), (model['id'] + ':' + preset, 'ud-q4-k-m')):
+                    with self.subTest(ref=ref), self.assertRaisesRegex(SnowLLMError, 'wants snowllm 0.4.10'):
+                        recipes.locate(ref, preset=overlay)
+
     def test_incompatible_catalogue_schema_has_an_upgrade_message(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'recipes.json'
