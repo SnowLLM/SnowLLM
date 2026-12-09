@@ -259,6 +259,7 @@ class Reader(FileReader):
             self.weight_map = dict.fromkeys(Shard(path).meta, path.name)
         self._shards: dict[str, Shard] = {}
 
+        self.uncached_shards = set()
         self._cache_cap = shard_cache
         self._cache: collections.OrderedDict[str, tuple] = collections.OrderedDict()
         super().__init__(queue_depth, chunk_bytes, num_buffers)
@@ -294,8 +295,12 @@ class Reader(FileReader):
     def spec(self, key: str) -> tuple[torch.dtype, tuple[int, ...], int, int]:
         return self._shard(key).spec(key)
 
+    def file_range(self, key):
+        dtype, shape, offset, size = self.spec(key)
+        return self.root / self.weight_map[key], dtype, shape, offset, size
+
     def to_device(self, key: str, out: torch.Tensor | None = None) -> torch.Tensor:
-        if self._cache_cap > 0:
+        if self._cache_cap > 0 and self.weight_map.get(key) not in self.uncached_shards:
             return self._from_cache(key, out)
         s = self._shard(key)
         dtype, shape, offset, nbytes = s.spec(key)

@@ -54,16 +54,26 @@ class PleTable:
         t = gguf[PLE_TABLE]
         if t.shape[1] != geo.ple_head_dim:
             raise ValueError(f"{PLE_TABLE} rows are {t.shape[1]} wide, not {geo.ple_head_dim}")
+        self._init_rows(geo, t.rows, t.nbytes // t.rows, t.quant.name,
+                        open_ple_rows(gguf, PLE_TABLE, t.rows, t.nbytes // t.rows))
+
+    @classmethod
+    def from_safetensors(cls, rd, cfg, geo):
+        from .safetensors import ple_storage
+        rows, scale, reader = ple_storage(rd, cfg)
+        table = cls.__new__(cls)
+        table._init_rows(geo, rows, geo.ple_head_dim, "F8_E4M3", reader)
+        table.scale = scale
+        return table
+
+    def _init_rows(self, geo, rows, row_bytes, quant, reader):
+        self.reader = reader
         reach = max(o + v for o, v in zip(geo.ngram_offsets, geo.ngram_vocab_sizes))
-        if reach > t.rows:
-            raise ValueError(f"the head offsets reach row {reach} of a {t.rows}-row table")
+        if reach > rows:
+            raise ValueError(f"the head offsets reach row {reach} of a {rows}-row table")
         self.file_stream = None
-        self.geo = geo
-        self.quant = t.quant.name
-        self.row_bytes = t.nbytes // t.rows
-        self.rows = t.rows
+        self.geo, self.rows, self.row_bytes, self.quant = geo, rows, row_bytes, quant
         self._pool = self._pending = None
-        self.reader = open_ple_rows(gguf, PLE_TABLE, self.rows, self.row_bytes)
         self._staging = MappedBuffer(torch.uint8)
         self._copied = torch.cuda.Event()
 
@@ -145,8 +155,11 @@ class PleTable:
                 # The GPU reads the pinned bytes in place.
                 self._copied.record()
             return out
-        w = dequantize(q, self.quant, flat.size * self.geo.ple_head_dim, torch.float32,
-                       iq4_values=values)
+        if self.quant == "F8_E4M3":
+            w = q.view(torch.float8_e4m3fn).float().mul_(self.scale)
+        else:
+            w = dequantize(q, self.quant, flat.size * self.geo.ple_head_dim, torch.float32,
+                           iq4_values=values)
         result = w.reshape(t, heads * self.geo.ple_head_dim)
         if packed_out is not None:
             if dtype != torch.bfloat16:

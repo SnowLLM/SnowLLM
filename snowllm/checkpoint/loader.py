@@ -157,6 +157,10 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
     from transformers import AutoImageProcessor, AutoProcessor, AutoVideoProcessor
 
     if not is_gguf(root):
+        from .tokenizer.qwen4 import Qwen4Tokenizer
+        if isinstance(tok, Qwen4Tokenizer):
+            from ..models.qwen4exp.processing import Qwen4ImageProcessor
+            return Qwen4ImageProcessor(tok, AutoImageProcessor.from_pretrained(str(root)))
         return AutoProcessor.from_pretrained(str(root))
 
     from .gguf import GGUF, minicpmv
@@ -247,11 +251,9 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
     if load_weights is None:
         raise SnowLLMError(f"{arch[0]} is served from GGUF only in this build, and {root} is a "
                            f"safetensors tree. Convert it, or point at the GGUF.")
-    mod.validate_config(cfg)
-
     want = layers if layers is not None else range(cfg["num_hidden_layers"])
-    fp8 = (raw.get("quantization_config") or cfg.get("quantization_config")
-           or {}).get("quant_method") == "fp8"
+    quant = raw.get("quantization_config") or cfg.get("quantization_config") or {}
+    fp8 = quant.get("quant_method") == "fp8"
     if raw.get("model_type") == "minicpmv4_7" and (raw.get("quantization_config") or cfg.get("quantization_config")):
         raise SnowLLMError("MiniCPM-V quantized safetensors are not supported; use BF16 or GGUF")
 
@@ -259,6 +261,10 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
         shard_cache = 6 if fp8 else 0
     from .. import ops
     with Reader(root, shard_cache=shard_cache) as rd:
+        if raw.get("model_type") == "qwen4_moe":
+            from ..models.qwen4exp.safetensors import text_config
+            cfg = text_config(rd, cfg, quant)
+        mod.validate_config(cfg)
         w = WeightSource(rd)
         from ..models.vision_layers import RESIDENT_VISION
         vc = raw.get("vision_config")

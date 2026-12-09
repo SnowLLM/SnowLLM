@@ -41,7 +41,8 @@ def gamma(t: torch.Tensor) -> torch.Tensor:
 
 
 class Staging:
-    def __init__(self, geo: ModelGeometry, fp8: bool = False, kquant: bool = False) -> None:
+    def __init__(self, geo: ModelGeometry, fp8: bool = False, kquant: bool = False,
+                 split_fp8: bool = False) -> None:
         H = geo.hidden
         self.in_proj = torch.zeros(geo.lin_in_proj_n_pad, H, dtype=torch.bfloat16, device="cuda")
         self.qkv = torch.empty(geo.qkv_proj_n, H, dtype=torch.bfloat16, device="cuda")
@@ -68,15 +69,18 @@ class Staging:
         if kquant:
             self.gate_up = torch.empty(1, 2 * I, H, dtype=torch.bfloat16, device="cuda")
             self.down = torch.empty(1, H, I, dtype=torch.bfloat16, device="cuda")
-        elif fp8:
+        elif fp8 or split_fp8:
+            if split_fp8:
+                NE = geo.moe_num_experts
+            scale_dtype = torch.float32 if split_fp8 else torch.bfloat16
             self.gate8 = torch.empty(NE, I, H, dtype=torch.uint8, device="cuda")
             self.up8 = torch.empty(NE, I, H, dtype=torch.uint8, device="cuda")
             self.down8 = torch.empty(NE, H, I, dtype=torch.uint8, device="cuda")
-            self.gate_s = torch.empty(NE, I // 128, H // 128, dtype=torch.bfloat16, device="cuda")
+            self.gate_s = torch.empty(NE, I // 128, H // 128, dtype=scale_dtype, device="cuda")
             self.up_s = torch.empty(NE, I // 128, H // 128,
-                                    dtype=torch.bfloat16, device="cuda")
+                                    dtype=scale_dtype, device="cuda")
             self.down_s = torch.empty(NE, H // 128, I // 128,
-                                      dtype=torch.bfloat16, device="cuda")
+                                      dtype=scale_dtype, device="cuda")
         else:
             self.gate_up = torch.empty(NE, 2 * I, H, dtype=torch.bfloat16, device="cuda")
             self.down = torch.empty(NE, H, I, dtype=torch.bfloat16, device="cuda")
@@ -272,7 +276,7 @@ def load_moe_fp8(w: "Weights", lp: str, stg: Staging, geo: ModelGeometry,
                  layer: int | None = None) -> FusedMoE:
     p = lp + "mlp."
     E = geo.moe_num_experts
-    for e in range(E + 1):
+    for e in range(stg.gate8.shape[0]):
         ep = f"{p}experts.{e}." if e < E else f"{p}shared_expert."
         w.read(ep + "gate_proj.weight", out=stg.gate8[e])
         w.read(ep + "gate_proj.weight_scale_inv", out=stg.gate_s[e])
@@ -283,12 +287,20 @@ def load_moe_fp8(w: "Weights", lp: str, stg: Staging, geo: ModelGeometry,
 
     with placement.place(dmap, "experts.gate_up", layer):
         gate_up_w = ops.moe_shuffle_gate_up_fp8(stg.gate8, stg.up8)
-        gu_scale = ops.moe_scale_shuffle_gate_up_fp8(stg.gate_s, stg.up_s)
+        gu_scale = ops.moe_scale_shuffle_gate_up_fp8(stg.gate_s.bfloat16(), stg.up_s.bfloat16())
     with placement.place(dmap, "experts.down", layer):
         down_w = ops.moe_shuffle_down_fp8(stg.down8)
-        dn_scale = ops.moe_scale_shuffle_down_fp8(stg.down_s)
+        dn_scale = ops.moe_scale_shuffle_down_fp8(stg.down_s.bfloat16())
+    shared_gate_up = shared_down = None
+    if stg.gate8.shape[0] == E:
+        with placement.place(dmap, "shared", layer):
+            shared = p + "shared_expert."
+            shared_gate_up = ops.moe_shuffle_gate_up(w.read(shared + "gate_proj.weight").unsqueeze(0),
+                                                     w.read(shared + "up_proj.weight").unsqueeze(0))
+            shared_down = ops.moe_shuffle_down(w.read(shared + "down_proj.weight").unsqueeze(0))
     return FusedMoE(router_w=ops.moe_shuffle_router(router(w, p)), gate_up_w=gate_up_w,
-                    down_w=down_w, gate_up_scale=gu_scale, down_scale=dn_scale)
+                    down_w=down_w, gate_up_scale=gu_scale, down_scale=dn_scale,
+                    shared_gate_up_w=shared_gate_up, shared_down_w=shared_down)
 
 
 def _shared_expert_kquant(w: "Weights",

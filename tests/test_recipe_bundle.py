@@ -12,6 +12,20 @@ from snowllm.hub import recipes
 
 
 class BundledRecipeTests(unittest.TestCase):
+    def test_qwen4_fp8_draft_modes_share_official_weights_and_vision(self):
+        book = recipes.catalogue(bundle=True)
+        presets = {r.raw["preset"] for r in book if r.raw.get("variant") == "fp8"
+                   and r.raw.get("model_id") == "qwen4-35b-a3b" and "preset" in r.raw}
+        self.assertEqual(presets, {"fp8:mtp-adaptive"})
+        for suffix, depth in ((":none", 0), (":mtp", 2), (":mtp-adaptive", 31)):
+            recipe = recipes.find("b/qwen4-35b-a3b:fp8" + suffix, book)
+            self.assertEqual(recipe.repo, "Qwen/Qwen4-35B-A3B-FP8")
+            self.assertEqual(recipe.defaults["num_spec"], depth)
+            self.assertEqual(recipe.raw["modalities"], ["text", "image"])
+            self.assertEqual(recipe.bytes, 60201790802)
+            self.assertEqual(len(recipe.sources), 1)
+            self.assertNotIn("vision_head", recipe.defaults)
+
     def test_qwen4_shortlist_reuses_the_adaptive_checkpoint(self):
         book = recipes.catalogue(bundle=True)
         base = 'b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive'

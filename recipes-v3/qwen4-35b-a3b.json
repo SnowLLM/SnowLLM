@@ -8,6 +8,13 @@
   "requires": "0.4.1",
   "recommended": {"mode": "fixed", "preset": "ud-q4-k-m:mtp-adaptive"},
   "presets": {
+    "fp8:mtp-adaptive": {
+      "summary": "Official FP8 with the bundled vision tower and adaptive MTP.",
+      "variant": "fp8",
+      "draft": "mtp-adaptive",
+      "draft_params": {},
+      "inference": {}
+    },
     "ud-q4-k-m:mtp-adaptive": {
       "summary": "UD-Q4_K_M with the BF16 vision projector and the checkpoint's adaptive MTP head.",
       "variant": "ud-q4-k-m",
@@ -24,6 +31,7 @@
     }
   },
   "sources": {
+    "fp8": {"repo": "Qwen/Qwen4-35B-A3B-FP8"},
     "dflash2": {
       "repo": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
       "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
@@ -41,6 +49,17 @@
     "gguf": {"BF16": {"file": "mmproj-BF16.gguf", "bytes": 902822144}}
   },
   "variants": {
+    "fp8": {
+      "precision": "FP8",
+      "dir": "Qwen4-35B-A3B-FP8",
+      "modalities": ["text", "image"],
+      "source": "fp8",
+      "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+      "include": ["*"],
+      "exclude": [".gitattributes"],
+      "specs": ["mtp", "mtp-adaptive"],
+      "download_bytes": {"none": 60201790802, "mtp": 60201790802, "mtp-adaptive": 60201790802, "dflash2": 60632915314}
+    },
     "ud-q4-k-m": {
       "precision": "UD-Q4_K_M",
       "dir": "Qwen4-35B-A3B-UD-Q4_K_M",

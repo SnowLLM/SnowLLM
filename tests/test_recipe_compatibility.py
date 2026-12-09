@@ -189,7 +189,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'system RAM'):
             recipes.find('qwen3.8-flash-next', book, memory_gib=32)
         presets = [r for r in book if 'preset' in r.raw and r.spec != 'none']
-        self.assertEqual(len(presets), 28)
+        self.assertEqual(len(presets), 29)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
                 name = f'{variant}:{draft}'

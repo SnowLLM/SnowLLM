@@ -23,6 +23,7 @@ _MODELS = {
     "Qwen3_5ForCausalLM": ("qwen3_5", "load_weights"),
     "Qwen3_5ForConditionalGeneration": ("qwen3_5", "load_weights"),
     "DeepseekV4ForCausalLM": ("deepseek_v4", None),
+    "Qwen4MoeForConditionalGeneration": ("qwen4exp", "load_weights"),
     "Qwen4ExpForConditionalGeneration": ("qwen4exp", "load_weights"),
 }
 

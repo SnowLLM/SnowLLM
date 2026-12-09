@@ -4,7 +4,7 @@
 import torch
 
 from ... import ops
-from ..._capi import GEO_QWEN38_FLASH_NEXT, GEO_QWEN4_35B_A3B, SnowLLMError
+from ..._capi import GEO_QWEN38_FLASH_NEXT, GEO_QWEN4_35B_A3B, SnowLLMError, lib
 from .. import placement
 from ..geometry import Qwen4ExpGeometry, pad_gemm_n
 from ..qwen3_5.layers import LMHead, VocabEmbedding
@@ -17,6 +17,7 @@ from ..qwen3_5.qwen3_5_weights import (
     inv_freq,
     load_full_attn,
     load_linear_attn,
+    load_moe_fp8,
     load_lm_head,
     router,
 )
@@ -86,7 +87,7 @@ def _hc_up(w: object, p: str, geo: Qwen4ExpGeometry, fmt: int) -> HcUp:
 
 def _hyper(w: object, p: str, geo: Qwen4ExpGeometry, inject: bool) -> HyperMix:
     g = gamma(w.read(p + "hc_norm.weight"))
-    fmts = _hc_formats(w, p)
+    fmts = _hc_formats(w, p) if hasattr(w, "kquant_format") else None
     if fmts is not None:
         down_fmt, up_fmt = fmts
         injection = None
@@ -109,10 +110,12 @@ def _ple(w: object, lp: str, geo: Qwen4ExpGeometry) -> Ple:
     if key.k != value.k:
         raise SnowLLMError(f"{p}: key_proj reads {key.k} columns and value_proj {value.k}; both "
                            "project the same ngram embedding")
+    conv = (w.read_f32(p + "conv1d.weight") if hasattr(w, "read_f32")
+            else w.read(p + "conv1d.weight").float().squeeze(1))
     ple = Ple(key, value,
               gamma(w.read(p + "norm_key.weight")), gamma(w.read(p + "norm_query.weight")),
               gamma(w.read(p + "norm_conv.weight")),
-              w.read_f32(p + "conv1d.weight").contiguous(), geo)
+              conv.contiguous(), geo)
     ple.state = torch.zeros(1, ple.hist, geo.hc_dim, dtype=torch.bfloat16, device="cuda")
     return ple
 
@@ -213,8 +216,9 @@ def load_decoder_layer(w: object, i: int, stg: Staging, geo: Qwen4ExpGeometry,
         attn_hc = _hyper(w, lp + "attn_hyper_connection.", geo, True)
         mlp_hc = _hyper(w, lp + "mlp_hyper_connection.", geo, True)
         ple = _ple(w, lp, geo) if i in geo.ple_layers else None
-    return Qwen4ExpDecoderLayer(attn, load_moe(w, lp, geo, dmap, i), attn_hc, mlp_hc, is_full, i,
-                                ple)
+    moe = (load_moe_fp8(w, lp, stg, geo, dmap, i).bind_disk(i) if hasattr(stg, "gate8")
+           else load_moe(w, lp, geo, dmap, i))
+    return Qwen4ExpDecoderLayer(attn, moe, attn_hc, mlp_hc, is_full, i, ple)
 
 
 MTP_PREFIX = "mtp.layers.0."
@@ -223,14 +227,19 @@ MTP_PREFIX = "mtp.layers.0."
 def load_mtp(w: object, stg: Staging, geo: Qwen4ExpGeometry, at: int) -> Qwen4ExpMTP:
     layer = load_decoder_layer(w, at, stg, geo, lp=MTP_PREFIX, is_full=True)
     ops.synchronize()
-    eh = w.read("mtp.fc.weight")
     E = geo.hidden
-    if eh.shape != (E, 2 * E):
-        raise SnowLLMError(f"mtp.fc is {tuple(eh.shape)}; the head projects one normed embedding "
-                           f"beside one normed stream, so it wants {(E, 2 * E)}")
+    if w.has("mtp.fc.weight"):
+        eh = w.read("mtp.fc.weight")
+        if eh.shape != (E, 2 * E):
+            raise SnowLLMError(f"mtp.fc has shape {tuple(eh.shape)}, expected {(E, 2 * E)}")
+        embed, hidden = eh.split(E, dim=1)
+    else:
+        embed = w.read("mtp.fc_embedding.weight")
+        hidden = w.read("mtp.fc_hidden.weight")
+        if embed.shape != (E, E) or hidden.shape != (E, E):
+            raise SnowLLMError(f"each Qwen4 MTP input projection must have shape {(E, E)}")
     return Qwen4ExpMTP(
-        layer=layer,
-        eh_embed=Dense(eh[:, :E].contiguous()), eh_hidden=Dense(eh[:, E:].contiguous()),
+        layer=layer, eh_embed=Dense(embed.contiguous()), eh_hidden=Dense(hidden.contiguous()),
         enorm=gamma(w.read("mtp.pre_fc_norm_embedding.weight")),
         hnorm=gamma(w.read("mtp.pre_fc_norm_hidden.weight")),
         head_fold=HcHead(_hyper(w, "mtp.hyper_connection_mixer.", geo, False)))
@@ -239,17 +248,17 @@ def load_mtp(w: object, stg: Staging, geo: Qwen4ExpGeometry, at: int) -> Qwen4Ex
 def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
                  device_map: placement.DeviceMap | None = None, *, mtp_head_shortlist: bool = False
                  ) -> Qwen4ExpForConditionalGeneration:
-    if fp8:
-        raise SnowLLMError("qwen4exp requires GGUF weights")
+    if fp8 and not hasattr(lib, "snowllm_moe_supports_fp8_bf16_shared"):
+        raise SnowLLMError("Qwen4 FP8 needs SnowLLM-Kernels with BF16 shared-expert support")
     geo = Qwen4ExpGeometry.from_config(cfg)
-    stg = Staging(geo, kquant=True)
+    stg = Staging(geo, kquant=not fp8, split_fp8=fp8)
     layers = []
     for i in want:
         layers.append(load_decoder_layer(w, i, stg, geo, device_map))
         ops.synchronize()
 
     mtp = (load_mtp(w, stg, geo, len(geo.layer_types))
-           if with_mtp and w.has("mtp.fc.weight") else None)
+           if with_mtp and (fp8 or w.has("mtp.fc.weight")) else None)
     del stg
 
     if mtp_head_shortlist:
@@ -270,7 +279,7 @@ def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
     model_cls = (Qwen4MoeForConditionalGeneration if cfg.get("model_type") == "qwen4_moe_text"
                  else Qwen4ExpForConditionalGeneration)
     m = model_cls(model, lm_head, cfg, geo, mtp)
-    m.ple_table = PleTable(w.rd.gguf, geo)
+    m.ple_table = PleTable.from_safetensors(w.rd, cfg, geo) if fp8 else PleTable(w.rd.gguf, geo)
     return m
 
 

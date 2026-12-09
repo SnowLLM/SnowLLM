@@ -26,7 +26,17 @@ def load_tokenizer(root: pathlib.Path) -> "tuple[PreTrainedTokenizerBase, tuple[
         return tok, stop_token_ids(container)
 
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
-    if (root / "tokenizer.json").exists():
+    config = root / "config.json"
+    if config.is_file() and json.loads(config.read_text()).get("model_type") == "qwen4_moe":
+        from tokenizers import Tokenizer
+        from .qwen4 import Qwen4Tokenizer
+        compat = root / "tokenizer-compat"
+        settings = json.loads((compat / "tokenizer_config.json").read_text())
+        tok = Qwen4Tokenizer(tokenizer_object=Tokenizer.from_file(str(compat / "tokenizer.json")),
+                             chat_template=(compat / "chat_template.jinja").read_text(encoding="utf-8"),
+                             **{k: settings[k] for k in ("bos_token", "eos_token", "pad_token",
+                                                         "model_max_length")})
+    elif (root / "tokenizer.json").exists():
         tok = PreTrainedTokenizerFast.from_pretrained(str(root))
     else:
         tok = AutoTokenizer.from_pretrained(str(root))
