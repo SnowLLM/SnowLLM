@@ -100,6 +100,13 @@
         "max_num_batched_tokens": 8192,
         "kv_cache_dtype": "bf16"
       }
+    },
+    "ud-q4-k-xl:mtp-adaptive": {
+      "summary": "Unsloth UD-Q4_K_XL with the BF16 vision projector and the shared Q8_0 adaptive MTP head.",
+      "variant": "ud-q4-k-xl",
+      "draft": "mtp-adaptive",
+      "draft_params": {},
+      "inference": {}
     }
   },
   "defaults": {
@@ -277,6 +284,38 @@
       },
       "download_bytes": {
         "none": 0
+      }
+    },
+    "ud-q4-k-xl": {
+      "precision": "UD-Q4_K_XL",
+      "dir": "Qwen3.8-Flash-Next-UD-Q4_K_XL",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "source": "gguf",
+      "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+      "include": [
+        "UD-Q4_K_XL/*.gguf",
+        "mmproj-BF16.gguf"
+      ],
+      "sources": [
+        "processor"
+      ],
+      "specs": [
+        "mtp-adaptive"
+      ],
+      "engine_defaults": [
+        "max_model_len",
+        "max_num_seqs",
+        "max_num_batched_tokens"
+      ],
+      "download_bytes": {
+        "dflash2": 113448339741,
+        "none": 112242198497,
+        "mtp-adaptive": 115028766753,
+        "dflash2-san-digital": 113448339505,
+        "dspark": 113571346308
       }
     }
   },

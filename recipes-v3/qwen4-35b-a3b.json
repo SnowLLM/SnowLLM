@@ -22,6 +22,13 @@
       "draft_params": {},
       "inference": {}
     },
+    "ud-q4-k-xl:mtp-adaptive": {
+      "summary": "Unsloth UD-Q4_K_XL with the F16 vision projector and the checkpoint's adaptive MTP head.",
+      "variant": "ud-q4-k-xl",
+      "draft": "mtp-adaptive",
+      "draft_params": {},
+      "inference": {}
+    },
     "ud-q4-k-m": {
       "summary": "UD-Q4_K_M with the BF16 vision projector and speculation disabled.",
       "variant": "ud-q4-k-m",
@@ -46,7 +53,7 @@
     }
   },
   "vision_heads": {
-    "gguf": {"BF16": {"file": "mmproj-BF16.gguf", "bytes": 902822144}}
+    "gguf": {"BF16": {"file": "mmproj-BF16.gguf", "bytes": 902822144}, "F16": {"file": "mmproj-F16.gguf", "bytes": 899283200}}
   },
   "variants": {
     "fp8": {
@@ -59,6 +66,17 @@
       "exclude": [".gitattributes"],
       "specs": ["mtp", "mtp-adaptive"],
       "download_bytes": {"none": 60201790802, "mtp": 60201790802, "mtp-adaptive": 60201790802, "dflash2": 60632915314}
+    },
+    "ud-q4-k-xl": {
+      "precision": "UD-Q4_K_XL",
+      "dir": "Qwen4-35B-A3B-UD-Q4_K_XL",
+      "modalities": ["text", "image"],
+      "source": "gguf",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "include": ["UD-Q4_K_XL/*.gguf", "mmproj-F16.gguf"],
+      "sources": ["processor"],
+      "specs": ["mtp", "mtp-adaptive"],
+      "download_bytes": {"none": 37138648531, "mtp": 37138648531, "mtp-adaptive": 37138648531, "dflash2": 37569773043}
     },
     "ud-q4-k-m": {
       "precision": "UD-Q4_K_M",

@@ -15,6 +15,13 @@
       "draft_params": {},
       "inference": {}
     },
+    "ud-q4-k-m:mtp-adaptive": {
+      "summary": "Unsloth UD-Q4_K_M with the F16 vision projector and Bartowski's Q8_0 adaptive MTP assistant.",
+      "variant": "ud-q4-k-m",
+      "draft": "mtp-adaptive",
+      "draft_params": {},
+      "inference": {}
+    },
     "q4-k-m": {
       "summary": "Gemma 4 26B-A4B instruction-tuned text model in Bartowski's Q4_K_M format.",
       "variant": "q4-k-m",
@@ -24,12 +31,26 @@
     }
   },
   "sources": {
-    "gguf": {"repo": "bartowski/google_gemma-4-26B-A4B-it-GGUF"}
+    "gguf": {"repo": "bartowski/google_gemma-4-26B-A4B-it-GGUF", "revision": "10f3b41bcf8d3047f4e136e7197ffc2dd1654c9d"},
+    "unsloth": {"repo": "unsloth/gemma-4-26B-A4B-it-GGUF"}
   },
   "vision_heads": {
-    "gguf": {"BF16": {"file": "mmproj-google_gemma-4-26B-A4B-it-bf16.gguf", "bytes": 1194828000}}
+    "gguf": {"BF16": {"file": "mmproj-google_gemma-4-26B-A4B-it-bf16.gguf", "bytes": 1194828000}},
+    "unsloth": {"F16": {"file": "mmproj-F16.gguf", "bytes": 1193058784}}
   },
   "variants": {
+    "ud-q4-k-m": {
+      "precision": "UD-Q4_K_M",
+      "dir": "Gemma-4-26B-A4B-it-UD-Q4_K_M",
+      "requires": "0.4.2",
+      "modalities": ["text", "image"],
+      "specs": ["mtp", "mtp-adaptive"],
+      "source": "unsloth",
+      "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+      "include": ["gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", "mmproj-F16.gguf"],
+      "draft_source": "gguf",
+      "download_bytes": {"none": 18140600512, "mtp": 18602386112, "mtp-adaptive": 18602386112}
+    },
     "q4-k-m": {
       "precision": "Q4_K_M",
       "dir": "Gemma-4-26B-A4B-it-Q4_K_M",

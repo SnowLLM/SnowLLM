@@ -30,6 +30,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
         for base, key, filename, delta in (
             (glm, 'bf16', 'mmproj-BF16.gguf', 1164010176),
             (ink, 'bf16', 'mmproj-BF16.gguf', 641805760),
+            (ink, 'f16', 'mmproj-F16.gguf', 639348160),
             (mini, 'f16-4x', 'mmproj-model-f16-4x.gguf', 910491648 - 1119575840),
             (mini, 'none', None, -1119575840),
         ):
@@ -61,7 +62,9 @@ class RecipeCompatibilityTests(unittest.TestCase):
         for row in book:
             heads = row.raw.get('vision_heads', {})
             if 'BF16' in heads:
-                self.assertEqual(set(heads), {'BF16'}, row.id)
+                has_f16 = row.repo in ('unsloth/Inkling-2-Mini-GGUF', 'unsloth/Qwen4-35B-A3B-GGUF',
+                                       'unsloth/Qwen3.6-35B-A3B-GGUF')
+                self.assertEqual(set(heads), {'BF16', 'F16'} if has_f16 else {'BF16'}, row.id)
         with self.assertRaisesRegex(SnowLLMError, 'no vision head'):
             recipes.find(glm.ref + ':vision=f16', book)
         self.assertEqual(alias.dir, ink.dir)
@@ -189,7 +192,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'system RAM'):
             recipes.find('qwen3.8-flash-next', book, memory_gib=32)
         presets = [r for r in book if 'preset' in r.raw and r.spec != 'none']
-        self.assertEqual(len(presets), 29)
+        self.assertEqual(len(presets), 33)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
                 name = f'{variant}:{draft}'
@@ -430,7 +433,8 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual({row.requires for row in qwen4_rows}, {'0.4.1'})
             gemma_rows = [row for row in public if row.raw.get('model_id') == 'gemma-4-26b-a4b-it']
             self.assertEqual({row.spec for row in gemma_rows}, {'none', 'mtp', 'mtp-adaptive'})
-            self.assertEqual({row.requires for row in gemma_rows}, {'0.4.1'})
+            self.assertEqual({(row.raw['variant'], row.requires) for row in gemma_rows},
+                             {('q4-k-m', '0.4.1'), ('ud-q4-k-m', '0.4.2')})
             self.assertEqual(qwen4['bytes'], entries[qwen4['id']].bytes)
             self.assertEqual(qwen4['family'], 'Qwen')
             for model in feed.get('models', []):

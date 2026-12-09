@@ -82,13 +82,19 @@ def expand(model):
         if draft not in supported[variant]:
             raise ValueError(f"{variant} does not support {draft}")
         raw = {k: model[k] for k in ('model', 'type', 'family', 'serve_as', 'runtime') if k in model}
+        raw['sources'] = [model['sources'][n] for n in v.get('sources', []) + s.get('sources', [])]
         if 'local_files' in v:
             raw.update(repo='TBD', include=v['local_files'])
         else:
+            draft_files = s.get('include', [])
+            if draft_files and 'draft_source' in v:
+                raw['sources'].append({**model['sources'][v['draft_source']], 'include': draft_files})
+                draft_files = []
             raw.update(model['sources'][v['source']], revision=v['revision'],
-                       include=v['include'] + s.get('include', []), exclude=v.get('exclude', []))
-        raw['sources'] = [model['sources'][n] for n in v.get('sources', []) + s.get('sources', [])]
+                       include=v['include'] + draft_files, exclude=v.get('exclude', []))
         base = model.get('defaults', {}) | v.get('defaults', {}) | s.get('defaults', {})
+        for name in v.get('engine_defaults', []):
+            base.pop(name, None)
         defaults = base | preset.get('draft_params', {}) | preset.get('inference', {}) | alias.get('defaults', {})
         if not alias:
             raw['base_defaults'] = {k: value for k, value in base.items() if value is not None}

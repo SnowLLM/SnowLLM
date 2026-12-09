@@ -133,6 +133,10 @@
       "BF16": {
         "file": "mmproj-BF16.gguf",
         "bytes": 902822624
+      },
+      "F16": {
+        "file": "mmproj-F16.gguf",
+        "bytes": 899283680
       }
     },
     "gguf-mtp": {

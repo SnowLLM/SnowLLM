@@ -104,6 +104,13 @@
         "max_num_batched_tokens": 4096,
         "kv_cache_dtype": "bf16"
       }
+    },
+    "ud-q4-k-xl:dspark": {
+      "summary": "Unsloth UD-Q4_K_XL with the F16 vision projector and Q8_0 DSpark draft.",
+      "variant": "ud-q4-k-xl",
+      "draft": "dspark",
+      "draft_params": {},
+      "inference": {}
     }
   },
   "sources": {
@@ -124,6 +131,10 @@
       "BF16": {
         "file": "mmproj-BF16.gguf",
         "bytes": 641805760
+      },
+      "F16": {
+        "file": "mmproj-F16.gguf",
+        "bytes": 639348160
       }
     }
   },
@@ -194,6 +205,25 @@
       "download_bytes": {
         "dspark": 24013148608,
         "none": 23509258656
+      }
+    },
+    "ud-q4-k-xl": {
+      "precision": "UD-Q4_K_XL",
+      "dir": "Inkling-2-Mini-UD-Q4_K_XL",
+      "requires": "0.4.0",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "source": "gguf",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+      "include": [
+        "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "mmproj-F16.gguf"
+      ],
+      "download_bytes": {
+        "none": 18269108896,
+        "dspark": 18772998848
       }
     }
   },

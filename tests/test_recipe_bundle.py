@@ -12,6 +12,30 @@ from snowllm.hub import recipes
 
 
 class BundledRecipeTests(unittest.TestCase):
+    def test_lemonade_gguf_presets_select_the_matching_sidecars(self):
+        book = recipes.catalogue(bundle=True)
+        for model, preset, vision, draft_file, total in (
+            ('qwen3.8-flash-next', 'ud-q4-k-xl:mtp-adaptive', 'BF16', 'MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf', 115028766753),
+            ('qwen4-35b-a3b', 'ud-q4-k-xl:mtp-adaptive', 'F16', None, 37138648531),
+            ('gemma-4-26b-a4b-it', 'ud-q4-k-m:mtp-adaptive', 'F16', 'mtp-google_gemma-4-26B-A4B-it-Q8_0.gguf', 18602386112),
+            ('inkling-2-mini', 'ud-q4-k-xl:dspark', 'F16', 'dspark-Inkling-2-Mini-Q8_0.gguf', 18772998848),
+        ):
+            with self.subTest(model=model):
+                entry = recipes.find(f'b/{model}:{preset}', book)
+                self.assertEqual(entry.raw['preset'], preset)
+                self.assertEqual(entry.raw['vision_file'], f'mmproj-{vision}.gguf')
+                self.assertEqual(entry.bytes, total)
+                self.assertTrue({'max_model_len', 'max_num_seqs', 'max_num_batched_tokens'}.isdisjoint(entry.defaults))
+                variant = entry.raw['variant']
+                plain = recipes.find(f'b/{model}:{variant}:none', book)
+                if draft_file:
+                    source, = [s for s in entry.sources if draft_file in s.include]
+                    self.assertFalse(any(draft_file in s.include for s in plain.sources))
+                    if model == 'gemma-4-26b-a4b-it':
+                        self.assertEqual(source.repo, 'bartowski/google_gemma-4-26B-A4B-it-GGUF')
+                else:
+                    self.assertEqual(recipes.source_digest(entry), recipes.source_digest(plain))
+
     def test_qwen4_fp8_draft_modes_share_official_weights_and_vision(self):
         book = recipes.catalogue(bundle=True)
         presets = {r.raw["preset"] for r in book if r.raw.get("variant") == "fp8"
