@@ -9,9 +9,12 @@ from typing import NamedTuple
 from .allocation import empty
 import torch
 
-from .._capi import SnowLLMError, check, lib
+from .._capi import GEO_QWEN4_35B_A3B, SnowLLMError, check, geometry_id, lib
 from ._common import (geo, KQuantProjWeight, Path, _chk, _chk_rows, _p, _overlaps,
                       _proj_shuffle_kquant, _shuffle, _passthru, _stream)
+
+qsa_nvfp4_available = hasattr(lib, "snowllm_qk_norm_rope_cache_nvfp4")
+KV_NVFP4 = 2
 
 COMP_MASK_QUANTUM = 128
 
@@ -519,12 +522,19 @@ def paged_decode_workspace_size(num_slots: int, q_tokens: int = 1) -> int:
 
 
 @operator
-def kv_pool_bytes(num_blocks: int, kv_int8: bool, block_size: int) -> tuple[int, int]:
+def kv_pool_bytes(num_blocks: int, kv_int8: bool, block_size: int, *, nvfp4: bool = False) -> tuple[int, int]:
     import ctypes
+    if nvfp4 and (kv_int8 or not qsa_nvfp4_available or geometry_id() != GEO_QWEN4_35B_A3B):
+        raise SnowLLMError("NVFP4 KV requires Qwen4-35B-A3B and matching native kernels")
     k, v = ctypes.c_int64(), ctypes.c_int64()
-    lib.snowllm_kv_pool_bytes(num_blocks, block_size, int(kv_int8), ctypes.byref(k),
+    lib.snowllm_kv_pool_bytes(num_blocks, block_size, KV_NVFP4 if nvfp4 else int(kv_int8), ctypes.byref(k),
                               ctypes.byref(v))
     return k.value, v.value
+
+
+@geometry_cache
+def _nvfp4_page_bytes(block_size):
+    return kv_pool_bytes(1, False, block_size, nvfp4=True)[0]
 
 
 @operator
@@ -763,7 +773,7 @@ def latent_norm_store(x, gamma, out, slots=None, cos=None, sin=None, *, mode, he
 
 @operator
 def qk_norm_rope_cache(proj, q_gamma, k_gamma, cos, sin, q, v, k_cache, v_cache,
-                       slots, eps, block_size, *, k_proj=None, k_scale=None, v_scale=None):
+                       slots, eps, block_size, *, k_proj=None, k_scale=None, v_scale=None, nvfp4=False):
     """Normalize/rotate QK and publish KV, preserving the original BF16 boundary."""
     g = geo()
     m, n = proj.shape
@@ -797,6 +807,16 @@ def qk_norm_rope_cache(proj, q_gamma, k_gamma, cos, sin, q, v, k_cache, v_cache,
         raise SnowLLMError("BF16 KV pools must contain BF16 elements or raw bytes")
     _chk(k_cache, "k cache", dtype)
     _chk(v_cache, "v cache", dtype)
+    if nvfp4:
+        if k_scale is not None or dtype != torch.uint8 or block_size != g.block_size:
+            raise SnowLLMError("Invalid QSA NVFP4 KV pool format")
+        page_bytes = _nvfp4_page_bytes(block_size)
+        if k_cache.numel() != v_cache.numel() or k_cache.numel() % page_bytes:
+            raise SnowLLMError("Invalid QSA NVFP4 KV pool size")
+        check(lib.snowllm_qk_norm_rope_cache_nvfp4(_p(proj), n, kp, ks, _p(v), v.stride(0),
+            _p(q_gamma), _p(k_gamma), _p(cos), _p(sin), _p(q), _p(k_cache), _p(v_cache),
+            _p(slots), m, eps, block_size, _stream()), "qk_norm_rope_cache_nvfp4")
+        return
     elements = k_cache.numel()//2 if dtype is torch.uint8 else k_cache.numel()
     if (block_size != g.block_size or (dtype is torch.uint8 and k_cache.numel() % 2)
             or elements % (block_size*nk*d)

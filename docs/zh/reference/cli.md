@@ -100,7 +100,7 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | `--dflash-block` | `0` | DFlash/DFlash2 块长，含锚点。省略时沿用配方；设为 `0` 时取 8（DSpark 取 checkpoint 块长）。 |
 | `--dflash-adaptive` | 关闭 | 逐轮调整 DFlash、DFlash2 和 Inkling DSpark 的验证宽度，上限由 `--dflash-block` 指定。 |
 | `--dflash-p-min` | `0.0` | DSpark 置信度阈值；`0` 禁用提前停止。 |
-| `--kv-cache-dtype` | `bf16` | `bf16`、`auto`（bf16）或实验性 `int8`。INT8 的支持[依赖模型](../guides/performance#long-contexts)。 |
+| `--kv-cache-dtype` | `bf16` | `bf16`、`auto`（bf16）或实验性 `int8`。Qwen4-35B-A3B 还可选 `nvfp4` 压缩主干和 MTP 的 QSA K/V，索引器使用 BF16。INT8 的支持[依赖模型](../guides/performance#long-contexts)。 |
 | `--max-num-batched-tokens` | `8192` | 固定预填充分块大小，如 `2k`。见[调优指南](../guides/performance#prefill-chunk-size)。 |
 | `--batch-prefill` | 关闭 | 批量处理新提示词；要求 --num-spec 0，可能改变输出。 |
 | `--mtp-window` | `0` | MTP 可见的最近 token 数；`0` 使用完整上下文。 |

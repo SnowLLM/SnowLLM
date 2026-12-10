@@ -9,7 +9,7 @@ import torch
 
 from .._capi import SnowLLMError, check, lib
 from ._common import _chk, _chk_dense, _chk_rows, _p, _stream
-from .attention_full import _PagedAttentionStep
+from .attention_full import KV_NVFP4, _PagedAttentionStep
 
 
 def ple_iq4nl_available():
@@ -235,7 +235,7 @@ class _QsaStep(ctypes.Structure):
         ('compact',ctypes.c_void_p*5),('jobs',ctypes.c_void_p)]+[
         (n,ctypes.c_int64) for n in ('job_count','rows','n_comp','heads','dim','ratio','topk',
                                     'wave','compact_pages','compact_slots')]+[(n,ctypes.c_int) for n in
-                                    ('prefill','kv_int8','has_compact','has_row_map')]
+                                    ('prefill','kv_format','has_compact','has_row_map')]
 
 class _PleStep(ctypes.Structure):
     _fields_=[('inputs',ctypes.c_void_p*8),('state',ctypes.c_void_p),('out',ctypes.c_void_p)]+[
@@ -264,7 +264,7 @@ def qsa_job_descriptors(jobs):
 def qsa_attention(ctx, module, q, index_q, pools, out, proj):
     b = ctx.batch
     if ctx.kv_int8 or len(pools) != 2:
-        raise SnowLLMError("QSA requires BF16 KV")
+        raise SnowLLMError("QSA requires two BF16 or NVFP4 KV pools")
     if b.is_prefill and not ctx.qsa_jobs:
         raise SnowLLMError("QSA prefill requires a job plan")
     ck, cv = module.compact or (None, None)
@@ -286,7 +286,7 @@ def qsa_attention(ctx, module, q, index_q, pools, out, proj):
         ctypes.addressof(jobs) if jobs is not None else 0,len(jobs) if jobs is not None else 0,q.shape[0],
         ctx.qsa_max_blocks,ix.heads,ix.dim,ix.ratio,ix.topk,
         table.shape[0] if table is not None else 0,table.shape[1] if table is not None else 0,
-        module.plan_slots,int(b.is_prefill),0,
+        module.plan_slots,int(b.is_prefill),KV_NVFP4 if ctx.kv_nvfp4 else 0,
         int(ck is not None),2 if b.is_prefill and ctx.qsa_job_row is not None else int(ctx.qsa_seq_of_row is not None))
     need=lib.snowllm_qsa_attention_scratch_bytes(ctypes.byref(step))
     if need < 0:

@@ -99,7 +99,7 @@ from .attention_full import (
     paged_decode_workspace_size,
     qk_norm,
     qk_norm_rope,
-    qk_norm_rope_cache,
+    qk_norm_rope_cache, qsa_nvfp4_available,
     latent_norm_store,
     qk_norm_rope_split_k,
     qkv_proj,

@@ -51,7 +51,7 @@ class QsaLifetimeTests(unittest.TestCase):
         batch = SimpleNamespace(is_prefill=prefill, cu_seqlens=cu,
             block_tables=table, seq_lens=lengths, q_block_map=qmap, batch_size=1,
             total_q_blocks=1, tokens_per_req=2, varlen_attn=False)
-        ctx = SimpleNamespace(arena=arena, batch=batch, kv_int8=False,
+        ctx = SimpleNamespace(arena=arena, batch=batch, kv_int8=False, kv_nvfp4=False,
             qsa_jobs=(ple._QsaJob * 1)() if prefill else None, qsa_job_row=None,
             num_slots=1, block_size=16,
             qsa_lens=[(0, 2, 0, 0, cu, lengths, 1, qmap)] if prefill else None,

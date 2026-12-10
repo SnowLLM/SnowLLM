@@ -49,7 +49,7 @@ class Qwen4ExpRunner(QwenRunner):
 
     def _configure(self):
         if self.kv_int8 and self.geo.index_topk:
-            raise ops.SnowLLMError("Flash-Next QSA requires --kv-cache-dtype bf16")
+            raise ops.SnowLLMError("QSA does not support an INT8 KV cache")
         self.ple_mods: list[Ple] = []
         self.ple_table = self.model.ple_table
         super()._configure()
@@ -194,7 +194,7 @@ class Qwen4ExpRunner(QwenRunner):
             max_prefill_seqs=self.max_num_seqs,
             decode_plan=self.decode_plan, decode_ws=self.decode_ws,
             num_slots=ops.paged_decode_num_slots(b.batch_size),
-            block_size=self.block_size, kv_int8=self.kv_int8, mscale=self.d_mscale,
+            block_size=self.block_size, kv_int8=self.kv_int8, kv_nvfp4=self.kv_nvfp4, mscale=self.d_mscale,
             tap_at=self.tap_at, taps=self.taps[:M] if self.taps is not None else None,
             ple_emb=None if ple_bytes else self.ple_emb[:M],ple_fused=ple_fused,
             ple_prepared=self.ple_emb.view(torch.uint8).view(-1)[:ple_bytes] if ple_bytes else None,

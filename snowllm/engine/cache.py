@@ -17,8 +17,8 @@ def tensor(slabs, shape, dtype, *, zero=False):
     return (ops.zero_bytes(n) if zero else ops.empty_bytes(n)).view(dtype).view(shape)
 
 
-def paged_buffers(slabs, blocks, block_size, *, int8=False, planes=None):
-    sizes = ops.kv_pool_bytes(blocks, int8, block_size)
+def paged_buffers(slabs, blocks, block_size, *, int8=False, planes=None, nvfp4=False):
+    sizes = ops.kv_pool_bytes(blocks, int8, block_size, nvfp4=nvfp4)
     if planes is not None:
         sizes = sizes[:planes]
     dtype = torch.int8 if int8 else torch.uint8

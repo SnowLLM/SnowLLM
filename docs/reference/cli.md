@@ -100,7 +100,7 @@ These are planning ceilings, not OS-enforced allocation quotas. Allocator and gr
 | `--dflash-block` | `0` | DFlash/DFlash2 block size, including the anchor. Omit to use the recipe setting. Set `0` for 8 (DSpark uses its checkpoint size). |
 | `--dflash-adaptive` | Off | Adjust verification width each step for DFlash, DFlash2 and Inkling DSpark, up to `--dflash-block`. |
 | `--dflash-p-min` | `0.0` | DSpark confidence threshold; 0 disables early stopping. |
-| `--kv-cache-dtype` | `bf16` | `bf16`, `auto` (bf16) or experimental `int8`. INT8 is [model-dependent](../guides/performance#long-contexts). |
+| `--kv-cache-dtype` | `bf16` | `bf16`, `auto` (bf16) or experimental `int8`. Qwen4-35B-A3B also accepts `nvfp4` for its QSA K/V cache, including MTP. The indexer uses BF16. INT8 is [model-dependent](../guides/performance#long-contexts). |
 | `--max-num-batched-tokens` | `8192` | Fixed prefill chunk size, e.g. `2k`. See [tuning](../guides/performance#prefill-chunk-size). |
 | `--batch-prefill` | Off | Batch fresh prompts; requires --num-spec 0, may change output. |
 | `--mtp-window` | `0` | Recent tokens visible to MTP; 0 uses full context. |

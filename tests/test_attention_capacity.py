@@ -19,7 +19,7 @@ class AttentionCapacityTests(unittest.TestCase):
                     model=SimpleNamespace(eps=1e-5, model=SimpleNamespace(inv_freq=None)),
                     geo=None, arena=None, max_num_seqs=capacity,
                     num_slots=max(12, 8*capacity), decode_plan=object(), decode_ws=None,
-                    decode_ws_bytes=4096, block_size=16, kv_int8=False,
+                    decode_ws_bytes=4096, block_size=16, kv_int8=False, kv_nvfp4=False,
                     d_mscale=None, tap_at={}, x=torch.empty(40, 8), taps=None,
                     ple_emb=torch.empty(40, 0), trunk_streams=None, mtp_streams=None,
                     _qsa=lambda: False, _qsa_shape=lambda b: (None, None), _ple_layout=lambda rows,prefill: (False,0,0),

@@ -80,7 +80,7 @@ class BaseRunner:
                  kv_int8=False, block_size=None, gpu_memory_utilization=DEFAULT_GPU_UTIL,
                  reserve_bytes=0, tap_layers=(), draft_geo=None, prefix_memory_ratio=0.,
                  plan_activations=True, load_peak_bytes=0, draft_workspace: DraftWorkspace | None = None,
-                 context_capacity=None, mtp_window=0, mtp_sinks=64):
+                 context_capacity=None, mtp_window=0, mtp_sinks=64, kv_cache_dtype=None):
         self._check_seqs(max_num_seqs)
         if num_spec < 0:
             raise SnowLLMError('num_spec must be nonnegative')
@@ -98,7 +98,19 @@ class BaseRunner:
         if context_capacity is not None:
             self.auto_yarn = self.tunable_rope and context_capacity.auto_yarn
         self.num_spec = num_spec
-        self.kv_int8, self.plan_activations = kv_int8, plan_activations
+        self.kv_cache_dtype = kv_cache_dtype or ("int8" if kv_int8 else "bf16")
+        if self.kv_cache_dtype == "auto":
+            self.kv_cache_dtype = "bf16"
+        if self.kv_cache_dtype not in ("bf16", "int8", "nvfp4") or (kv_int8 and self.kv_cache_dtype != "int8"):
+            raise SnowLLMError(f"Invalid KV cache configuration: {self.kv_cache_dtype}, kv_int8={kv_int8}")
+        self.kv_int8 = self.kv_cache_dtype == "int8"
+        self.kv_nvfp4 = self.kv_cache_dtype == "nvfp4"
+        if self.kv_nvfp4:
+            if getattr(model, "config", {}).get("model_type") != "qwen4_moe_text":
+                raise SnowLLMError("NVFP4 KV requires Qwen4-35B-A3B")
+            if not ops.qsa_nvfp4_available:
+                raise SnowLLMError("NVFP4 KV requires SnowLLM-Kernels with Qwen4 NVFP4 support")
+        self.plan_activations = plan_activations
         self.gpu_util, self.reserve_bytes = gpu_memory_utilization, int(reserve_bytes)
         from ..host_alloc import enabled
         if enabled():
