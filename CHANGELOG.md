@@ -3,10 +3,12 @@
 
 ## 0.4.5.dev2 — 2026-12-10
 
-- Update the Qwen4-35B-A3B GGUF presets to the December 7 MTP weights. Use `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-nvfp4-kv` to run adaptive MTP with NVFP4 KV. The existing adaptive preset keeps BF16 KV.
-  Qwen4-35B-A3B GGUF 预设更新到 12 月 7 日的 MTP 权重。新增 `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-nvfp4-kv`，已有 adaptive 预设继续使用 BF16 KV。
-- Add MiniCPM5-15B-A2.5B Q4_K_M presets for text generation with optional fixed or adaptive DSpark.
-  新增 MiniCPM5-15B-A2.5B Q4_K_M 文本生成预设，支持固定深度和自适应 DSpark。
+- Update the Qwen4-35B-A3B GGUF presets to the December 7 MTP weights, which improve acceptance of the second and third draft tokens.
+  Qwen4-35B-A3B GGUF 预设更新至 12 月 7 日的 MTP 权重，提高了第 2 和第 3 个草稿 token 的接受率。
+- Add an optional NVFP4 KV cache preset for Qwen4-35B-A3B UD-Q4_K_M. BF16 remains the default. NVFP4 stores each quantized value in a quarter of the bits. At 409,600 tokens, total KV allocation fell from 8.86 to 2.69 GiB. On Radeon 8060S, 220K PG-19 prefill throughput fell from 2,942 to 1,978 tok/s.
+  Qwen4-35B-A3B UD-Q4_K_M 新增可选的 NVFP4 KV Cache 预设，默认仍为 BF16。量化值的位宽是 BF16 的 1/4。在 409,600 token 容量下，KV 缓存实际从 8.86 降至 2.69 GiB。Radeon 8060S 上，220K PG-19 的 prefill 吞吐从 2,942 降至 1,978 tok/s。
+- Add support for MiniCPM5-15B-A2.5B Q4_K_M, including fixed-depth and adaptive DSpark.
+  新增 MiniCPM5-15B-A2.5B Q4_K_M 支持，可选固定深度或自适应 DSpark。
 
 ## 0.4.5.dev1 — 2026-12-09
 

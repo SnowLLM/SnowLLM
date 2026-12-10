@@ -945,7 +945,8 @@ function modelChoices(rows, installedOnly = false) {
   }
   for (const model of models.values()) {
     if (model.choices.some(row => row.model_id)) {
-      model.choices = model.choices.filter(row => row.from_receipt || row.compatibility_version || (installedOnly && row.variant) || (row.preset && Number.isInteger(row.recommend_order)))
+      model.choices = model.choices.filter(row => row.from_receipt || row.compatibility_version || (installedOnly && row.variant)
+        || (row.preset && (Number.isInteger(row.recommend_order) || row.inference?.kv_cache_dtype)))
         .sort((a, b) => (a.recommend_order ?? Infinity) - (b.recommend_order ?? Infinity));
     }
     if (installedOnly) model.choices = model.choices.filter(row => row.loadable);
@@ -988,6 +989,7 @@ function presetName(row) {
       dflash: 'DFlash', dflash2: 'DFlash2', dspark: 'DSpark'};
     const method = row.spec_label || methods[row.spec] || row.spec;
     if (method) parts.push(method.replace('@', ' @ '));
+    if (row.inference?.kv_cache_dtype) parts.push(row.inference.kv_cache_dtype.toUpperCase() + ' KV');
     if (row.modalities?.includes('image')) parts.push(t('Vision'));
   }
   const context = row.inference?.max_model_len ?? row.defaults?.max_model_len;

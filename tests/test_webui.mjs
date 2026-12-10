@@ -373,7 +373,7 @@ test('reset clears the selected override and restores the saved settings of the 
   assert.equal(fields['context-length'].value, '8192');
 });
 
-test('model library shows only ordered recommendation candidates for v3 models', async () => {
+test('model library lists recommended presets first and includes explicit KV cache alternatives', async () => {
   const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('function modelChoices('), app.indexOf('function presetSelect(')), context);
@@ -382,6 +382,7 @@ test('model library shows only ordered recommendation candidates for v3 models',
     {model: 'Flash', model_id: 'flash', preset: 'q3', id: 'flash:q3', recommend_order: 1},
     {model: 'Flash', model_id: 'flash', id: 'flash:q3:dflash'},
     {model: 'Flash', model_id: 'flash', preset: 'other', id: 'flash:other'},
+    {model: 'Flash', model_id: 'flash', preset: 'nvfp4', id: 'flash:nvfp4', inference: {kv_cache_dtype: 'nvfp4'}},
     {model: 'Flash', model_id: 'flash', preset: 'iq4', id: 'flash:iq4', recommend_order: 0, recommended: true},
     {model: 'Custom', id: 'custom-q4'},
     {model: 'Custom', id: 'custom-q8'},
@@ -389,7 +390,7 @@ test('model library shows only ordered recommendation candidates for v3 models',
     {model: 'Offline', model_id: 'offline', id: 'offline:q4:draft', variant: 'q4', from_receipt: true},
   ]);
   assert.deepEqual(JSON.parse(JSON.stringify(groups.map(m => m.choices.map(r => r.id)))),
-    [['flash:iq4', 'flash:q3'], ['custom-q4', 'custom-q8'], ['offline:q4-none', 'offline:q4:draft']]);
+    [['flash:iq4', 'flash:q3', 'flash:nvfp4'], ['custom-q4', 'custom-q8'], ['offline:q4-none', 'offline:q4:draft']]);
 });
 
 test('local library lists installed draft and vision choices even without a matching recommended preset', async () => {
