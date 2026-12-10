@@ -1,7 +1,7 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
-## 0.4.5.dev2 — 2026-12-10
+## 0.4.5 — 2026-12-10
 
 - Update the Qwen4-35B-A3B GGUF presets to the December 7 MTP weights, which improve acceptance of the second and third draft tokens.
   Qwen4-35B-A3B GGUF 预设更新至 12 月 7 日的 MTP 权重，提高了第 2 和第 3 个草稿 token 的接受率。
