@@ -1,6 +1,13 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.5.dev2 — 2026-12-10
+
+- Update the Qwen4-35B-A3B GGUF presets to the December 7 MTP weights. Use `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-nvfp4-kv` to run adaptive MTP with NVFP4 KV. The existing adaptive preset keeps BF16 KV.
+  Qwen4-35B-A3B GGUF 预设更新到 12 月 7 日的 MTP 权重。新增 `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-nvfp4-kv`，已有 adaptive 预设继续使用 BF16 KV。
+- Add MiniCPM5-15B-A2.5B Q4_K_M presets for text generation with optional fixed or adaptive DSpark.
+  新增 MiniCPM5-15B-A2.5B Q4_K_M 文本生成预设，支持固定深度和自适应 DSpark。
+
 ## 0.4.5.dev1 — 2026-12-09
 
 - Run the official Qwen4-35B-A3B FP8 checkpoint with text and image inputs using `b/qwen4-35b-a3b:fp8:mtp-adaptive`. This FP8 variant requires SnowLLM 0.4.5.dev1.
