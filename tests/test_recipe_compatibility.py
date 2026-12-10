@@ -178,6 +178,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
         for model, memory, preset in (
             ('qwen3.8-flash-next', 128, 'iq4-mtp-adaptive'),
             ('qwen3.8-flash-next', 96, 'q3-mtp-adaptive'),
+            ('minicpm5-15b-a2.5b', 64, 'q4-k-m'),
             ('minicpm-v-4.7-35b-a3b', 64, 'q4-k-m-dspark'),
             ('minicpm-v-4.7-35b-a3b', 32, 'mix-q3gud-im-dspark-32g'),
             ('gemma-4-26b-a4b-it', 64, 'q4-k-m:mtp-adaptive'),
@@ -192,6 +193,12 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'system RAM'):
             recipes.find('qwen3.8-flash-next', book, memory_gib=32)
         presets = [r for r in book if 'preset' in r.raw and r.spec != 'none']
+        minicpm5 = {r.raw['preset']: r.defaults for r in presets if r.raw['model_id'] == 'minicpm5-15b-a2.5b'}
+        self.assertEqual(minicpm5, {
+            'q4-k-m-dspark': {'dflash': '@model/dspark'},
+            'q4-k-m-dspark-adaptive': {'dflash': '@model/dspark', 'dspark_adaptive': True},
+        })
+        presets = [r for r in presets if r.raw['model_id'] != 'minicpm5-15b-a2.5b']
         self.assertEqual(len(presets), 33)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
