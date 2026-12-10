@@ -301,7 +301,7 @@
   "Downloading {0}": "正在下载 {0}",
   "{0} free": "可用 {0}",
   "Generation failed ({0})": "生成失败（{0}）",
-  "{0} output tokens · {1} s · Prefill {2} · Decode {3}": "{0} 输出 token · {1} s · 预填充 {2} · 解码 {3}",
+  "{0} output tokens · Total time {1} s · Prefill {2} · Decode {3}": "{0} 输出 token · 总耗时 {1} s · 预填充 {2} · 解码 {3}",
   "API address: {0}": "API 地址：{0}",
   "Language": "语言",
   "Browser default": "跟随浏览器",

@@ -67,6 +67,25 @@ test('saved chat IDs and aliases take precedence over legacy model sources', asy
   assert.equal(resolve('Small', [legacy, {id: 'Small', source: 'other', state: 'draining'}]), 'Small');
 });
 
+test('chat summaries label total elapsed time for new and saved replies', async () => {
+  const assets = new URL('../snowllm/daemon/static/', import.meta.url);
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const metrics = {completion_tokens: 22164, prefill_tok_s: 345.4, decode_tok_s: 72.8};
+  for (const [locale, expected] of [
+    ['zh_CN', '22164 输出 token · 总耗时 316.9 s · 预填充 345.4 tok/s · 解码 72.8 tok/s'],
+    ['en', '22164 output tokens · Total time 316.9 s · Prefill 345.4 tok/s · Decode 72.8 tok/s'],
+  ]) {
+    const pack = JSON.parse(await readFile(new URL(`locales/${locale}.json`, assets), 'utf8'));
+    const context = vm.createContext({t: (key, ...values) => pack[key].replace(/\{(\d+)\}/g, (_, i) => values[i])});
+    vm.runInContext(app.slice(app.indexOf('function tokenRate('), app.indexOf('function renderChatStats(')), context);
+    vm.runInContext(app.slice(app.indexOf('function chatTokenSummary('), app.indexOf('function messageNode(')), context);
+    assert.equal(context.chatTokenSummary({metrics: {...metrics, total_seconds: 316.87}}), expected);
+    const legacy = expected.replace(/总耗时 |Total time /, '');
+    assert.equal(context.chatTokenSummary({metrics, stats: legacy}), expected);
+    assert.equal(context.chatTokenSummary({}), undefined);
+  }
+});
+
 test('extra inference options preserve Windows paths and quoted spaces', () => {
   assert.deepEqual(parseOptions('--device-map auto --dflash "C:\\Models\\Draft Model"'), ['--device-map', 'auto', '--dflash', 'C:\\Models\\Draft Model']);
   assert.deepEqual(parseOptions("--served-model-name 'model name' --num-spec 2"), ['--served-model-name', 'model name', '--num-spec', '2']);

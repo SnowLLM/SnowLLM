@@ -836,13 +836,15 @@ function updateThinkingLevels() {
   select.hidden = options.length < 2 && !capabilities?.required;
   select.disabled = activeChats.has(sessionId) || options.length < 2;
 }
+function tokenRate(value) {
+  return Number.isFinite(value) ? `${value.toFixed(1)} tok/s` : '—';
+}
 function renderChatStats() {
   const metrics = conversation.findLast(message => message.role === 'assistant' && message.metrics)?.metrics;
   $('chat-ttft').textContent = Number.isFinite(metrics?.ttft_seconds) ? `${metrics.ttft_seconds.toFixed(2)} s` : '—';
   $('chat-tokens').textContent = Number.isFinite(metrics?.completion_tokens) ? metrics.completion_tokens : '—';
-  const rate = value => Number.isFinite(value) ? `${value.toFixed(1)} tok/s` : '—';
-  $('chat-prefill').textContent = rate(metrics?.prefill_tok_s);
-  $('chat-decode').textContent = rate(metrics?.decode_tok_s);
+  $('chat-prefill').textContent = tokenRate(metrics?.prefill_tok_s);
+  $('chat-decode').textContent = tokenRate(metrics?.decode_tok_s);
 }
 const refreshResources = createResourceCharts($('resource-toggle'), $('resource-charts'), api, t, toast);
 async function refreshMetrics() {
@@ -855,8 +857,7 @@ async function refreshMetrics() {
   $('metrics-requests').textContent = engine ? `${engine.running} / ${engine.waiting}` : '—';
   $('metrics-kv').textContent = engine?.free_kv_blocks ?? '—';
   $('metrics-cache').textContent = engine ? `${engine.cache_hits} / ${engine.cache_misses}` : '—';
-  const rate = value => Number.isFinite(value) ? `${value.toFixed(1)} tok/s` : '—';
-  $('metrics-throughput').textContent = engine ? `${rate(engine.accounting?.prefill_tok_s)} / ${rate(engine.accounting?.decode_tok_s)}` : '—';
+  $('metrics-throughput').textContent = engine ? `${tokenRate(engine.accounting?.prefill_tok_s)} / ${tokenRate(engine.accounting?.decode_tok_s)}` : '—';
 
 }
 async function refreshLogs() {
@@ -1587,6 +1588,14 @@ function chatResultText(message) {
   const label = Object.hasOwn(chatOutcomeLabels, message.outcome) ? t(chatOutcomeLabels[message.outcome]) : '';
   return [label, message.error && t(message.error)].filter(Boolean).join(' ');
 }
+function chatTokenSummary(message) {
+  const metrics = message.metrics;
+  // Older conversations stored elapsed time only in the formatted summary.
+  const seconds = metrics?.total_seconds ?? Number(message.stats?.match(/ · (\d+(?:\.\d+)?) s · /)?.[1]);
+  if (!Number.isFinite(seconds) || !Number.isFinite(metrics?.completion_tokens)) return message.stats;
+  return t('{0} output tokens · Total time {1} s · Prefill {2} · Decode {3}',
+    metrics.completion_tokens, seconds.toFixed(1), tokenRate(metrics.prefill_tok_s), tokenRate(metrics.decode_tok_s));
+}
 function messageNode(message, attempt = false) {
   const root = element('article', `message ${message.role}`);
   const role = element('div', message.role === 'user' ? 'sr-only' : 'message-role', message.role === 'user' ? t('YOU') : 'SnowLLM');
@@ -1613,7 +1622,8 @@ function messageNode(message, attempt = false) {
   function renderResult() {
     const status = chatResultText(message);
     if (status) result.append(element('p', message.outcome === 'length' ? 'message-notice' : 'message-error', status));
-    if (message.stats) result.append(element('div', 'chat-token-line', message.stats));
+    const summary = chatTokenSummary(message);
+    if (summary) result.append(element('div', 'chat-token-line', summary));
     if (message.role === 'assistant' && message.content) {
       actions.prepend(copyButton('answer-copy', 'Copy answer', message.content));
     }
@@ -1735,9 +1745,8 @@ async function sendMessage(retrying = false) {
     if (usage) {
       const timing = usage.timings || {};
       Object.assign(assistant.metrics, { prompt_tokens: usage.prompt_tokens, completion_tokens: usage.completion_tokens,
+        total_seconds: (performance.now() - started) / 1000,
         prefill_tok_s: timing.prefill_tok_s, decode_tok_s: timing.decode_tok_s });
-      const rate = value => Number.isFinite(value) ? `${value.toFixed(1)} tok/s` : '—';
-      assistant.stats = t("{0} output tokens \u00b7 {1} s \u00b7 Prefill {2} \u00b7 Decode {3}", usage.completion_tokens, ((performance.now() - started) / 1000).toFixed(1), rate(timing.prefill_tok_s), rate(timing.decode_tok_s));
     }
   } catch (error) {
     if (controller.signal.aborted) assistant.outcome = 'stopped';

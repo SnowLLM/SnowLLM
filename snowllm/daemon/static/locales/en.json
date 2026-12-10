@@ -301,7 +301,7 @@
   "Downloading {0}": "Downloading {0}",
   "{0} free": "{0} free",
   "Generation failed ({0})": "Generation failed ({0})",
-  "{0} output tokens · {1} s · Prefill {2} · Decode {3}": "{0} output tokens · {1} s · Prefill {2} · Decode {3}",
+  "{0} output tokens · Total time {1} s · Prefill {2} · Decode {3}": "{0} output tokens · Total time {1} s · Prefill {2} · Decode {3}",
   "API address: {0}": "API address: {0}",
   "Language": "Language",
   "Browser default": "Browser default",
