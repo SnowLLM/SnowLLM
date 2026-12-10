@@ -166,7 +166,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
           mtp_adaptive: bool | None = None,
           mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
           dflash_adaptive: bool = False, vision_head: str | None = None, vision_placement: str = "auto",
-          mtp_head_shortlist: bool = False) -> "ServerState":
+          mtp_head_shortlist: bool = False, kv_cache_dtype: str | None = None) -> "ServerState":
     from .capacity import MemoryBudget, configure, placement_options
     limits = MemoryBudget(max_gpu_mem_util, max_host_mem_util, max_host_mem_gib,
                           max_gpu_mem_gib=max_gpu_mem_gib, max_disk_mem_gib=max_disk_mem_gib)
@@ -228,7 +228,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
               draft_weight_bytes=draft.device_bytes, draft_host_weight_bytes=draft.host_bytes,
               taps=draft.geo.tap_layers if dflash else (), draft_geo=draft.geo,
               draft_workspace=draft.workspace,
-              prefix_ratio=prefix_memory_ratio, kv_int8=kv_int8,
+              prefix_ratio=prefix_memory_ratio, kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
               num_spec=draft_num_spec(draft.geo, dflash_block) if dflash else num_spec,
               host_taken=draft.host_load_peak_bytes, blocks=num_kv_blocks,
               dflash_block=dflash_block,
@@ -284,7 +284,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         t1 = time.time()
         engine = Engine(model, num_kv_blocks=num_kv_blocks, max_num_seqs=max_num_seqs,
                 max_model_len=max_model_len, stop_token_ids=eos, seed=seed,
-                enforce_eager=enforce_eager, num_spec=num_spec, kv_int8=kv_int8,
+                enforce_eager=enforce_eager, num_spec=num_spec, kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
                 mtp_window=mtp_window, mtp_sinks=mtp_sinks, mtp_adaptive=mtp_adaptive,
                 mtp_prompt_lookup=mtp_prompt_lookup, mtp_tool_draft=mtp_tool_draft,
                 dflash_path=dflash, dflash_block=dflash_block,
@@ -352,7 +352,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                                  max_model_len=engine.max_model_len,
                                  kv_capacity_tokens=engine.kv_capacity_tokens,
                                  model_context_limit=engine.model_context_limit,
-                                 max_num_seqs=engine.max_num_seqs, kv_cache_dtype="int8" if engine.runner.kv_int8 else "bf16",
+                                 max_num_seqs=engine.max_num_seqs, kv_cache_dtype=engine.runner.kv_cache_dtype,
                                  max_gpu_mem_util=((limits.max_gpu_mem_util or DEFAULT_GPU_UTIL) if limits.max_gpu_mem_gib is None else None),
                                  max_gpu_mem_gib=limits.max_gpu_mem_gib,
                                  max_gpu_mem_bytes=limits.gpu_limit(total),
@@ -559,8 +559,8 @@ def parser() -> argparse.ArgumentParser:
                    help="Adapt DFlash verification width; on Inkling DSpark, enable greedy candidate search and compact BF16 verification.")
     g.add_argument("--dspark-adaptive", action=argparse.BooleanOptionalAction, default=False,
                    help='Profile DSpark step costs at startup and schedule confidence prefixes.')
-    g.add_argument("--kv-cache-dtype", choices=("bf16", "auto", "int8"), default="bf16",
-                   help='KV cache precision; auto uses bf16.')
+    g.add_argument("--kv-cache-dtype", choices=("bf16", "auto", "int8", "nvfp4"), default="bf16",
+                   help='KV cache precision. Auto uses BF16. NVFP4 supports Qwen4-35B-A3B.')
     g.add_argument("--max-num-batched-tokens", default=DEFAULT_PREFILL_CHUNK, metavar="N",
                    type=_size, help='Prefill chunk size, e.g. 8k; fixed independently of memory budgets.')
     g.add_argument("--batch-prefill", action="store_true",
@@ -801,7 +801,7 @@ def _build_prepared(a, model, recipe, scheduler=None):
               dflash_p_min=a.dflash_p_min,
               dspark_adaptive=a.dspark_adaptive, dflash_adaptive=getattr(a, 'dflash_adaptive', False),
               batch_prefill=a.batch_prefill, allow_image_urls=a.allow_image_urls,
-              prefill_chunk=a.max_num_batched_tokens, kv_int8=a.kv_cache_dtype == "int8",
+              prefill_chunk=a.max_num_batched_tokens, kv_int8=a.kv_cache_dtype == "int8", kv_cache_dtype=a.kv_cache_dtype,
               max_gpu_mem_util=a.max_gpu_mem_util, max_gpu_mem_gib=a.max_gpu_mem_gib,
               max_host_mem_util=a.max_host_mem_util, max_host_mem_gib=a.max_host_mem_gib,
               offload_ratio=a.offload_ratio,

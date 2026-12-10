@@ -371,7 +371,7 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     r = _runner_for(model)(
         model, kv.get('blocks'), ops.kv_blocks_for(capacity.per_request, ops.KV_BLOCK_SIZES[0]), max(1, int(kv.get("slots") or 1)),
         max_prefill_tokens=chunk, num_spec=int(kv.get("num_spec") or 0),
-        kv_int8=bool(kv.get("kv_int8")), gpu_memory_utilization=1.0, reserve_bytes=resident,
+        kv_int8=bool(kv.get("kv_int8")), kv_cache_dtype=kv.get("kv_cache_dtype"), gpu_memory_utilization=1.0, reserve_bytes=resident,
         load_peak_bytes=int(kv.get("reserve") or 0) if "draft_resident" in kv else 0,
         tap_layers=tuple(kv.get("taps") or ()), draft_geo=kv.get("draft_geo"),
         mtp_window=kv.get("mtp_window", 0), mtp_sinks=kv.get("mtp_sinks", 64),
@@ -433,7 +433,7 @@ class Engine:
                  draft_plan: DraftPlan | None = None, defer_capture: bool = False,
                  mtp_adaptive: bool | None = None,
                  mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
-                 dflash_adaptive: bool = False) -> None:
+                 dflash_adaptive: bool = False, kv_cache_dtype: str | None = None) -> None:
         draft_plan = plan_draft(dflash_path, candidate_search=dflash_adaptive) if draft_plan is None else draft_plan
         draft_plan.check_host_capacity()
         self.dflash_geo = draft_plan.geo
@@ -466,7 +466,7 @@ class Engine:
                              model, num_kv_blocks, self.max_blocks, max_num_seqs,
                              max_prefill_tokens=mpt,
                              num_spec=(self._draft_n() if dflash_path else num_spec),
-                             kv_int8=kv_int8,
+                             kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
                              gpu_memory_utilization=gpu_memory_utilization,
                              reserve_bytes=draft_resident,
                              load_peak_bytes=draft_peak if _dspark(self.dflash_geo) else 0,

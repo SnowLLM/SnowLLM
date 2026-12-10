@@ -16,7 +16,7 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 
 | 模型 | 需要注意 |
 | --- | --- |
-| Qwen4-35B-A3B | 按模型名加载时默认使用 UD-Q4_K_M、BF16 视觉头和权重自带的自适应 MTP，上下文、并发数和 prefill chunk 继承引擎设置。Radeon 8060S 在 8K 输入下启用自适应 MTP 后，PG-19 的解码速度从 54.67 升至 64.78 tok/s，file-edit 从 55.70 升至 195.94 tok/s。显式选择 `ud-q4-k-m` 可关闭推测解码，也可另选 Q8_0 DFlash2。两个 GGUF 分片应放在本地 SSD，供 PLE 按需读取。需要支持 Qwen4 的 SnowLLM-Kernels。 官方 FP8 safetensors 使用内置的 BF16 视觉塔，并从磁盘按需读取 FP8 PLE 行。自适应 MTP 预设 `b/qwen4-35b-a3b:fp8:mtp-adaptive` 需要支持 FP8 路由专家与独立 BF16 共享专家的内核库。 |
+| Qwen4-35B-A3B | 按模型名加载时默认使用 UD-Q4_K_M、BF16 视觉头和权重自带的自适应 MTP，上下文、并发数和 prefill chunk 继承引擎设置。Radeon 8060S 在 8K 输入下启用自适应 MTP 后，PG-19 的解码速度从 54.67 升至 64.78 tok/s，file-edit 从 55.70 升至 195.94 tok/s。显式选择 `ud-q4-k-m` 可关闭推测解码，也可另选 Q8_0 DFlash2。两个 GGUF 分片应放在本地 SSD，供 PLE 按需读取。需要支持 Qwen4 的 SnowLLM-Kernels。 官方 FP8 safetensors 使用内置的 BF16 视觉塔，并从磁盘按需读取 FP8 PLE 行。自适应 MTP 预设 `b/qwen4-35b-a3b:fp8:mtp-adaptive` 需要支持 FP8 路由专家与独立 BF16 共享专家的内核库。 预设 `b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-nvfp4-kv` 使用 NVFP4 压缩长上下文的 QSA KV。每条 256 维 K 或 V 从默认 BF16 的 512 字节降到 144 字节，索引器使用 BF16。 |
 | Qwen3.8 Flash Next | 默认推荐 UD3.1。已有 UD3 权重时请选对应的旧版配方。PLE 查找表应保留在本地 SSD。选择 DSpark 时，配方启用自适应验证，利用草稿置信度头选择验证长度，并支持工具调用草稿。该草稿模型每轮最多提议 7 个 token。 |
 | Gemma 4 26B-A4B IT | 按模型名加载时使用文本模式，额外下载约 440 MiB 的 Q8_0 自适应 MTP 助手。上下文、并发数和 prefill chunk 继承引擎默认值。在 Radeon 8060S 的 8K 输入测试中，自适应 MTP 每轮最多提议 15 个 token，PG-19 解码从 54.77 提升到 61.86 tok/s，file-edit 从 54.77 提升到 216.50 tok/s。显式选 `:q4-k-m` 使用普通解码，选 `:q4-k-m:mtp` 使用固定 3 个草稿 token。追加 `:vision=bf16` 启用图片。思考支持开启和关闭。需要支持 Gemma 4 的 SnowLLM-Kernels。[性能测试](../development/benchmarks) |
 | DeepSeek V4 / V4.1 Flash | V4 Flash 0731 支持文本。V4.1 Flash 1017 可选 BF16 视觉头，匹配的 Engram 表应放在本地 SSD。 |

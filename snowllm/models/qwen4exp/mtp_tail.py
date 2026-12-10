@@ -58,7 +58,7 @@ def tail_prefill(model, ctx, streams):
         ops.qk_norm_rope_cache(proj, attn.qk_norm_rope.q_gamma,
             attn.qk_norm_rope.k_gamma, ctx.cos, ctx.sin, q, v,
             attn.kv[0], attn.kv[1], b.slot_mapping, ctx.eps, ctx.block_size,
-            k_proj=k_proj, k_scale=None, v_scale=None)
+            k_proj=k_proj, nvfp4=ctx.kv_nvfp4)
         last = b.last_row
         tail_pos = a.new(3, B, dtype=torch.int64)
         for axis in range(3):

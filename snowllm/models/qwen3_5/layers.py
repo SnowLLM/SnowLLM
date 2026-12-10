@@ -103,7 +103,7 @@ class FullAttention(nn.Module):
                 ops.qk_norm_rope_cache(proj, self.qk_norm_rope.q_gamma,
                     self.qk_norm_rope.k_gamma, ctx.cos, ctx.sin, q, v,
                     self.kv[0], self.kv[1], b.slot_mapping, ctx.eps, ctx.block_size,
-                    k_proj=k_proj, k_scale=self.kv_scale[0] if ctx.kv_int8 else None,
+                    k_proj=k_proj, nvfp4=ctx.kv_nvfp4, k_scale=self.kv_scale[0] if ctx.kv_int8 else None,
                     v_scale=self.kv_scale[1] if ctx.kv_int8 else None)
             with span("paged_attn"):
                 self._attend(ctx, q, pools, attn_out, proj)

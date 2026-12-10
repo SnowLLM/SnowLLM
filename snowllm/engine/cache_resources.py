@@ -138,7 +138,7 @@ class QwenResources(ResourceSet):
         r = self.r
         r.kv, r.kv_scale = {}, {}
         for i, a in r.full_mods:
-            a.kv = r.kv[i] = paged_buffers(slabs, blocks, r.block_size, int8=r.kv_int8)
+            a.kv = r.kv[i] = paged_buffers(slabs, blocks, r.block_size, int8=r.kv_int8, nvfp4=r.kv_nvfp4)
             if r.kv_int8:
                 a.kv_scale = r.kv_scale[i] = tuple(slabs.take(n).span().view(torch.bfloat16)
                                     for n in ops.kv_scale_bytes(blocks, r.block_size))

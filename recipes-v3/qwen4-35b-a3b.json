@@ -22,6 +22,14 @@
       "draft_params": {},
       "inference": {}
     },
+    "ud-q4-k-m:mtp-adaptive-nvfp4-kv": {
+      "summary": "UD-Q4_K_M with adaptive MTP and NVFP4 KV for long contexts. Each 256-element QSA key or value uses 144 bytes in place of the default 512-byte BF16 row. The indexer uses BF16.",
+      "requires": "0.4.5.dev2",
+      "variant": "ud-q4-k-m",
+      "draft": "mtp-adaptive",
+      "draft_params": {},
+      "inference": {"kv_cache_dtype": "nvfp4"}
+    },
     "ud-q4-k-xl:mtp-adaptive": {
       "summary": "Unsloth UD-Q4_K_XL with the F16 vision projector and the checkpoint's adaptive MTP head.",
       "variant": "ud-q4-k-xl",
@@ -73,7 +81,7 @@
       "dir": "Qwen4-35B-A3B-UD-Q4_K_XL",
       "modalities": ["text", "image"],
       "source": "gguf",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
       "include": ["UD-Q4_K_XL/*.gguf", "mmproj-F16.gguf"],
       "sources": ["processor"],
       "specs": ["mtp", "mtp-adaptive"],
@@ -84,7 +92,7 @@
       "dir": "Qwen4-35B-A3B-UD-Q4_K_M",
       "modalities": ["text", "image"],
       "source": "gguf",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
       "include": ["UD-Q4_K_M/*.gguf", "mmproj-BF16.gguf"],
       "sources": ["processor"],
       "specs": ["mtp", "mtp-adaptive", "mtp-adaptive-shortlist"],

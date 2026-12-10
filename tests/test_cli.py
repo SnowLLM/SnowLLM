@@ -255,6 +255,11 @@ class CLITests(unittest.TestCase):
                 cli.main()
             return build.call_args
 
+    def test_nvfp4_kv_reaches_server_build(self):
+        _, kw = self.launch_options(('--kv-cache-dtype', 'nvfp4'))
+        self.assertEqual(kw['kv_cache_dtype'], 'nvfp4')
+        self.assertFalse(kw['kv_int8'])
+
     def test_bare_path_uses_shared_defaults(self):
         from snowllm.cli import parser
         defaults=parser().parse_args(['MODEL'])

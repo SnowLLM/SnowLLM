@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import torch
@@ -119,6 +119,7 @@ class ForwardContext:
     num_slots: int = 0
     block_size: int = 0
     kv_int8: bool = False
+    kv_nvfp4: bool = field(default=False, kw_only=True)
     mscale: torch.Tensor | None = None
 
     residual: torch.Tensor | None = None
