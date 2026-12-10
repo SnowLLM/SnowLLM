@@ -50,6 +50,15 @@ class BundledRecipeTests(unittest.TestCase):
             self.assertEqual(len(recipe.sources), 1)
             self.assertNotIn("vision_head", recipe.defaults)
 
+    def test_qwen4_nvfp4_preset_only_changes_kv_storage(self):
+        book = recipes.catalogue(bundle=True)
+        base = recipes.find('b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive', book)
+        packed = recipes.find(base.ref + '-nvfp4-kv', book)
+        self.assertIs(recipes.find('b/qwen4-35b-a3b', book), base)
+        self.assertEqual(packed.defaults, {**base.defaults, 'kv_cache_dtype': 'nvfp4'})
+        self.assertEqual(recipes.source_digest(packed), recipes.source_digest(base))
+        self.assertEqual(packed.requires, '0.4.5.dev2')
+
     def test_qwen4_shortlist_reuses_the_adaptive_checkpoint(self):
         book = recipes.catalogue(bundle=True)
         base = 'b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive'

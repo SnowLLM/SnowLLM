@@ -192,7 +192,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, 'system RAM'):
             recipes.find('qwen3.8-flash-next', book, memory_gib=32)
         presets = [r for r in book if 'preset' in r.raw and r.spec != 'none']
-        self.assertEqual(len(presets), 33)
+        self.assertEqual(len(presets), 34)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
                 name = f'{variant}:{draft}'
@@ -451,7 +451,10 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual({row.spec for row in qwen4_rows},
                              {'none', 'mtp', 'mtp-adaptive', 'mtp-adaptive-shortlist', 'dflash2'})
             self.assertEqual({row.requires for row in qwen4_rows if row.raw['variant'] == 'fp8'}, {'0.4.5.dev1'})
-            self.assertEqual({row.requires for row in qwen4_rows if row.raw['variant'] != 'fp8'}, {'0.4.1'})
+            for row in qwen4_rows:
+                if row.raw['variant'] != 'fp8':
+                    expected = '0.4.5.dev2' if row.defaults.get('kv_cache_dtype') == 'nvfp4' else '0.4.1'
+                    self.assertEqual(row.requires, expected, row.id)
             gemma_rows = [row for row in public if row.raw.get('model_id') == 'gemma-4-26b-a4b-it']
             self.assertEqual({row.spec for row in gemma_rows}, {'none', 'mtp', 'mtp-adaptive'})
             self.assertEqual({(row.raw['variant'], row.requires) for row in gemma_rows},
