@@ -18,11 +18,16 @@ NO_NORM = {"type": "Sequence", "normalizers": []}
 
 
 class Pre(NamedTuple):
-    normalizer: dict
+    normalizer: dict | None
     splits: tuple[str, ...]
 
 
 PRE_TOKENIZER = {
+    "minicpm5": Pre(None, (
+        r"\p{N}{1,3}",
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+"
+        r"[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    )),
     "inkling2": Pre(NO_NORM, (
         r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
         r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
@@ -121,6 +126,25 @@ def tokenizer_json(g: GGUF) -> dict:
             f"not know. Guessing one would tokenize most text correctly and some of it silently "
             f"wrong, so it will not; known ones are {', '.join(sorted(PRE_TOKENIZER))}.")
 
+    byte_level = BYTE_LEVEL
+    post_processor = decoder = BYTE_LEVEL
+    unk_token = None
+    if pre == "minicpm5":
+        bos_id = g.need("tokenizer.ggml.bos_token_id")
+        bos = tokens[bos_id]
+        unk_token = tokens[g.need("tokenizer.ggml.unknown_token_id")]
+        def sequence(name, type_id):
+            return [{"SpecialToken": {"id": bos, "type_id": type_id}},
+                    {"Sequence": {"id": name, "type_id": type_id}}]
+        post_processor = {"type": "TemplateProcessing", "single": sequence("A", 0),
+                          "pair": sequence("A", 0) + sequence("B", 1),
+                          "special_tokens": {bos: {"id": bos, "ids": [bos_id], "tokens": [bos]}}}
+        byte_level = dict(BYTE_LEVEL, trim_offsets=True)
+        decoder = dict(byte_level, add_prefix_space=True, use_regex=True)
+        for token in added:
+            if token["content"].startswith("<unused_token_"):
+                token.update(special=False, normalized=True)
+
     return {
         "version": "1.0",
         "truncation": None,
@@ -130,12 +154,12 @@ def tokenizer_json(g: GGUF) -> dict:
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
             *({"type": "Split", "pattern": {"Regex": r}, "behavior": "Isolated", "invert": False}
               for r in rule.splits),
-            BYTE_LEVEL,
+            byte_level,
         ]},
-        "post_processor": BYTE_LEVEL,
-        "decoder": BYTE_LEVEL,
+        "post_processor": post_processor,
+        "decoder": decoder,
         "model": {
-            "type": "BPE", "dropout": None, "unk_token": None,
+            "type": "BPE", "dropout": None, "unk_token": unk_token,
             "continuing_subword_prefix": "", "end_of_word_suffix": "",
             "fuse_unk": False, "byte_fallback": False,
             "ignore_merges": pre in ("inkling2", "lfm2", "qwen4") or (pre == "glm4" and g.arch == "glm5-next"),
@@ -155,6 +179,8 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
         return None if i is None else tokens[int(i)]
 
     extras = {}
+    if g.get("tokenizer.ggml.pre") == "minicpm5":
+        extras["unk_token"] = named("tokenizer.ggml.unknown_token_id")
     if g.get("tokenizer.ggml.model") == "gemma4":
         extras["unk_token"] = named("tokenizer.ggml.unknown_token_id")
         extras["mask_token"] = named("tokenizer.ggml.mask_token_id")
@@ -210,7 +236,7 @@ def stop_token_ids(g: GGUF) -> tuple[int, ...]:
         if (i := g.get(key)) is not None and int(i) not in out:
             out.append(int(i))
     index = {t: i for i, t in enumerate(tokens)}
-    extra = {"inkling2_loop": (), "gemma4": ("<turn|>", "<|tool_response>")}.get(g.arch, EXTRA_STOPS)
+    extra = {"minicpm5_moe": ("<|im_end|>",), "inkling2_loop": (), "gemma4": ("<turn|>", "<|tool_response>")}.get(g.arch, EXTRA_STOPS)
     for name in extra:
         if (i := index.get(name)) is not None and i not in out:
             out.append(i)

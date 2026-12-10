@@ -31,7 +31,7 @@ os.environ.setdefault("ROCSHMEM_DEBUG_LEVEL", "NONE")
 __all__ = ["SnowLLMError", "build_geometry", "draft_count", "draft_name", "draft_shape", "lib",
            "select_draft", "select_geometry", "geometry_id", "geometry_name", "synchronize",
            "assert_single_hip_runtime", "GEO_QWEN36_35B_A3B", "GEO_QWEN36_27B",
-           "GEO_DEEPSEEK_V4_FLASH", "GEO_QWEN38_FLASH_NEXT", "GEO_GLM53_FLASH", "GEO_DEEPSEEK_V41_FLASH", "GEO_LFM25_8B_A1B", "GEO_MINERU_12B", "GEO_INKLING2_MINI", "GEO_QWEN4_35B_A3B"]
+           "GEO_DEEPSEEK_V4_FLASH", "GEO_QWEN38_FLASH_NEXT", "GEO_GLM53_FLASH", "GEO_DEEPSEEK_V41_FLASH", "GEO_LFM25_8B_A1B", "GEO_MINERU_12B", "GEO_INKLING2_MINI", "GEO_QWEN4_35B_A3B", "GEO_MINICPM5_MOE"]
 
 GEO_QWEN36_35B_A3B = 0
 GEO_QWEN36_27B = 1
@@ -43,6 +43,7 @@ GEO_LFM25_8B_A1B = 6
 GEO_MINERU_12B = 7
 GEO_INKLING2_MINI = 8
 GEO_QWEN4_35B_A3B = 9
+GEO_MINICPM5_MOE = 10
 
 
 class BuildGeometry(ctypes.Structure):
@@ -103,7 +104,7 @@ def select_geometry(geo: int) -> None:
                         for i in (GEO_QWEN36_35B_A3B, GEO_QWEN36_27B,
                                   GEO_DEEPSEEK_V4_FLASH, GEO_QWEN38_FLASH_NEXT, GEO_GLM53_FLASH,
                                   GEO_DEEPSEEK_V41_FLASH, GEO_LFM25_8B_A1B, GEO_MINERU_12B, GEO_INKLING2_MINI,
-                                  GEO_QWEN4_35B_A3B)
+                                  GEO_QWEN4_35B_A3B, GEO_MINICPM5_MOE)
                         if geometry_name(i))
         )
 

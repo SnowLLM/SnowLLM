@@ -90,9 +90,12 @@ def geometry(g: GGUF) -> DFlashGeometry:
     pattern = g.get("{arch}.attention.sliding_window_pattern") or []
     if pattern and len(pattern) != layers:
         raise SnowLLMError("DFlash sliding-window pattern must describe every draft layer")
+    target_type = "inkling2_loop" if inkling else "lfm2_moe" if lfm else ""
+    if g.get("tokenizer.ggml.pre") == "minicpm5":
+        target_type = "minicpm5_moe"
     return DFlashGeometry(
         is_causal=False if inkling else g.get("{arch}.attention.causal"),
-        target_model_type="inkling2_loop" if inkling else ("lfm2_moe" if lfm else ""),
+        target_model_type=target_type,
         sliding_pattern=tuple(map(bool, pattern)),
         markov_rank=int(g["markov_w1.weight"].shape[1]) if "markov_w1.weight" in g else 0,
         vocab_size=int(g["markov_w1.weight"].shape[0]) if "markov_w1.weight" in g else 0,

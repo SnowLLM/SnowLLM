@@ -219,6 +219,7 @@ def check_finished(request: Request | None, reason: str) -> None:
 
 async def _run(
     prompt: list[int], req: Common, mm: dict | None = None, *, native_tools: dict | None = None,
+    minicpm5_tools: bool = False,
 ) -> AsyncIterator[tuple[str | ContentDelta | ReasoningDelta, Request, tool_parser.ToolCall | None]]:
     eng = serving().engine
     tok = serving().tokenizer
@@ -226,6 +227,11 @@ async def _run(
     channels = (getattr(getattr(serving(), "model", None), "chat_channels", None)
                 if not isinstance(req, CompletionRequest) else None)
     decode = partial(tok.decode, skip_special_tokens=True) if req.skip_special_tokens else tok.decode
+    if req.skip_special_tokens and minicpm5_tools:
+        tags = ("<function", "</function>", "<param", "</param>")
+        hidden = {i for i, token in tok.added_tokens_decoder.items() if token.special and token.content not in tags}
+        def decode(ids):
+            return tok.decode([t for t in ids if t not in hidden], skip_special_tokens=False)
     qwen_frames = getattr(tok, "tool_frame_ids", None) if not isinstance(req, CompletionRequest) else None
     in_thinking = bool(qwen_frames and thinking_open(prompt))
     if qwen_frames:
@@ -297,7 +303,8 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
               or getattr(serving().tokenizer, "tool_frame_ids", None))
     native_tools = types if framed and not isinstance(req, CompletionRequest) else None
     gemma_tools = types is not None and is_gemma4()
-    tp = (tool_parser.StreamingToolParser(types, gemma=gemma_tools)
+    minicpm5_tools = types is not None and getattr(model, "config", {}).get("model_type") == "minicpm5_moe"
+    tp = (tool_parser.StreamingToolParser(types, gemma=gemma_tools, minicpm5=minicpm5_tools)
           if types is not None and native_tools is None else None)
     forced = req._tool_call_prefix
     if forced:
@@ -327,7 +334,7 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
     def emit_content(text: str):
         return emit(tp.events(text) if tp else (text,))
 
-    async for text, r, call in _run(prompt, req, mm, native_tools=native_tools):
+    async for text, r, call in _run(prompt, req, mm, native_tools=native_tools, minicpm5_tools=minicpm5_tools):
         if call is not None:
             for event in emit((call,)):
                 yield event
@@ -596,7 +603,8 @@ def select_tools(req: Common, choice: str | dict, tools: list[dict] | None) -> l
         raise HTTPException(400, "Strict tool argument schemas are unsupported.")
     if choice in ("auto", None):
         return tools
-    if not is_gemma4():
+    minicpm5 = getattr(getattr(serving(), "model", None), "config", {}).get("model_type") == "minicpm5_moe"
+    if not (is_gemma4() or minicpm5):
         raise HTTPException(400, f"tool_choice={choice!r} is unsupported for this model; "
                                  "choose 'auto' or 'none'.")
     functions = [t for t in tools or [] if t.get("type") == "function" and isinstance(t.get("function"), dict)]
@@ -615,6 +623,11 @@ def select_tools(req: Common, choice: str | dict, tools: list[dict] | None) -> l
     names = [t["function"].get("name") for t in functions]
     if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in names):
         raise HTTPException(400, "Forced tool_choice requires named function tools.")
+    if minicpm5:
+        req._tool_call_prefix = tool_parser.MINICPM5_OPEN
+        if len(names) == 1:
+            req._tool_call_prefix += names[0] + '">'
+        return functions
     req._tool_call_prefix = tool_parser.GEMMA_OPEN + "call:"
     if len(names) == 1:
         req._tool_call_prefix += names[0] + "{"
