@@ -325,6 +325,9 @@ def draft_carve_out(path: str | None, block: int, max_num_seqs: int,
 
 
 def _runner_for(model: "TargetModel") -> type[BaseRunner]:
+    if getattr(model, "config", {}).get("model_type") == "minicpm5_moe":
+        from .minicpm5_runner import MiniCPM5Runner
+        return MiniCPM5Runner
     if getattr(model, 'multimodal_type', None) == 'qwen2_vl':
         from .qwen2_runner import Qwen2Runner
         return Qwen2Runner

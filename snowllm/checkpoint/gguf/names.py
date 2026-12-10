@@ -11,7 +11,7 @@ from . import deepseek4
 from . import dspark
 from . import qwen4exp
 from . import GGUF, optional_int
-from . import gemma4, glm5_next, inkling2, lfm2
+from . import gemma4, glm5_next, inkling2, lfm2, minicpm5
 
 ARCH_MOE = "qwen35moe"
 ARCH_DENSE = "qwen35"
@@ -25,6 +25,8 @@ def config(g: GGUF) -> dict:
         return gemma4.config(g)
     if g.arch == inkling2.ARCH:
         return inkling2.config(g)
+    if g.arch == minicpm5.ARCH:
+        return minicpm5.config(g)
     if g.arch == lfm2.ARCH:
         return lfm2.config(g)
     if g.arch == glm5_next.ARCH:

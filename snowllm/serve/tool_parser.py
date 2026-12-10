@@ -5,9 +5,11 @@ import ast
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+MINICPM5_OPEN = '<function name="'
 TOOL_OPEN = "<tool_call>"
 TOOL_CLOSE = "</tool_call>"
 DSML_OPEN = "<｜DSML｜tool_calls>"
@@ -206,6 +208,18 @@ def _literal(node: ast.AST) -> object:
 def _parse_calls(body: str, types: dict[str, dict[str, str]] | None,
                  opening: str) -> list[ToolCall]:
     try:
+        if opening == MINICPM5_OPEN:
+            element = ET.fromstring(opening + body + "</function>")
+            name = element.attrib["name"]
+            if name not in (types or {}) or (element.text or "").strip():
+                return []
+            args = {}
+            for param in element:
+                if param.tag != "param" or set(param.attrib) != {"name"} or len(param) or (param.tail or "").strip():
+                    return []
+                key = param.attrib["name"]
+                args[key] = _convert(param.text or "", types[name].get(key, ""))
+            return [ToolCall(name, args)]
         if opening == GEMMA_OPEN:
             match = _GEMMA_CALL.fullmatch(body.strip())
             if not match:
@@ -243,7 +257,7 @@ def _parse_calls(body: str, types: dict[str, dict[str, str]] | None,
                 args[kw.arg] = _literal(kw.value)
             calls.append(ToolCall(name, args))
         return calls
-    except (SyntaxError, ValueError, TypeError, OverflowError, RecursionError):
+    except (ET.ParseError, SyntaxError, ValueError, TypeError, OverflowError, RecursionError):
         return []
 
 
@@ -255,11 +269,14 @@ def parse_tool_calls(text: str, types: dict[str, dict[str, str]] | None) -> tupl
 
 
 class StreamingToolParser:
-    def __init__(self, types: dict[str, dict[str, str]] | None, *, gemma: bool | None = None) -> None:
+    def __init__(self, types: dict[str, dict[str, str]] | None, *, gemma: bool | None = None,
+                 minicpm5: bool = False) -> None:
         self.types = types
         self.openings = _CLOSERS.keys()
         if gemma is not None:
             self.openings = (GEMMA_OPEN,) if gemma else _NON_GEMMA_OPENINGS
+        if minicpm5:
+            self.openings = (MINICPM5_OPEN,)
         self.buf = ""
         self.opening = ""
         self.gemma_scanned = 0
@@ -292,6 +309,24 @@ class StreamingToolParser:
                     yield self.buf[:i]
                 self.buf = self.buf[i + len(opening):]
                 self.opening = opening
+            if self.opening == MINICPM5_OPEN:
+                pos = 0
+                while True:
+                    close_at = self.buf.find("</function>", pos)
+                    if close_at < 0:
+                        return
+                    cdata = self.buf.find("<![CDATA[", pos, close_at)
+                    if cdata < 0:
+                        break
+                    end = self.buf.find("]]>", cdata + 9)
+                    if end < 0:
+                        return
+                    pos = end + 3
+                body, rest = self.buf[:close_at], self.buf[close_at + len("</function>"):]
+                calls = _parse_calls(body, self.types, self.opening)
+                yield from calls or [self.opening + body + "</function>"]
+                self.buf, self.opening = rest, ""
+                continue
             if self.opening == GEMMA_OPEN:
                 body, close, rest = self._gemma_frame()
             else:
@@ -324,6 +359,8 @@ class StreamingToolParser:
         self.buf = self.opening = ""
         self.gemma_scanned = 0
         self.gemma_quoted = False
+        if opening == MINICPM5_OPEN:
+            return opening + tail, []
         if opening == LFM_OPEN:
             return "", _parse_calls(tail, self.types, opening)
         return ("" if opening else tail), []

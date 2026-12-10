@@ -16,6 +16,7 @@ _MODELS = {
     "Gemma4ForCausalLM": ("gemma4", None),
     "Inkling2LoopForConditionalGeneration": ("inkling2", None),
     "Lfm2MoeForCausalLM": ("lfm2", "load_weights"),
+    "MiniCPM5MoEForCausalLM": ("minicpm5", None),
     "MiniCPMV4_7ForConditionalGeneration": ("minicpmv", "load_weights"),
     "Glm5NextForConditionalGeneration": ("glm5_next", None),
     "Qwen3_5MoeForCausalLM": ("qwen3_5", "load_weights"),

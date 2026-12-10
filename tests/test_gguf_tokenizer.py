@@ -58,6 +58,23 @@ class GGUFTokenizerTests(unittest.TestCase):
             self.assertEqual(getattr(tok, key + "_id"), vocab.index(token))
             self.assertEqual(tok.encode(token, add_special_tokens=False), [vocab.index(token)])
 
+    def test_minicpm5_bos_number_groups_and_stop_tokens(self):
+        g = metadata("minicpm5_moe", "minicpm5")
+        g.update({
+            "tokenizer.ggml.tokens": ["<s>", "</s>", "<think>", "<unk>", "1", "2", "3",
+                                      "4", "12", "123", "1234", "<|im_end|>", "<unused_token_0>"],
+            "tokenizer.ggml.token_type": [3, 3, 4, 3, 1, 1, 1, 1, 1, 1, 1, 3, 3],
+            "tokenizer.ggml.bos_token_id": 0, "tokenizer.ggml.eos_token_id": 1,
+            "tokenizer.ggml.unknown_token_id": 3, "tokenizer.ggml.add_bos_token": True,
+            "tokenizer.ggml.merges": ["1 2", "12 3", "123 4"],
+        })
+        tok = build(g)
+        self.assertEqual(tok.encode("1234"), [0, 9, 7])
+        self.assertEqual(tok.encode("1", "2"), [0, 4, 0, 5])
+        self.assertEqual(tok.decode([0, 2, 11, 12], skip_special_tokens=True),
+                         "<think><unused_token_0>")
+        self.assertEqual(stop_token_ids(g), (1, 11))
+
     def test_whole_vocab_token_without_merge_rule(self):
         for arch, pre in (("glm5-next", "glm4"), ("lfm2moe", "lfm2"), ("inkling2_loop", "inkling2")):
             self.assertEqual(tokenizer(arch, pre).encode("xy").ids, [2])

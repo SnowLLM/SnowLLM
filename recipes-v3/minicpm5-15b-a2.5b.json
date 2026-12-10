@@ -1,0 +1,93 @@
+{
+  "schema": 3,
+  "id": "minicpm5-15b-a2.5b",
+  "model": "MiniCPM5-15B-A2.5B",
+  "type": "minicpm",
+  "family": "MiniCPM",
+  "serve_as": "MiniCPM5-15B-A2.5B",
+  "recommended": {
+    "mode": "fixed",
+    "preset": "q4-k-m"
+  },
+  "presets": {
+    "q4-k-m": {
+      "summary": "MiniCPM5-15B-A2.5B with official Q4_K_M weights.",
+      "variant": "q4-k-m",
+      "draft": "none",
+      "draft_params": {},
+      "inference": {}
+    },
+    "q4-k-m-dspark": {
+      "summary": "MiniCPM5-15B-A2.5B with the official DSpark draft.",
+      "variant": "q4-k-m",
+      "draft": "dspark",
+      "draft_params": {},
+      "inference": {}
+    },
+    "q4-k-m-dspark-adaptive": {
+      "summary": "Uses confidence and measured verification costs to select how many DSpark candidates to verify per request. Enables dspark_adaptive, which defaults to false for fixed-width DSpark.",
+      "variant": "q4-k-m",
+      "draft": "dspark",
+      "draft_params": {
+        "dspark_adaptive": true
+      },
+      "inference": {}
+    }
+  },
+  "sources": {
+    "gguf": {
+      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+    },
+    "chat-template": {
+      "repo": "openbmb/MiniCPM5-15B-A2.5B",
+      "revision": "7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6",
+      "include": [
+        "chat_template.jinja"
+      ]
+    },
+    "dspark": {
+      "repo": "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF",
+      "revision": "fbb7871fae0a29ca526185497e6aafe15e024e99",
+      "subdir": "dspark",
+      "include": [
+        "MiniCPM5-15B-A2.5B-DSpark.gguf"
+      ]
+    }
+  },
+  "variants": {
+    "q4-k-m": {
+      "precision": "Q4_K_M",
+      "dir": "MiniCPM5-15B-A2.5B-Q4_K_M",
+      "modalities": [
+        "text"
+      ],
+      "source": "gguf",
+      "revision": "9f0e57b2c67d789c4d746ea10090653fa37886c9",
+      "include": [
+        "MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
+      ],
+      "sources": [
+        "chat-template"
+      ],
+      "download_bytes": {
+        "none": 9115889798,
+        "dspark": 9978335270
+      }
+    }
+  },
+  "specs": {
+    "none": {},
+    "dspark": {
+      "checkpoint": "dspark",
+      "spec_label": "DSpark",
+      "parameters": {
+        "dspark_adaptive": {
+          "values": [
+            false,
+            true
+          ]
+        }
+      }
+    }
+  }
+}
