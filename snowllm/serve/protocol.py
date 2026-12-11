@@ -16,6 +16,7 @@ class VllmOptions(BaseModel):
 
 
 class Common(BaseModel):
+    _non_thinking: bool = False
     _tool_call_prefix: str = ""
     model: str | None = None
     max_tokens: int | None = Field(None, ge=1)

@@ -46,6 +46,28 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 For complete client configurations, see [Harness](./harness).
 
+## Sampling defaults
+
+Chat Completions, Responses and Messages use the model’s general-purpose non-thinking recommendation when its chat template closes the thinking block before generation. An explicit request value takes precedence for that field, including zero. In the Web UI, leave a sampling field empty to use its default.
+
+| Model | Temperature | Top P | Top K | Presence penalty | Repetition penalty |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.6 (27B and 35B-A3B), Qwen3.8 (27B and Flash-Next), Qwen4-35B-A3B | 0.7 | 0.80 | 20 | 1.5 | 1.0 |
+| MiniCPM5-15B-A2.5B | 0.7 | 0.80 | 20 | 1.5 | 1.0 |
+| MiniCPM-V-4.7-35B-A3B | 0.7 | 0.95 | 100 | 0 | 1.03 |
+
+These models recommend disabling Min P filtering. MiniCPM-V 4.7’s official template defaults to non-thinking. For creative writing with MiniCPM5, the model card suggests overriding the presence penalty to 0.5. [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices) · [MiniCPM5 model card](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B#quickstart) · [MiniCPM-V 4.7 model card](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B#recommended-sampling-parameters)
+
+For each field, the server uses the first available value in this order:
+
+1. The explicit request value.
+2. The model’s non-thinking recommendation, when applicable.
+3. The value stored in the GGUF or in `generation_config.json`.
+4. The built-in general recommendation for the recognized model.
+5. The API default.
+
+All 15 bundled model recipes have general defaults. For example, Qwen4 falls back to temperature 1.0, Top P 0.95, Top K 20 and presence penalty 0.0 in thinking mode. Qwen3.6-35B-A3B recommends presence penalty 1.5 for general thinking tasks. LFM2.5-8B-A1B falls back to temperature 0.2, Top K 80 and repetition penalty 1.05 when its GGUF omits those fields. Raw text completions use the general defaults. Unrecognized models use their checkpoint and API defaults. [Qwen3.6-35B-A3B model card](https://huggingface.co/Qwen/Qwen3.6-35B-A3B#best-practices) · [LFM2.5 model card](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B)
+
 ## YaRN model aliases
 
 For Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.8-27B and Qwen3.8-Flash-Next, `GET /v1/models` lists the base model ID and three YaRN presets when the runner supports scaling. Send the listed ID in the request's `model` field. All four IDs use the same weights, KV pool and per-request limit. The `context_length` field gives the actual input-plus-output limit for each ID.

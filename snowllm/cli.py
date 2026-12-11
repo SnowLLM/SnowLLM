@@ -166,7 +166,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
           mtp_adaptive: bool | None = None,
           mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
           dflash_adaptive: bool = False, vision_head: str | None = None, vision_placement: str = "auto",
-          mtp_head_shortlist: bool = False, kv_cache_dtype: str | None = None) -> "ServerState":
+          mtp_head_shortlist: bool = False, kv_cache_dtype: str | None = None,
+          recipe_model: str | None = None) -> "ServerState":
     from .capacity import MemoryBudget, configure, placement_options
     limits = MemoryBudget(max_gpu_mem_util, max_host_mem_util, max_host_mem_gib,
                           max_gpu_mem_gib=max_gpu_mem_gib, max_disk_mem_gib=max_disk_mem_gib)
@@ -386,8 +387,10 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         proc = loader.load_processor(root, tok, vision_head)
         _log("vision tower loaded; /v1/chat/completions accepts image_url parts")
 
-    sampling = loader.sampling_defaults(root)
-    _log(f"sampling defaults from the checkpoint: {sampling or 'none'}")
+    sampling, non_thinking_sampling = loader.sampling_profiles(root, recipe_model)
+    _log(f"model sampling defaults: {sampling or 'none'}")
+    if non_thinking_sampling:
+        _log(f"non-thinking sampling defaults: {non_thinking_sampling}")
     state = ServerState(
         engine=AsyncEngine(engine, profile_dir, stats_interval=stats_interval, scheduler=scheduler),
         tokenizer=tok, model=model, processor=proc,
@@ -395,7 +398,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         think_open_id=_single("<think>"), think_close_id=_single("</think>"),
         created=int(time.time()),
         default_max_tokens=default_max_tokens, allow_image_urls=allow_image_urls,
-        limit_mm_per_prompt=limit_mm_per_prompt, sampling=sampling)
+        limit_mm_per_prompt=limit_mm_per_prompt, sampling=sampling, non_thinking_sampling=non_thinking_sampling)
 
     page = engine.runner.block_size
     tokens = blocks * page
@@ -810,7 +813,7 @@ def _build_prepared(a, model, recipe, scheduler=None):
               host_offload=a.host_offload,
               host_alloc=a.host_alloc,
               max_disk_mem_gib=a.max_disk_mem_gib,
-              serve_as=(recipe.serve_as if recipe else None),
+              serve_as=(recipe.serve_as if recipe else None), recipe_model=getattr(recipe, "model", None),
               prefix_memory_ratio=a.prefix_memory_ratio,
               limit_mm_per_prompt=a.limit_mm_per_prompt, vision_head=a.vision_head, vision_placement=a.vision_placement, scheduler=scheduler)
 

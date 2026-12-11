@@ -17,6 +17,7 @@ from .._platform import release_device_cache
 from ..capacity import placement_options
 from ..weight_map import WeightMap
 from .reader import Reader, TensorMapping
+from .sampling import recommended_sampling
 from .tokenizer import is_gguf, load_tokenizer
 
 if TYPE_CHECKING:
@@ -131,21 +132,43 @@ def load_vision(w: WeightSource, vision_config: dict | None, **options) -> "Visi
                                      prefix=VISUAL_PREFIX, **options)
 
 
-def sampling_defaults(root: pathlib.Path) -> dict[str, float | int]:
-    if is_gguf(root):
-        from .gguf import GGUF
-        from .gguf.source import find_gguf
+def sampling_profiles(root: pathlib.Path, recipe_model: str | None = None
+                      ) -> tuple[dict[str, float | int], dict[str, float | int]]:
+    name = recipe_model
+    gguf = is_gguf(root)
+    if gguf:
+        from .gguf import GGUF, minicpmv
+        from .gguf.files import find_gguf
         g = GGUF(find_gguf(root))
+        name = name or ("MiniCPM-V-4.7-35B-A3B" if minicpmv.is_model(g) else g.get("general.name"))
         raw = {n: g.get(f"general.sampling.{k}") for n, k in
-               (("temperature", "temp"), ("top_p", "top_p"), ("top_k", "top_k"))}
+               (("temperature", "temp"), ("top_p", "top_p"), ("top_k", "top_k"),
+                ("repetition_penalty", "penalty_repeat"))}
+        # LiquidAI's published Q4 and Q8 files store the same revision hash as general.name.
+        if g.arch == "lfm2moe" and name == "Feb5E04Da4910Dd56D33F0Cd03747Ff298C1E801":
+            name = "LFM2.5-8B-A1B"
     else:
+        if not name:
+            name = root.parent.parent.name.split("--")[-1] if root.parent.name == "snapshots" else root.name
         path = root / "generation_config.json"
         cfg = json.loads(path.read_text()) if path.exists() else {}
-        raw = {n: cfg.get(n) for n in ("temperature", "top_p", "top_k")}
+        raw = {n: cfg.get(n) for n in ("temperature", "top_p", "top_k", "presence_penalty",
+                                       "frequency_penalty", "repetition_penalty")}
         if cfg.get("do_sample") is False:
             raw["temperature"] = 0.0
-    return {k: int(v) if k == "top_k" else round(float(v), 6) for k, v in raw.items()
-            if v is not None}
+    defaults = {k: int(v) if k == "top_k" else round(float(v), 6) for k, v in raw.items()
+                if v is not None}
+    general, off = recommended_sampling(name)
+    if not general and not recipe_model and not gguf:
+        card = root / "README.md"
+        with contextlib.suppress(OSError), card.open(encoding="utf-8", errors="replace") as lines:
+            title = next((line[2:].strip() for line in lines if line.startswith("# ")), None)
+            general, off = recommended_sampling(title)
+    return general | defaults, off
+
+
+def sampling_defaults(root: pathlib.Path) -> dict[str, float | int]:
+    return sampling_profiles(root)[0]
 
 
 PROCESSOR_CONFIGS = ("preprocessor_config.json", "video_preprocessor_config.json")

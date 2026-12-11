@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -87,6 +87,7 @@ class ServerState:
     allow_image_urls: bool
     limit_mm_per_prompt: int
     sampling: Mapping[str, float | int]
+    non_thinking_sampling: Mapping[str, float | int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "aliases", MappingProxyType(dict(self.aliases)))

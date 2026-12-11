@@ -42,6 +42,28 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 完整的客户端配置示例见 [Harness](./harness)。
 
+## 默认采样参数 {#sampling-defaults}
+
+Chat Completions、Responses 和 Messages 都根据实际渲染的对话模板选择采样参数。如果模板在生成前已经关闭思考块，服务会采用该模型针对通用任务的非思考推荐值。请求显式传入的字段逐项优先，传入 0 也会生效。WebUI 中把采样字段留空即可采用默认值。
+
+| 模型 | Temperature | Top P | Top K | Presence penalty | Repetition penalty |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.6（27B、35B-A3B）、Qwen3.8（27B、Flash-Next）、Qwen4-35B-A3B | 0.7 | 0.80 | 20 | 1.5 | 1.0 |
+| MiniCPM5-15B-A2.5B | 0.7 | 0.80 | 20 | 1.5 | 1.0 |
+| MiniCPM-V-4.7-35B-A3B | 0.7 | 0.95 | 100 | 0 | 1.03 |
+
+这些模型都推荐关闭 Min P 过滤。MiniCPM-V 4.7 的官方模板默认关闭思考。MiniCPM5 用于创意写作时，模型卡建议将 presence penalty 显式设为 0.5。[Qwen4 模型卡](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices) · [MiniCPM5 模型卡](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B#quickstart) · [MiniCPM-V 4.7 模型卡](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B#recommended-sampling-parameters)
+
+服务对每个字段按以下顺序取第一个可用值：
+
+1. 请求显式传入的值。
+2. 该模型的非思考推荐值（仅在非思考对话中适用）。
+3. GGUF 或 `generation_config.json` 中记录的值。
+4. 内置的该模型通用推荐值。
+5. API 默认值。
+
+15 个内置配方均有通用默认值。例如，Qwen4 在思考模式缺少元数据时使用 temperature 1.0、Top P 0.95、Top K 20、presence penalty 0.0。Qwen3.6-35B-A3B 的通用思考任务推荐 presence penalty 1.5。LFM2.5-8B-A1B 的 GGUF 缺少采样元数据时使用 temperature 0.2、Top K 80、repetition penalty 1.05。原始文本补全走通用默认值；未识别的模型沿用 checkpoint 和 API 默认值。[Qwen3.6-35B-A3B 模型卡](https://huggingface.co/Qwen/Qwen3.6-35B-A3B#best-practices) · [LFM2.5 模型卡](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B)
+
 ## YaRN 模型别名 {#yarn-model-aliases}
 
 Qwen3.6-27B、Qwen3.6-35B-A3B、Qwen3.8-27B 和 Qwen3.8-Flash-Next 在推理后端支持缩放时，会在 `GET /v1/models` 中列出基础模型 ID 和三个 YaRN 档位。把列表中的 ID 填入请求的 `model` 字段即可选择倍率。四个 ID 共用模型权重、KV 缓存池和单请求上限。每项的 `context_length` 给出输入与输出合计可用的 token 数。

@@ -38,6 +38,9 @@ async def prepare_prompt(req: Common, messages, kwargs, tools):
         prompt, mm = await state.engine.call(function)
     else:
         prompt, mm = function()
+    if getattr(state, "non_thinking_sampling", None):
+        req._non_thinking = not thinking_open(prompt)
+    check_seed(req)
     if prefix := req._tool_call_prefix:
         if thinking_open(prompt):
             prefix = reasoning_tags(state)[1] + prefix
@@ -77,10 +80,12 @@ def sampling_value(req: Common, name: str) -> float | int:
     if name in req.model_fields_set:
         return getattr(req, name)
     try:
-        d = serving().sampling
+        state = serving()
     except RuntimeError:
         return getattr(req, name)
-    return d.get(name, getattr(req, name))
+    if req._non_thinking and name in state.non_thinking_sampling:
+        return state.non_thinking_sampling[name]
+    return state.sampling.get(name, getattr(req, name))
 
 
 def params(req: Common, want: int) -> SamplingParams:
@@ -91,9 +96,9 @@ def params(req: Common, want: int) -> SamplingParams:
         top_k=sampling_value(req, "top_k"),
         max_new_tokens=want,
         stop_token_ids=(),
-        presence_penalty=req.presence_penalty,
-        frequency_penalty=req.frequency_penalty,
-        repetition_penalty=req.repetition_penalty,
+        presence_penalty=sampling_value(req, "presence_penalty"),
+        frequency_penalty=sampling_value(req, "frequency_penalty"),
+        repetition_penalty=sampling_value(req, "repetition_penalty"),
         no_repeat_ngram_size=req.vllm_xargs.no_repeat_ngram_size if req.vllm_xargs else 0,
     )
 
@@ -578,6 +583,13 @@ def template_options(req: ChatRequest | ResponsesRequest) -> dict:
     return req.template_kwargs()
 
 
+def check_seed(req: Common) -> None:
+    if req.seed is not None and params(req, 0).temperature > 0.0:
+        raise HTTPException(400, "seed is unsupported when sampling: every request draws from "
+                                 "one shared random stream, so a seed cannot make one "
+                                 "reproducible. Use temperature=0 for a repeatable answer.")
+
+
 def check_unsupported(req: Common) -> None:
     st = serving()
     if getattr(getattr(st, "model", None), "thinking_required", False):
@@ -586,10 +598,8 @@ def check_unsupported(req: Common) -> None:
         if thinking_disabled(controls) or thinking_disabled(getattr(req, "chat_template_kwargs", {})):
             raise HTTPException(400, f"{st.model_name} requires thinking and cannot disable it; "
                                      "remove the thinking-off option")
-    if req.seed is not None and params(req, 0).temperature > 0.0:
-        raise HTTPException(400, "seed is unsupported when sampling: every request draws from "
-                                 "one shared random stream, so a seed cannot make one "
-                                 "reproducible. Use temperature=0 for a repeatable answer.")
+    if isinstance(req, CompletionRequest):
+        check_seed(req)
     if req.n not in (None, 1):
         raise HTTPException(400, f"n={req.n} is unsupported: send one request per choice")
     if req.logprobs is not None and req.logprobs is not False:
