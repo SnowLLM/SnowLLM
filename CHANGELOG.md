@@ -1,6 +1,13 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.6 — 2026-12-11
+
+- Improve prefill speed for Qwen4-35B-A3B with NVFP4 KV cache.
+  优化 Qwen4-35B-A3B 使用 NVFP4 KV Cache 的 Prefill 速度。
+- Fix default sampling parameters for thinking and non-thinking modes.
+  修复思考模式和非思考模式下的默认采样参数。
+
 ## 0.4.5 — 2026-12-10
 
 - Update the Qwen4-35B-A3B GGUF presets to the December 7 MTP weights, which improve acceptance of the second and third draft tokens.
