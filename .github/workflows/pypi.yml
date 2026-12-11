@@ -7,6 +7,8 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     environment: pypi
     permissions:
       id-token: write
@@ -33,6 +35,7 @@ jobs:
           node-version: "22"
 
       - name: Tag matches __version__
+        id: version
         run: |
           tag="${GITHUB_REF_NAME#v}"
           declared=$(python -c 'import pathlib, re; print(re.search(r"__version__ = \"(.+)\"", pathlib.Path("snowllm/_version.py").read_text()).group(1))')
@@ -40,6 +43,7 @@ jobs:
               echo "::error::tag $GITHUB_REF_NAME says $tag, snowllm/_version.py says $declared" >&2
               exit 1
           }
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
 
       - name: CPU release checks
         run: |
@@ -67,3 +71,13 @@ jobs:
           }
 
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  container:
+    needs: publish
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container.yml
+    with:
+      version: ${{ needs.publish.outputs.version }}
+      publish: true

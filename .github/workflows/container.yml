@@ -1,6 +1,14 @@
 name: Build runtime image
 
 on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      publish:
+        required: true
+        type: boolean
   workflow_dispatch:
     inputs:
       version:
@@ -26,10 +34,34 @@ jobs:
       - name: Select version and image name
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.dev[0-9]+)?$ ]] || exit 1
+          echo "PYTORCH_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:pytorch-base" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION" >> "$GITHUB_ENV"
 
       - name: Make room for ROCm layers on the hosted runner
         run: sudo rm -rf /usr/local/lib/android/sdk
+
+      - name: Sign in to GHCR
+        if: inputs.publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build shared PyTorch base
+        run: |
+          docker buildx build --platform linux/amd64 --target pytorch --load \
+            --cache-from "type=registry,ref=$PYTORCH_IMAGE" --build-arg BUILDKIT_INLINE_CACHE=1 \
+            -t "$PYTORCH_IMAGE" containers/runtime
+
+      - name: Wait for the published wheel on the PyPI index
+        run: |
+          for attempt in {1..8}; do
+            if python3 -m pip download --index-url https://pypi.org/simple --no-cache-dir \
+                --no-deps --only-binary=:all: --dest "$RUNNER_TEMP" "snowllm==$VERSION"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
 
       - name: Build runtime image
         run: |
@@ -48,9 +80,7 @@ jobs:
 
       - name: Publish version to GHCR
         if: inputs.publish
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$PYTORCH_IMAGE"
           docker push "$IMAGE"
           docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"

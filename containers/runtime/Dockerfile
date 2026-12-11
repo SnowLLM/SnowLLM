@@ -1,4 +1,4 @@
-FROM python:3.14-slim-trixie
+FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS pytorch
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libatomic1 libdrm-amdgpu1 libelf1t64 libgomp1 libnuma1 \
@@ -12,6 +12,8 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 RUN python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
         'torch[device-gfx1103,device-gfx1150,device-gfx1151,device-gfx1152,device-gfx1153]==2.12.0+rocm7.14.0' \
         'torchvision==0.27.0+rocm7.14.0'
+
+FROM pytorch AS runtime
 
 ARG SNOWLLM_VERSION
 RUN test -n "${SNOWLLM_VERSION}" \

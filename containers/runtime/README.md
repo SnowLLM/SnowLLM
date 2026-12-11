@@ -1,17 +1,24 @@
 # SnowLLM runtime image
 
 Build from the repository root. Select a published SnowLLM version. The example
-uses the 0.4.2 stable release and includes ROCm device packages for gfx1103,
+uses the 0.4.6 stable release and includes ROCm device packages for gfx1103,
 gfx1150, gfx1151, gfx1152 and gfx1153 in one Linux x86-64 image.
 
 ```sh
-docker buildx build --platform linux/amd64 --load --build-arg SNOWLLM_VERSION=0.4.2 -t snowllm:0.4.2 containers/runtime
-docker run --rm snowllm:0.4.2 --version
+docker buildx build --platform linux/amd64 --load --build-arg SNOWLLM_VERSION=0.4.6 -t snowllm:0.4.6 containers/runtime
+docker run --rm snowllm:0.4.6 --version
 ```
 
-In GitHub Actions, run **Build runtime image** and enter the same version.
-Select **Push the verified image to GHCR** to publish the version tag and record
-its registry digest in the job summary. The build and package checks run on a CPU runner.
+After a stable or development release reaches PyPI, the Release workflow builds
+and checks the Linux image, then pushes the matching version tag to GHCR.
+To build an already published version, run **Build runtime image** manually.
+Enable **Push the verified image to GHCR** to publish that build.
+
+The `pytorch` stage contains the pinned Python base, ROCm PyTorch, torchvision
+and all five GPU target packages. CI publishes it as
+`ghcr.io/snowllm/snowllm:pytorch-base` with its build cache. Each SnowLLM
+version adds its own application layer. Updating the Python image digest or
+the PyTorch installation rebuilds the affected base layers.
 
 ## Run the published image
 
