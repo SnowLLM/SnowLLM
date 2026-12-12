@@ -2,10 +2,7 @@
 
 ## Requirements
 
-- Linux x86_64 or Windows 11, an AMD Ryzen APU with one of the targets below. WSL2 works;
-  ROCm reaches the GPU there through `/dev/dxg`, so set it up with
-  [AMD's WSL guide](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html)
-  first
+- Linux x86_64 or Windows 11, an AMD Ryzen APU with one of the targets below. For WSL2, check [GPU access in WSL2](../guides/windows-pagefile#wsl2) first.
 - ROCm **7.x**.
 - Python **3.10 – 3.14**, and ROCm builds of torch and torchvision — see below.
 
@@ -29,7 +26,7 @@ Check the exact target for your processor in [AMD's APU selector](https://rocm.d
 | System | Installation method |
 | --- | --- |
 | Linux | [PyPI (pip)](#linux-wsl2-manual-installation), install script, or [Docker](#container) |
-| WSL2 | [PyPI (pip)](#linux-wsl2-manual-installation), install script, or [Docker](#container) |
+| WSL2 | [PyPI (pip)](#linux-wsl2-manual-installation) or install script |
 | Windows 11 (native) | [PyPI (pip)](#windows-manual-installation) |
 
 ## Linux / WSL2: PyPI (pip) {#linux-wsl2-manual-installation}

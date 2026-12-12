@@ -1,6 +1,6 @@
 # Windows additional settings {#windows-page-file}
 
-<small>These settings apply only to Windows. Linux generally needs no special configuration.</small>
+For WSL2, start with [GPU access in WSL2](#wsl2). The page file and BIOS settings below apply to the Windows host.
 
 ## Page file {#page-file}
 
@@ -44,3 +44,50 @@ Ordinary APUs can commonly reserve up to **50%** of RAM for UMA. The GPU can als
 Ryzen AI Max+ 395 and Ryzen AI Max+ PRO 495 support a higher UMA proportion. If the factory setting is already **75%**, adjustment is usually unnecessary. Check the manufacturer's settings for your machine.
 
 Our **7940HS / Radeon 780M with 32 GiB RAM** used its maximum **16 GiB UMA** setting. Half the remaining 16 GiB gives about **8 GiB shared memory**, for **16 + 8 = 24 GiB** combined. Plan for approximately **24 GiB of inference memory for the tested MiniCPM-V 4.7 35B-A3B Q3 (`mix_q3gud_im`)**; actual usage varies with context and other settings. Check Task Manager and the engine's report for the available budget.
+
+## GPU access in WSL2 {#wsl2}
+
+WSL2 uses the Windows graphics driver to access the GPU. These steps cover Ubuntu 24.04 x86_64 and ROCm 7.14.0.
+
+1. **Check the Windows driver and WSL version.** Install a [compatible AMD graphics driver](https://rocm.docs.amd.com/en/docs-7.14.0/install/rocm.html). Run [`wsl -l -v`](https://learn.microsoft.com/en-us/windows/wsl/basic-commands) in PowerShell and confirm that Ubuntu shows `2` under `VERSION`.
+2. **Check GPU access.** Run `ls -l /dev/dxg /usr/lib/wsl/lib/libdxcore.so` in Ubuntu. If either file is missing, recheck the driver and WSL version before continuing.
+3. **Install ROCDXG and its dependencies** in Ubuntu.
+
+   ```sh
+   sudo apt update
+   sudo apt install libatomic1 libgomp1 libnuma-dev
+   wget https://github.com/ROCm/librocdxg/releases/download/v1.2.1/rocdxg-roct_1.2.1_amd64.deb
+   sudo apt install ./rocdxg-roct_1.2.1_amd64.deb
+   ```
+
+4. **Verify GPU computation.** Follow the [Linux / WSL2 instructions](../getting-started/installation#linux-wsl2-manual-installation) to install PyTorch for your GPU. Run the following in the same Python environment.
+
+   ```sh
+   python - <<'PYTHON'
+   import torch
+   print(torch.version.hip, torch.cuda.get_device_name(0))
+   print((torch.arange(4, device="cuda") + 1).tolist())
+   PYTHON
+   ```
+
+   If you see the HIP version, GPU name and `[1, 2, 3, 4]`, PyTorch can use the GPU. No device ID changes are needed.
+
+::: tip WSL2 memory
+Run `free -h` in Ubuntu and check the total and available memory in the `Mem` row. On our 32 GiB system with 16 GiB reserved for UMA, WSL2 reported 7.6 GiB of host RAM with default settings. Increasing the Windows page file does not raise the [WSL2 memory limit](https://learn.microsoft.com/en-us/windows/wsl/wsl-config).
+:::
+
+### GPU not detected in WSL2 {#wsl2-780m}
+
+If step 4 reports `No WDDM adapters found`, ROCDXG may lack a mapping for your GPU. Each line in `dids.conf` contains four fields in order: **PCI device ID, GFX major version, minor version and stepping**.
+
+Here is how we determined the values for our Ryzen 9 7940HS with Radeon 780M.
+
+1. **Find the device ID.** In Windows, open **Device Manager → Display adapters**, select your AMD GPU and open **Properties → Details → Hardware Ids**. Take the four hexadecimal digits after `DEV_`. For example, `VEN_1002&DEV_15BF` gives `0x15bf`.
+2. **Identify the GPU architecture.** Look up your model in the [APU target table](../getting-started/installation#choose-your-apu-target). The Radeon 780M target is `gfx1103`, which gives major version `11`, minor version `0` and stepping `3`.
+3. **Add the mapping.** If the device ID is missing from both the [ROCDXG built-in table](https://github.com/ROCm/librocdxg/blob/v1.2.1/shared/src/utils.cpp) and `dids.conf`, run the following command in Ubuntu. Replace the example values in quotes with the values from steps 1 and 2. Append each device ID only once.
+
+   ```sh
+   echo '0x15bf,11,0,3' | sudo tee -a /opt/rocm/share/rocdxg/dids.conf
+   ```
+
+Repeat the test in step 4. Our Radeon 780M passed the GPU test after we added this mapping.

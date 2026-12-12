@@ -2,7 +2,7 @@
 
 ## 环境要求 {#requirements}
 
-- Linux x86_64 或 Windows 11，使用下表 target 的 AMD Ryzen APU。也支持 WSL2；ROCm 在 WSL2 中通过 `/dev/dxg` 访问 GPU，请先按照 [AMD WSL 指南](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html) 完成配置。
+- Linux x86_64 或 Windows 11，使用下表 target 的 AMD Ryzen APU。使用 WSL2 时，先检查 [Windows 额外设置中的 WSL2 GPU 访问](../guides/windows-pagefile#wsl2)。
 - ROCm **7.x**。
 - Python **3.10 – 3.14**，以及 ROCm 版本的 torch 和 torchvision，见下文。
 
@@ -23,7 +23,7 @@
 
 ## 安装方式 {#choose-an-installation-method}
 
-[PyPI（pip）安装](#linux-wsl2-manual-installation)适用于 Linux、WSL2 和原生 Windows 11。Linux 和 WSL2 也可使用[安装脚本](#linux-wsl2-install-script)，或通过 [Docker](#container) 启动 Web UI。
+[PyPI（pip）安装](#linux-wsl2-manual-installation)适用于 Linux、WSL2 和原生 Windows 11。Linux 和 WSL2 也可使用[安装脚本](#linux-wsl2-install-script)。原生 Linux 还可通过 [Docker](#container) 启动 Web UI。
 
 ## PyPI（pip）安装 {#linux-wsl2-manual-installation}
 

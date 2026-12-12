@@ -1,5 +1,7 @@
 # Windows 额外设置 {#windows-page-file}
 
+使用 WSL2 时，还需在 Ubuntu 中[配置 GPU 访问](#wsl2)。
+
 ::: tip APU 内存如何使用
 BIOS 会按 UMA 设置从物理内存中静态预留一部分作为 GPU 专用显存，其余作为主机内存。SnowLLM 可以同时使用这两部分。
 
@@ -31,3 +33,50 @@ BIOS 会按 UMA 设置从物理内存中静态预留一部分作为 GPU 专用�
 任务管理器中的专用 GPU 内存对应 UMA。共享 GPU 内存通常约为剩余内存的一半，实际可用量以驱动和引擎报告为准。
 
 例如，32&nbsp;GB 的 Ryzen 9 7940HS（Radeon 780M）设为 16&nbsp;GB UMA 后，约有 8&nbsp;GB 共享 GPU 内存，两者合计约 24&nbsp;GB。MiniCPM-V 4.7 35B-A3B Q3 实测需要准备约 24&nbsp;GB 推理显存，具体取决于上下文等配置。
+
+## WSL2 的 GPU 访问 {#wsl2}
+
+WSL2 通过 Windows 显卡驱动访问 GPU。以下以 Ubuntu 24.04 x86_64 和 ROCm 7.14.0 为例。
+
+1. **检查 Windows 驱动和 WSL 版本**。安装[兼容的 AMD 显卡驱动](https://rocm.docs.amd.com/en/docs-7.14.0/install/rocm.html)，在 PowerShell 中运行 [`wsl -l -v`](https://learn.microsoft.com/zh-cn/windows/wsl/basic-commands)，确认 Ubuntu 的 `VERSION` 为 `2`。
+2. **检查 GPU 设备**。在 Ubuntu 中运行 `ls -l /dev/dxg /usr/lib/wsl/lib/libdxcore.so`。如果找不到其中任一文件，先检查上一步的驱动和 WSL 版本。
+3. **安装 ROCDXG 和运行库**。在 Ubuntu 中运行：
+
+   ```sh
+   sudo apt update
+   sudo apt install libatomic1 libgomp1 libnuma-dev
+   wget https://github.com/ROCm/librocdxg/releases/download/v1.2.1/rocdxg-roct_1.2.1_amd64.deb
+   sudo apt install ./rocdxg-roct_1.2.1_amd64.deb
+   ```
+
+4. **验证 GPU 运算**。按 [Linux / WSL2 安装说明](../getting-started/installation#linux-wsl2-manual-installation)安装与 GPU 对应的 PyTorch，在同一 Python 环境中运行：
+
+   ```sh
+   python - <<'PYTHON'
+   import torch
+   print(torch.version.hip, torch.cuda.get_device_name(0))
+   print((torch.arange(4, device="cuda") + 1).tolist())
+   PYTHON
+   ```
+
+   如果输出 HIP 版本、GPU 名称和 `[1, 2, 3, 4]`，说明 PyTorch 已能使用 GPU，无需修改设备 ID。
+
+::: tip WSL2 内存
+在 Ubuntu 中运行 `free -h`，查看 `Mem` 行的总量和可用量。例如，32&nbsp;GB 内存预留 16&nbsp;GB UMA 后，实测 WSL2 默认可见约 7.6&nbsp;GiB 主机内存。增大 Windows 分页文件不会提高 [WSL2 内存上限](https://learn.microsoft.com/zh-cn/windows/wsl/wsl-config)。
+:::
+
+### WSL2 无法识别 GPU {#wsl2-780m}
+
+如果第 4 步报错 `No WDDM adapters found`，请检查 ROCDXG 是否缺少该 GPU 的设备 ID 映射。`dids.conf` 每行填写四项，依次为 **PCI 设备 ID、GFX 主版本号、次版本号、步进号**。
+
+以实测的 Ryzen 9 7940HS（Radeon 780M）为例：
+
+1. **查设备 ID**。在 Windows 打开「设备管理器 → 显示适配器 → 选择 AMD 显卡 → 属性 → 详细信息 → 硬件 ID」。取 `DEV_` 后的四位十六进制数。例如，`VEN_1002&DEV_15BF` 对应 `0x15bf`。
+2. **查 GPU 架构**。在[安装文档的 APU 对照表](../getting-started/installation#choose-your-apu-target)中确认型号对应的 target。Radeon 780M 对应 `gfx1103`，即主版本号 `11`、次版本号 `0`、步进号 `3`。
+3. **补充映射**。如果 [ROCDXG 内置表](https://github.com/ROCm/librocdxg/blob/v1.2.1/shared/src/utils.cpp)和 `dids.conf` 都没有该设备 ID，在 Ubuntu 中用以下命令追加一行。请将引号内的示例值替换为前两步查到的值，同一设备 ID 只追加一次。
+
+   ```sh
+   echo '0x15bf,11,0,3' | sudo tee -a /opt/rocm/share/rocdxg/dids.conf
+   ```
+
+追加后重新运行第 4 步的验证命令。上述 780M 补充映射后通过了 GPU 运算测试。
