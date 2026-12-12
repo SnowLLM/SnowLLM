@@ -67,6 +67,8 @@
   "install.version": "版本",
   "install.versionUnavailable": "版本信息暂不可用",
   "install.noRelease": "尚未发布",
+  "install.usefulLink": "相关链接：",
+  "install.usefulLinks": "相关链接：",
   "install.dockerGuide": "Docker 部署指南 ↗",
   "benchmark.description": "不同模型与上下文长度的性能对比。",
   "benchmark.heading": "性能测试",
@@ -300,7 +302,6 @@
   "benchmark.gfx1151.hardware": "LPDDR5X 8000 MT/s / 128G",
   "install.setup": "安装命令",
   "install.serve": "打开 Web UI",
-  "install.dockerUser": "以当前用户运行（rootful Docker）",
   "install.windowsGuide": "Windows 额外设置 ↗",
-  "install.wslGuide": "WSL 额外设置 ↗"
+  "install.wslGuide": "Windows 和 WSL2 设置 ↗"
 }

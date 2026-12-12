@@ -67,6 +67,8 @@
   "install.version": "Version",
   "install.versionUnavailable": "Version unavailable",
   "install.noRelease": "Not released",
+  "install.usefulLink": "Useful link:",
+  "install.usefulLinks": "Useful links:",
   "install.dockerGuide": "Docker deployment guide ↗",
   "benchmark.description": "Performance comparisons across models and context lengths.",
   "benchmark.heading": "Benchmarks",
@@ -300,7 +302,6 @@
   "benchmark.gfx1151.hardware": "LPDDR5X 8000 MT/s / 128G",
   "install.setup": "Set up",
   "install.serve": "Open Web UI",
-  "install.dockerUser": "Run as current user (rootful Docker)",
   "install.windowsGuide": "Additional Windows settings ↗",
-  "install.wslGuide": "Additional WSL settings ↗"
+  "install.wslGuide": "Windows and WSL2 settings ↗"
 }

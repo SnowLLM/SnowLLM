@@ -1,4 +1,3 @@
-import { dockerCommand } from "./docker-command.mjs"
 import { t, onLanguageChange } from "./i18n.js"
 import { installReleases, supportsTarget } from "./install-releases.js?v=stable-picker-1"
 
@@ -20,7 +19,7 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
   var stableEl = document.getElementById("stable-version");
   choice.version = params.get("version");
   var apus = Array.from(targetEl.options);
-  var axes = { channel: ["stable", "dev"], os: ["linux", "windows", "wsl2"], how: ["script", "pip", "docker"],
+  var axes = { channel: ["stable", "dev"], os: ["linux", "windows", "wsl2"], how: ["script", "pip"],
     gpu: apus.map(function (option) { return option.dataset.target; }) };
   Object.keys(axes).forEach(function (axis) {
     var value = params.get(axis === "gpu" ? "target" : axis);
@@ -75,14 +74,6 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     scriptBtn.disabled = windows || blocked;
     if (windows && choice.how === "script") choice.how = "pip";
 
-    var publishedImages = ["0.4.2", "0.4.1"];
-    var imageVersion = choice.version || stable || publishedImages[0];
-    var dockerBtn = document.querySelector('.opts[data-axis="how"] .opt[data-value="docker"]');
-    dockerBtn.hidden = choice.os !== "linux";
-    dockerBtn.disabled = dockerBtn.hidden || dev || !publishedImages.includes(imageVersion);
-    if (choice.how === "docker" && dockerBtn.disabled) choice.how = "pip";
-    var docker = choice.how === "docker";
-
     var versionStatus = t(releaseState === "loading" ? "common.loading"
       : releaseState === "error" ? "install.versionUnavailable" : "install.noRelease");
     document.getElementById("stable-version-row").hidden = dev;
@@ -108,19 +99,13 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     var packageSpec = dev ? "--pre snowllm"
       : stable ? '"snowllm==' + stable + '"' : "snowllm";
     var missing = releaseState === "ready" && !channelVersions[choice.channel];
-    var install = docker ? 'docker pull ghcr.io/snowllm/snowllm:' + imageVersion
-      : missing || blocked || pendingPin ? "" : choice.how === "script" ? curl
+    var install = missing || blocked || pendingPin ? "" : choice.how === "script" ? curl
       : TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + SNOWLLM_LINE + packageSpec;
     cmdEl.textContent = install.replace(/^(?=.)/gm, "$ ");
     copyBtn.disabled = !install;
-    var image = "ghcr.io/snowllm/snowllm:" + imageVersion;
-    var options = document.getElementById("docker-options");
-    options.hidden = !docker;
-    var start = docker ? dockerCommand(image, choice.os,
-      document.getElementById("docker-user").checked) : "snowllm webui";
-    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : "$ " + start;
+    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : "$ snowllm webui";
     document.getElementById("copy-start").disabled = copyBtn.disabled;
-    document.getElementById("docker-guide").hidden = !docker;
+    document.getElementById("guides-label").textContent = t(choice.os === "linux" ? "install.usefulLink" : "install.usefulLinks");
     document.getElementById("windows-guide").hidden = !windows;
     document.getElementById("wsl-guide").hidden = choice.os !== "wsl2";
   }
@@ -133,8 +118,6 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
       saveChoice();
     });
   });
-
-  document.getElementById("docker-options").addEventListener("change", renderInstall);
 
   stableEl.addEventListener("change", function () {
     choice.version = stableEl.value;

@@ -100,13 +100,12 @@ test('the install selector hides superseded dev and switches its commands to sta
   ]) {
     const channels = ['stable', 'dev'].map(button)
     const script = button('script')
-    const docker = button('docker')
     const versionsById = Object.fromEntries(['stable', 'dev'].map(channel => [
       channel + '-version', { removeAttribute() {} },
     ]))
-    for (const id of ['stable-version-row', 'start-cmd', 'copy-start', 'docker-options', 'docker-user', 'docker-guide', 'windows-guide', 'wsl-guide']) versionsById[id] = {}
+    for (const id of ['stable-version-row', 'start-cmd', 'copy-start', 'guides-label', 'windows-guide', 'wsl-guide']) versionsById[id] = {}
     const context = vm.createContext({
-      dockerCommand, releases: installReleases(report(versions)), releaseState: 'ready', supportsTarget,
+      releases: installReleases(report(versions)), releaseState: 'ready', supportsTarget,
       choice: { channel: 'dev', os: 'linux', how: 'pip', gpu: target, apu: 'ryzen-ai-max' },
       document: {
         querySelectorAll(selector) {
@@ -114,7 +113,7 @@ test('the install selector hides superseded dev and switches its commands to sta
           assert.equal(selector, '.opts[data-axis]')
           return [{ dataset: { axis: 'channel' }, querySelectorAll() { return channels } }]
         },
-        querySelector(selector) { return selector.includes('data-value="docker"') ? docker : script },
+        querySelector() { return script },
         getElementById(id) { return versionsById[id] },
       },
       stableEl: { options: versions.map(value => ({ value })) },
@@ -123,7 +122,7 @@ test('the install selector hides superseded dev and switches its commands to sta
       t: key => key,
     })
     vm.runInContext(render + '\nrenderInstall()', context)
-    assert.equal(versionsById['docker-guide'].hidden, true)
+    assert.equal(versionsById['guides-label'].textContent, 'install.usefulLink')
     assert.equal(context.choice.channel, expected, versions.join(', '))
     assert.equal(versionsById['stable-version-row'].hidden, expected === 'dev')
     assert.equal(channels[1].hidden, expected !== 'dev')
@@ -151,30 +150,35 @@ test('the install selector hides superseded dev and switches its commands to sta
       assert.equal(channels[1]['aria-pressed'], 'true')
       assert.match(context.cmdEl.textContent, /--pre snowllm/)
     }
-    const imageVersion = versions.find(version => ['0.4.2', '0.4.1'].includes(version))
-    assert.equal(docker.disabled, !imageVersion)
-    if (imageVersion) {
-      context.choice.how = 'docker'
+    for (const os of ['windows', 'wsl2']) {
+      context.choice.os = os
+      context.choice.how = 'script'
       vm.runInContext('renderInstall()', context)
-      assert.equal(context.cmdEl.textContent, '$ docker pull ghcr.io/snowllm/snowllm:' + imageVersion)
-      assert.equal(versionsById['docker-guide'].hidden, false)
-      assert.match(versionsById['start-cmd'].textContent, /^\$ docker run --rm [\\\s]+--device \/dev\/kfd /)
-      assert.match(versionsById['start-cmd'].textContent, /-p 127\.0\.0\.1:8000:8000 -p 127\.0\.0\.1:8001:8001/)
-      assert.ok(versionsById['start-cmd'].textContent.endsWith(imageVersion + ' webui --host 0.0.0.0 --admin-host 0.0.0.0'))
-      for (const os of ['windows', 'wsl2']) {
-        context.choice.os = os
-        context.choice.how = 'docker'
-        vm.runInContext('renderInstall()', context)
-        assert.equal(docker.hidden, true)
-        assert.equal(docker.disabled, true)
-        assert.equal(context.choice.how, 'pip')
-        assert.equal(versionsById['docker-guide'].hidden, true)
-        assert.equal(versionsById['windows-guide'].hidden, os !== 'windows')
-        assert.equal(versionsById['wsl-guide'].hidden, os !== 'wsl2')
-        context.choice.how = os === 'windows' ? 'pip' : 'script'
-        vm.runInContext('renderInstall()', context)
-        assert.equal(versionsById['start-cmd'].textContent, '$ snowllm webui')
-      }
+      assert.equal(context.choice.how, os === 'windows' ? 'pip' : 'script')
+      assert.equal(versionsById['guides-label'].textContent, 'install.usefulLinks')
+      assert.equal(versionsById['windows-guide'].hidden, os !== 'windows')
+      assert.equal(versionsById['wsl-guide'].hidden, os !== 'wsl2')
+      assert.equal(versionsById['start-cmd'].textContent, context.copyBtn.disabled ? '' : '$ snowllm webui')
     }
   }
+})
+
+test('Installation guides appear below the testing note outside the install selector', async () => {
+  const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8')
+  assert.doesNotMatch(html, /data-value="docker"|id="docker-options"/)
+  const links = html.match(/id="target-note"[^\n]*<\/p>\s*<p class="note" id="install-guides">(.*?)<\/p>/s)
+  assert.ok(links)
+  assert.doesNotMatch(html, /pkgs\/container/)
+  assert.match(links[1], /id="windows-guide" hidden/)
+  assert.ok(links[1].includes('id="wsl-guide" hidden>· <a href="/docs/guides/windows-pagefile#wsl2"'))
+  assert.ok(links[1].includes('href="/docs/getting-started/installation#container"'))
+})
+
+test('Docker deployment guide generates the Web UI command', () => {
+  const image = 'ghcr.io/snowllm/snowllm:0.4.2'
+  const command = dockerCommand(image, 'linux')
+  assert.ok(command.startsWith('docker run --rm'))
+  assert.ok(command.includes('--device /dev/kfd'))
+  assert.ok(command.includes('-p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001'))
+  assert.ok(command.endsWith(image + ' webui --host 0.0.0.0 --admin-host 0.0.0.0'))
 })

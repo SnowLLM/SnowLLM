@@ -101,7 +101,6 @@
         <div class="opts" data-axis="how">
           <button class="opt" type="button" data-value="script" aria-pressed="true" data-i18n="home.installer">installer</button>
           <button class="opt" type="button" data-value="pip" aria-pressed="false">pip</button>
-          <button class="opt" type="button" data-value="docker" aria-pressed="false" disabled>Docker</button>
         </div>
       </div>
       <div class="axis">
@@ -145,12 +144,6 @@
           <button class="copy" type="button" data-copy="panel-install" data-i18n="common.copy">Copy</button>
         </div>
       </div>
-      <div class="axis" id="docker-options" hidden>
-        <span class="axis-label">Docker</span>
-        <div>
-          <label><input type="checkbox" id="docker-user"> <span data-i18n="install.dockerUser">Run as current user (rootful Docker)</span></label>
-        </div>
-      </div>
       <div class="axis" id="panel-start">
         <span class="axis-label" data-i18n="install.serve">Open Web UI</span>
         <div class="cmd">
@@ -161,9 +154,12 @@
     </div>
 
     <p class="note" id="target-note" data-i18n-html="install.targets">Official testing covers Ryzen AI Max+ 395 / Ryzen 9 7940HS only. If you run into problems, please <a href="https://github.com/SnowLLM/SnowLLM/issues">open an issue ↗</a>.</p>
-    <p class="note" id="docker-guide" hidden><a href="/docs/getting-started/installation#container" data-i18n="install.dockerGuide">Docker deployment guide ↗</a></p>
-    <p class="note" id="windows-guide" hidden><a href="/docs/guides/windows-pagefile" data-i18n="install.windowsGuide">Additional Windows settings ↗</a></p>
-    <p class="note" id="wsl-guide" hidden><a href="https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html" data-i18n="install.wslGuide">Additional WSL settings ↗</a></p>
+    <p class="note" id="install-guides">
+      <span id="guides-label">Useful link:</span>
+      <a href="/docs/getting-started/installation#container" data-i18n="install.dockerGuide">Docker deployment guide ↗</a>
+      <span id="windows-guide" hidden>· <a href="/docs/guides/windows-pagefile" data-i18n="install.windowsGuide">Additional Windows settings ↗</a></span>
+      <span id="wsl-guide" hidden>· <a href="/docs/guides/windows-pagefile#wsl2" data-i18n="install.wslGuide">Windows and WSL2 settings ↗</a></span>
+    </p>
   </div>
 
   <section class="home-models" aria-labelledby="home-models-heading">
@@ -345,6 +341,6 @@
 </div>
 
 
-<script type="module" src="/site-shell.js?v=container-webui-1"></script>
+<script type="module" src="/site-shell.js?v=install-links-2"></script>
 </body>
 </html>
