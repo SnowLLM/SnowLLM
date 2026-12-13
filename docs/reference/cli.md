@@ -6,6 +6,8 @@ Options for `snowllm PATH|RECIPE`, grouped as in `snowllm --help`.
 snowllm qwen3.6-35b-a3b-fp8 --max-model-len 32k --num-spec 2
 ```
 
+For `--mtp-head`, `--vision-head`, `--processor-dir` and `--chat-template`, use absolute paths or paths relative to the model directory. When selecting a GGUF file directly, relative paths start in its parent directory.
+
 Defaults come from the CLI parser; recipes or model architectures may adjust them. Explicit flags take precedence except when the capacity planner selects one to calculate, as described below.
 
 ## Model recipes
@@ -27,7 +29,8 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `PATH` | Unset | Checkpoint directory or downloaded recipe. |
+| `PATH` / `--model PATH` | Unset | Checkpoint directory, downloaded recipe or specific GGUF file. For a split model, pass the first shard. |
+| `--chat-template FILE` | `chat_template.jinja` or embedded template | Use a Jinja template from a separate file for a GGUF model. |
 | `--dir DIR` | Unset | Load the named recipe using its receipt and weights in this checkpoint directory. |
 | `--host` | `127.0.0.1` | API listener address. |
 | `--api-key-file` | Unset | File containing the inference API key. The environment alternative is `SNOWLLM_API_KEY`. |
@@ -96,7 +99,8 @@ These are planning ceilings, not OS-enforced allocation quotas. Allocator and gr
 | `--mtp-adaptive` | Off | Adjust native MTP depth on Qwen3.6, Qwen3.8 and GLM-5.3-Flash from target verification feedback. Set the cap with `--num-spec` (positive integer). |
 | `--mtp-prompt-lookup` | Off | Reuse matching request text and tool results as target-verified drafts. |
 | `--spec-tool-draft` | Off | Draft tool-call markup for Flash-Next, Qwen and MiniCPM, or tool headers for DeepSeek V4, LFM2.5, GLM-5.3-Flash and Inkling-2-Mini. The target verifies every proposed token. |
-| `--dflash` | Unset | DFlash or DSpark draft checkpoint; replaces MTP and shares the memory budget. |
+| `--mtp-head FILE` | Automatic | Select a separate GGUF MTP head. Requires positive `--num-spec` and no `--dflash`. |
+| `--dflash` | Unset | DFlash or DSpark draft file or directory. A Safetensors draft needs `config.json` next to it. Replaces MTP and shares the memory budget. |
 | `--dflash-block` | `0` | DFlash/DFlash2 block size, including the anchor. Omit to use the recipe setting. Set `0` for 8 (DSpark uses its checkpoint size). |
 | `--dflash-adaptive` | Off | Adjust verification width each step for DFlash, DFlash2 and Inkling DSpark, up to `--dflash-block`. |
 | `--dflash-p-min` | `0.0` | DSpark confidence threshold; 0 disables early stopping. |
@@ -113,7 +117,8 @@ During startup, SnowLLM captures speculative graphs for batches of two or more r
 | Option | Default | Description |
 | --- | --- | --- |
 | `--limit-mm-per-prompt` | `4` | Images one request may carry. |
-| `--vision-head` | Recipe selection or automatic | Load a specific GGUF projector from the model directory, or use `none` for text-only inference. |
+| `--vision-head FILE` | Recipe selection or automatic | Select a GGUF projector, or use `none` for text-only inference. |
+| `--processor-dir DIR` | Model directory | Read `preprocessor_config.json` and `video_preprocessor_config.json` for a GGUF model from this directory. |
 | `--vision-placement {auto,gpu,disk}` | `auto` | Place the selected visual encoder on the GPU or stream its packed weights from disk during image encoding. Auto streams chat projectors and keeps the MinerU encoder on the GPU. |
 | `--allow-image-urls` | Off | Allow fetching HTTP(S) images; data URLs always work. |
 

@@ -167,7 +167,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
           mtp_prompt_lookup: bool = False, mtp_tool_draft: bool = False,
           dflash_adaptive: bool = False, vision_head: str | None = None, vision_placement: str = "auto",
           mtp_head_shortlist: bool = False, kv_cache_dtype: str | None = None,
-          recipe_model: str | None = None) -> "ServerState":
+          recipe_model: str | None = None, mtp_head: str | None = None,
+          processor_dir: str | None = None, chat_template: str | None = None) -> "ServerState":
     from .capacity import MemoryBudget, configure, placement_options
     limits = MemoryBudget(max_gpu_mem_util, max_host_mem_util, max_host_mem_gib,
                           max_gpu_mem_gib=max_gpu_mem_gib, max_disk_mem_gib=max_disk_mem_gib)
@@ -211,7 +212,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         raise SnowLLMError('--prefix-memory-ratio must be in [0, 1)')
 
     root = pathlib.Path(model_path).expanduser()
-    tok, eos = loader.load_tokenizer(root)
+    tok, eos = loader.load_tokenizer(root, chat_template)
 
     def _single(s: str) -> int | None:
         e = tok.encode(s, add_special_tokens=False)
@@ -245,7 +246,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     def load():
         return loader.load(root, device_map=device_map, moe_cache_experts=moe_cache_experts,
                            moe_cache_mode=moe_cache_mode, host_offload=host_offload,
-                           mtp=bool(num_spec) and not dflash, vision=vision_head != 'none',
+                           mtp=bool(num_spec) and not dflash, mtp_head=mtp_head, vision=vision_head != 'none',
                            vision_head=vision_head if vision_head != 'none' else None, kv=kv,
                            vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist)
 
@@ -384,7 +385,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     tok.model_max_length = engine.max_model_len
     proc = None
     if model.visual is not None:
-        proc = loader.load_processor(root, tok, vision_head)
+        proc = loader.load_processor(root, tok, vision_head, processor_dir)
         _log("vision tower loaded; /v1/chat/completions accepts image_url parts")
 
     sampling, non_thinking_sampling = loader.sampling_profiles(root, recipe_model)
@@ -471,7 +472,9 @@ def parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("serving")
     g.add_argument("model", nargs="?", metavar="PATH", default=argparse.SUPPRESS,
-                   help='Checkpoint directory or downloaded recipe.')
+                   help='Checkpoint directory, GGUF file (first shard), or downloaded recipe.')
+    g.add_argument("--chat-template", metavar="FILE",
+                   help="Use an external Jinja chat template for a GGUF model.")
     g.add_argument("--model", dest="model_flag", metavar="PATH", help=argparse.SUPPRESS)
     g.add_argument("--dir", type=pathlib.Path, metavar="DIR",
                    help="Load the selected recipe from its download receipt in this checkpoint directory.")
@@ -543,6 +546,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--num-spec", "--num-speculative-tokens", type=int, default=2,
                    metavar="K", dest="num_spec",
                    help='MTP draft tokens per step; 0 disables MTP.')
+    g.add_argument("--mtp-head", metavar="FILE", help="Use this GGUF MTP head instead of auto-detection.")
     g.add_argument("--mtp-adaptive", action=argparse.BooleanOptionalAction, default=None,
                    help='Adapt native MTP depth from verification feedback, up to a positive --num-spec.')
     g.add_argument("--mtp-head-shortlist", action=argparse.BooleanOptionalAction, default=False,
@@ -577,7 +581,8 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--vision-placement", choices=("auto", "gpu", "disk"), default="auto",
                    help="Place vision projections on GPU or stream them from a local disk cache.")
     g.add_argument("--vision-head", metavar="FILE|none",
-                   help="load this GGUF vision head (relative to the model directory), or disable image input")
+                   help="Load this GGUF vision head or disable image input.")
+    g.add_argument("--processor-dir", metavar="DIR", help="Read GGUF vision processor configs from this directory.")
     g.add_argument("--limit-mm-per-prompt", type=int, default=4, metavar="N",
                    help='Maximum images per request.')
     g.add_argument("--allow-image-urls", action="store_true",
@@ -741,6 +746,8 @@ def prepare(argv, *, managed=False):
         for k, v in used.items():
             setattr(a, k, v)
 
+    if a.mtp_head and (a.dflash or a.num_spec <= 0):
+        p.error("--mtp-head requires a positive --num-spec and cannot be used with --dflash")
     if a.max_model_len <= 0 or a.max_num_batched_tokens <= 0:
         p.error('context and prefill chunk must be positive')
     check_allocation()
@@ -799,6 +806,7 @@ def _build_prepared(a, model, recipe, scheduler=None):
               mtp_window=a.mtp_window, mtp_sinks=a.mtp_sinks, mtp_adaptive=getattr(a, 'mtp_adaptive', None),
               mtp_prompt_lookup=getattr(a, 'mtp_prompt_lookup', False), mtp_tool_draft=getattr(a, 'mtp_tool_draft', False),
               mtp_head_shortlist=getattr(a, 'mtp_head_shortlist', False),
+              mtp_head=a.mtp_head, chat_template=a.chat_template, processor_dir=a.processor_dir,
               served_names=a.served_model_name,
               dflash=a.dflash, dflash_block=a.dflash_block,
               dflash_p_min=a.dflash_p_min,

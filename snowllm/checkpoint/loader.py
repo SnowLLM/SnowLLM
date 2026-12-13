@@ -172,11 +172,11 @@ def sampling_defaults(root: pathlib.Path) -> dict[str, float | int]:
 
 
 PROCESSOR_CONFIGS = ("preprocessor_config.json", "video_preprocessor_config.json")
-PROCESSOR_SOURCE = "Qwen/Qwen3.6-35B-A3B"
 
 
 def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
-                   vision_head: str | None = None) -> "ProcessorMixin | PreTrainedTokenizerBase":
+                   vision_head: str | None = None, processor_dir: str | None = None
+                   ) -> "ProcessorMixin | PreTrainedTokenizerBase":
     from transformers import AutoImageProcessor, AutoProcessor, AutoVideoProcessor
 
     if not is_gguf(root):
@@ -187,7 +187,9 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
         return AutoProcessor.from_pretrained(str(root))
 
     from .gguf import GGUF, minicpmv
+    from .gguf.files import model_dir
     from .gguf.source import find_mmproj
+    root = model_dir(root)
     tower = find_mmproj(root, vision_head)
     if tower is not None:
         g = GGUF(tower)
@@ -198,12 +200,13 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
             from ..models.minicpmv.processing import processor
             return processor(tok, minicpmv.vision_config(g))
 
-    missing = [n for n in PROCESSOR_CONFIGS if not (root / n).exists()]
+    if processor_dir is not None:
+        root = root / processor_dir
+    missing = [n for n in PROCESSOR_CONFIGS if not (root / n).is_file()]
     if missing:
         raise SnowLLMError(
-            f"{root.name} carries a vision tower but not {', '.join(missing)}, so its images "
-            f"cannot be preprocessed. `snowllm pull` fetches them; otherwise copy them from "
-            f"{PROCESSOR_SOURCE} (775 bytes for both). Text-only use needs neither.")
+            f"Missing {', '.join(missing)} in {root}. Use --processor-dir to select the "
+            "vision processor directory or --vision-head none for text-only inference.")
 
     import transformers
     raw = json.loads((root / PROCESSOR_CONFIGS[0]).read_text())
@@ -247,13 +250,16 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
          kv: dict | None = None, moe_cache_experts: int = 0,
          moe_cache_mode: str = 'all', disk_offload: int | str | None = None,
          host_offload: int | str | None = None, vision_head: str | None = None,
-         vision_placement: str = "auto", mtp_head_shortlist: bool = False) -> "TargetModel":
+         vision_placement: str = "auto", mtp_head_shortlist: bool = False,
+         mtp_head: str | None = None) -> "TargetModel":
     root = pathlib.Path(path)
     if is_gguf(root):
         return load_gguf(root, layers=layers, mtp=mtp, vision=vision, device_map=device_map,
                          kv=kv, moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
                          disk_offload=disk_offload, host_offload=host_offload, vision_head=vision_head,
-                         vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist)
+                         vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist, mtp_head=mtp_head)
+    if mtp_head is not None:
+        raise SnowLLMError("an external MTP head requires a GGUF model")
     if mtp_head_shortlist:
         raise SnowLLMError("MTP head shortlisting requires Qwen4-35B-A3B GGUF weights")
     if vision_head is not None:
@@ -625,12 +631,14 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
               kv: dict | None = None, moe_cache_experts: int = 0,
               moe_cache_mode: str = 'all', disk_offload: int | str | None = None,
               host_offload: int | str | None = None, vision_head: str | None = None,
-              vision_placement: str = "auto", mtp_head_shortlist: bool = False) -> "TargetModel":
+              vision_placement: str = "auto", mtp_head_shortlist: bool = False,
+              mtp_head: str | None = None) -> "TargetModel":
     from ..host_alloc import enabled
     host_offload, disk_offload = placement_options(host_alloc=enabled(), device_map=device_map,
         host_offload=host_offload, disk_offload=disk_offload,
         offload_ratio=(kv or {}).get('offload_ratio'), max_disk_bytes=(kv or {}).get('max_disk_bytes'),
         moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode)
+    from .gguf.files import model_dir
     from .gguf.names import config, vision_config
     from .gguf.source import (
         GGUFReader,
@@ -642,8 +650,9 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
     )
     from .gguf.tokenizer import image_token_id
 
-    side = find_mtp_gguf(root) if mtp else None
-    tower = find_mmproj(root, vision_head) if vision else None
+    directory = model_dir(root)
+    side = find_mtp_gguf(directory, mtp_head) if mtp else None
+    tower = find_mmproj(directory, vision_head) if vision else None
     with (
         GGUFReader(find_gguf(root)) as rd,
         GGUFReader(side) if side else contextlib.nullcontext() as mtp_rd,

@@ -6,6 +6,8 @@
 snowllm qwen3.6-35b-a3b-fp8 --max-model-len 32k --num-spec 2
 ```
 
+`--mtp-head`、`--vision-head`、`--processor-dir` 和 `--chat-template` 支持绝对路径。相对路径以模型目录为基准。直接指定 GGUF 时，以该文件所在目录为基准。
+
 默认值来自 CLI 解析器，方案或模型架构可能调整它们。显式参数优先，但容量规划器可能按下述规则选择其中一项重新计算。
 
 ## 模型配方
@@ -27,7 +29,8 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PATH` | 未设置 | 模型目录或已下载的方案。 |
+| `PATH` / `--model PATH` | 未设置 | 模型目录、已下载的配方或指定的 GGUF 文件。分片模型传入第一片。 |
+| `--chat-template FILE` | `chat_template.jinja` 或内置模板 | 为 GGUF 模型指定独立的 Jinja 聊天模板文件。 |
 | `--dir DIR` | 未设置 | 从指定的模型目录读取所选配方的收据和权重。 |
 | `--host` | `127.0.0.1` | API 监听地址。 |
 | `--api-key-file` | 未设置 | 存放推理 API Key 的文件，也可用环境变量 `SNOWLLM_API_KEY` 设置。 |
@@ -96,7 +99,8 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | `--mtp-adaptive` | 关闭 | 根据目标模型的验证结果调整 Qwen3.6、Qwen3.8 和 GLM-5.3-Flash 的原生 MTP 草稿长度。`--num-spec` 设置上限（正整数）。 |
 | `--mtp-prompt-lookup` | 关闭 | 复用当前请求文本和工具返回内容作为草稿，交由目标模型验证。 |
 | `--spec-tool-draft` | 关闭 | 为 Flash-Next、Qwen 和 MiniCPM 起草工具调用标记，为 DeepSeek V4、LFM2.5、GLM-5.3-Flash 和 Inkling-2-Mini 起草工具调用头。每个候选 token 均由目标模型验证。 |
-| `--dflash` | 未设置 | DFlash 或 DSpark 草稿模型目录；替代 MTP 并共享内存预算。 |
+| `--mtp-head FILE` | 自动识别 | 指定独立的 GGUF MTP 头。要求 `--num-spec` 大于零，且不能同时使用 `--dflash`。 |
+| `--dflash` | 未设置 | DFlash 或 DSpark 草稿模型文件或目录。Safetensors 草稿文件需要同目录的 `config.json`。替代 MTP 并共享内存预算。 |
 | `--dflash-block` | `0` | DFlash/DFlash2 块长，含锚点。省略时沿用配方；设为 `0` 时取 8（DSpark 取 checkpoint 块长）。 |
 | `--dflash-adaptive` | 关闭 | 逐轮调整 DFlash、DFlash2 和 Inkling DSpark 的验证宽度，上限由 `--dflash-block` 指定。 |
 | `--dflash-p-min` | `0.0` | DSpark 置信度阈值；`0` 禁用提前停止。 |
@@ -113,7 +117,8 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--limit-mm-per-prompt` | `4` | 每个请求允许携带的图片数。 |
-| `--vision-head` | 配方选择或自动识别 | 加载模型目录中指定的 GGUF 视觉头。设为 `none` 可仅加载文本模型。 |
+| `--vision-head FILE` | 配方选择或自动识别 | 指定 GGUF 视觉头。设为 `none` 可仅加载文本模型。 |
+| `--processor-dir DIR` | 模型目录 | 从该目录读取 GGUF 模型的 `preprocessor_config.json` 和 `video_preprocessor_config.json`。 |
 | `--vision-placement {auto,gpu,disk}` | `auto` | 选择视觉权重常驻 GPU 或在编码图片时从磁盘读取。自动模式对聊天模型使用磁盘，对 MinerU 使用 GPU。 |
 | `--allow-image-urls` | 关闭 | 允许获取 HTTP(S) 图片；data URL 始终可用。 |
 

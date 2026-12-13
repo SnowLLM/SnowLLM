@@ -1,6 +1,11 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.7 — 2026-12-13
+
+- This release is solely for Lemonade SDK integration. SnowLLM can now load a GGUF model and its supporting files directly from separate cache directories.
+  本次发布仅用于适配 Lemonade SDK，支持直接从不同的缓存目录加载 GGUF 模型及其配套文件。
+
 ## 0.4.6 — 2026-12-11
 
 - Improve prefill speed for Qwen4-35B-A3B with NVFP4 KV cache.

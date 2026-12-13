@@ -41,8 +41,13 @@ RESHAPE = {
 
 
 
-def find_mtp_gguf(root: str | pathlib.Path) -> pathlib.Path | None:
+def find_mtp_gguf(root: str | pathlib.Path, selected: str | None = None) -> pathlib.Path | None:
     root = pathlib.Path(root)
+    if selected is not None:
+        path = root / selected
+        if not path.is_file():
+            raise SnowLLMError(f"selected MTP head is missing: {path}")
+        return path
     got = sidecars_in(root, "mtp-") or sidecars_in(root, "mtp-", "*/*")
     return got[0] if got else None
 

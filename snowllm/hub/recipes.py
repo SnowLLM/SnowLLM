@@ -940,14 +940,15 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
         bundle = True
         name = name[2:]
     elif directory is None:
+        from ..checkpoint.gguf.files import is_gguf_file
         here = pathlib.Path(name).expanduser()
-        if here.is_dir():
+        if here.is_dir() or (is_gguf_file(here) and here.is_file()):
             if preset is not None:
                 raise SnowLLMError("preset selection requires a model recipe")
             return here, None
     here = pathlib.Path(name).expanduser()
     if os.sep in name or name.startswith("~"):
-        raise SnowLLMError(f"no checkpoint directory at {here}")
+        raise SnowLLMError(f"no checkpoint directory or GGUF file at {here}")
 
     if directory is None:
         book = catalogue(bundle=bundle)

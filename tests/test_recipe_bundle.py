@@ -76,6 +76,7 @@ class BundledRecipeTests(unittest.TestCase):
 
     def test_qwen4_dflash2_installs_alongside_sharded_target(self):
         from snowllm.checkpoint.gguf.files import find_gguf
+        from snowllm.cli import prepare
 
         recipe = recipes.find('b/qwen4-35b-a3b:ud-q4-k-m:dflash2', recipes.catalogue(bundle=True))
         draft = recipe.sources[-1]
@@ -87,6 +88,14 @@ class BundledRecipeTests(unittest.TestCase):
                 file.parent.mkdir(parents=True)
                 file.touch()
             self.assertEqual(find_gguf(root), target)
+            (target.parent / 'another.gguf').touch()
+            _, args, model, _ = prepare(['--model', str(target), '--processor-dir', str(root),
+                                         '--chat-template', 'chat_template.jinja'], managed=True)
+            self.assertEqual((model, args.processor_dir, args.chat_template),
+                             (str(target), str(root), 'chat_template.jinja'))
+            self.assertEqual(find_gguf(target), target)
+            with self.assertRaisesRegex(SnowLLMError, 'holds 2 GGUFs'):
+                find_gguf(root)
             self.assertEqual(recipe.defaults['dflash'], '@model/' + draft.subdir)
 
     def test_bundle_ignores_server_config_cache_and_refresh(self):

@@ -11,6 +11,10 @@ def is_gguf_file(path: pathlib.Path) -> bool:
     return path.suffix.lower() == ".gguf" or part_number(path.name) is not None
 
 
+def model_dir(path: pathlib.Path) -> pathlib.Path:
+    return path.parent if path.is_file() else path
+
+
 def gguf_files(root: pathlib.Path, pattern: str = "*") -> list[pathlib.Path]:
     return [p for p in root.glob(pattern) if is_gguf_file(p) and p.is_file()]
 
@@ -39,7 +43,12 @@ def gguf_dir(root: pathlib.Path) -> pathlib.Path:
 
 
 def find_gguf(root: str | pathlib.Path) -> pathlib.Path:
-    root = gguf_dir(pathlib.Path(root))
+    root = pathlib.Path(root)
+    if root.is_file():
+        if not is_gguf_file(root) or part_number(root.name) not in (None, 1):
+            raise SnowLLMError(f"select a GGUF file or its first shard: {root}")
+        return root
+    root = gguf_dir(root)
     files = sorted(models_in(root))
     if not files:
         raise SnowLLMError(f"{root} holds no GGUF (mmproj-*.gguf is the vision tower, "

@@ -616,7 +616,8 @@ class CLITests(unittest.TestCase):
             self.assertFalse(bound.arguments['mtp_adaptive'])
 
     def test_mtp_prompt_lookup_reaches_model_build(self):
-        _, kw = self.launch_options(('--num-spec', '7', '--mtp-prompt-lookup'))
+        _, kw = self.launch_options(('--num-spec', '7', '--mtp-prompt-lookup', '--mtp-head', 'heads/mtp.gguf'))
+        self.assertEqual(kw['mtp_head'], 'heads/mtp.gguf')
         self.assertEqual(kw['num_spec'], 7)
         self.assertTrue(kw['mtp_prompt_lookup'])
 
