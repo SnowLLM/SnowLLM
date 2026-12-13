@@ -31,7 +31,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version || github.event.release.tag_name }}
         run: python scripts/build-windows.py ($env:VERSION -creplace '^v', '')
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           path: dist/SnowLLM-*-windows-x64.7z
@@ -46,7 +46,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: windows-x64
       - name: Upload the single archive

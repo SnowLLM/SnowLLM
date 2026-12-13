@@ -72,7 +72,7 @@ def pack(root, archive):
     group = "SnowLLM/Lib/site-packages/_rocm_sdk_libraries/bin/MIOpenCKGroupedConv_gfx*.dll"
     common = ["7z", "a", archive, "-mx=7", "-mmt=2", "-ms=on", "-mtm=off", "-mf=off"]
     run(*common, "-md=384m", group, cwd=root.parent)
-    run(*common, "-md=128m", "-x!" + group, root.name, cwd=root.parent)
+    run(*common, "-md=128m", "-x!" + group, "-xr!__pycache__", root.name, cwd=root.parent)
     if archive.stat().st_size >= 2**31:
         raise ValueError("Windows archive exceeds the GitHub release asset limit")
 
@@ -82,6 +82,8 @@ def verify(archive, version, work):
     dest.mkdir()
     run("tar.exe", "-xf", archive, "-C", dest)
     root = dest / "SnowLLM"
+    if any(root.rglob("*.pyc")):
+        raise ValueError("Unexpected bytecode in the Windows archive")
     python = root / "python.exe"
     run(python, "-I", "-B", "-m", "pip", "--disable-pip-version-check", "check")
     run(python, "-I", "-B", "-c", """
