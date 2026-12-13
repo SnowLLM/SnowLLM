@@ -1,0 +1,60 @@
+name: Windows portable runtime
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published SnowLLM version on PyPI
+        type: string
+        required: true
+      publish:
+        description: Attach the archive to the matching GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Build and test the extracted runtime
+        env:
+          VERSION: ${{ inputs.version || github.event.release.tag_name }}
+        run: python scripts/build-windows.py ($env:VERSION -creplace '^v', '')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/SnowLLM-*-windows-x64.7z
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.event_name == 'release' || inputs.publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Upload the single archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.event.release.tag_name }}
+        run: |
+          version="${VERSION#v}"
+          file="SnowLLM-$version-windows-x64.7z"
+          sha256sum "$file"
+          gh release upload "v$version" "$file" --repo "$GITHUB_REPOSITORY"
