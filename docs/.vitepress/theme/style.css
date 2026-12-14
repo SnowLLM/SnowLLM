@@ -94,6 +94,8 @@ body { min-width: 0; }
 .VPDocFooter .title { font-size: var(--fs-ui); font-weight: 400; }
 .custom-block { border-radius: 2px; font-size: var(--fs-body); }
 .custom-block-title { font: 600 var(--fs-ui) var(--vp-font-family-base); text-transform: none; letter-spacing: normal; }
+#container + .custom-block.tip { border-color: color-mix(in srgb, var(--snow-accent) 34%, transparent); }
+#container + .custom-block.tip .custom-block-title { color: var(--snow-accent); }
 .docs-lead { color: var(--snow-muted); font-size: var(--fs-body); line-height: 1.65; margin-bottom: 32px; }
 .start-links { margin: 32px 0; border-top: 1px solid var(--snow-line); }
 .start-link { display: grid; grid-template-columns: 40px 1fr auto; align-items: baseline; gap: 16px; padding: 20px 0; border-bottom: 1px solid var(--snow-line); text-decoration: none !important; color: var(--snow-ink) !important; }

@@ -27,7 +27,7 @@ Check the exact target for your processor in [AMD's APU selector](https://rocm.d
 | --- | --- |
 | Linux | [PyPI (pip)](#linux-wsl2-manual-installation), install script, or [Docker](#container) |
 | WSL2 | [PyPI (pip)](#linux-wsl2-manual-installation) or install script |
-| Windows 11 (native) | [PyPI (pip)](#windows-manual-installation) |
+| Windows 11 | [PyPI (pip)](#windows-manual-installation) or [Docker](#container) |
 
 ## Linux / WSL2: PyPI (pip) {#linux-wsl2-manual-installation}
 
@@ -44,7 +44,7 @@ python -m pip install --upgrade snowllm
 
 ## Windows: PyPI (pip) {#windows-manual-installation}
 
-Native Windows supports **manual installation only**. Replace `device-gfx1151` with your selected target. Run the following commands in PowerShell or Command Prompt using your Python environment. Torch and torchvision must come from AMD's index:
+Replace `device-gfx1151` with your selected target. Run the following commands in PowerShell or Command Prompt using your Python environment. Torch and torchvision must come from AMD's index:
 
 ```powershell
 python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "torch[device-gfx1151]==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"
@@ -98,15 +98,15 @@ curl -fsSL https://snowllm.dev/install.sh | sh -s -- --target gfx1150
 - Installs into `~/.local/share/snowllm`, links `snowllm` into `~/.local/bin` (XDG or `SNOWLLM_*` overrides can change these paths)
 - Re-run to upgrade. Remove with `curl -fsSL https://snowllm.dev/install.sh | sh -s -- --uninstall`.
 
-## Linux container image {#container}
+## Run SnowLLM with Docker {#container}
 
-Pull the image:
+::: tip Why use Docker?
+The image includes Python and ROCm PyTorch, so you can leave your host Python environment unchanged. When upgrading or rolling back SnowLLM, mount the same directories to reuse your models and configuration.
 
-```sh
-docker pull ghcr.io/snowllm/snowllm:0.4.2
-```
+Mounting only the directories needed for models and configuration helps improve security by limiting which host files the container can read or modify.
+:::
 
-Start the Web UI on Linux and open `http://127.0.0.1:8001`.
+Choose your operating system and a [published image version](https://github.com/SnowLLM/SnowLLM/pkgs/container/snowllm/versions?filters%5Bversion_type%5D=tagged), then copy and run the commands below.
 
 <DockerRun />
 

@@ -1,4 +1,4 @@
-import { dockerCommand } from '../web/docker-command.mjs'
+import { dockerCommand, dockerDefaults } from '../web/docker-command.mjs'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
@@ -174,11 +174,51 @@ test('Installation guides appear below the testing note outside the install sele
   assert.ok(links[1].includes('href="/docs/getting-started/installation#container"'))
 })
 
-test('Docker deployment guide generates the Web UI command', () => {
-  const image = 'ghcr.io/snowllm/snowllm:0.4.2'
-  const command = dockerCommand(image, 'linux')
-  assert.ok(command.startsWith('docker run --rm'))
-  assert.ok(command.includes('--device /dev/kfd'))
+function dockerScript(overrides) {
+  const { text, error } = dockerCommand({ ...dockerDefaults, os: 'linux', ...overrides })
+  assert.equal(error, undefined)
+  return text
+}
+
+test('Docker guide pulls and starts the selected version on loopback', () => {
+  const command = dockerScript({ version: '0.4.6' })
+  const image = 'ghcr.io/snowllm/snowllm:0.4.6'
+  assert.ok(command.startsWith('docker pull ' + image + ' &&\ndocker run --rm'))
+  assert.ok(command.includes('--device /dev/kfd --device /dev/dri/renderD128'))
   assert.ok(command.includes('-p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001'))
-  assert.ok(command.endsWith(image + ' webui --host 0.0.0.0 --admin-host 0.0.0.0'))
+  assert.ok(command.includes('"$HOME/models:/root/models"'))
+  assert.ok(command.includes(image + ' webui'))
+  assert.ok(command.endsWith('--host 0.0.0.0 --admin-host 0.0.0.0'))
+})
+
+test('Rootful Docker uses the host user and creates the same directories it mounts', () => {
+  const models = "/mnt/Sam's Models/$(date)"
+  const command = dockerScript({ currentUser: true, models, config: '/data/settings' })
+  assert.ok(command.includes("mkdir -p '/mnt/Sam'\\''s Models/$(date)' '/data/settings'"))
+  assert.ok(command.includes("--user \"$(id -u):$(id -g)\" -e HOME=/tmp"))
+  assert.ok(command.includes('--group-add "$(stat -c %g /dev/kfd)"'))
+  assert.ok(command.includes("'/mnt/Sam'\\''s Models/$(date):/tmp/models'"))
+  assert.ok(command.includes("'/data/settings:/tmp/.config/snowllm'"))
+})
+
+test('PowerShell uses Windows paths, host ports and no Linux user or device options', () => {
+  const command = dockerScript({
+    os: 'windows', currentUser: true, apiPort: '9000', uiPort: '9001', models: "D:\\Sam's Models",
+  })
+  assert.ok(command.includes("docker run --rm `\n"))
+  assert.ok(command.includes('-p 127.0.0.1:9000:8000 -p 127.0.0.1:9001:8001'))
+  assert.ok(command.includes("'D:\\Sam''s Models:/root/models'"))
+  assert.ok(command.includes('"${env:APPDATA}/SnowLLM:/root/.config/snowllm"'))
+  assert.doesNotMatch(command, /--device|--user|--group-add|mkdir|&&/)
+})
+
+test('Docker guide blocks invalid versions, ports and mount paths before copying', () => {
+  for (const [overrides, error] of [
+    [{ version: '0.4.7 && echo' }, 'version'], [{ apiPort: '0' }, 'port'],
+    [{ uiPort: '65536' }, 'port'], [{ apiPort: '8001' }, 'duplicate'],
+    [{ models: '/mnt:/etc' }, 'path'], [{ config: 'relative' }, 'path'],
+    [{ os: 'windows', models: 'D:\\Models\nmore' }, 'path'],
+  ]) {
+    assert.deepEqual(dockerCommand({ ...dockerDefaults, os: 'linux', ...overrides }), { error })
+  }
 })

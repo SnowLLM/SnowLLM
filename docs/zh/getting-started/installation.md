@@ -23,7 +23,7 @@
 
 ## 安装方式 {#choose-an-installation-method}
 
-[PyPI（pip）安装](#linux-wsl2-manual-installation)适用于 Linux、WSL2 和原生 Windows 11。Linux 和 WSL2 也可使用[安装脚本](#linux-wsl2-install-script)。原生 Linux 还可通过 [Docker](#container) 启动 Web UI。
+[PyPI（pip）安装](#linux-wsl2-manual-installation)适用于 Linux、WSL2 和原生 Windows 11。Linux 和 WSL2 也可使用[安装脚本](#linux-wsl2-install-script)。在 Linux 和 Windows 11 上，还可以通过 [Docker](#container) 启动 Web UI。
 
 ## PyPI（pip）安装 {#linux-wsl2-manual-installation}
 
@@ -83,15 +83,15 @@ curl -fsSL https://snowllm.dev/install.sh | sh -s -- --target gfx1150
 - 安装到 `~/.local/share/snowllm`，将 `snowllm` 链接到 `~/.local/bin`；XDG 或 `SNOWLLM_*` 设置可以覆盖这些路径。
 - 再次运行即可升级。卸载命令：`curl -fsSL https://snowllm.dev/install.sh | sh -s -- --uninstall`。
 
-## Linux 容器镜像 {#container}
+## 使用 Docker 运行 SnowLLM {#container}
 
-拉取镜像：
+::: tip 为什么选择 Docker？
+镜像自带 Python 和 ROCm 版 PyTorch，无需改动主机上的 Python 环境。升级或回退 SnowLLM 时，挂载相同的目录即可沿用已有的模型和配置。
 
-```sh
-docker pull ghcr.io/snowllm/snowllm:0.4.2
-```
+只挂载模型和配置所需的目录，可以限制容器对主机文件的读写范围，有助于提高安全性。
+:::
 
-在 Linux 上启动 Web UI，打开 `http://127.0.0.1:8001`。
+选择操作系统和[已发布的镜像版本](https://github.com/SnowLLM/SnowLLM/pkgs/container/snowllm/versions?filters%5Bversion_type%5D=tagged)，然后复制并运行下方命令。
 
 <DockerRun zh />
 
