@@ -25,7 +25,6 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
             batch, rows = runner.max_num_seqs, runner.max_num_seqs * (self.num_spec + 1)
             self.graph_pos = torch.zeros(3 * rows, dtype=torch.int64, device='cuda')
             self.graph_seq = torch.ones(batch, dtype=torch.int32, device='cuda')
-            self.graph_table = torch.zeros(batch, runner.max_blocks_per_seq, dtype=torch.int32, device='cuda')
             self.graph_cu = torch.zeros(batch + 1, dtype=torch.int32, device='cuda')
             self.graph_states = torch.arange(rows, dtype=torch.int32, device='cuda')
         if ops.drying() is None:
@@ -58,7 +57,7 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
         self.graph_seq.fill_(width)
         self.graph_cu[:batch + 1].copy_(torch.arange(batch + 1, dtype=torch.int32, device='cuda') * width)
         pos = self.graph_pos[:3 * rows].view(3, rows)
-        seq, table, cu = self.graph_seq[:batch], self.graph_table[:batch], self.graph_cu[:batch + 1]
+        seq, table, cu = self.graph_seq[:batch], self.runner.d_bt[:batch], self.graph_cu[:batch + 1]
         states = self.graph_states[:rows]
         inputs = GraphInputs(dict(positions=pos, seq_lens=seq, block_tables=table, cu_seqlens=cu,
                                   state_indices=states))

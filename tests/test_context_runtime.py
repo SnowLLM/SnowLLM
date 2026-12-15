@@ -135,16 +135,18 @@ class ContextRuntimeTests(unittest.TestCase):
                 runner = object.__new__(kind)
                 runner._init_stats()
                 runner._init_graphs()
+                runner.inputs = None
                 runner.plan_activations = True
                 engine = object.__new__(Engine)
                 engine.runner, engine.dflash, engine.cache = runner, None, None
+                engine.tables = SimpleNamespace(updates=None)
                 engine._capture_enabled, engine._profile_after_capture = True, False
                 engine._capture_shapes = (DecodeShape(1, 2),)
                 def walk():
                     runner.n_eager_forwards += 1
                     runner.n_draft_eager += 1
                 def cases(shape):
-                    yield SimpleNamespace(key=1, label="mock graph", run=walk, inputs=None, draft=True)
+                    yield SimpleNamespace(key=1, label="mock graph", run=walk, inputs=SimpleNamespace(tensors={}), draft=True)
                 runner._graph_cases = cases
                 runner._try_capture = lambda label, run: (None, run())
                 runner._report = lambda: None

@@ -177,10 +177,12 @@ class HostArena:
 class SchedulerInputs(HostArena):
     def __init__(self, rows, width):
         super().__init__()
+        from .block_manager import BlockTableUpdates
         self.rows, self.width = rows, width
         self.table = MappedBuffer(torch.int32)
         self.table.reserve(rows*width)
         self.table.host.zero_()
+        self.updates = BlockTableUpdates(self.table.device.view(rows, width))
         self.owner, self.length = [None]*rows, [0]*rows
 
     def __call__(self, i64s, i32s):
@@ -207,5 +209,6 @@ class SchedulerInputs(HostArena):
                 values = array.array("i", blocks[lo:])
                 ctypes.memmove(host.data_ptr()+(i*self.width+lo)*values.itemsize,
                                values.buffer_info()[0], len(values)*values.itemsize)
+                self.updates.changed(i, lo, len(blocks))
             self.owner[i], self.length[i] = blocks, len(blocks)
-        return self.table.device.view(self.rows, self.width)[:len(lists)]
+        return self.updates.view(len(lists))

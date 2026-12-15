@@ -37,18 +37,38 @@ def block_tables(batch: list[Request]) -> torch.Tensor:
     return pad_table([r.blocks for r in batch])
 
 
+class BlockTableUpdates:
+    def __init__(self, table):
+        self.table = table
+        self.views = {}
+        self.rows = [(0, 0, 0, 0)] * table.shape[0]
+
+    def view(self, count):
+        # Stable views distinguish scheduler rows from windowed and synthetic tables.
+        if count not in self.views:
+            self.views[count] = self.table[:count]
+        return self.views[count]
+
+    def changed(self, row, start, end):
+        generation, _, _, extent = self.rows[row]
+        self.rows[row] = (generation + 1, start, end, max(extent, end))
+
+
 class TableMirror:
     def __init__(self, rows: int, width: int, *, allow_holes: bool = False) -> None:
         from .host_io import pinned_tensor
         self.host = pinned_tensor((rows,width),torch.int32).zero_()
         self.dev = torch.zeros(rows, width, dtype=torch.int32, device="cuda")
         self.done = torch.cuda.Event()
+        self.updates = BlockTableUpdates(self.dev)
         self.allow_holes = allow_holes
-        self.forget()
-
-    def forget(self) -> None:
         self.owner: list[list[int] | None] = [None] * self.dev.shape[0]
         self.n = [0] * self.dev.shape[0]
+
+    def forget(self) -> None:
+        for row in range(len(self.n)):
+            self.owner[row], self.n[row] = None, 0
+            self.updates.changed(row, 0, self.dev.shape[1])
 
     def __call__(self, lists: list[list[int]]) -> torch.Tensor:
         synced = False
@@ -63,10 +83,11 @@ class TableMirror:
                     # Masked native attention loads still need an addressable page.
                     self.host[i, lo:len(x)].clamp_min_(0)
                 self.dev[i, lo:len(x)].copy_(self.host[i, lo:len(x)], non_blocking=True)
+                self.updates.changed(i, lo, len(x))
             self.owner[i], self.n[i] = x, len(x)
         if synced:
             self.done.record()
-        return self.dev[:len(lists)]
+        return self.updates.view(len(lists))
 
 
 class Staging:

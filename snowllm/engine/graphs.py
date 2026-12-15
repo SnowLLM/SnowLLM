@@ -148,11 +148,59 @@ class GraphBudget:
         return True
 
 
+class GraphBlockTable:
+    def __init__(self, updates):
+        self.updates = updates
+        self.seen = [-1] * len(updates.rows)
+
+    def copy(self, target, source):
+        count = source.shape[0]
+        if self.updates.views.get(count) is not source:
+            # An external table overwrites the same captured storage used by other graph shapes.
+            self.seen[:count] = [-1] * count
+            return False
+        for row in range(count):
+            generation, start, end, extent = self.updates.rows[row]
+            seen = self.seen[row]
+            if seen == generation:
+                continue
+            if seen < 0:
+                start, end = 0, source.shape[1]
+            elif seen + 1 != generation:
+                # An intervening batch may have written a longer row than the current one.
+                start, end = 0, extent
+            dst, src = target[row, start:end], source[row, start:end]
+            dst_host, src_host = host_view(dst), host_view(src)
+            if dst_host is not None and src_host is not None:
+                dst_host.copy_(src_host)
+            else:
+                dst.copy_(src, non_blocking=True)
+            self.seen[row] = generation
+        return True
+
+    @classmethod
+    def bind(cls, graphs, updates):
+        storages = {}
+        for record in graphs:
+            inputs = record.inputs
+            target = inputs.tensors.get('block_tables')
+            if target is not None and target.ndim == 2:
+                key = (target.device, target.untyped_storage().data_ptr())
+                storages.setdefault(key, []).append((inputs, target))
+        for views in storages.values():
+            # Share state only for leading batch rows with the same column layout.
+            layouts = {(t.data_ptr(), t.stride(), t.shape[1]) for _, t in views}
+            state = cls(updates) if len(layouts) == 1 else None
+            for inputs, _ in views:
+                inputs.block_table = state
+
+
 class GraphInputs:
     def __init__(self, tensors, messages=None, *, batch_copies=True):
         self.tensors = tensors
         self.messages = messages
         self.batch_copies = batch_copies
+        self.block_table = None
 
     @staticmethod
     def batch_values(batch, fields):
@@ -171,6 +219,7 @@ class GraphInputs:
 
     def replay(self, graph, values):
         copies = []
+        table_copy = None
         for name, target in self.tensors.items():
             source = values.get(name)
             if not isinstance(source, torch.Tensor) or source.dtype != target.dtype:
@@ -181,10 +230,15 @@ class GraphInputs:
             if source.shape != target.shape:
                 raise SnowLLMError(f"graph input {name!r} has shape {tuple(source.shape)}, "
                                   f"captured {tuple(target.shape)}")
-            copies.append((target, source))
+            if name == "block_tables" and self.block_table is not None:
+                table_copy = target, source
+            else:
+                copies.append((target, source))
         scope = (self.messages.reading(reuse=True) if self.messages is not None
                  else contextlib.nullcontext())
         with scope:
+            if table_copy is not None and not self.block_table.copy(*table_copy):
+                copies.append(table_copy)
             gpu_dst, gpu_src = [], []
             for target, source in copies:
                 if host_view(target) is not None and host_view(source) is not None:

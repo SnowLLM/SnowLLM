@@ -625,6 +625,9 @@ class Engine:
             self.graph_sizes = self.runner.capture(self._capture_shapes)
             if self.dflash is not None:
                 self.dflash.capture(self.runner)
+            from .graphs import GraphBlockTable
+            tables = self.runner.inputs if self.runner.inputs is not None else self.tables
+            GraphBlockTable.bind(self.runner.graphs.values(), tables.updates)
             self._graphs_dirty = False
         if self._profile_after_capture:
             from .dspark_profile import profile
