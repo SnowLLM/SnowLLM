@@ -104,8 +104,8 @@ python -m pip install --upgrade snowllm
 For Dev, use `python -m pip install --upgrade --pre snowllm` instead.
 See [switching channels with pip](docs/getting-started/installation.md#change-channels-with-pip).
 
-On Linux x86-64, the public container image includes Python, ROCm PyTorch and all five GPU targets.
-Pull it with `docker pull ghcr.io/snowllm/snowllm:0.4.2`. See the [Docker launch options](docs/getting-started/installation.md#container) to serve a local model.
+The SnowLLM container image includes Python and ROCm PyTorch for all five GPU targets.
+Follow the [Docker installation guide](https://snowllm.dev/docs/getting-started/installation#container) to choose a SnowLLM version and start the Web UI.
 
 ## Integrations
 
