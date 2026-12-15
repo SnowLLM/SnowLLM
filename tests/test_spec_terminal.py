@@ -68,6 +68,7 @@ class SpecTerminalTests(unittest.TestCase):
         from snowllm.engine.qwen_runner import QwenRunner
 
         runner = Mock()
+        runner.model.mtp.shortlist_head = None
         head, state = runner._draft_hidden.return_value = (object(), object())
         for need, tracing in ((False, None), (True, None), (False, object())):
             with self.subTest(need=need, tracing=tracing is not None):
