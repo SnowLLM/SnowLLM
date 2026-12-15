@@ -53,6 +53,8 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\experts;E:\SnowLLM\experts'
 
 ### 卸载比例对性能的影响
 
+我们以 Qwen3.8 Flash Next 为例，做了一组对照实验，比较不同专家卸载比例下的峰值显存占用、Prefill 吞吐和 Decode 吞吐。
+
 | 测试项 | 配置 |
 | --- | --- |
 | GPU | AMD Radeon 8060S |

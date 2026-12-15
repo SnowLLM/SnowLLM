@@ -53,6 +53,8 @@ You can also set the expert cache directories in the Web UI.
 
 ### How the offload ratio affects performance
 
+We tested Qwen3.8 Flash Next at several expert offload ratios to compare peak GPU memory usage, prefill throughput and decode throughput.
+
 | Test parameter | Configuration |
 | --- | --- |
 | GPU | AMD Radeon 8060S |
