@@ -19,6 +19,10 @@ on:
         description: Push the verified image to GHCR
         type: boolean
         default: false
+      rebuild_pytorch:
+        description: Rebuild the PyTorch base and publish it with the runtime if publishing is enabled
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -46,11 +50,13 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      - name: Build shared PyTorch base
+      - name: Rebuild shared PyTorch base
+        if: inputs.rebuild_pytorch
         run: |
           docker buildx build --platform linux/amd64 --target pytorch --load \
             --cache-from "type=registry,ref=$PYTORCH_IMAGE" --build-arg BUILDKIT_INLINE_CACHE=1 \
             -t "$PYTORCH_IMAGE" containers/runtime
+          echo "RUNTIME_BASE=pytorch" >> "$GITHUB_ENV"
 
       - name: Wait for the published wheel on the PyPI index
         run: |
@@ -66,6 +72,7 @@ jobs:
       - name: Build runtime image
         run: |
           docker buildx build --platform linux/amd64 --load \
+            --build-arg "PYTORCH_IMAGE=${RUNTIME_BASE:-$PYTORCH_IMAGE}" \
             --build-arg "SNOWLLM_VERSION=$VERSION" -t "$IMAGE" containers/runtime
 
       - name: Check the installed version and GPU target packages
@@ -78,9 +85,12 @@ jobs:
           '
           docker image ls "$IMAGE"
 
+      - name: Publish shared PyTorch base
+        if: inputs.publish && inputs.rebuild_pytorch
+        run: docker push "$PYTORCH_IMAGE"
+
       - name: Publish version to GHCR
         if: inputs.publish
         run: |
-          docker push "$PYTORCH_IMAGE"
           docker push "$IMAGE"
           docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"

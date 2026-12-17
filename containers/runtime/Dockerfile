@@ -1,3 +1,5 @@
+ARG PYTORCH_IMAGE=ghcr.io/snowllm/snowllm:pytorch-base
+
 FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS pytorch
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,7 +15,7 @@ RUN python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ 
         'torch[device-gfx1103,device-gfx1150,device-gfx1151,device-gfx1152,device-gfx1153]==2.12.0+rocm7.14.0' \
         'torchvision==0.27.0+rocm7.14.0'
 
-FROM pytorch AS runtime
+FROM ${PYTORCH_IMAGE} AS runtime
 
 ARG SNOWLLM_VERSION
 RUN test -n "${SNOWLLM_VERSION}" \
