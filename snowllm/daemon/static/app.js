@@ -484,7 +484,11 @@ function renderEffectiveSettings(container, config) {
   }
   if (Number.isFinite(config.max_gpu_mem_bytes)) entries.push(['GPU memory limit', bytes(config.max_gpu_mem_bytes)]);
   if (config.device_map) entries.push(['Weight placement', config.device_map]);
-  if (config.disk_offload_gpu_cache_experts > 0) entries.push(['GPU-cached experts per disk-offloaded layer', config.disk_offload_gpu_cache_experts]);
+  if (config.disk_offload_gpu_cache_experts > 0) {
+    const counts = Object.values(config.disk_offload_gpu_cache_by_layer || {});
+    const slots = new Set(counts).size > 1 ? `${Math.min(...counts)}–${Math.max(...counts)}` : config.disk_offload_gpu_cache_experts;
+    entries.push(['GPU-cached experts per disk-offloaded layer', slots]);
+  }
   if (Number.isFinite(config.max_disk_mem_gib)) entries.push(['Disk offload limit', bytes(config.max_disk_mem_gib * 2 ** 30)]);
   if (Number.isFinite(config.max_host_mem_bytes)) entries.push(['Host memory limit', bytes(config.max_host_mem_bytes)]);
   for (const [label, value] of entries) { const row = element('div'); row.append(element('dt', '', t(label)), element('dd', '', String(value ?? '—'))); container.append(row); }

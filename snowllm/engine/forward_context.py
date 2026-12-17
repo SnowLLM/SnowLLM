@@ -72,6 +72,7 @@ class Batch:
     host_ids: list[int] | None = None
     host_seq_lens: list[int] | None = None
     host_cu_seqlens: list[int] | None = None
+    engram_inputs: tuple[torch.Tensor, ...] = ()
     ple_ready: torch.cuda.Event | None = None
     ple_lookahead: tuple[list[int], list[int]] | None = None
     carry_source_offset: int = 0
@@ -289,7 +290,7 @@ class Dsv4Context(ForwardContext):
     def close(self) -> None:
         self.rot = self.banks = self.hidden = None
         self.mixes = self.pre_mix = self.selection = self.selection_counts = None
-        self.candidates = self.engram_hashes = None
+        self.candidates = self.engram_rows = None
         super().close()
 
 

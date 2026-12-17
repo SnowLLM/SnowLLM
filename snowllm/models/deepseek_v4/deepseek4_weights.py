@@ -124,7 +124,11 @@ def _moe(rd: GGUFReader, p: str, geo: DeepSeekV4Geometry, hashed: bool, norm: RM
     bias = _f32(rd, bias_key) if bias_key in rd.gguf else None
     router_w = ops.moe_shuffle_router(router, bias)
     del router, bias
-    if cache_store is not None:
+    from ...ops.disk_moe import disk_iq_weights, bind_standard
+    disk_iq = disk_iq_weights(rd.gguf, layer, fmt) if geo.v41 and not hashed and cache_store is None else None
+    if disk_iq is not None:
+        gate_up, down = disk_iq
+    elif cache_store is not None:
         from ...ops.expert_cache import CachedExperts
         with ops.host_memory(False):
             resident_gu = _routed_gate_up(rd, p, fmt, kq, e) if cache_store.mode == 'down' else None
@@ -149,7 +153,7 @@ def _moe(rd: GGUFReader, p: str, geo: DeepSeekV4Geometry, hashed: bool, norm: RM
     result = MoE(router_w, gate_up, down, shared_gate_up, shared_down, norm, geo, tid2eid)
     if cache_store is not None:
         result.backend = cached
-    return result.bind_disk(layer)
+    return bind_standard(result, layer, gguf=rd.gguf if disk_iq is not None else None)
 
 
 def _routed_gate_up(rd, p, fmt, kq, e):
@@ -272,13 +276,16 @@ def load(rd: GGUFReader, geo: DeepSeekV4Geometry, progress: Progress = None,
          device_map: placement.DeviceMap | None = None, moe_cache_experts: int = 0,
          moe_cache_mode: str = 'all', disk_offload: int | None = None
          ) -> DeepSeekV4ForCausalLM:
-    if (moe_cache_experts or disk_offload) and any(
-            name.endswith("ffn_exps_vq.blob") for name in rd.gguf.tensors):
+    if (moe_cache_experts or disk_offload) and (geo.v41 or any(
+            name.endswith("ffn_exps_vq.blob") for name in rd.gguf.tensors)):
         from ...ops.disk_moe import Catalog, Store, building
         catalog = Catalog()
         with ops.dry_load(), building(catalog):
             load(rd, geo, None, embed, head, device_map)
-        store = Store(catalog, device_map, geo.moe_topk, moe_cache_mode, moe_cache_experts, disk_offload)
+        from .v41_cache import V41ExpertCache
+        policy = V41ExpertCache(max(geo.kv_source_layers), geo.sliding_window) if geo.v41 else None
+        store = Store(catalog, device_map, geo.moe_topk, moe_cache_mode, moe_cache_experts, disk_offload,
+                      cache_policy=policy)
         try:
             with building(store):
                 model = load(rd, geo, progress, embed, head, device_map)

@@ -333,6 +333,13 @@ def retain_device_cache():
     return WINDOWS and bool(torch.version.hip) and not host_alloc.enabled()
 
 
+def trim_host_heap():
+    if sys.platform == 'linux':
+        trim = getattr(ctypes.CDLL(None), 'malloc_trim', None)
+        if trim is not None:
+            trim(ctypes.c_size_t(0))
+
+
 def release_device_cache():
     import torch
     # Keep reusable blocks tracked by Torch while PAL's release accounting can lag.

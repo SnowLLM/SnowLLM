@@ -25,7 +25,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
             arena=ops.Arena(),
             num_spec=5, slots_per_request=1, dummy_slot=1, max_num_seqs=1, block_size=16,
             geo=SimpleNamespace(vocab_size=8), auto_yarn=False, prefix_slots=0,
-            resources=ResourceSet(), create_inputs=lambda: (None, None),
+            resources=ResourceSet(), inputs=None, graphs={}, create_inputs=lambda: (SimpleNamespace(updates=None), None),
             probe_graph_bytes=lambda shapes: (0, 0), finish_pools=lambda n: 2,
             ensure_capacity=lambda: events.append('placement'),
             capture=lambda shapes: events.append('capture') or [1],

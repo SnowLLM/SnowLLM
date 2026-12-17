@@ -34,8 +34,12 @@ if TYPE_CHECKING:
 
 class Dsv4Runner(GraphRunner):
     @property
+    def prefetch_ple(self):
+        return bool(self.geo.engram_layer_ids)
+
+    @property
     def graphs_enabled(self):
-        return not self.geo.v41 and getattr(self.model, 'moe_cache_store', None) is None
+        return getattr(self.model, 'moe_cache_store', None) is None
 
     @property
     def host_messages(self) -> bool:
@@ -261,6 +265,8 @@ class Dsv4Runner(GraphRunner):
         db.host_ids = b.host_ids
         if self.geo.v41 and b.is_prefill:
             db.ced_stage = "encoder"
+            if not b.image_ranges:
+                db.ple_lookahead = b.ple_lookahead
             db.embeds, db.embed_rows, db.image_ranges = b.embeds, b.embed_rows, b.image_ranges
         if b.is_prefill:
             return db, None
@@ -295,12 +301,23 @@ class Dsv4Runner(GraphRunner):
         for ratio, plan in batch.plans.items():
             values.update({(ratio, name): value for name, value in vars(plan).items()
                            if isinstance(value, torch.Tensor)})
+        if self.geo.v41 and self.model.engram is not None:
+            rows = batch.engram_inputs or self.model.engram.decode_inputs(self._ctx(batch))
+            values.update({('engram', i): row for i, row in enumerate(rows)})
         return values
 
     def _freeze_graph_inputs(self, batch):
-        if self.inputs is None:
-            return None
-        return GraphInputs.freeze_batch(batch, self.GRAPH_FIELDS)
+        messages = GraphInputs.freeze_batch(batch, self.GRAPH_FIELDS) if self.inputs is not None else None
+        if self.geo.v41 and self.model.engram is not None:
+            # Warmups and capture reuse the same rows without advancing token history again.
+            messages = messages or HostArena()
+            frozen = []
+            for i, row in enumerate(self.model.engram.decode_inputs(self._ctx(batch))):
+                buffer = messages.reserve(('engram', i), row.numel(), row.dtype)
+                buffer.host.copy_(row.flatten())
+                frozen.append(buffer.device.view_as(row))
+            batch.engram_inputs = tuple(frozen)
+        return messages
 
     def _spans(self, b: Batch) -> tuple[list[int], list[int], list[int]]:
         state = b.state_indices[:b.batch_size]

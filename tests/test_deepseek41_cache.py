@@ -73,6 +73,44 @@ class DeepSeek41CacheTests(unittest.TestCase):
                          [None, None, tables.hash_tokens([ids[5]])[0][0], None])
         self.assertEqual(hashes(7, [9], False), tables.hash_tokens([9])[0])
 
+    def test_graph_engram_refreshes_rows_and_advances_history_once(self):
+        from snowllm.engine.graphs import GraphInputs, capture_graph
+
+        tables = object.__new__(Tables)
+        tables.layers, tables.pad = (0,), 0
+        tables.constants = dict(token_map=tuple(range(32)), multipliers=(1, 3, 5, 7),
+                                primes=(97,) * 24, offsets=(0,) * 24)
+        tables.tables = [SimpleNamespace(row_bytes=1, read=bytearray)]
+        state = RequestState()
+        plan = Compression(SimpleNamespace(v41=True), 16, 16, 1, 6, 128,
+                           SimpleNamespace(blocks={}), state, {})
+        runner = object.__new__(Dsv4Runner)
+        runner.geo = SimpleNamespace(v41=True)
+        runner.model = SimpleNamespace(engram=tables)
+        runner._ctx = lambda b: SimpleNamespace(batch=b, M=2, modality_runs=(), cache=SimpleNamespace(plan=plan))
+        self.assertTrue(runner.graphs_enabled)
+
+        def batch(first, ids):
+            return SimpleNamespace(batch_size=1, host_seq_lens=[first + 2], host_ids=ids,
+                                   is_prefill=False, plans={}, engram_inputs=())
+
+        warm = batch(0, [1, 2])
+        messages = runner._freeze_graph_inputs(warm)
+        inputs = GraphInputs(runner._graph_values(warm), messages)
+        result = torch.empty_like(warm.engram_inputs[0])
+        graph = torch.cuda.CUDAGraph()
+        with capture_graph(graph, pool=torch.cuda.graph_pool_handle()):
+            ops.copy_tensor(result, warm.engram_inputs[0])
+        plan.commit(0, 1)
+        for first, ids in [(1, [3, 4]), (2, [5, 6])]:
+            inputs.replay(graph, runner._graph_values(batch(first, ids)))
+            tokens = [1, 3][:first] + ids
+            expected, _ = tables.hash_tokens(tokens)
+            self.assertEqual(result.flatten().tolist(), expected[-2][0] + expected[-1][0])
+            self.assertEqual(plan.engram['next'][0], first + 2)
+            plan.commit(0, first + 1)
+            self.assertEqual(plan.engram['recent'][0], tuple(tokens[:-1]))
+
     def test_snapshot_restores_tail_carries_and_new_page_mapping(self):
         ops.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
         page = ops.KV_BLOCK_SIZES[0]

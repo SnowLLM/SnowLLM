@@ -140,6 +140,7 @@ class HostArena:
         if key not in self.buffers:
             self.buffers[key] = MappedBuffer(dtype)
         self.buffers[key].reserve(n)
+        return self.buffers[key]
 
     def q_plan(self, name, lengths, tile=None):
         from ..ops.attention_full import prefill_q_host_map

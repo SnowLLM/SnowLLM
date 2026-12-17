@@ -168,7 +168,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
           dflash_adaptive: bool = False, vision_head: str | None = None, vision_placement: str = "auto",
           mtp_head_shortlist: bool = False, kv_cache_dtype: str | None = None,
           recipe_model: str | None = None, mtp_head: str | None = None,
-          processor_dir: str | None = None, chat_template: str | None = None) -> "ServerState":
+          processor_dir: str | None = None, chat_template: str | None = None,
+          dsv41_expert_cache_ratio: float | None = None) -> "ServerState":
     from .capacity import MemoryBudget, configure, placement_options
     limits = MemoryBudget(max_gpu_mem_util, max_host_mem_util, max_host_mem_gib,
                           max_gpu_mem_gib=max_gpu_mem_gib, max_disk_mem_gib=max_disk_mem_gib)
@@ -227,6 +228,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     kv = dict(ctx=max_model_len, slots=max_num_seqs, max_images=limit_mm_per_prompt,
               util=gpu_memory_utilization,
               chunk=prefill_chunk, reserve=draft.load_peak_bytes,
+              dsv41_expert_cache_ratio=dsv41_expert_cache_ratio,
               draft_weight_bytes=draft.device_bytes, draft_host_weight_bytes=draft.host_bytes,
               taps=draft.geo.tap_layers if dflash else (), draft_geo=draft.geo,
               draft_workspace=draft.workspace,
@@ -260,13 +262,21 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         if store is not None:
             mode = store.mode if store.active else 'resident'
             selected = f'auto -> {mode}' if moe_cache_mode == 'auto' else mode
-            _log(f'MoE offload ({selected}): GPU cache holds up to {store.capacity if store.active else 0} routed experts on each of '
+            counts = getattr(store, 'capacities', {})
+            slots = store.capacity if store.active else 0
+            if store.active and len(set(counts.values())) > 1:
+                slots = f'{min(counts.values())}–{max(counts.values())}'
+            _log(f'MoE offload ({selected}): GPU cache holds {slots} routed experts per layer across '
                  f'{len(store.specs) if store.active else 0} disk-cached layers; {len(store.host_layers)} host layers; '
                  + ('expert cache transfers enabled' if store.active else 'no disk cache transfers'))
             _log(f'MoE offload: net {store.saved_bytes} bytes ({store.saved_bytes / (1 << 30):.3f} GiB) '
                  f'saved, host {store.host_bytes / (1 << 30):.3f} GiB + disk net '
                  f'{store.disk_saved_bytes / (1 << 30):.3f} GiB' +
                  (f'; disk target {store.offload_target} bytes' if store.offload_target is not None else ''))
+            iq = getattr(store, 'iq_cache', None)
+            if iq is not None and iq.layers:
+                _log(f'Persistent IQ expert cache: {iq.ready} packed experts available, '
+                     f'{iq.ready - iq.reused} built, {iq.reused} reused, {iq.capacity / (1 << 30):.3f} GiB')
             disk_cache = store.disk_cache if store.active else None
             if disk_cache is not None:
                 _log('MoE prepacked cache: ' + ', '.join(map(str, disk_cache.directories)) +
@@ -345,6 +355,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                                  vision_placement=(('disk' if getattr(model.visual, 'streamed', False) else 'gpu')
                                                    if model.visual is not None else None),
                                  disk_offload_gpu_cache_experts=store.capacity if store and store.active else 0,
+                                 disk_offload_gpu_cache_by_layer=getattr(store, 'capacities', {}) if store and store.active else {},
                                  gpu_arch=gpu.gcnArchName.split(":", 1)[0], gpu_name=gpu.name,
                                  host_total_bytes=host_total(), version=__version__,
                                  max_disk_mem_gib=limits.max_disk_mem_gib,
@@ -420,7 +431,9 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         stages = getattr(g, "stack", g).num_layers
         p_min = getattr(engine.dflash, "p_min", 0.0)
         cut = f", cut at confidence {p_min}" if p_min else ", whole block every step"
-        if policy := getattr(engine.dflash, "inkling_policy", None):
+        if dspark_adaptive:
+            cut = f", adaptive DSpark verification K=0..{engine.dflash_block}"
+        elif policy := getattr(engine.dflash, "inkling_policy", None):
             cut = ", adaptive greedy verification K=" + "/".join(str(n - 1) for n in policy.widths)
         elif getattr(engine.dflash, "block_history", None) is not None:
             cut = f", adaptive draft and verification K=1..{engine.dflash.width - 1}"
@@ -529,7 +542,10 @@ def parser() -> argparse.ArgumentParser:
     host_size.add_argument('--offload-ratio', type=float, default=None, metavar='F',
                    help='Fraction of total weight bytes to offload; enable with --device-map auto.')
     g.add_argument('--disk-offload-gpu-cache-experts', '--moe-cache-experts', dest='moe_cache_experts', type=int, default=0, metavar='N',
-                   help='Disk offload: keep up to N routed experts per eligible layer on GPU. Zero leaves cache sizing to the planner.')
+                   help='GPU cache budget in routed experts per disk layer. Zero leaves cache sizing to the planner.')
+    g.add_argument('--dsv41-expert-cache-ratio', type=float, metavar='R',
+                       help='DeepSeek V4.1 Flash only: target ratio of full-length to replay expert cache '
+                            'slots per disk layer. The model defaults to 1.2. Use 1 for uniform allocation.')
     g.add_argument('--max-disk-offload', dest='max_disk_mem_gib',
                    type=lambda x: _memory_limit(x, capacity_only=True)[1],
                    default=None, metavar='SIZE',
@@ -818,6 +834,7 @@ def _build_prepared(a, model, recipe, scheduler=None):
               offload_ratio=a.offload_ratio,
               device_map=a.device_map,
               moe_cache_experts=a.moe_cache_experts, moe_cache_mode=a.moe_cache_mode,
+              dsv41_expert_cache_ratio=a.dsv41_expert_cache_ratio,
               host_offload=a.host_offload,
               host_alloc=a.host_alloc,
               max_disk_mem_gib=a.max_disk_mem_gib,
@@ -881,6 +898,9 @@ def main() -> None:
                 message += ' Lower --max-gpu-mem or --max-host-mem to fit physical memory.'
             message += f' Help: {MEMORY_GUIDE_URL}'
         p.exit(2, f'snowllm: {message}\n')
+    if a.max_host_mem_gib is not None or a.max_host_mem_util is not None:
+        from ._platform import trim_host_heap
+        trim_host_heap()
     install(state)
     if api_key is not None:
         @app.middleware("http")

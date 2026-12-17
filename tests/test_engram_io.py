@@ -6,13 +6,17 @@ import json
 from pathlib import Path
 import struct
 import tempfile
+from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from snowllm import capacity
+import torch
+
+from snowllm import capacity, ops
 from snowllm.checkpoint.reader import FileReader, RowTable
 from snowllm.errors import SnowLLMError
-from snowllm.models.deepseek_v4.engram import Table
+from snowllm.models.deepseek_v4.engram import Table, Tables
 
 
 class EngramIOTests(unittest.TestCase):
@@ -50,6 +54,100 @@ class EngramIOTests(unittest.TestCase):
         for ids in ([-1], [8]):
             with self.assertRaises(SnowLLMError):
                 table.read(ids)
+
+    def test_background_read_uses_owned_result_and_propagates_failure(self):
+        table = self.table()
+        started, resume = Event(), Event()
+        read = table.read
+
+        def delayed(ids):
+            started.set()
+            self.assertTrue(resume.wait(5))
+            return read(ids)
+
+        with patch.object(table, 'read', delayed):
+            future = table.submit([2, 7, 2])
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertFalse(future.done())
+            finally:
+                resume.set()
+            result = future.result(timeout=5)
+        with self.assertRaisesRegex(SnowLLMError, "Engram read failed"):
+            table.submit([8]).result(timeout=5)
+        self.assertEqual(table.submit([1]).result(timeout=5), self.expected([1]))
+        table.close()
+        self.assertEqual(result, self.expected([2, 7, 2]))
+        with self.assertRaises(RuntimeError):
+            table.submit([0])
+
+    def test_prefetch_follows_execution_order_and_skips_image_rows(self):
+        tables = object.__new__(Tables)
+        table = self.table()
+        tables.tables, tables.layers = [table, table], (14, 1)
+        hashes = [[[2]*24, [3]*24], None, [[7]*24, [2]*24]]
+        ctx = SimpleNamespace(M=3, modality_runs=((0, 1, False), (1, 2, True), (2, 3, False)),
+                              batch=SimpleNamespace(is_prefill=True))
+        raw = torch.empty(72, 264, dtype=torch.uint8)
+
+        def copy(dst, src):
+            dst.numpy().reshape(-1)[:] = memoryview(src)
+
+        with patch.object(tables, 'hashes', return_value=hashes), patch.object(ops, 'copy_from_host', copy), \
+             patch.object(table, 'submit', wraps=table.submit) as submit:
+            rows = tables.prepare(ctx)
+            self.assertEqual(submit.call_count, 1)
+            for layer in (1, 0):
+                raw.fill_(99)
+                rows.upload(layer, raw)
+                self.assertEqual(submit.call_count, 2)
+                expected = self.expected(hashes[0][layer]) + bytes(24*264) + self.expected(hashes[2][layer])
+                self.assertEqual(raw.numpy().tobytes(), expected)
+            ctx.batch.is_prefill = False
+            rows = tables.prepare(ctx)
+            rows.upload(0, raw)
+            self.assertEqual(raw.numpy().tobytes(), expected)
+            self.assertEqual(submit.call_count, 2)
+
+    def test_next_chunk_reuses_only_matching_rows_without_advancing_history(self):
+        tables = object.__new__(Tables)
+        table = self.table()
+        tables.tables, tables.layers, tables.pad = [table], (1,), 0
+        tables.constants = dict(token_map=tuple(range(8)), multipliers=(1, 3, 5, 7),
+                                primes=(7,)*24, offsets=(0,)*24)
+        state = dict(next=[3], recent=[(1, 2, 3)], pending=[None])
+        ctx = SimpleNamespace(M=2, modality_runs=(), cache=SimpleNamespace(plan=SimpleNamespace(engram=state)),
+                              batch=SimpleNamespace(batch_size=1, host_seq_lens=[5], host_ids=[4, 5],
+                                                    is_prefill=True, ple_lookahead=([4, 5], [])))
+        with patch.object(table, 'submit', wraps=table.submit) as submit:
+            tables.prefetch_next(ctx)
+            self.assertEqual(state, dict(next=[3], recent=[(1, 2, 3)], pending=[None]))
+            rows = tables.prepare(ctx)
+            self.assertEqual(submit.call_count, 1)
+            expected = tables.hash_tokens([4, 5], (1, 2, 3))[0]
+            self.assertEqual(rows._read(0), self.expected(expected[0][0] + expected[1][0]))
+            self.assertEqual(state['recent'], [(3, 4, 5)])
+            tables.prefetch_next(ctx)
+            ctx.batch.host_seq_lens = [7]
+            ctx.batch.host_ids = [2, 1]
+            rows = tables.prepare(ctx)
+            self.assertEqual(submit.call_count, 3)
+            expected = tables.hash_tokens([2, 1], (3, 4, 5))[0]
+            self.assertEqual(rows._read(0), self.expected(expected[0][0] + expected[1][0]))
+
+    def test_image_only_and_planning_do_no_io(self):
+        tables = object.__new__(Tables)
+        table = self.table()
+        tables.tables, tables.layers = [table], (1,)
+        ctx = SimpleNamespace(M=1, modality_runs=((0, 1, True),), batch=SimpleNamespace(is_prefill=True))
+        with patch.object(tables, 'hashes', side_effect=[None, [None]]), patch.object(table, 'submit') as submit, \
+             patch.object(table, 'read') as read:
+            self.assertIsNone(tables.prepare(ctx))
+            raw = torch.ones(24, 264, dtype=torch.uint8)
+            tables.prepare(ctx).upload(0, raw)
+            self.assertFalse(raw.any())
+            submit.assert_not_called()
+            read.assert_not_called()
 
     def test_shared_batch_reader_serializes_concurrent_requests(self):
         table = self.table()

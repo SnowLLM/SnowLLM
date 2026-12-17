@@ -25,6 +25,24 @@ def projection(arena, which, x, weight, quant, out, k, path):
 
 
 @operator
+def dspark_mxfp4(arena, x, router, bias, routed, shared, out):
+    rows = x.shape[0]
+    _chk(x, "DSpark input", torch.bfloat16, rows, 5120)
+    _chk(out, "DSpark output", torch.bfloat16, rows, 5120)
+    _chk(router, "DSpark router", torch.bfloat16, 128, 5120)
+    _chk(bias, "DSpark bias", torch.float32, 128)
+    for w, s, shape in zip(routed, shared, ((2304, 5120), (2304, 5120), (5120, 2304)), strict=True):
+        _chk(w, "DSpark MXFP4 experts", torch.uint8, 128 * 2304 * 5120 // 32 * 17)
+        _chk(s, "DSpark shared expert", torch.bfloat16, *shape)
+    need = lib.snowllm_dspark_mxfp4_workspace_bytes(rows)
+    if not need:
+        raise SnowLLMError(f"unsupported DSpark MXFP4 batch of {rows} rows")
+    scratch = arena.flat(need, torch.uint8)
+    args = (x, router, bias, *routed, *shared, out, scratch)
+    check(lib.snowllm_dspark_mxfp4(rows, *map(_p, args), need, _stream()), "dspark_mxfp4")
+
+
+@operator
 def hc_init(mix, pre=None):
     _chk(mix, "V4.1 HC initial mix", torch.float32, mix.shape[0], 24)
     if pre is not None:

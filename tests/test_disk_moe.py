@@ -3,12 +3,14 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from snowllm import ops
 from snowllm._capi import GEO_INKLING2_MINI, GEO_LFM25_8B_A1B, lib
 from snowllm.errors import SnowLLMError
+from snowllm.models.deepseek_v4.v41_cache import V41ExpertCache
 from snowllm.ops.disk_moe import Catalog, Layout, Plane, Records, Store, building
 
 
@@ -18,6 +20,215 @@ class DiskExpertTests(unittest.TestCase):
         self.catalog = Catalog()
         self.layout = Layout(4, (), (Plane(3, groups=2, padding=2),))
         self.catalog.add(0, self.layout)
+
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_pack_iq'), 'requires persistent IQ disk experts')
+    def test_iq_gguf_prepack_and_restart(self):
+        self._check_persistent_iq(graph_mode=False)
+
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_pack_iq'), 'requires persistent IQ disk experts')
+    def test_iq_gguf_prepack_and_graph_replay(self):
+        self._check_persistent_iq(graph_mode=True)
+
+    def _check_persistent_iq(self, graph_mode):
+        from snowllm.engine.graphs import ExpertGraph, capture_graph
+        from snowllm._capi import GEO_DEEPSEEK_V41_FLASH
+        from snowllm.ops.disk_moe import standard_planes, tensors
+        ops.select_geometry(GEO_DEEPSEEK_V41_FLASH)
+        cases = [('IQ1_S', 'IQ1_S', 50, 50), ('IQ1_S', 'IQ2_XXS', 50, 66),
+                 ('IQ1_S', 'IQ2_XS', 50, 74), ('IQ2_XXS', 'IQ2_S', 66, 82)]
+        for gate, down, gb, db in cases:
+            with self.subTest(gate=gate, down=down), tempfile.TemporaryDirectory() as root:
+                gf, df = ops.LOWBIT_FORMATS[gate], ops.LOWBIT_FORMATS[down]
+                path = Path(root) / 'experts.gguf'
+                parts, starts = {}, {}
+                with path.open('wb') as f:
+                    for role, size in (('gate', gb), ('up', gb), ('down', db)):
+                        name = f'blk.0.ffn_{role}_exps.weight'
+                        starts[name] = f.tell()
+                        data = torch.randint(256, (4, 46080 * size), dtype=torch.uint8)
+                        parts[name] = data
+                        f.write(memoryview(data.numpy()))
+
+                class Source(dict):
+                    def ranges(self, name, offset, count):
+                        yield path, starts[name] + offset, count
+
+                def reference(e):
+                    g, u, d = (data[e].cuda() for data in parts.values())
+                    return (ops.moe_lowbit_shuffle_gate_up_split(g, u, gf, 1),
+                            ops.moe_lowbit_shuffle_down(d, df, 1))
+
+                g, d = reference(0)
+                layout = Layout(4, standard_planes(g, None, 1, 4608), standard_planes(d, None, 1, 5120))
+                catalog = Catalog()
+                catalog.add(0, layout)
+                with patch.dict(os.environ, SNOWLLM_MOE_CACHE_DIRS=root):
+                    for cycle in range(3):
+                        store = Store(catalog, None, 2, 'all', 2, None)
+                        try:
+                            buffers = store.buffers(0, 'gate_up') + store.buffers(0, 'down')
+                            records = Records(layout, 'all', buffers, 2)
+                            layer = store.layer(0, layout)
+                            layer.native = store.register_iq(0, records, Source(parts), gf, df)
+                            self.assertEqual(store.iq_cache.ready, 4)
+                            self.assertEqual(store.iq_cache.reused, (0, 1, 4)[cycle])
+                            self.assertEqual(os.fstat(records.file.fileno()).st_size, 4096 + 4 * records.size)
+                            self.assertEqual(list(records.ranges(2)), [(records.file, 4096 + 2 * records.size, 0, records.size)])
+                            before = os.fstat(records.file.fileno()).st_mtime_ns
+                            graph = None
+                            if graph_mode:
+                                graph = ExpertGraph(store)
+                                with capture_graph(graph, pool=torch.cuda.graph_pool_handle()):
+                                    store.acquire(layer, 2, True)
+                                self.assertEqual(len(graph.steps), 1)
+
+                            def acquire(pair):
+                                store.ids[:2].copy_(torch.tensor(pair, dtype=store.ids.dtype))
+                                if graph is not None:
+                                    graph.replay()
+                                else:
+                                    with store.execution():
+                                        store.acquire(layer, 2, True)
+                                return store.ids[:2].tolist()
+
+                            if cycle == 2:
+                                path.write_bytes(b'')
+                            for pair in ((0, 1), (1, 0), (2, 3), (0, 3)):
+                                for e, slot in zip(pair, acquire(pair), strict=True):
+                                    gate_up, down = reference(e)
+                                    expected = tensors(gate_up, None) + tensors(down, None)
+                                    for plane, got, want in zip(records.planes, buffers, expected, strict=True):
+                                        start = slot * plane.width
+                                        actual = got.view(plane.groups, -1)[:, start:start + plane.width]
+                                        self.assertTrue(torch.equal(actual, want.view(plane.groups, -1)[:, :plane.width]))
+                            self.assertEqual(before, os.fstat(records.file.fileno()).st_mtime_ns)
+                            if cycle == 0:
+                                # Simulate legacy miss counters and missing payloads alongside one ready expert.
+                                records.file.seek(1)
+                                records.file.write(bytes([3, 2, 1, 0]))
+                                records.file.truncate(4096 + records.size)
+                        finally:
+                            store.close()
+
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_layer_slots'), 'requires per-layer disk slots')
+    def test_v41_default_replay_budget(self):
+        from types import SimpleNamespace
+        from snowllm.checkpoint import loader
+        from snowllm.ops.disk_moe import binding
+
+        cfg = dict(model_type='deepseek_v4', variant='v41_flash', num_experts_per_tok=6,
+                   kv_source_layers=[2, 8, 14, 20], sliding_window=128)
+        layers = range(6, 30)
+        def materialize(dmap):
+            catalog = binding(6)
+            if isinstance(catalog, Catalog):
+                for i in layers:
+                    width = 6912000 if i < 20 else 7649280
+                    catalog.add(i, Layout(384, (), (Plane(width),), batch_rows=8192))
+            return SimpleNamespace()
+
+        def placed(build, cfg, kv, dmap, *args, **kwargs):
+            with ops.dry_load():
+                return build(dmap).moe_offload_plan
+
+        def plan(count=222, mode='all', target=None, **kv):
+            with patch.object(loader, '_load_placed', placed):
+                return loader._place_model(materialize, cfg, kv, '', None, count, mode, target)
+
+        uniform = plan(dsv41_expert_cache_ratio=1.0)
+        self.assertEqual(uniform.capacities, dict.fromkeys(layers, 222))
+        split = plan()
+        self.assertEqual(split.capacities, {i: 239 if i < 20 else 198 for i in layers})
+        self.assertGreaterEqual(split.disk_saved_bytes, uniform.disk_saved_bytes)
+        self.assertGreater(split.disk_weight_bytes, uniform.disk_weight_bytes)
+        self.assertEqual(plan(max_disk_bytes=uniform.disk_weight_bytes).capacities, uniform.capacities)
+        self.assertEqual(plan(max_disk_bytes=split.disk_weight_bytes).capacities, split.capacities)
+        self.assertEqual(plan(chunk=128).capacities, uniform.capacities)
+        self.assertEqual(plan(ctx=128).capacities, uniform.capacities)
+        self.assertEqual(plan(mode='down').capacities, uniform.capacities)
+        for count in (6, 383, 384):
+            self.assertEqual(plan(count).capacities, dict.fromkeys(layers, count))
+        for count in (111, 222, 300):
+            for ratio in (0.8, 1.2, 1.5):
+                custom = plan(count, dsv41_expert_cache_ratio=ratio)
+                self.assertAlmostEqual(custom.capacities[6] / custom.capacities[20], ratio, delta=0.025)
+                self.assertGreaterEqual(custom.disk_saved_bytes, plan(count, dsv41_expert_cache_ratio=1).disk_saved_bytes)
+        for ratio in (0, -1, float('inf'), float('nan')):
+            with self.assertRaisesRegex(SnowLLMError, 'positive and finite'):
+                plan(dsv41_expert_cache_ratio=ratio)
+        cfg['variant'] = ''
+        self.assertEqual(plan().capacities, uniform.capacities)
+        with self.assertRaisesRegex(SnowLLMError, 'DeepSeek V4.1 Flash'):
+            loader._resolve_weight_map('', cfg, dict(dsv41_expert_cache_ratio=1.2), 222, None, None)
+
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_layer_slots'), 'requires per-layer disk slots')
+    def test_replay_after_automatic_disk_sizing(self):
+        catalog = Catalog()
+        for i in range(6, 30):
+            catalog.add(i, Layout(384, (), (Plane(512),), batch_rows=8192))
+        with ops.dry_load():
+            target = Store(catalog, None, 6, 'all', 222, None).disk_saved_bytes
+            split = Store(catalog, None, 6, 'all', 0, target, cache_policy=V41ExpertCache(20, 128))
+            self.assertEqual((split.capacity, split.capacities[6], split.capacities[20]), (222, 237, 197))
+            self.assertGreaterEqual(split.disk_saved_bytes, target)
+            self.assertEqual(Store(*split.options).capacities, split.capacities)
+
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_layer_slots'), 'requires per-layer disk slots')
+    def test_replay_cache_uses_shared_overflow_budget(self):
+        catalog = Catalog()
+        for i in (6, 19, 20, 27, 29):
+            catalog.add(i, Layout(16, (), (Plane(512),), batch_rows=64))
+        with ops.dry_load():
+            base = Store(catalog, None, 2, 'all', 8, None)
+            split = Store(catalog, None, 2, 'all', 8, None, cache_policy=V41ExpertCache(20, 128, ratio=10 / 6))
+            self.assertEqual(split.capacities, {6: 10, 19: 10, 20: 6, 27: 6, 29: 6})
+            self.assertEqual(split.disk_saved_bytes, base.disk_saved_bytes)
+            self.assertEqual(split.overflow_bytes, 10 * 512)
+            self.assertEqual(Store(*split.options).capacities, split.capacities)
+            for i, slots in split.capacities.items():
+                self.assertEqual(split.buffers(i, 'down')[0].numel(), slots * 512)
+                self.assertEqual(split.overflow_offsets[i][0], 16 - slots)
+            for cut in (6, 30):
+                self.assertEqual(Store(catalog, None, 2, 'all', 8, None, cache_policy=V41ExpertCache(cut, 128, ratio=10 / 6)).capacities,
+                                 base.capacities)
+
+    @unittest.skipUnless(hasattr(lib, 'snowllm_disk_proxy_layer_slots'), 'requires per-layer disk slots')
+    def test_replay_proxy_uses_local_lru_boundaries(self):
+        catalog = Catalog()
+        layout = Layout(8, (), (Plane(512),))
+        for i in (19, 20):
+            catalog.add(i, layout)
+        store = Store(catalog, None, 2, 'all', 4, None, cache_policy=V41ExpertCache(20, 128, ratio=3))
+        self.addCleanup(store.close)
+        self.assertEqual(store.route_rows, 3)
+        with tempfile.TemporaryFile() as file:
+            file.write(b''.join(bytes([e + 1]) * 512 for e in range(8)))
+            file.flush()
+            torch.cuda.synchronize()
+            for i, slots in ((19, 6), (20, 2)):
+                layer = store.layer(i, layout)
+                self.assertEqual(layer.chunk_rows(8), slots // 2)
+                buf, = store.buffers(i, 'down')
+                records = Records(layout, 'all', [buf], slots)
+                records.file = file
+                layer.native = store.register(records)
+                for ids in (list(range(slots)), [0, 7], [0, 1]):
+                    with store.execution():
+                        store.ids[:len(ids)].copy_(torch.tensor(ids, dtype=torch.int32))
+                        store.acquire(layer, len(ids), True)
+                        mapped = store.ids[:len(ids)].tolist()
+                        self.assertTrue(all(0 <= v < slots for v in mapped))
+                        self.assertEqual(buf.cpu().view(slots, 512)[mapped, 0].tolist(), [v + 1 for v in ids])
+                self.assertEqual(layer.stats(), (2, slots + 2))
+
+    def test_v41_ratio_with_one_full_length_layer(self):
+        policy = V41ExpertCache(20, 128)
+        layers = range(19, 40)
+        budget = 222 * len(layers)
+        slots = policy.capacities(layers, 222, 6, 384, 8192, lambda counts: sum(counts.values()) <= budget)
+        self.assertLessEqual(sum(slots.values()), budget)
+        self.assertAlmostEqual(slots[19] / slots[20], 1.2, delta=0.01)
+        self.assertEqual(len(set(slots.values())), 2)
 
     def test_budget_counts_strided_planes(self):
         with ops.dry_load():
@@ -176,10 +387,11 @@ class DiskExpertTests(unittest.TestCase):
                 store.ids[:count].copy_(ids, non_blocking=True)
                 store.acquire(layer, count, True)
                 slots.copy_(store.ids[:count], non_blocking=True)
-            for off in (0, 32-count, 0):
-                ids.copy_(torch.arange(off, off+count, dtype=ids.dtype))
+            # Reuse the same graph when duplicate routes leave the second wave empty.
+            for route in (list(range(count)), [3] * count, list(range(32-count, 32)), list(range(count))):
+                ids.copy_(torch.tensor(route, dtype=ids.dtype))
                 graph.replay()
-                for expert, slot in zip(range(off, off+count), slots.tolist()):
+                for expert, slot in zip(route, slots.tolist(), strict=True):
                     for row in range(2):
                         at = 16 * (row * (store.capacity+1) + slot)
                         self.assertEqual(data[at:at+16].tolist(), [32*row + expert]*16)
@@ -380,7 +592,7 @@ class DiskExpertTests(unittest.TestCase):
             router = x.repeat_interleave(k, dim=0)
             shared = torch.zeros((hidden, hidden), dtype=x.dtype, device=x.device)
             def run(backend, weight, inp):
-                ws = ops.empty_bytes(vq_moe_workspace_bytes(len(inp), weight, k))
+                ws = ops.empty_bytes(vq_moe_workspace_bytes(len(inp), weight, k)).zero_()
                 out = torch.empty_like(inp)
                 execute_vq(backend, inp, router, None, weight, shared, shared, shared, out, ws, topk=k)
                 return out
@@ -389,6 +601,12 @@ class DiskExpertTests(unittest.TestCase):
                 actual = run(cache, cached, inp)
                 self.assertTrue(torch.equal(expect, actual))
             self.assertEqual(cache.stats()[1], 12)
+            # Wide prefill only stages the six routed records, leaving expert zero uninitialized.
+            start = cache.records.prefix
+            cache.full_blob[start:start + cache.records.size].zero_()
+            expect = run(resident_vq, reference, x[1:])
+            self.assertTrue(expect.count_nonzero())
+            self.assertTrue(torch.equal(expect, run(cache, cached, x[1:])))
 
     @unittest.skipUnless(os.getenv('SNOWLLM_INKLING_GGUF') and hasattr(lib, 'snowllm_disk_proxy_submit'),
                          'requires an Inkling GGUF and the native disk proxy')

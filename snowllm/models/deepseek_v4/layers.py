@@ -371,9 +371,14 @@ class MoE(StandardMoE):
         t = cur.shape[0]
         out = ctx.arena.new(t, self.hidden)
         with span("moe"), ctx.arena.frame():
-            ws = ctx.arena.flat(self.backend.workspace_bytes(t), torch.uint8)
-            self.backend.forward(cur, self.router_w, self.shared_gate_up, self.shared_down,
-                                 out, ws, ctx.batch.input_ids, self.tid2eid)
+            runs = getattr(ctx, "modality_runs", ()) or ((0, t, False),)
+            need = max(self.backend.workspace_bytes(hi - lo) for lo, hi, _ in runs)
+            ws = ctx.arena.flat(need, torch.uint8)
+            for lo, hi, image in runs:
+                router = self.vision_router if image else self.router_w
+                ids = ctx.batch.input_ids
+                self.backend.forward(cur[lo:hi], router, self.shared_gate_up, self.shared_down,
+                                     out[lo:hi], ws, None if ids is None else ids[lo:hi], self.tid2eid)
         return out
 
 

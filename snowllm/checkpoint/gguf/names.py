@@ -31,8 +31,8 @@ def config(g: GGUF) -> dict:
         return lfm2.config(g)
     if g.arch == glm5_next.ARCH:
         return glm5_next.config(g)
-    if g.arch == deepseek4.ARCH:
-        return deepseek4.config(g)
+    if g.arch in (deepseek4.ARCH, deepseek4.ARCH41):
+        return deepseek4.config(g, g.arch)
     if g.arch == qwen4exp.ARCH:
         return qwen4exp.config(g)
     if g.arch == dspark.ARCH:

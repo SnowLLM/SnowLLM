@@ -114,7 +114,7 @@ def bind_disk_experts(layer, index):
         source.extend(weight.data.split([quant_plane.size(experts), meta_plane.size(experts)]))
         data, meta = build.buffers(index, role)
         output.extend((data, meta))
-        setattr(layer, field, replace(weight, data=data, meta=meta, slots=build.capacity))
+        setattr(layer, field, replace(weight, data=data, meta=meta, slots=cache.capacity))
         if cache.full:
             wide = build.temporary_buffers(index, role)
             full_buffers.extend(wide)
@@ -122,7 +122,7 @@ def bind_disk_experts(layer, index):
                     replace(weight, data=wide[0], meta=wide[1], slots=experts))
     if cache.full:
         cache.set_full_planes(Records(layout, build.mode, full_buffers, experts))
-    records = Records(layout, build.mode, output, build.capacity)
+    records = Records(layout, build.mode, output, cache.capacity)
     build.spool(index, records, source, experts)
     cache.native = build.register(records)
     layer.expert_cache = cache
@@ -182,7 +182,7 @@ def routed_experts(x, ids, coefficients, gate_up, down, cache=None):
                 part = slice(start, start + rows)
                 logical = ids[part]
                 active_slots = slots[:len(logical)]
-                if cache.full and len(logical) > cache.store.rows:
+                if cache.full and len(logical) > cache.cache_rows:
                     cache.materialize(logical.numel(), logical)
                     gate, projection = cache.full_gate, cache.full_down
                     gate_ids = down_ids = logical

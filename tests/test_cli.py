@@ -428,6 +428,12 @@ class CLITests(unittest.TestCase):
                                  defaults=dict(moe_cache_experts=64))
         _, kw = self.launch_options(recipe=recipe)
         self.assertEqual(kw['moe_cache_experts'], 64)
+        self.assertIsNone(kw['dsv41_expert_cache_ratio'])
+        _, kw = self.launch_options(('--dsv41-expert-cache-ratio', '1.3'), recipe)
+        self.assertEqual(kw['dsv41_expert_cache_ratio'], 1.3)
+        _, kw = self.launch_options(('--disk-offload-gpu-cache-experts', '222',
+                                     '--dsv41-expert-cache-ratio', '1'), recipe)
+        self.assertEqual((kw['moe_cache_experts'], kw['dsv41_expert_cache_ratio']), (222, 1.0))
         _, kw = self.launch_options(('--moe-cache-mode', 'down'), recipe)
         self.assertEqual((kw['moe_cache_experts'], kw['moe_cache_mode']), (64, 'down'))
         _, kw = self.launch_options(('--moe-cache-experts', '12'), recipe)

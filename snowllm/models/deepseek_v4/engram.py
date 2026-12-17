@@ -36,7 +36,12 @@ class Table(RowTable):
 
 
 class Tables:
+    _lookahead = None
+
     def __init__(self, g):
+        if g.arch == "deepseek41":
+            self._embedded(g)
+            return
         self.layers = tuple(int(x) for x in g.need("{arch}.engram.layer_ids"))
         self.pad = int(g.need("{arch}.engram.pad_id_compressed"))
         self.ngram = int(g.need("{arch}.engram.max_ngram_size"))
@@ -54,6 +59,35 @@ class Tables:
             if not path.is_file():
                 raise SnowLLMError(f"missing Engram table {path}")
             self.tables.append(Table(path, layer, int(rows)))
+
+    def _embedded(self, g):
+        self.layers = tuple(g.need("{arch}.ple.layers"))
+        self.ngram = g.need("{arch}.ple.ngram_size")
+        self.heads = g.need("{arch}.ple.heads_per_ngram")
+        name = "per_layer_token_embd.weight"
+        table = g[name]
+        self.constants = {
+            "token_map": g.need("{arch}.engram.token_map"),
+            "multipliers": g.need("{arch}.ple.layer_multipliers"),
+            "primes": g.need("{arch}.ple.head_vocab_sizes"),
+            "offsets": g.need("{arch}.ple.head_offsets"),
+        }
+        c = self.constants
+        pad = g.need("{arch}.engram.pad_token_id")
+        if (self.ngram != 4 or self.heads != 8 or len(self.layers) != 2
+                or table.quant.name != "IQ4_NL" or table.shape != (sum(c["primes"]), 256)
+                or len(c["primes"]) != 48 or len(c["offsets"]) != 48 or len(c["multipliers"]) != 8
+                or len(c["token_map"]) != len(g.need("tokenizer.ggml.tokens"))
+                or not 0 <= pad < len(c["token_map"])
+                or any(n <= 0 or c["offsets"][i] != sum(c["primes"][:i])
+                       for i, n in enumerate(c["primes"]))):
+            raise SnowLLMError("invalid deepseek41 Engram layout")
+        self.pad = c["token_map"][pad]
+        path, offset = g.file_of(name), g.file_offset(name)
+        if offset + table.nbytes > path.stat().st_size:
+            raise SnowLLMError(f"{path}: truncated Engram table")
+        rows = RowTable(path, table.rows, (offset,), (table.nbytes // table.rows,), merge_gap=16384)
+        self.tables = [rows] * len(self.layers)
 
     def hash_tokens(self, ids, previous=()):
         c = self.constants
@@ -105,6 +139,72 @@ class Tables:
         state["next"][0], state["recent"][0] = first + ctx.M, tuple(recent)
         return hashes
 
+    def prepare(self, ctx):
+        hashes = self.hashes(ctx)
+        if hashes is None:
+            return None
+        runs = ctx.modality_runs or ((0, ctx.M, False),)
+        order = sorted(range(len(self.layers)), key=self.layers.__getitem__) if ctx.batch.is_prefill else ()
+        ahead, self._lookahead = self._lookahead, None
+        return EngramRows(self.tables, hashes, runs, order, ahead)
+
+    def decode_inputs(self, ctx):
+        rows = self.prepare(ctx)
+        return tuple(torch.frombuffer(rows._read(i), dtype=torch.uint8).view(ctx.M * 24, table.row_bytes)
+                     for i, table in enumerate(self.tables))
+
+    def prefetch_next(self, ctx):
+        tokens, _ = ctx.batch.ple_lookahead
+        hashes, _ = self.hash_tokens(tokens, ctx.cache.plan.engram["recent"][0])
+        layer = self.layers.index(min(self.layers))
+        ids = [row for token in hashes for row in token[layer]]
+        self._lookahead = ids, self.tables[layer].submit(ids)
+
+
+class EngramRows:
+    def __init__(self, tables, hashes, runs, order, ahead):
+        self.tables, self.hashes, self.runs = tables, hashes, runs
+        self.order = iter(order)
+        self.pending = None
+        self._prefetch(ahead)
+
+    def _ids(self, layer):
+        return [row for token in self.hashes if token is not None for row in token[layer]]
+
+    def _prefetch(self, ahead=None):
+        layer = next(self.order, None)
+        if layer is not None:
+            ids = self._ids(layer)
+            if ahead is not None and ids == ahead[0]:
+                self.pending = layer, ahead[1]
+            elif ids:
+                self.pending = layer, self.tables[layer].submit(ids)
+
+    def _read(self, layer):
+        if self.pending is None:
+            return self.tables[layer].read(self._ids(layer))
+        planned, future = self.pending
+        self.pending = None
+        if planned != layer:
+            raise SnowLLMError("Engram prefetch order disagrees with layer execution")
+        return future.result()
+
+    def upload(self, layer, raw):
+        data, offset = None, 0
+        for lo, hi, image in self.runs:
+            target = raw[lo*24:hi*24]
+            if image:
+                target.zero_()
+            else:
+                if data is None:
+                    data = self._read(layer)
+                end = offset + target.nbytes
+                ops.copy_from_host(target, data[offset:end])
+                offset = end
+        # Release the previous pageable result before allocating the next layer.
+        del data
+        self._prefetch()
+
 
 class Engram(nn.Module):
     def __init__(self, tables, layer, projection, gate_weight):
@@ -115,16 +215,17 @@ class Engram(nn.Module):
     def forward(self, ctx, streams):
         a = ctx.arena
         with a.frame():
-            raw = a.new(ctx.M * 24, 264, dtype=torch.uint8)
-            if ctx.engram_hashes is not None:
-                for lo, hi, image in getattr(ctx, 'modality_runs', ()) or ((0, ctx.M, False),):
-                    if image:
-                        raw[lo*24:hi*24].zero_()
-                    else:
-                        ids = [row for token in ctx.engram_hashes[lo:hi] for row in token[self.layer]]
-                        ops.copy_from_host(raw[lo*24:hi*24], self.tables.tables[self.layer].read(ids))
+            table = self.tables.tables[self.layer]
+            raw = a.new(ctx.M * 24, table.row_bytes, dtype=torch.uint8)
+            if ctx.batch.engram_inputs:
+                ops.copy_tensor(raw, ctx.batch.engram_inputs[self.layer])
+            elif ctx.engram_rows is not None:
+                ctx.engram_rows.upload(self.layer, raw)
             embeddings = a.new(ctx.M, 6144)
-            native.engram_unpack(raw, embeddings)
+            if isinstance(table, Table):
+                native.engram_unpack(raw, embeddings)
+            else:
+                ops.ple_iq4nl_to_bf16(raw.view(-1), embeddings)
             projected = self.projection(ctx, embeddings)
             for lo, hi, image in getattr(ctx, 'modality_runs', ()) or ((0, ctx.M, False),):
                 if not image:

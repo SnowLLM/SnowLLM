@@ -193,7 +193,7 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
     tower = find_mmproj(root, vision_head)
     if tower is not None:
         g = GGUF(tower)
-        if (g.get("clip.vision.projector_type") in ("inkling2v", "gemma4v") or g.get("clip.projector_type") == "glm5v"
+        if (g.get("clip.vision.projector_type") in ("inkling2v", "gemma4v") or g.get("clip.projector_type") in ("glm5v", "deepseek41v")
                 or g.get("{arch}.sidecar") == "vision" and g.get("{arch}.variant") == "v41_flash"):
             return tok
         if g.get("clip.projector_type") == "minicpmv4_7":
@@ -224,6 +224,9 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
 
 
 def _resolve_weight_map(device_map, cfg, kv, count, target, host_offload):
+    if (kv or {}).get('dsv41_expert_cache_ratio') is not None and (
+            cfg.get('model_type') != 'deepseek_v4' or cfg.get('variant') != 'v41_flash'):
+        raise SnowLLMError('--dsv41-expert-cache-ratio requires DeepSeek V4.1 Flash')
     explicit = WeightMap.parse(device_map)
     if explicit is None:
         if (count and device_map in ('', 'auto') and host_offload is None and kv
@@ -348,6 +351,12 @@ def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, ta
     from ..models import placement
     from ..ops.disk_moe import Catalog, Store, building
     catalog = Catalog()
+    cache_policy = None
+    ratio = (kv or {}).get('dsv41_expert_cache_ratio')
+    if cfg.get('model_type') == 'deepseek_v4' and cfg.get('variant') == 'v41_flash':
+        from ..models.deepseek_v4.v41_cache import V41ExpertCache
+        cache_policy = V41ExpertCache(max(cfg['kv_source_layers']), cfg['sliding_window'],
+                                      ratio=V41ExpertCache.ratio if ratio is None else ratio)
     explicit = WeightMap.parse(device_map)
     requested = bool(count or target or (kv or {}).get('max_disk_bytes') or (explicit and explicit.disk_experts))
     with building(catalog if requested else None):
@@ -362,8 +371,9 @@ def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, ta
         chunk = (kv or {}).get('chunk', 'auto')
         chunk = DEFAULT_PREFILL_CHUNK if chunk == 'auto' else int(chunk)
         ctx = (kv or {}).get('ctx') or chunk
+        limit = min(chunk, ctx)
         store = Store(catalog, dmap, cfg.get('num_experts_per_tok', 0), mode, count, amount,
-                      min(chunk, ctx))
+                      limit, cache_policy, (kv or {}).get('max_disk_bytes'))
         try:
             with building(store):
                 model = materialize(dmap)
@@ -581,6 +591,8 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
             host = planned.host + planned.mapped_host_bytes - sum(planned.placed_bytes().values())
             store = getattr(probe, 'moe_offload_plan', None)
             host += getattr(store, 'host_staging_bytes', 0)
+            if getattr(store, 'iq_cache', None) is not None:
+                store.iq_cache.check_space()
             disk_limit = (kv or {}).get('max_disk_bytes')
             if store is not None and disk_limit is not None and store.disk_weight_bytes > disk_limit:
                 raise SnowLLMError(f'expert placement needs {store.disk_weight_bytes} bytes on disk, '
@@ -695,6 +707,9 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             if raw.get('model_type') == 'glm5_next':
                 from ..models.glm5_next.vision import Glm5NextVision
                 vision_cls = Glm5NextVision
+            elif rd.gguf.arch == 'deepseek41':
+                from ..models.deepseek_v4.vision import DeepSeekV41ClipVision
+                vision_cls = DeepSeekV41ClipVision
             elif rd.gguf.get('{arch}.variant') == 'v41_flash':
                 from ..models.deepseek_v4.vision import DeepSeekV41Vision
                 vision_cls = DeepSeekV41Vision
@@ -748,7 +763,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                 if vision_cls is not None:
                     if m.image_token_id is None:
                         raise SnowLLMError("the main GGUF tokenizer is missing its image marker")
-                    vision_cls.attach(m, vrd, weights=vision_cache, budgets=vision_budgets,
+                    options = {"main": rd} if rd.gguf.arch == "deepseek41" else {}
+                    vision_cls.attach(m, vrd, weights=vision_cache, budgets=vision_budgets, **options,
                                       max_images=(kv or {}).get("max_images", 4))
                 else:
                     m.vision_config = vc
@@ -757,7 +773,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
 
         from ..models import placement
         import os
-        legacy = (cfg.get('model_type') == 'deepseek_v4' and
+        legacy = (cfg.get('model_type') == 'deepseek_v4' and rd.gguf.arch != 'deepseek41' and
                   (os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or
                    0 < moe_cache_experts < cfg.get('num_experts_per_tok', 0) or
                    not hasattr(lib, 'snowllm_moe_disk_execute')) and

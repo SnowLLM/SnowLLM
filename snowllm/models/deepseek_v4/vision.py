@@ -9,7 +9,7 @@ from ..vision_layers import VisionLinear
 from . import image_processing
 
 
-class DeepSeekV41Vision(GatedVisionTower):
+class _V41Vision(GatedVisionTower):
     model_type = 'deepseek_v41'
     merge = 3
     merge_key = 'downsample_ratio'
@@ -19,46 +19,6 @@ class DeepSeekV41Vision(GatedVisionTower):
     round_before_weight = False
     token_count = staticmethod(image_processing.image_token_count)
     min_tokens = image_processing.image_token_count(1, 1)
-
-    @classmethod
-    def attach(cls, model, rd, **options):
-        super().attach(model, rd, **options)
-        for i, layer in enumerate(model.layers):
-            layer.moe.vision_bias = rd.tensor(f"blk.{i}.exp_probs_b_vl.bias", torch.float32)
-
-    def __init__(self, rd, **options):
-        g = rd.gguf
-        if g.get('{arch}.sidecar') != 'vision' or g.get('{arch}.variant') != 'v41_flash':
-            raise SnowLLMError(f"{g.path.name} does not match {self.model_type}")
-        super().__init__(rd, **options)
-        self.max_tokens = int(g.need('{arch}.vision.max_image_tokens'))
-        self.min_pixels = int(g.need('{arch}.vision.min_pixels'))
-
-    @staticmethod
-    def projection_names(stem):
-        if stem.endswith('.ffn_gate_up'):
-            return stem.removesuffix('_up'), stem.removesuffix('gate_up') + 'up'
-        return (stem,)
-
-    def load_block(self, rd, linear, p):
-        if self.streamed:
-            gate, up = (linear(stem) for stem in self.projection_names(p + 'ffn_gate_up'))
-        else:
-            fused = rd.tensor(p + 'ffn_gate_up.weight')
-            gate, up = (VisionLinear.pack(w, None) for w in fused.chunk(2))
-            del fused
-        return GatedVisionBlock(
-            rd.tensor(p + 'attn_norm.weight'), linear(p + 'attn_qkv'), linear(p + 'attn_output'), (),
-            rd.tensor(p + 'ffn_norm.weight'), gate, up, linear(p + 'ffn_down'),
-        )
-
-    def load_projector(self, rd, linear):
-        self.out_hidden = int(rd.gguf.need('{arch}.embedding_length'))
-        self.post = rd.tensor('v.output_norm.weight')
-        self.down = linear('mm.1')
-        self.start, self.newline, self.end = (
-            rd.tensor('v.image_' + k + '.weight') for k in ('start', 'newline', 'end')
-        )
 
     def patch_coordinates(self, coords):
         return coords
@@ -106,3 +66,80 @@ class DeepSeekV41Vision(GatedVisionTower):
 
     def patches(self, im, h, w):
         return image_processing.patches(im, h, w, self.patch_size)
+
+
+class DeepSeekV41Vision(_V41Vision):
+    @classmethod
+    def attach(cls, model, rd, **options):
+        super().attach(model, rd, **options)
+        for i, layer in enumerate(model.layers):
+            layer.moe.vision_bias = rd.tensor(f"blk.{i}.exp_probs_b_vl.bias", torch.float32)
+
+    def __init__(self, rd, **options):
+        g = rd.gguf
+        if g.get('{arch}.sidecar') != 'vision' or g.get('{arch}.variant') != 'v41_flash':
+            raise SnowLLMError(f"{g.path.name} does not match {self.model_type}")
+        super().__init__(rd, **options)
+        self.max_tokens = int(g.need('{arch}.vision.max_image_tokens'))
+        self.min_pixels = int(g.need('{arch}.vision.min_pixels'))
+
+    @staticmethod
+    def projection_names(stem):
+        if stem.endswith('.ffn_gate_up'):
+            return stem.removesuffix('_up'), stem.removesuffix('gate_up') + 'up'
+        return (stem,)
+
+    def load_block(self, rd, linear, p):
+        if self.streamed:
+            gate, up = (linear(stem) for stem in self.projection_names(p + 'ffn_gate_up'))
+        else:
+            fused = rd.tensor(p + 'ffn_gate_up.weight')
+            gate, up = (VisionLinear.pack(w, None) for w in fused.chunk(2))
+            del fused
+        return GatedVisionBlock(
+            rd.tensor(p + 'attn_norm.weight'), linear(p + 'attn_qkv'), linear(p + 'attn_output'), (),
+            rd.tensor(p + 'ffn_norm.weight'), gate, up, linear(p + 'ffn_down'),
+        )
+
+    def load_projector(self, rd, linear):
+        self.out_hidden = int(rd.gguf.need('{arch}.embedding_length'))
+        self.post = rd.tensor('v.output_norm.weight')
+        self.down = linear('mm.1')
+        self.start, self.newline, self.end = (
+            rd.tensor('v.image_' + k + '.weight') for k in ('start', 'newline', 'end')
+        )
+
+
+class DeepSeekV41ClipVision(_V41Vision):
+    merge_key = 'projector.scale_factor'
+    merger = 'mm.1'
+
+    @classmethod
+    def attach(cls, model, rd, *, main, **options):
+        super().attach(model, rd, **options)
+        for i, layer in enumerate(model.layers):
+            bias = main.tensor(f"blk.{i}.exp_probs_b_vl.bias", torch.float32)
+            router = main.tensor(f"blk.{i}.ffn_gate_inp.weight")
+            layer.moe.vision_router = ops.moe_shuffle_router(router, bias)
+
+    def __init__(self, rd, **options):
+        g = rd.gguf
+        if g.get("clip.projector_type") != "deepseek41v" or g.get("clip.vision.projection_dim") != 5120:
+            raise SnowLLMError(f"{g.path.name} does not match the deepseek41 text model")
+        super().__init__(rd, **options)
+        # The deepseek41v converter omits the fixed per-image token limit.
+        self.max_tokens = 1024
+        self.min_pixels = int(g.need('clip.vision.image_min_pixels'))
+
+    def load_block(self, rd, linear, p):
+        return GatedVisionBlock(
+            rd.tensor(p + 'ln1.weight'), linear(p + 'attn_qkv'), linear(p + 'attn_out'), (),
+            rd.tensor(p + 'ln2.weight'), linear(p + 'ffn_gate'), linear(p + 'ffn_up'), linear(p + 'ffn_down'),
+        )
+
+    def load_projector(self, rd, linear):
+        self.out_hidden = int(rd.gguf.need('clip.vision.projection_dim'))
+        self.post = rd.tensor('v.post_ln.weight')
+        self.down = linear('mm.2')
+        self.start, self.newline, self.end = (rd.tensor(name) for name in
+            ('v.token_embd.img_start', 'v.image_newline', 'v.token_embd.img_end'))

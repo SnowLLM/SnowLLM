@@ -186,14 +186,19 @@ def load(rd: GGUFReader, geo: DSparkGeometry, target: DeepSeekV4ForCausalLM,
     if geo.stack.v41:
         from . import v41
         ops.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
-        view = NativeReader(rd)
-        stack = v41.load(view, geo.stack, target=target)
+        if rd.gguf.arch == "dflash":
+            if (geo.block_size, geo.markov_rank, geo.tap_layers, geo.stack.num_layers,
+                geo.stack.vocab_size) != (5, 256, (37, 38, 39), 3, 129280):
+                raise SnowLLMError("unsupported single-pass DSpark geometry")
+        else:
+            rd = NativeReader(rd)
+        stack = v41.load(rd, geo.stack, target=target)
         return DSparkDraft(walker, stack, geo,
             dspark_gguf.taps_in(geo.tap_layers, target.geo.num_layers),
-            v41.linear(rd, "mtp.main_proj.weight"),
-            RMSNorm(deepseek4_weights._bf16(rd, "mtp.main_norm.weight")),
-            rd.tensor("mtp.markov_embd.weight"), rd.tensor("mtp.markov_head.weight"),
-            rd.tensor("mtp.confidence.weight", torch.float32).flatten())
+            v41.linear(rd, "fc.weight"),
+            RMSNorm(deepseek4_weights._bf16(rd, "enc.output_norm.weight")),
+            rd.tensor("markov_w1.weight"), rd.tensor("markov_w2.weight"),
+            rd.tensor("conf_proj.weight", torch.float32).flatten())
     ops.select_geometry(_capi.GEO_DEEPSEEK_V4_FLASH)
     with ops.host_memory() if host else contextlib.nullcontext():
         stack = deepseek4_weights.load(rd, geo.stack, embed=target.embed.weight,
@@ -213,13 +218,24 @@ def load(rd: GGUFReader, geo: DSparkGeometry, target: DeepSeekV4ForCausalLM,
 
 
 class NativeReader:
+    arch = "deepseek4"
+
     def __init__(self, rd):
         self.reader = rd
         self.gguf = self
 
-    @staticmethod
-    def name(key):
-        return "mtp.out_norm.weight" if key == "output_norm.weight" else key.replace("blk.", "mtp.", 1)
+    names = {
+        "output_norm.weight": "mtp.out_norm.weight",
+        "fc.weight": "mtp.main_proj.weight",
+        "enc.output_norm.weight": "mtp.main_norm.weight",
+        "markov_w1.weight": "mtp.markov_embd.weight",
+        "markov_w2.weight": "mtp.markov_head.weight",
+        "conf_proj.weight": "mtp.confidence.weight",
+    }
+
+    @classmethod
+    def name(cls, key):
+        return cls.names.get(key, key.replace("blk.", "mtp.", 1))
 
     def __contains__(self, key):
         return self.name(key) in self.reader.gguf

@@ -761,6 +761,7 @@ _SIGS += [sig for sig in (
     ("snowllm_disk_weight_plane", c_int, [c_int]*3 + [c_int64]*4 + [P]),
     ("snowllm_disk_proxy_create", P, [c_int, c_int, P, P, c_int64, P, P, c_int64, P]),
     ("snowllm_disk_proxy_layer", c_int, [P, P, P, c_int, P, c_int, P, c_int, c_int64]),
+    ("snowllm_disk_proxy_layer_slots", c_int, [P, P, P, c_int, P, c_int, P, c_int, c_int64, c_int]),
     ("snowllm_disk_proxy_overflow", c_int, [P, c_int, P, c_int, c_int, P]),
     ("snowllm_disk_proxy_materialize", c_int, [P, c_int, c_int, P, P, c_int, S]),
     ("snowllm_disk_proxy_submit", c_int, [P, c_int, c_int, c_int, S]),
@@ -1045,6 +1046,17 @@ if hasattr(lib,'snowllm_mtp_norm_project_step'):
         ('snowllm_mtp_norm_project_workspace_bytes',c_int64,[c_int64,c_int,c_int64,c_int]),
         ('snowllm_mtp_norm_project_step',c_int,[P]*5+[c_int64,c_int64,c_int,c_int64,c_float,c_int,S]),
     ))
+if hasattr(lib, 'snowllm_disk_iq_supported'):
+    _SIGS.append(('snowllm_disk_iq_supported', c_int, [c_int, c_int]))
+if hasattr(lib, 'snowllm_disk_pack_iq'):
+    _SIGS.append(('snowllm_disk_pack_iq', c_int, [c_int, c_int, P, c_int64, P, c_int64, P, S]))
+if hasattr(lib, 'snowllm_dspark_mxfp4'):
+    _SIGS.extend([
+        ('snowllm_dspark_mxfp4_workspace_bytes', c_int64, [c_int64]),
+        ('snowllm_dspark_mxfp4', c_int, [c_int64] + [P]*11 + [c_int64, S]),
+    ])
+if hasattr(lib, 'snowllm_moe_compact_iq_bytes'):
+    _SIGS.append(('snowllm_moe_compact_iq_bytes', c_int64, [c_int, c_int64]))
 if hasattr(lib, 'snowllm_ple_iq4nl_to_bf16'):
     _SIGS.append(('snowllm_ple_iq4nl_to_bf16', c_int, [P, c_int64, P, c_int64, S]))
 if hasattr(lib,'snowllm_ple_plan'):

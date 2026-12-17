@@ -58,8 +58,8 @@ class Linear(nn.Module):
 def linear(rd, name, *, fp32=False, which=None):
     n, k = rd.gguf[name].shape
     fmt = rd.gguf[name].quant.name
-    if fmt == "Q4_K":
-        return Linear(None, n, k, fp32=fp32, quant=pack_kquant(rd.raw(name), 4, n, k), which=which)
+    if fmt in ("Q4_K", "Q5_K", "Q6_K"):
+        return Linear(None, n, k, fp32=fp32, quant=pack_kquant(rd.raw(name), ops.KQUANT_FORMATS[fmt], n, k), which=which)
     weight, n, k, live = pack_bf16(rd.tensor(name, torch.bfloat16))
     return Linear(weight, n, k, fp32=fp32, fp8=fmt == "FP8_32X32", live=live, which=which)
 
@@ -254,7 +254,8 @@ class DeepSeekV41ForCausalLM(nn.Module):
                             if 1 in b.plans else 0)
         ctx.candidates = (None if b.ced_stage == "encoder" else
                           a.new(ctx.M, candidate_stride, dtype=torch.int8))
-        ctx.engram_hashes = self.engram.hashes(ctx) if self.engram is not None and not replay else None
+        ctx.engram_rows = (self.engram.prepare(ctx) if self.engram is not None
+                           and not replay and not b.engram_inputs else None)
         streams = ctx.banks[0]
         cut = max(g.kv_source_layers, default=0)
         if replay:
@@ -275,6 +276,8 @@ class DeepSeekV41ForCausalLM(nn.Module):
             if ctx.embedded is None:
                 ctx.tap_streams(streams, i)
             streams = layer(ctx, ctx.cache.layers[i], streams)
+        if ctx.engram_rows is not None and b.ple_lookahead is not None:
+            self.engram.prefetch_next(ctx)
         if b.ced_stage == "encoder":
             # Decoder layers share global KV, so build it before discarding encoder rows.
             self.layers[cut].write_kv(ctx, ctx.cache.layers[cut], streams)
@@ -301,11 +304,85 @@ class DeepSeekV41ForCausalLM(nn.Module):
         return out
 
 
+class DSparkMoE(nn.Module):
+    def __init__(self, rd, p, geo, norm):
+        super().__init__()
+        if (geo.hidden, geo.moe_inter, geo.moe_num_experts, geo.moe_topk, geo.moe_num_shared,
+            geo.routed_scaling_factor, geo.norm_topk_prob, geo.scoring_func, geo.swiglu_limit,
+            geo.swiglu_limit_shexp) != (5120, 2304, 128, 3, 1, 1.5, True, "sqrt_softplus", 10, 10):
+            raise ops.SnowLLMError("unsupported DSpark MXFP4 routing")
+        self.norm = norm
+        router = p + "ffn_gate_inp.weight"
+        if not rd.gguf.is_bf16_exact(router):
+            raise ops.SnowLLMError(f"{router} requires FP32 routing")
+        self.router = rd.tensor(router)
+        self.bias = rd.tensor(p + "exp_probs_b.bias", torch.float32)
+        self.routed, self.shared = [], []
+        for part, shape in (("gate", (2304, 5120)), ("up", (2304, 5120)), ("down", (5120, 2304))):
+            name = p + f"ffn_{part}_exps.weight"
+            t = rd.gguf[name]
+            if t.shape != (128, *shape) or t.quant.name != "MXFP4":
+                raise ops.SnowLLMError(f"unsupported {name}: {t.shape} {t.quant.name}")
+            self.routed.append(rd.raw(name))
+            self.shared.append(rd.tensor(p + f"ffn_{part}_shexp.weight"))
+
+    def forward(self, ctx, folded):
+        x = self.norm(ctx, folded, folded)
+        out = ctx.arena.like(x)
+        with ctx.arena.frame():
+            native.dspark_mxfp4(ctx.arena, x, self.router, self.bias, self.routed, self.shared, out)
+        return out
+
+
+def _check_iq_layer(g, geo, layer):
+    prefix = f"blk.{layer}."
+    h, inter, experts = geo.hidden, geo.moe_inter, geo.moe_num_experts
+
+    def require(name, shape, formats):
+        t = g[prefix + name]
+        if t.shape != shape or t.quant.name not in formats:
+            raise ops.SnowLLMError(f"unsupported {prefix}{name}: {t.shape} {t.quant.name}")
+        return t.quant.name
+
+    iq = {"IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S"}
+    gate = require("ffn_gate_exps.weight", (experts, inter, h), iq)
+    require("ffn_up_exps.weight", (experts, inter, h), {gate})
+    require("ffn_down_exps.weight", (experts, h, inter), iq)
+    shared_formats = {"Q5_K", "Q6_K", "Q8_0"}
+    shared = require("ffn_gate_shexp.weight", (inter, h), shared_formats)
+    require("ffn_up_shexp.weight", (inter, h), {shared})
+    require("ffn_down_shexp.weight", (h, inter), shared_formats)
+    require("exp_probs_b.bias", (experts,), {"F32"})
+    require("ffn_gate_inp.weight", (experts, h), {"F32", "BF16"})
+    if not g.is_bf16_exact(prefix + "ffn_gate_inp.weight"):
+        raise ops.SnowLLMError(f"{prefix}router weights require FP32 routing")
+    require("attn_output_a.weight", (geo.o_groups * geo.o_lora_rank, geo.q_dim // geo.o_groups),
+            {"Q4_K", "Q5_K", "Q6_K"})
+    if layer in geo.engram_layer_ids:
+        require("engram_gate.weight", (geo.hc_mult, h), {"F32"})
+        require("engram_kv.weight", ((geo.hc_mult + 1) * h, 6144), {"Q6_K"})
+
+
 def load(rd, geo, progress=None, device_map=None, *, target=None):
     from .. import placement
     from .deepseek4_weights import _bf16, _f32, _moe, _output_a, KQUANT
     from .engram import Engram, Tables
+    embedded = rd.gguf.arch == "deepseek41"
+    draft = rd.gguf.arch == "dflash" and target is not None
+    if draft:
+        from ..._capi import lib
+        if not hasattr(lib, "snowllm_dspark_mxfp4"):
+            raise ops.SnowLLMError("MXFP4 DSpark requires a newer SnowLLM-Kernels build")
+    if embedded:
+        from ..._capi import lib
+        if not hasattr(lib, "snowllm_moe_compact_iq_bytes"):
+            raise ops.SnowLLMError("deepseek41 IQ experts require a newer SnowLLM-Kernels build")
     for i in range(geo.num_layers):
+        if embedded:
+            _check_iq_layer(rd.gguf, geo, i)
+            continue
+        if draft:
+            continue
         if f"blk.{i}.ffn_exps_vq.blob" not in rd.gguf:
             raise ops.SnowLLMError("V4.1 currently requires VQ routed experts")
         if target is None and rd.gguf[f"blk.{i}.attn_output_a.weight"].quant.name != "Q4_K":
@@ -330,7 +407,7 @@ def load(rd, geo, progress=None, device_map=None, *, target=None):
             o_a = []
             name = p + "attn_output_a.weight"
             group_k = geo.q_dim // geo.o_groups
-            if rd.gguf[name].quant.name == "Q4_K":
+            if rd.gguf[name].quant.name in ("Q4_K", "Q5_K", "Q6_K"):
                 o_a = [Linear(None, geo.o_lora_rank, group_k, quant=quant)
                        for quant in _output_a(rd, p, geo)]
             else:
@@ -349,18 +426,28 @@ def load(rd, geo, progress=None, device_map=None, *, target=None):
                 linear(rd, p + "attn_compressor_gate.weight", fp32=True) if source and geo.compress_ratios[i] > 1 else None,
                 linear(rd, p + "indexer.attn_q_b.weight", which=ops.Dsv4Proj.INDEX_Q_B) if indexed else None,
                 linear(rd, p + "indexer.proj.weight", which=ops.Dsv4Proj.INDEX_PROJ) if indexed else None,
-                linear(rd, p + "indexer.wk.weight") if source else None,
+                linear(rd, p + ("indexer.attn_k.weight" if embedded else "indexer.wk.weight")) if source else None,
                 norm("indexer.k_norm.weight") if source else None)
             attn.rope = rope
             engram = None
             if i in geo.engram_layer_ids:
-                weight = rd.tensor(p + "engram_q.weight", torch.float32) * rd.tensor(p + "engram_k.weight", torch.float32)
-                engram = Engram(tables, i, linear(rd, p + "engram_wkv.weight"), weight)
+                if embedded:
+                    weight = rd.tensor(p + "engram_gate.weight", torch.float32)
+                    projection = linear(rd, p + "engram_kv.weight")
+                else:
+                    weight = rd.tensor(p + "engram_q.weight", torch.float32) * rd.tensor(p + "engram_k.weight", torch.float32)
+                    projection = linear(rd, p + "engram_wkv.weight")
+                engram = Engram(tables, i, projection, weight)
             attn_norm, hc_attn, hc_ffn = norm("attn_norm.weight"), mix("hc_attn"), mix("hc_ffn")
-        moe = _moe(rd, p, geo, False, norm("ffn_norm.weight"), device_map, i)
+        moe = (DSparkMoE(rd, p, geo, norm("ffn_norm.weight")) if draft else
+               _moe(rd, p, geo, False, norm("ffn_norm.weight"), device_map, i))
         layers.append(Layer(attn, moe, attn_norm, hc_attn, hc_ffn, engram))
         if progress is not None:
             progress(i + 1, geo.num_layers)
+    if embedded and ops.drying() is None:
+        # Avoid pinning the released expert packing slab with the long-lived embedding and LM head.
+        from ..._platform import release_device_cache
+        release_device_cache()
     if target is not None:
         embed = target.embed if isinstance(target.embed, VocabEmbedding) else target.embed.weight
     elif rd.gguf["token_embd.weight"].quant.name == "Q4_K":

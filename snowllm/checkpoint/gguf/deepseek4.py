@@ -7,6 +7,14 @@ from ..._capi import SnowLLMError
 from . import GGUF, optional_int
 
 ARCH = "deepseek4"
+ARCH41 = "deepseek41"
+V41_KEYS = {
+    "attention.index_source_layers": "attention.indexer.source_layers",
+    "attention.candidate.source_layer": "attention.indexer.candidate_source_layer",
+    "attention.candidate.topk_blocks": "attention.indexer.candidate_top_k_blocks",
+    "attention.candidate.block_size": "attention.indexer.candidate_block_size",
+    "engram.layer_ids": "ple.layers",
+}
 ARCHITECTURES = ["DeepseekV4ForCausalLM"]
 
 SWA = "sliding_attention"
@@ -41,7 +49,8 @@ def config(g: GGUF, arch: str = ARCH) -> dict:
         raise SnowLLMError(f"{g.path.name} has {n_layer} layers but names "
                            f"{len(ratios)} compress ratios")
 
-    v41 = g.get("{arch}.variant") == "v41_flash"
+    v41 = arch == ARCH41 or g.get("{arch}.variant") == "v41_flash"
+    draft = arch == "dflash" and g.get("{arch}.hyper_connection.single_pass") and not any(ratios)
     gating = g.get("{arch}.expert_gating_func", 0)
     scoring = gating if isinstance(gating, str) else GATING.get(int(gating or 0), "unknown")
     cfg = {
@@ -64,12 +73,12 @@ def config(g: GGUF, arch: str = ARCH) -> dict:
 
         "sliding_window": int(g.need("{arch}.attention.sliding_window")),
         "compress_ratios": ratios,
-        "compress_rope_theta": float(g.need("{arch}.attention.compress_rope_freq_base")),
+        "compress_rope_theta": float(g.need("{arch}.rope.freq_base" if draft else "{arch}.attention.compress_rope_freq_base")),
         "layer_types": layer_types(ratios),
 
-        "index_n_heads": int(g.need("{arch}.attention.indexer.head_count")),
-        "index_head_dim": int(g.need("{arch}.attention.indexer.key_length")),
-        "index_topk": int(g.need("{arch}.attention.indexer.top_k")),
+        "index_n_heads": 0 if draft else int(g.need("{arch}.attention.indexer.head_count")),
+        "index_head_dim": 0 if draft else int(g.need("{arch}.attention.indexer.key_length")),
+        "index_topk": 0 if draft else int(g.need("{arch}.attention.indexer.top_k")),
 
         "hc_mult": int(g.need("{arch}.hyper_connection.count")),
         "hc_sinkhorn_iters": int(g.need("{arch}.hyper_connection.sinkhorn_iterations")),
@@ -91,16 +100,21 @@ def config(g: GGUF, arch: str = ARCH) -> dict:
         clamp = _uniform(g.get("{arch}." + gguf_key), n_layer)
         if clamp is not None:
             cfg[key] = clamp
+    if draft:
+        cfg["variant"] = "v41_flash"
     if v41:
+        def field(source):
+            return g.need("{arch}." + (V41_KEYS.get(source, source) if arch == ARCH41 else source))
+
         cfg.update(variant="v41_flash", swiglu_limit_shexp=cfg.get("swiglu_limit", 0.0))
         for key, source in (("kv_source_layers", "attention.kv_source_layers"),
                             ("index_source_layers", "attention.index_source_layers"),
                             ("engram_layer_ids", "engram.layer_ids")):
-            cfg[key] = [int(x) for x in g.need("{arch}." + source)]
+            cfg[key] = [int(x) for x in field(source)]
         for key, source in (("candidate_source_layer", "attention.candidate.source_layer"),
                             ("candidate_topk_blocks", "attention.candidate.topk_blocks"),
                             ("candidate_block_size", "attention.candidate.block_size")):
-            cfg[key] = int(g.need("{arch}." + source))
+            cfg[key] = int(field(source))
         cfg["rope_parameters"]["rope_type"] = "yarn"
         cfg["layer_types"] = [SWA if r == 0 else CSA for r in ratios]
     return {
