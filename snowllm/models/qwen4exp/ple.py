@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from concurrent.futures import ThreadPoolExecutor
-
 import numpy as np
 import torch
 
@@ -89,7 +87,7 @@ class PleTable:
             raise ValueError(f"the head offsets reach row {reach} of a {rows}-row table")
         self.file_stream = None
         self.geo, self.rows, self.row_bytes, self.quant = geo, rows, row_bytes, quant
-        self._pool = self._pending = None
+        self._pending = None
         self._staging = MappedBuffer(torch.uint8)
         self._copied = torch.cuda.Event()
 
@@ -97,9 +95,7 @@ class PleTable:
         if getattr(self, 'file_stream', None) is not None:
             self.file_stream.close()
             self.file_stream = None
-        if getattr(self, '_pool', None) is not None:
-            self._pool.shutdown(wait=True, cancel_futures=True)
-            self._pool = self._pending = None
+        self._pending = None
         if getattr(self, '_copied', None) is not None:
             self._copied.synchronize()
         if getattr(self, 'reader', None) is not None:
@@ -113,9 +109,7 @@ class PleTable:
         if self._pending is not None and not self._pending[1].done():
             return
         rows = ngram_rows(tokens, history, self.geo)
-        if self._pool is None:
-            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-read")
-        self._pending = rows, self._pool.submit(self.reader.read, rows.reshape(-1))
+        self._pending = rows, self.reader.submit(rows.reshape(-1))
 
     def take_prefetched(self, rows):
         if self._pending is None:

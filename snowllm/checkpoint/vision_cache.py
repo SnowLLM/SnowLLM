@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from . import _cache_io
 from .. import ops
 from .._capi import ABI_VERSION
 from ..config import disk_offload_directory
@@ -121,10 +122,7 @@ def write_cache(path, size, build):
                 if hasattr(os, 'posix_fadvise') and hasattr(os, 'fdatasync'):
                     f.flush()
                     os.fdatasync(f.fileno())
-                    try:
-                        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                    except OSError:
-                        pass
+                    _cache_io.drop_pages(f.fileno())
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)

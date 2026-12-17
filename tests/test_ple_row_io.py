@@ -92,8 +92,28 @@ class PleRowIOTests(unittest.TestCase):
                 ids = np.array([9, 3, 5, 0, 9, 4], dtype=np.int64)
                 try:
                     self.assertEqual(bytes(reader.read(ids)), data[ids].tobytes())
+                    self.assertEqual(bytes(reader.submit(ids).result(timeout=5)), data[ids].tobytes())
                 finally:
                     reader.close()
+
+    def test_lookahead_uses_shared_row_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "table"
+            path.write_bytes(bytes(range(64)))
+            table = PleTable.__new__(PleTable)
+            table.reader = ple_io.RowTable(path, 16, (0,), (4,))
+            table._pending = None
+            table.geo = SimpleNamespace(ngram_size=2, ple_heads=2, ple_eos_token_id=0,
+                                        ngram_multipliers=(1, 3), ngram_vocab_sizes=(8, 8),
+                                        ngram_offsets=(0, 8))
+            try:
+                table.prefetch([3, 1], None)
+                rows = np.array([[3, 11], [0, 8]], dtype=np.int64)
+                expected = np.arange(64, dtype=np.uint8).reshape(16, 4)[rows]
+                self.assertEqual(table.take_prefetched(rows).tobytes(), expected.tobytes())
+                self.assertIsNone(table.take_prefetched(rows))
+            finally:
+                table.close()
 
     def test_mismatched_lookahead_and_failed_background_read(self):
         table = PleTable.__new__(PleTable)

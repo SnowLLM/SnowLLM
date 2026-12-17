@@ -6,11 +6,12 @@ import os
 
 import numpy as np
 
-from ...checkpoint.reader import RowTable, host_buffer
+from ...checkpoint.reader import RowReader, RowTable, host_buffer
 
 
-class MappedPleRows:
+class MappedPleRows(RowReader):
     def __init__(self, path, offset, rows, width):
+        super().__init__()
         self.path = str(path)
         base = offset - offset % mmap.ALLOCATIONGRANULARITY
         self.offset = offset - base
@@ -23,6 +24,7 @@ class MappedPleRows:
         self.prefetch.restype = ctypes.c_int
 
     def close(self):
+        super().close()
         self.table = None
         self.mapping.close()
 
@@ -62,8 +64,9 @@ def _row_reader(path, offset, rows, width):
     return RowTable(path, rows, (offset,), (width,))
 
 
-class SplitPleRows:
+class SplitPleRows(RowReader):
     def __init__(self, gguf, name, ranges, width):
+        super().__init__()
         self.gguf, self.name, self.width = gguf, name, width
         self.parts = []
         self.edges = set()
@@ -95,6 +98,7 @@ class SplitPleRows:
         return destination
 
     def close(self):
+        super().close()
         for _, _, reader in self.parts:
             reader.close()
 

@@ -12,6 +12,7 @@ import threading
 import time
 import weakref
 from collections.abc import KeysView, Mapping
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
@@ -194,11 +195,24 @@ class FileReader:
             release_host(scratch + 16 * columns)
 
 
-class RowTable:
+class RowReader:
+    def __init__(self):
+        self._reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="row-read")
+
+    def submit(self, ids):
+        # The caller owns the IDs and must leave them unchanged until completion.
+        return self._reads.submit(self.read, ids)
+
+    def close(self):
+        self._reads.shutdown(wait=True, cancel_futures=True)
+
+
+class RowTable(RowReader):
     def __init__(self, path, rows, offsets, widths, *, merge_gap=0):
         if (rows < 0 or not widths or len(offsets) != len(widths) or any(w <= 0 for w in widths)
                 or any(o < 0 for o in offsets) or merge_gap < 0 or merge_gap % 4096):
             raise SnowLLMError('row tables require nonnegative rows and positive matching columns')
+        super().__init__()
         self.path, self.rows = str(path), rows
         self.offsets, self.widths = tuple(offsets), tuple(widths)
         self.row_bytes, self.merge_gap = sum(widths), merge_gap
@@ -208,6 +222,7 @@ class RowTable:
         self._close = weakref.finalize(self, self.resources.close)
 
     def close(self):
+        super().close()
         with self.lock:
             self._close()
 

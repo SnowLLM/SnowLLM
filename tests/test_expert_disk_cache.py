@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from snowllm.checkpoint import _cache_io
-from snowllm.checkpoint.expert_cache import ExpertDiskCache
+from snowllm.checkpoint.expert_cache import ExpertDiskCache, IQDiskCache
 from snowllm.errors import SnowLLMError
 
 
@@ -28,6 +28,80 @@ def try_lock(path, exclusive, ready, acquired):
             acquired.set()
     finally:
         os.close(fd)
+
+
+class IQDiskCacheTests(unittest.TestCase):
+    def test_iq_space_accounts_for_shared_filesystem_and_existing_records(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            cache = IQDiskCache()
+            for i in range(2):
+                cache.plan(Path(root) / str(i), i, 4, 4096, ['source'])
+            with patch('shutil.disk_usage', return_value=SimpleNamespace(free=40959)):
+                with self.assertRaisesRegex(SnowLLMError, 'insufficient disk space.*40960'):
+                    cache.check_space()
+                path = cache.layers[0][0]
+                path.parent.mkdir(parents=True)
+                path.write_bytes(bytes([0, 3]) + bytes(8190))
+                cache.check_space()
+                path.write_bytes(bytes([0, 3]) + bytes(4094))
+                with self.assertRaisesRegex(SnowLLMError, 'truncated'):
+                    cache.check_space()
+
+    def test_iq_incomplete_write_and_sync_failure_do_not_publish(self):
+        from contextlib import ExitStack
+        import errno
+        with tempfile.TemporaryDirectory() as root, ExitStack() as resources:
+            cache = IQDiskCache()
+            cache.plan(Path(root), 0, 3, 4096, ['source'])
+            file, state = cache.open(0, resources)
+            def pack(ids):
+                for e in ids:
+                    yield bytes([e + 1]) * 4096
+
+            with patch.object(_cache_io, 'pwrite', side_effect=OSError(errno.ENOSPC, 'no space left')):
+                with self.assertRaisesRegex(SnowLLMError, 'no space left'):
+                    cache.complete(0, file, state, pack)
+            self.assertEqual(_cache_io.pread(file.fileno(), 3, 1), bytes(3))
+            with patch('os.fsync', side_effect=OSError('failed sync')):
+                with self.assertRaisesRegex(SnowLLMError, 'failed sync'):
+                    cache.complete(0, file, state, pack)
+            self.assertEqual(_cache_io.pread(file.fileno(), 3, 1), bytes(3))
+            self.assertEqual(cache.ready, 0)
+            cache.complete(0, file, state, pack)
+            self.assertEqual(_cache_io.pread(file.fileno(), 3, 1), bytes([3]) * 3)
+            self.assertEqual(cache.ready, 3)
+            for e in range(3):
+                self.assertEqual(_cache_io.pread(file.fileno(), 4096, (e + 1) * 4096), bytes([e + 1]) * 4096)
+
+    def test_iq_complete_layer_needs_no_write_or_source(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as root, ExitStack() as resources:
+            cache = IQDiskCache()
+            cache.plan(Path(root), 0, 2, 4096, ['source'])
+            path = cache.layers[0][0]
+            path.parent.mkdir(parents=True)
+            path.write_bytes(bytes([0, 3, 3]) + bytes(3 * 4096 - 3))
+            pack = Mock()
+            with patch.object(_cache_io, 'pwrite', side_effect=AssertionError):
+                file, state = cache.open(0, resources)
+                cache.complete(0, file, state, pack)
+            pack.assert_not_called()
+            self.assertEqual((cache.ready, cache.reused), (2, 2))
+
+    def test_iq_cache_identity_and_single_writer(self):
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as root:
+            cache = IQDiskCache()
+            cache.plan(Path(root), 0, 4, 4096, ['source'])
+            other = IQDiskCache()
+            other.plan(Path(root), 0, 4, 4096, ['different'])
+            self.assertNotEqual(cache.layers[0][0], other.layers[0][0])
+            with ExitStack() as resources:
+                cache.open(0, resources)
+                with self.assertRaisesRegex(SnowLLMError, 'lock IQ expert cache'), ExitStack() as again:
+                    cache.open(0, again)
 
 
 class DiskCacheTests(unittest.TestCase):
@@ -70,14 +144,14 @@ class DiskCacheTests(unittest.TestCase):
     def test_partial_write_and_truncation_recover(self):
         cache, record = self.cache()
         data = bytes([47]) * record
-        write = cache._write
+        write = _cache_io.pwrite
         calls = [0]
         def failing(fd, data, offset):
             calls[0] += 1
             if calls[0] == 3:
                 raise OSError('interrupted second disk')
             return write(fd, data, offset)
-        with patch.object(cache, '_write', side_effect=failing):
+        with patch.object(_cache_io, 'pwrite', side_effect=failing):
             with self.assertRaises(OSError):
                 cache.publish(3, 'down', 1, data)
         self.assertIsNone(cache.lookup(3, 'down', 1))
@@ -174,7 +248,7 @@ import os
 import sys
 sys.modules['fcntl'] = None
 os.environ.pop('SNOWLLM_MOE_CACHE_DIRS', None)
-from snowllm.checkpoint.expert_cache import ExpertDiskCache
+from snowllm.checkpoint.expert_cache import ExpertDiskCache, IQDiskCache
 assert ExpertDiskCache.from_env() is None
 os.environ['SNOWLLM_MOE_CACHE_DIRS'] = 'expert-cache'
 cache = ExpertDiskCache.from_env()

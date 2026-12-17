@@ -29,10 +29,11 @@ if os.name == 'nt':
 
 
 @contextlib.contextmanager
-def locked(fd, exclusive):
+def locked(fd, exclusive, *, wait=True):
     if os.name == 'nt':
         handle, overlapped = msvcrt.get_osfhandle(fd), _Overlapped()
-        if not _kernel32.LockFileEx(handle, 2 if exclusive else 0, 0, 1, 0,
+        flags = (2 if exclusive else 0) | (0 if wait else 1)
+        if not _kernel32.LockFileEx(handle, flags, 0, 1, 0,
                                     ctypes.byref(overlapped)):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -42,7 +43,8 @@ def locked(fd, exclusive):
                 raise ctypes.WinError(ctypes.get_last_error())
     else:
         import fcntl
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(fd, flags if wait else flags | fcntl.LOCK_NB)
         try:
             yield
         finally:
@@ -73,3 +75,17 @@ def prepare(fd):
         except OSError as exc:
             if exc.errno not in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
                 raise
+
+
+def write_all(fd, data, offset):
+    while data:
+        count = pwrite(fd, data, offset)
+        if count <= 0:
+            raise OSError('short expert cache write')
+        data, offset = data[count:], offset + count
+
+
+def drop_pages(fd):
+    if hasattr(os, 'POSIX_FADV_DONTNEED'):
+        with contextlib.suppress(OSError):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)

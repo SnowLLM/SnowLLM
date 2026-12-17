@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 
 from ..config import disk_offload_directory
@@ -102,14 +103,6 @@ class ExpertDiskCache:
         return tuple((os.fsencode(path), expert * length, length, at)
                      for path, at, length in bundle['shards'])
 
-    @staticmethod
-    def _write(fd, data, offset):
-        while data:
-            count = _cache_io.pwrite(fd, data, offset)
-            if count <= 0:
-                raise OSError('short expert cache write')
-            data, offset = data[count:], offset + count
-
     def publish(self, layer, role, expert, data):
         bundle = self.bundles[layer, role]
         if not 0 <= expert < bundle['experts'] or len(data) != bundle['record']:
@@ -124,7 +117,7 @@ class ExpertDiskCache:
                     damaged = True
             if damaged:
                 os.ftruncate(index, 0)
-                self._write(index, bytes(bundle['experts']), 0)
+                _cache_io.write_all(index, bytes(bundle['experts']), 0)
                 os.fsync(index)
             for path, at, length in bundle['shards']:
                 fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o600)
@@ -132,14 +125,111 @@ class ExpertDiskCache:
                     if not os.fstat(fd).st_size:
                         _cache_io.prepare(fd)
                     os.ftruncate(fd, length * bundle['experts'])
-                    self._write(fd, data[at:at + length], expert * length)
+                    _cache_io.write_all(fd, data[at:at + length], expert * length)
                     os.fsync(fd)
                 finally:
                     os.close(fd)
             manifest = bundle['index'].with_name('manifest.json')
             if not manifest.exists():
                 manifest.write_bytes(bundle['metadata'])
-            self._write(index, b'\1', expert)
+            _cache_io.write_all(index, b'\1', expert)
             os.fsync(index)
         self.writes += 1
         self.write_bytes += bundle['record']
+
+
+class IQDiskCache:
+    def __init__(self):
+        self.layers = {}
+        self.ready = self.reused = self.capacity = 0
+
+    def plan(self, directory, layer, experts, size, identity):
+        if not 0 < experts < ALIGN:
+            raise SnowLLMError('invalid IQ expert count')
+        key = hashlib.sha256(json.dumps([layer, experts, size, identity]).encode()).hexdigest()
+        path = directory / 'snowllm-iq-v1' / f'layer-{layer:03d}-{key}.bin'
+        self.layers[layer] = path, experts, size
+        self.capacity += ALIGN + experts * size
+
+    @staticmethod
+    def _state(file, path, experts, size):
+        length = os.fstat(file.fileno()).st_size
+        if not length:
+            return bytes(experts)
+        # Byte zero is locked. Only 3 is ready, including in caches with legacy miss counts.
+        state = _cache_io.pread(file.fileno(), experts, 1)
+        if (len(state) != experts or max(state) > 3 or length > ALIGN + size * experts
+                or length < ALIGN + (state.rfind(b'\x03') + 1) * size):
+            raise SnowLLMError(f'invalid or truncated IQ expert cache: {path}')
+        return state
+
+    @staticmethod
+    def _add(pending, path, need):
+        root = path.parent
+        while not root.exists():
+            root = root.parent
+        device = root.stat().st_dev
+        pending[device] = root, pending.get(device, (root, 0))[1] + need
+
+    @staticmethod
+    def _check(root, total):
+        free = shutil.disk_usage(root).free
+        if total > free:
+            raise SnowLLMError(f'IQ expert cache: insufficient disk space on {root}, '
+                               f'need {total} additional bytes, only {free} available')
+
+    def check_space(self):
+        pending = {}
+        for path, experts, size in self.layers.values():
+            try:
+                with path.open('rb', buffering=0) as file:
+                    state = self._state(file, path, experts, size)
+                    need = (experts - state.count(3)) * size
+                    if not os.fstat(file.fileno()).st_size:
+                        need += ALIGN
+            except FileNotFoundError:
+                need = ALIGN + experts * size
+            self._add(pending, path, need)
+        for root, total in pending.values():
+            self._check(root, total)
+
+    def open(self, layer, resources):
+        path, experts, size = self.layers[layer]
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o600)
+            file = resources.enter_context(os.fdopen(fd, 'r+b', buffering=0))
+            resources.enter_context(_cache_io.locked(fd, True, wait=False))
+            if not os.fstat(fd).st_size:
+                _cache_io.prepare(fd)
+                _cache_io.write_all(fd, bytes(ALIGN), 0)
+                os.fsync(fd)
+            state = self._state(file, path, experts, size)
+            ready = state.count(3)
+            self._check(path.parent, (experts - ready) * size)
+            self.reused += ready
+            self.ready += ready
+            return file, state
+        except OSError as exc:
+            raise SnowLLMError(f'cannot open or lock IQ expert cache {path}: {exc}') from exc
+
+    def complete(self, layer, file, state, pack):
+        path, experts, size = self.layers[layer]
+        missing = [i for i, flag in enumerate(state) if flag != 3]
+        if not missing:
+            return
+        fd = file.fileno()
+        try:
+            with contextlib.closing(pack(missing)) as records:
+                for expert, data in zip(missing, records, strict=True):
+                    if len(data) != size:
+                        raise SnowLLMError(f'invalid packed IQ expert size for {path}')
+                    _cache_io.write_all(fd, data, ALIGN + expert * size)
+            # A partial layer must never advertise a record before its payload is durable.
+            os.fsync(fd)
+            _cache_io.write_all(fd, bytes([3]) * experts, 1)
+            os.fsync(fd)
+        except OSError as exc:
+            raise SnowLLMError(f'cannot build IQ expert cache {path}: {exc}') from exc
+        self.ready += len(missing)
+        _cache_io.drop_pages(fd)
