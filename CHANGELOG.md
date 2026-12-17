@@ -3,10 +3,12 @@
 
 ## 0.4.8.dev1 — 2026-12-17
 
-- Run DeepSeek V4.1 Flash 1214 with UD-IQ1_S or UD-IQ1_M, adaptive DSpark and streamed BF16 vision (disk offload). Start with `snowllm b/deepseek-v4.1-flash-1214:ud-iq1-s-dspark-adaptive`.
-  支持 DeepSeek V4.1 Flash 1214 的 UD-IQ1_S 和 UD-IQ1_M，两个预设均启用磁盘卸载、自适应 DSpark 和 BF16 流式视觉。使用 `snowllm b/deepseek-v4.1-flash-1214:ud-iq1-s-dspark-adaptive` 启动模型。
-- Reuse the SSD expert cache across launches of 1214 IQ models. DeepSeek V4.1 Flash now distributes the GPU expert cache across layers automatically. Set `--dsv41-expert-cache-ratio 1` for uniform allocation.
-  1214 IQ 模型可在重启时复用 SSD 专家缓存。DeepSeek V4.1 Flash 默认按层分配显存中的专家缓存，使用 `--dsv41-expert-cache-ratio 1` 可恢复均分。
+- Run DeepSeek V4.1 Flash 1214 with Unsloth’s UD-IQ1_S or UD-IQ1_M GGUF, adaptive DSpark and streamed BF16 vision. (Plan for 192 GiB of system RAM or enable disk offload, preferably with two NVMe SSDs.)
+  支持 Unsloth 发布的 DeepSeek V4.1 Flash 1214 UD-IQ1_S 和 UD-IQ1_M，默认启用自适应 DSpark 和 BF16 流式视觉。（建议配备 192 GiB 系统内存，或开启磁盘卸载。卸载时推荐使用两块 NVMe SSD。）
+- Both presets enable disk offload by default and reuse the expert cache across launches. Reserve up to 108 GiB of extra SSD space for UD-IQ1_S or 126 GiB for UD-IQ1_M.
+  两个预设均默认启用磁盘卸载，再次加载时可复用专家缓存。使用 UD-IQ1_S 时请额外预留最多 108 GiB 的 SSD 空间，UD-IQ1_M 则为 126 GiB。
+- The Web UI now shows how much SSD space to reserve before loading these presets and the planned expert cache size after loading.
+  Web UI 在加载前提示这两个预设需要预留的磁盘空间，加载后显示本次规划的专家缓存容量。
 
 ## 0.4.7 — 2026-12-13
 
