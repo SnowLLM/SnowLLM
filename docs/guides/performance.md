@@ -66,7 +66,9 @@ For DeepSeek V4 or MiniCPM-V 4.7 DSpark recipes with a confidence head, enable i
 snowllm MODEL --dspark-adaptive --dflash-p-min 0
 ```
 
-DeepSeek V4.1 Flash 1214 offers `ud-iq1-s-dspark-adaptive` and `ud-iq1-m-dspark-adaptive`. The draft proposes five tokens per step and the target verifies a prefix of zero to five. The standard DSpark scheduler uses draft confidence and step costs measured at startup, including when IQ experts use the disk cache. Changing the verification length can affect floating-point rounding and alter even greedy output when scores are close. Use `--no-dspark-adaptive` for fixed verification.
+## Disk offload {#disk-offload}
+
+TBD
 
 ## Power limits
 

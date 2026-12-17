@@ -45,14 +45,16 @@ MTP 使用模型内置的预测头，部分模型使用独立的 MTP 助手。DF
 snowllm MODEL --dspark-adaptive --dflash-p-min 0
 ```
 
-DeepSeek V4.1 Flash 1214 的 `ud-iq1-s-dspark-adaptive` 和 `ud-iq1-m-dspark-adaptive` 预设每轮提议 5 个 token，主模型验证其中的前 0 到 5 个。所有放置方式都沿用通用 DSpark 调度器，根据草稿置信度和启动时实测的验证耗时选取前缀。验证长度会影响浮点舍入，候选分数接近时，即使贪心解码也可能产生不同文本。加 `--no-dspark-adaptive` 恢复固定长度。
-
 ### 提示词查找与工具调用草稿 {#speculative-helpers}
 
 - **提示词查找 `--mtp-prompt-lookup`**。在当前请求的提示词、已生成文本或工具返回内容中查找匹配片段，将后续 token 用作草稿。例如编辑文件时，可复用工具返回的原文中不需要修改的部分。这不是 Prefill 的前缀缓存，也不限于 MTP。
 - **工具调用草稿 `--spec-tool-draft`**。根据请求中注册的工具和模型支持的调用格式，提议工具调用的固定结构，例如起始标记或函数名。主模型仍会验证候选 token，开关本身不会执行工具。仅在支持该格式且开启自适应推测解码时生效。
 
 两个开关可以同时使用。是否默认开启取决于配方，显式参数可以覆盖配方设置。
+
+## 磁盘卸载 {#disk-offload}
+
+TBD
 
 ## 功耗限制 {#power-limits}
 

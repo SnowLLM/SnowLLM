@@ -9,23 +9,30 @@
 
 ## MoE 路由专家卸载
 
-SnowLLM 支持将路由专家（routed experts）的权重卸载到磁盘，只在显存中缓存一部分。推理时按需加载专家权重，缓存满时按最近最少使用（LRU）策略，优先换出当前计算不需要且最久未使用的专家。
+MoE 模型每处理一个 token，只会用到每层的一部分路由专家。SnowLLM 可以把这些专家的权重缓存在显存中，命中缓存时直接使用，未命中时再从 SSD 读取。缓存满时，SnowLLM 从当前计算不需要的专家中，优先换出最久未使用的专家（LRU）。
 
 路由专家卸载有两种配置方式。你可以设置显存预算，让 SnowLLM 自动决定卸载量，也可以直接指定每层的显存缓存槽数。
 
 ### 按显存预算自动卸载
 
-启动模型时设置显存预算和允许卸载的专家权重上限。例如，下面的配置将 GPU 预算设为 64 GiB，允许最多 32 GiB 的路由专家权重卸载到磁盘：
+下面的命令将显存预算设为 64 GiB，最多允许将 32 GiB 的路由专家权重卸载到磁盘。
 
 ```bash
 snowllm b/qwen3.8-flash-next:iq4-mtp-adaptive --max-model-len 8192 --max-gpu-mem 64GiB --max-disk-offload 32GiB
 ```
 
-SnowLLM 根据实际显存缺口决定卸载量。服务就绪后，查看 `/health` 中的 `runtime_config.disk_offloaded_weight_bytes`。
+SnowLLM 根据实际显存缺口决定卸载量。如果同时设置了 `--max-host-mem`，会先用主机内存，再用磁盘。
+
+`--max-disk-offload` 限制卸载的权重总量。SSD 上的专家缓存可能更大。服务就绪后，可以在 `/health` 的 `runtime_config` 中查看这两个数值。
+
+| 字段 | 含义 |
+| --- | --- |
+| `disk_offloaded_weight_bytes` | 实际卸载到磁盘的专家权重大小，单位为字节 |
+| `disk_expert_cache_bytes` | 本次加载为专家缓存规划的磁盘空间，单位为字节 |
 
 ### 固定每层的显存缓存槽数
 
-以 Qwen3.8 Flash Next 为例，每层有 512 个路由专家。下面的命令将每层的显存缓存槽数设为 384，可同时缓存 75% 的专家，卸载比例为 25%。
+一个缓存槽可以放下一个专家的权重。以 Qwen3.8 Flash Next 为例，每层有 512 个路由专家。下面的命令为每层保留 384 个槽位，可同时缓存 75% 的专家，卸载比例为 25%。
 
 ```bash
 snowllm b/qwen3.8-flash-next:iq4-mtp-adaptive --disk-offload-gpu-cache-experts 384
@@ -33,31 +40,45 @@ snowllm b/qwen3.8-flash-next:iq4-mtp-adaptive --disk-offload-gpu-cache-experts 3
 
 ### DeepSeek V4.1 Flash 分层缓存 {#v41-expert-cache}
 
-DeepSeek V4.1 Flash 默认按层分配磁盘专家的 GPU 缓存。全长层处理整个 Prefill 分块，回放层只处理末尾窗口。启动时，模型用 `--dsv41-expert-cache-ratio R` 控制每个全长层与每个回放层的目标槽数比。默认值为 `1.2`，即每个全长层的目标容量比每个回放层多 20%。每层的 LRU 独立运行，推理期间容量固定。
+DeepSeek V4.1 Flash 在 Prefill 阶段分两组处理。前一组层处理整个分块，后一组层只处理末尾窗口。提示词较长时，前一组通常会用到更多不同的专家，因此 SnowLLM 默认会为这一组多分配一些缓存槽。
 
-| R | 分配方式 |
-| --- | --- |
-| `1.2` | 模型默认值，目标比例为 6 比 5 |
-| `1.0` | 每层均分 |
-| `0.8` | 每个全长层的目标容量为回放层的 80% |
+`--dsv41-expert-cache-ratio` 只适用于 DeepSeek V4.1 Flash。默认值为 `1.2`，表示前一组每层的目标槽数比后一组多 20%。设为 `1` 可恢复均分。
 
-该选项只接受有限正数，仅适用于 DeepSeek V4.1 Flash。可以使用自动预算，也可以用 `--disk-offload-gpu-cache-experts N` 指定相当于每层 N 槽的总预算。规划器计入每层量化格式、对齐和共享临时区，按整数分配。实际比例受预算、路由 top-k 和专家总数限制。例如磁盘层为 6–29、均分预算为 222 槽时，默认比例下 1214 IQ1_S 的第 6–19 层为 239 槽，1017 VQ 为 238 槽，两者第 20–29 层均为 198 槽。
+以 1214 IQ1_S 为例，将第 6–29 层的路由专家卸载到磁盘，按每层 222 个槽位计算显存预算。下表对比了两种分配方式。
 
-分层适用于同时缓存两组投影的 `all` 模式。若磁盘层只覆盖一段、最大分块不超过回放窗口、无法为较大组的每层增加一槽、原生库不支持分层或分层将超出磁盘卸载上限，规划器会维持均分。所有容量限制仍然生效。可在 `/health` 的 `runtime_config.disk_offload_gpu_cache_by_layer` 中查看实际槽数。
+| 缓存分配 | 第 6–19 层（槽/层） | 第 20–29 层（槽/层） |
+| --- | ---: | ---: |
+| 默认分配（`1.2`） | 239 | 198 |
+| 均分（`1`） | 222 | 222 |
+
+无论是自动卸载还是手动指定槽数，SnowLLM 都会在预算允许的范围内调整每层的槽数。如果卸载的层都属于同一组，则按层均分。加载后，可在 `/health` 的 `runtime_config.disk_offload_gpu_cache_by_layer` 中查看实际分配。
+
+1017 VQ 和 1214 IQ 都支持在磁盘卸载时使用 Decode Graph。生成文本时，可查看 `/health` 中的 `graph_replays` 是否增长。
 
 ### DeepSeek V4.1 Flash 1214 的 SSD 缓存
 
-一块 SSD 即可使用。选择 IQ1_S 或 IQ1_M 并同时卸载两组专家权重时，首次启动会为磁盘层的全部路由专家建立持久化缓存。后续启动复用已有记录，只补齐缺失项。启动日志显示新建和复用的专家数。推理期间无需重新打包。
+[IQ1_S 和 IQ1_M 两个预设](./reference/models#limitations)均标有 **(disk offload)**，默认启用自适应 DSpark 和 BF16 流式视觉头。加载前，点击 Web UI 中「磁盘卸载上限」旁的 **?**，可查看需要额外预留的磁盘空间。
 
-缓存默认保存在 `~/.cache/snowllm/experts/snowllm-iq-v1`。请保留原始 GGUF 文件。更换权重或布局可能产生新的缓存文件。请为磁盘层的全部专家预留空间，GPU 缓存槽数和 `--max-disk-offload` 都不限制缓存文件大小。例如，IQ1_S 的第 6–29 层共需约 62 GiB。空间不足或写入失败时，启动会报错。
+显存中缓存的专家会随请求变化。为了随时换入所需的专家，SnowLLM 会在 SSD 上保存**每个卸载层的全部路由专家权重**，包括当前已缓存在显存中的部分。
 
-1214 IQ 和 1017 VQ 均支持卸载时的 Decode Graph。生成期间可以查看 `/health` 中的 `graph_replays` 是否增长。
+以 96 GiB 显存为例，两个预设都将显存上限设为 97%，主机权重预算设为 10 GiB，磁盘卸载上限设为 128 GiB。下表是自动卸载时的容量估算。
+
+| 预设 | 卸载的专家权重 | 预计专家缓存大小 | 缓存所有层时建议预留 |
+| --- | ---: | ---: | ---: |
+| IQ1_S (disk offload) | 24.2 GiB | 97.5 GiB | 108 GiB |
+| IQ1_M (disk offload) | 43.6 GiB | 118.2 GiB | 126 GiB |
+
+表中的缓存大小不含原始 GGUF 文件，请保留这些文件。流式视觉头还需约 0.9 GiB 的缓存空间。
+
+首次加载耗时较长，因为 SnowLLM 需要将专家权重转换为适合 GPU 计算的格式，并写入 SSD。默认缓存目录为 `~/.cache/snowllm/experts/snowllm-iq-v1`。
+
+再次加载相同权重时，SnowLLM 会复用已有缓存，只补齐缺失的部分。启动日志会显示新建和复用的专家数。磁盘空间不足或写入失败时，SnowLLM 会停止加载并报错。
 
 ### 用多块 SSD 加速专家读取
 
-SnowLLM 支持将路由专家权重卸载到多块 SSD。分配时假设各盘读取速度相同，按缓存目录尽量均分权重，不会根据实际盘速调整比例。
+一块 SSD 即可使用。如果有多块物理 NVMe 盘，在每块盘上各设置一个专家缓存目录，有助于提高并行读取速度。同一块盘上的多个目录共享磁盘带宽。SnowLLM 会尽量均分缓存，不会根据各盘的实际读速调整分配比例。
 
-例如，使用两块 SSD 时，在每块盘上各指定一个缓存目录。启动模型前，设置环境变量 `SNOWLLM_MOE_CACHE_DIRS`，Linux 用冒号分隔路径，Windows 用分号。
+在 Web UI 的 **设置 → 开发者设置 → MoE 专家缓存目录** 中填写路径，保存后卸载所有模型再重新加载。使用命令行时，在启动前设置 `SNOWLLM_MOE_CACHE_DIRS`。Linux 用冒号分隔路径，Windows 用分号。
 
 ::: code-group
 
@@ -71,7 +92,7 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\experts;E:\SnowLLM\experts'
 
 :::
 
-也可以在 Web UI 中设置专家缓存目录。
+更改缓存目录后，已有缓存仍保留在原处。
 
 ### 卸载比例对性能的影响
 
@@ -101,7 +122,7 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\experts;E:\SnowLLM\experts'
 
 ## 多模态视觉头卸载 {#多模态模型的视觉头卸载}
 
-启用视觉头后，可以用 `--vision-placement disk` 将视觉头中的大型投影权重保存在磁盘上。处理图片时，SnowLLM 按需读取这些权重。纯文本请求会跳过这一步。此选项可以单独使用，也可以与 MoE 专家卸载同时启用。
+启用视觉头后，可以用 `--vision-placement disk` 将视觉头中的大型投影权重保存在磁盘上。SnowLLM 只在处理图片时读取这些权重，纯文本请求会跳过这一步。视觉头卸载可以单独使用，也可以和 MoE 专家卸载一起使用。
 
 ```bash
 snowllm b/qwen3.8-flash-next:iq4-mtp-adaptive:vision=bf16 --max-model-len 8192 --vision-placement disk

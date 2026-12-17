@@ -9,23 +9,30 @@ When model weights exceed the available GPU memory, SnowLLM can keep routed expe
 
 ## MoE routed expert offload
 
-SnowLLM can offload routed expert weights to disk and cache a subset in GPU memory. During inference, it loads weights on demand. When the cache is full, it evicts the least recently used (LRU) expert among those the current computation does not need.
+For each token, an MoE model uses only a subset of the routed experts in each layer. SnowLLM caches expert weights in GPU memory and reads from the SSD only on a cache miss. When the cache is full, it evicts the least recently used (LRU) expert among those the current computation does not need.
 
 There are two ways to configure routed expert offload. You can set a GPU memory budget and let SnowLLM determine how much to offload, or specify the number of GPU cache slots per layer.
 
 ### Set a GPU memory budget
 
-Set a GPU memory budget and a ceiling on the expert weights SnowLLM can offload. This example gives the GPU a 64 GiB budget and allows up to 32 GiB of routed expert weights on disk.
+This command sets a GPU memory budget of 64 GiB and lets SnowLLM offload up to 32 GiB of routed expert weights to disk.
 
 ```bash
 snowllm b/qwen3.8-flash-next:iq4-mtp-adaptive --max-model-len 8192 --max-gpu-mem 64GiB --max-disk-offload 32GiB
 ```
 
-SnowLLM chooses how much to offload based on the memory shortfall. Once the server is ready, check `runtime_config.disk_offloaded_weight_bytes` in `/health`.
+SnowLLM offloads enough weights to fit the GPU memory budget. If you also set `--max-host-mem`, SnowLLM uses host memory before offloading to disk.
+
+`--max-disk-offload` limits the amount of expert weights offloaded to disk. The expert cache on the SSD can be larger. Once the server is ready, check both values under `runtime_config` in `/health`.
+
+| Field | Meaning |
+| --- | --- |
+| `disk_offloaded_weight_bytes` | Expert weights offloaded to disk, in bytes |
+| `disk_expert_cache_bytes` | Disk space planned for the expert cache on this load, in bytes |
 
 ### Set the GPU cache slots per layer
 
-For example, Qwen3.8 Flash Next has 512 routed experts per layer. The following command sets 384 GPU cache slots per layer, enough to cache 75% of the experts at a time and offload the remaining 25%.
+Each slot holds the weights of one expert. Qwen3.8 Flash Next has 512 routed experts per layer. With 384 slots per layer, the GPU can cache 75% of the experts at a time, for an offload ratio of 25%.
 
 ```bash
 snowllm b/qwen3.8-flash-next:iq4-mtp-adaptive --disk-offload-gpu-cache-experts 384
@@ -33,31 +40,45 @@ snowllm b/qwen3.8-flash-next:iq4-mtp-adaptive --disk-offload-gpu-cache-experts 3
 
 ### Layer-specific caching for DeepSeek V4.1 Flash {#v41-expert-cache}
 
-DeepSeek V4.1 Flash distributes the GPU cache budget across disk layers by default. Full-length layers process the entire prefill chunk. Replay layers process only the final window. The model uses `--dsv41-expert-cache-ratio R` to set the target number of slots per full-length layer divided by the number per replay layer. The default is `1.2`, targeting 20% more slots per full-length layer. Each layer keeps its own fixed capacity and LRU during inference.
+When prefilling a long prompt, the earlier layers of DeepSeek V4.1 Flash process the entire chunk. The later layers process only the final window. The earlier layers typically use more distinct experts, so SnowLLM gives them a larger share of the GPU cache by default.
 
-| R | Allocation |
-| --- | --- |
-| `1.2` | Model default, targeting six slots for every five |
-| `1.0` | Uniform slots per layer |
-| `0.8` | Each full-length layer targets 80% of the capacity of a replay layer |
+`--dsv41-expert-cache-ratio` applies only to DeepSeek V4.1 Flash. The default value of `1.2` targets 20% more slots per layer in the first group. Set it to `1` to give each layer the same number of slots.
 
-This option accepts positive finite values on DeepSeek V4.1 Flash only. The total budget can be calculated automatically or set with `--disk-offload-gpu-cache-experts N` to the equivalent of N slots per layer. The planner accounts for quantization, alignment and shared temporary storage. Integer slots, the available budget, router top-k and expert count constrain the actual ratio. With layers 6–29 on disk and a budget of 222 slots per layer, the default gives layers 6–19 239 slots each on 1214 IQ1_S and 238 on 1017 VQ. Layers 20–29 get 198 slots each on both models.
+For example, suppose you offload the routed experts in layers 6–29 of 1214 IQ1_S with a GPU cache budget of 222 slots per layer. Here is how SnowLLM divides that budget.
 
-Redistribution applies in `all` mode, which caches both projections. Capacities stay uniform if only one group uses disk, the maximum chunk fits in the replay window or the budget cannot add one slot per layer in the favored group. The planner also keeps uniform capacities with older native libraries or when the split would exceed the disk ceiling. All memory limits still apply. Check `runtime_config.disk_offload_gpu_cache_by_layer` in `/health` for the actual allocation.
+| Allocation | Slots per layer, layers 6–19 | Slots per layer, layers 20–29 |
+| --- | ---: | ---: |
+| Default (`1.2`) | 239 | 198 |
+| Uniform (`1`) | 222 | 222 |
+
+SnowLLM adjusts the allocation within the available budget whether it sizes the cache automatically or you specify a slot count. If all offloaded layers belong to the same group, each gets the same number of slots. Check `runtime_config.disk_offload_gpu_cache_by_layer` in `/health` after loading.
+
+Both 1017 VQ and 1214 IQ support decode graphs with disk offload. Check whether `graph_replays` in `/health` increases during generation.
 
 ### SSD cache for DeepSeek V4.1 Flash 1214
 
-One SSD is sufficient. With IQ1_S or IQ1_M and both expert projections offloaded, the first launch builds a persistent cache of every routed expert in the disk-backed layers. Later launches reuse completed records and fill gaps. The startup log reports how many experts were built and reused. Inference requires no repacking.
+The [IQ1_S and IQ1_M presets](./reference/models#limitations) both carry the **(disk offload)** label and enable adaptive DSpark and streamed BF16 vision by default. Before loading a model in the Web UI, click **?** next to **Disk offload limit** to see how much extra space to reserve.
 
-The default directory is `~/.cache/snowllm/experts/snowllm-iq-v1`. Keep the original GGUF files. Changing the weights or layout can create new cache files. Allow space for all experts in the disk-backed layers, regardless of GPU slot count or `--max-disk-offload`. For example, layers 6–29 of IQ1_S need about 62 GiB. Startup stops on insufficient space or write errors.
+The set of experts in GPU memory changes as requests arrive. To let the GPU load any expert on demand, SnowLLM keeps a copy of **all routed experts in each offloaded layer** on the SSD. The cache includes experts that are currently in GPU memory.
 
-Both 1214 IQ and 1017 VQ support decode graphs with disk offload. Check whether `graph_replays` in `/health` increases during generation.
+The table shows estimated disk usage with automatic offload on a 96 GiB GPU. Both presets set the GPU memory limit to 97%, the host weight budget to 10 GiB and the disk offload limit to 128 GiB.
+
+| Preset | Expert weights offloaded | Estimated expert cache size | Space to reserve for all layers |
+| --- | ---: | ---: | ---: |
+| IQ1_S (disk offload) | 24.2 GiB | 97.5 GiB | 108 GiB |
+| IQ1_M (disk offload) | 43.6 GiB | 118.2 GiB | 126 GiB |
+
+These figures exclude the original model files. Streamed vision needs about 0.9 GiB of additional cache space. Keep the original GGUF files.
+
+The first load takes longer because SnowLLM converts the expert weights to a format the GPU can use directly. It stores them in `~/.cache/snowllm/experts/snowllm-iq-v1` by default.
+
+When you load the same weights again, SnowLLM reuses the cache and fills in any missing entries. The startup log shows how many experts SnowLLM cached and how many it reused. If the SSD runs out of space or a write fails, loading stops with an error.
 
 ### Use multiple SSDs for faster expert reads
 
-SnowLLM can offload routed expert weights across multiple SSDs. It assumes equal read speeds and distributes weights as evenly as possible across cache directories, without adjusting the split for actual drive speeds.
+One SSD is sufficient. If you have multiple physical NVMe drives, setting one expert cache directory per drive can speed up parallel reads. Multiple directories on the same drive share its bandwidth. SnowLLM distributes the cache as evenly as possible across directories without adjusting for drive speed.
 
-For example, with two SSDs, specify one cache directory on each drive. Set `SNOWLLM_MOE_CACHE_DIRS` before starting the model. Separate paths with a colon on Linux or a semicolon on Windows.
+In the Web UI, enter the paths under **Settings → Developer settings → MoE expert cache directories**. Save, then unload all models and reload. On the command line, set `SNOWLLM_MOE_CACHE_DIRS` before starting the model. Separate paths with a colon on Linux or a semicolon on Windows.
 
 ::: code-group
 
@@ -71,7 +92,7 @@ $env:SNOWLLM_MOE_CACHE_DIRS = 'D:\SnowLLM\experts;E:\SnowLLM\experts'
 
 :::
 
-You can also set the expert cache directories in the Web UI.
+If you change directories, existing cache files stay in their original location.
 
 ### How the offload ratio affects performance
 
