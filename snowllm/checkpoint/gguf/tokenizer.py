@@ -190,7 +190,7 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
     if g.get("tokenizer.ggml.pre") == "qwen4":
         from ..tokenizer.qwen4 import Qwen4Tokenizer
         cls = Qwen4Tokenizer
-    elif g.get("{arch}.variant") == "v41_flash":
+    elif g.arch == "deepseek41" or g.get("{arch}.variant") == "v41_flash":
         from ..tokenizer.deepseek_v41 import DeepSeekV41Tokenizer
         cls = DeepSeekV41Tokenizer
     tok = cls(
@@ -204,6 +204,8 @@ def build(g: GGUF) -> "PreTrainedTokenizerFast":
         clean_up_tokenization_spaces=False,
         **extras,
     )
+    if g.arch == "deepseek41":
+        tok.literal_inputs = True
     if g.get("tokenizer.ggml.model") == "gemma4":
         tok.reasoning_tags = ("<|channel>thought\n", "<channel|>")
     return tok
@@ -218,7 +220,7 @@ IMAGE_TOKEN = "<|image_pad|>"
 def image_token_id(g: GGUF) -> int | None:
     tokens = g.need("tokenizer.ggml.tokens")
     marker = {"inkling2_loop": "<|unused_200054|>", "glm5-next": "<|image|>", "gemma4": "<|image|>"}.get(g.arch, IMAGE_TOKEN)
-    if g.arch == "deepseek4" and g.get("{arch}.variant") == "v41_flash":
+    if g.arch == "deepseek41" or (g.arch == "deepseek4" and g.get("{arch}.variant") == "v41_flash"):
         marker = "<｜deepseek_image｜>"
     try:
         return tokens.index(marker)

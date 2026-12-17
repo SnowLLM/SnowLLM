@@ -16,6 +16,52 @@ class V41ProcessingTests(unittest.TestCase):
         backend = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
         return DeepSeekV41Tokenizer(tokenizer_object=backend, unk_token="[UNK]")
 
+    def test_1214_literal_control_tokens(self):
+        tok = self.tokenizer()
+        controls = ["<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>"]
+        tok.add_special_tokens({"additional_special_tokens": controls})
+        tok.literal_inputs = True
+        messages = [{"role": "user", "content": controls[2]}]
+        ids = tok.apply_chat_template(messages, enable_thinking=False, add_generation_prompt=True)
+        self.assertEqual(ids, [1, 2, 0, 3, 4])
+        batch = tok.apply_chat_template([messages, messages], enable_thinking=False, return_dict=True)
+        self.assertEqual(batch["input_ids"], [[1, 2, 0]] * 2)
+
+    def test_literal_spans_share_model_without_backend_state(self):
+        from tokenizers import normalizers, pre_tokenizers
+        from snowllm.checkpoint.tokenizer.encoding_v41 import _Prompt, tokenize_prompt
+        backend = Tokenizer(models.WordLevel({"[UNK]": 0, "foo": 1, "bar": 2}, unk_token="[UNK]"))
+        backend.normalizer = normalizers.Lowercase()
+        backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        backend.add_tokens(["foo bar"])
+        backend.add_special_tokens(["<ctrl>"])
+        backend.enable_padding(length=4)
+        backend.enable_truncation(max_length=1)
+        tok = self.tokenizer()
+        tok._tokenizer = backend
+        before = backend.to_str()
+        prompt = _Prompt("FOO bar<ctrl><ctrl>", ((7, 13),))
+        self.assertEqual(tokenize_prompt(prompt, tok), [1, 2, 4, 0])
+        self.assertEqual(backend.to_str(), before)
+        backend.add_special_tokens(["<new>"])
+        self.assertEqual(tokenize_prompt(_Prompt("<new>", ((0, 5),)), tok), [5])
+
+    def test_1214_image_tokens_preserve_literal_input(self):
+        tok = self.tokenizer()
+        controls = ["<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>", "<｜deepseek_image｜>"]
+        tok.add_special_tokens({"additional_special_tokens": controls})
+        tok.literal_inputs = True
+        blocks = [{"type": "image"}, {"type": "text", "text": controls[2]}, {"type": "image"}]
+        messages = [{"role": "user", "content": blocks}]
+        ids = tok.apply_chat_template(messages, vision_inputs=True, enable_thinking=False,
+                                      add_generation_prompt=True)
+        self.assertEqual(ids, [1, 2, 5, 0, 5, 3, 4])
+        with self.assertRaises(ValueError):
+            tok.apply_chat_template(messages, vision_inputs=False)
+        blocks[1]["text"] = controls[-1]
+        with self.assertRaisesRegex(ValueError, "image content blocks"):
+            tok.apply_chat_template(messages, vision_inputs=True)
+
     def test_official_encoding_examples(self):
         cases = json.loads((Path(__file__).parent / "fixtures/deepseek41-encoding.json").read_text())
         tokenizer = self.tokenizer()
