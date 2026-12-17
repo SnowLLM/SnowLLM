@@ -200,32 +200,29 @@ class RecipeCompatibilityTests(unittest.TestCase):
         })
         presets = [r for r in presets if r.raw['model_id'] != 'minicpm5-15b-a2.5b']
         model = 'b/deepseek-v4.1-flash-1214'
-        self.assertIs(recipes.find(model, book), recipes.find(f'{model}:ud-iq1-m-none', book))
-        for size, total in [('m', 250404355421), ('s', 232979612925)]:
-            base = recipes.find(f'{model}:ud-iq1-{size}-none', book)
-            fixed = recipes.find(f'{model}:ud-iq1-{size}-dspark', book)
-            self.assertEqual(base.dir, f'DeepSeek-V4.1-Flash-1214-UD-IQ1_{size.upper()}')
-            self.assertEqual(fixed.dir, base.dir)
-            self.assertEqual(base.defaults, {'max_num_seqs': 1, 'max_disk_mem_gib': 128})
-            self.assertEqual(fixed.defaults, {
-                **base.defaults, 'dflash': '@model/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf',
+        rows = [r for r in presets if r.raw['model_id'] == model[2:]]
+        self.assertEqual({r.precision for r in rows}, {'UD-IQ1_S', 'UD-IQ1_M'})
+        self.assertEqual(len(rows), 2)
+        self.assertIs(recipes.find(model, book), recipes.find(f'{model}:ud-iq1-m-dspark-adaptive', book))
+        for size, total in [('m', 258910637373), ('s', 241485894877)]:
+            preset = recipes.find(f'{model}:ud-iq1-{size}-dspark-adaptive', book)
+            self.assertEqual(preset.dir, f'DeepSeek-V4.1-Flash-1214-UD-IQ1_{size.upper()}')
+            self.assertEqual(preset.defaults, {
+                'max_num_seqs': 1, 'max_disk_mem_gib': 128, 'max_gpu_mem_util': 0.97,
+                'max_host_mem_gib': 10, 'dspark_adaptive': True,
+                'dflash': '@model/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf',
             })
-            self.assertEqual((base.bytes, fixed.bytes), (total, total + 8506281952))
-            adaptive = recipes.find(f'{model}:ud-iq1-{size}-dspark-adaptive', book)
-            self.assertEqual(adaptive.defaults, {**fixed.defaults, 'dspark_adaptive': True})
-            self.assertEqual((adaptive.dir, adaptive.bytes), (fixed.dir, fixed.bytes))
-            self.assertEqual(recipes.source_digest(adaptive), recipes.source_digest(fixed))
-            self.assertEqual(adaptive.raw['parameters']['dspark_adaptive']['values'], [False, True])
-            presets.remove(adaptive)
-            for preset in (base, fixed, adaptive):
-                self.assertEqual(preset.requires, '0.4.8.dev1')
-                with patch.object(recipes, '__version__', '0.4.7'):
-                    self.assertFalse(preset.servable)
-                image = recipes.with_vision(preset, 'bf16')
-                self.assertEqual(image.bytes - preset.bytes, 972208288)
-                self.assertEqual(image.raw['vision_file'], 'vision/mmproj-BF16.gguf')
-                self.assertEqual(image.raw['modalities'], ['text', 'image'])
-            presets.remove(fixed)
+            self.assertEqual(preset.requires, '0.4.8.dev1')
+            with patch.object(recipes, '__version__', '0.4.7'):
+                self.assertFalse(preset.servable)
+            self.assertIn('(disk offload)', preset.summary)
+            self.assertGreater(preset.raw['expert_cache_bytes'], 100 * 2**30)
+            self.assertEqual(preset.bytes, total + 972208288)
+            self.assertEqual(preset.raw['vision_file'], 'mmproj-BF16.gguf')
+            self.assertEqual(preset.raw['modalities'], ['text', 'image'])
+            self.assertEqual(recipes.with_vision(preset, 'none').bytes, total)
+            self.assertEqual(preset.raw['parameters']['dspark_adaptive']['values'], [False, True])
+            presets.remove(preset)
         self.assertEqual(len(presets), 34)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:

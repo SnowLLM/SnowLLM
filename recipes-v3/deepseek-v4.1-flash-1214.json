@@ -8,56 +8,12 @@
   "serve_as": "DeepSeek-V4.1-Flash-1214",
   "recommended": {
     "mode": "fixed",
-    "preset": "ud-iq1-m-none"
+    "preset": "ud-iq1-m-dspark-adaptive"
   },
   "presets": {
-    "ud-iq1-m-none": {
-      "summary": "DeepSeek-V4.1-Flash-1214 text inference with UD-IQ1_M and SSD expert offload.",
-      "note": "The V4.1 runner accepts one request at a time, so max_num_seqs changes from 4 to 1. On 96 GiB GPUs the 123.14 GiB of routed experts alone exceed VRAM. Enable disk offload (disabled by default) with a 128 GiB limit to cover the packed experts. Keep all five files on SSD, including the shared 103 GiB Engram table, and reserve SSD space for all experts in disk-backed layers. When both expert projections are offloaded, startup packs missing IQ records and reuses completed ones. Insufficient space or a write failure stops startup.",
-      "variant": "ud-iq1-m",
-      "draft": "none",
-      "draft_params": {},
-      "inference": {
-        "max_num_seqs": 1,
-        "max_disk_mem_gib": 128
-      }
-    },
-    "ud-iq1-m-dspark": {
-      "summary": "UD-IQ1_M with the 1214 BF16 DSpark draft and SSD expert offload.",
-      "note": "The V4.1 runner accepts one request at a time, so max_num_seqs changes from 4 to 1. On 96 GiB GPUs the 123.14 GiB of routed experts alone exceed VRAM. Enable disk offload (disabled by default) with a 128 GiB limit to cover the packed experts. Keep all five files on SSD, including the shared 103 GiB Engram table, and reserve SSD space for all experts in disk-backed layers. When both expert projections are offloaded, startup packs missing IQ records and reuses completed ones. Insufficient space or a write failure stops startup. Enable the separate BF16 DSpark checkpoint in place of the default disabled draft for speculative decoding. Its MXFP4 experts stay compressed on the GPU. Select vision=bf16 to stream vision projections from disk.",
-      "variant": "ud-iq1-m",
-      "draft": "dspark",
-      "draft_params": {},
-      "inference": {
-        "max_num_seqs": 1,
-        "max_disk_mem_gib": 128
-      }
-    },
-    "ud-iq1-s-none": {
-      "summary": "DeepSeek-V4.1-Flash-1214 text inference with UD-IQ1_S and SSD expert offload.",
-      "note": "The V4.1 runner accepts one request at a time, so max_num_seqs changes from 4 to 1. On 96 GiB GPUs the 107.31 GiB of routed experts alone exceed VRAM. Enable disk offload (disabled by default) with a 128 GiB limit to cover the packed experts. Keep all five files on SSD, including the shared 103 GiB Engram table, and reserve SSD space for all experts in disk-backed layers. When both expert projections are offloaded, startup packs missing IQ records and reuses completed ones. Insufficient space or a write failure stops startup.",
-      "variant": "ud-iq1-s",
-      "draft": "none",
-      "draft_params": {},
-      "inference": {
-        "max_num_seqs": 1,
-        "max_disk_mem_gib": 128
-      }
-    },
-    "ud-iq1-s-dspark": {
-      "summary": "UD-IQ1_S with the 1214 BF16 DSpark draft and SSD expert offload.",
-      "note": "The V4.1 runner accepts one request at a time, so max_num_seqs changes from 4 to 1. On 96 GiB GPUs the 107.31 GiB of routed experts alone exceed VRAM. Enable disk offload (disabled by default) with a 128 GiB limit to cover the packed experts. Keep all five files on SSD, including the shared 103 GiB Engram table, and reserve SSD space for all experts in disk-backed layers. When both expert projections are offloaded, startup packs missing IQ records and reuses completed ones. Insufficient space or a write failure stops startup. Enable the separate BF16 DSpark checkpoint in place of the default disabled draft for speculative decoding. Its MXFP4 experts stay compressed on the GPU. Select vision=bf16 to stream vision projections from disk.",
-      "variant": "ud-iq1-s",
-      "draft": "dspark",
-      "draft_params": {},
-      "inference": {
-        "max_num_seqs": 1,
-        "max_disk_mem_gib": 128
-      }
-    },
     "ud-iq1-m-dspark-adaptive": {
-      "summary": "UD-IQ1_M with adaptive verification of the 1214 BF16 DSpark draft and SSD expert offload.",
-      "note": "The V4.1 runner accepts one request at a time, so max_num_seqs changes from 4 to 1. On 96 GiB GPUs the 123.14 GiB of routed experts alone exceed VRAM. Enable disk offload (disabled by default) with a 128 GiB limit to cover the packed experts. Keep all five files on SSD, including the shared 103 GiB Engram table, and reserve SSD space for all experts in disk-backed layers. When both expert projections are offloaded, startup packs missing IQ records and reuses completed ones. Insufficient space or a write failure stops startup. Enable the separate BF16 DSpark checkpoint in place of the default disabled draft for speculative decoding. Its MXFP4 experts stay compressed on the GPU. Select vision=bf16 to stream vision projections from disk. This opt-in preset enables dspark_adaptive (default false) for requests with variable draft acceptance. Checking all five proposals can waste expert reads after an early mismatch. The standard DSpark scheduler uses draft confidence and step costs measured at startup. Use --no-dspark-adaptive for fixed verification.",
+      "summary": "UD-IQ1_M with adaptive DSpark and streamed BF16 vision (disk offload).",
+      "note": "Allow up to 126 GiB of extra SSD space for GPU-ready experts and about 0.9 GiB for streamed vision. On a 96 GiB GPU, the 125.8 GiB of routed experts exceed VRAM. This preset enables disk offload with a 128 GiB weight limit and host offload with a 10 GiB budget, both disabled by default. The reference plan uses 9.69 GiB of host weights, 118.2 GiB of expert cache and about 92.6 GiB of GPU memory. The GPU limit increases from 90% to 97% to fit this placement. Leave additional RAM for the process and OS. V4.1 supports one concurrent request, so the default of four is reduced to one. Adaptive DSpark replaces standard decoding and uses startup measurements to choose how many draft tokens to verify. The BF16 vision head uses automatic disk streaming. Add :vision=none to omit it.",
       "variant": "ud-iq1-m",
       "draft": "dspark",
       "draft_params": {
@@ -65,12 +21,14 @@
       },
       "inference": {
         "max_num_seqs": 1,
-        "max_disk_mem_gib": 128
+        "max_disk_mem_gib": 128,
+        "max_gpu_mem_util": 0.97,
+        "max_host_mem_gib": 10
       }
     },
     "ud-iq1-s-dspark-adaptive": {
-      "summary": "UD-IQ1_S with adaptive verification of the 1214 BF16 DSpark draft and SSD expert offload.",
-      "note": "The V4.1 runner accepts one request at a time, so max_num_seqs changes from 4 to 1. On 96 GiB GPUs the 107.31 GiB of routed experts alone exceed VRAM. Enable disk offload (disabled by default) with a 128 GiB limit to cover the packed experts. Keep all five files on SSD, including the shared 103 GiB Engram table, and reserve SSD space for all experts in disk-backed layers. When both expert projections are offloaded, startup packs missing IQ records and reuses completed ones. Insufficient space or a write failure stops startup. Enable the separate BF16 DSpark checkpoint in place of the default disabled draft for speculative decoding. Its MXFP4 experts stay compressed on the GPU. Select vision=bf16 to stream vision projections from disk. This opt-in preset enables dspark_adaptive (default false) for requests with variable draft acceptance. Checking all five proposals can waste expert reads after an early mismatch. The standard DSpark scheduler uses draft confidence and step costs measured at startup. Use --no-dspark-adaptive for fixed verification.",
+      "summary": "UD-IQ1_S with adaptive DSpark and streamed BF16 vision (disk offload).",
+      "note": "Allow up to 108 GiB of extra SSD space for GPU-ready experts and about 0.9 GiB for streamed vision. On a 96 GiB GPU, the 107.3 GiB of routed experts exceed VRAM. This preset enables disk offload with a 128 GiB weight limit and host offload with a 10 GiB budget, both disabled by default. The reference plan uses 9.79 GiB of host weights, 97.5 GiB of expert cache and about 92.7 GiB of GPU memory. The GPU limit increases from 90% to 97% to fit this placement. Leave additional RAM for the process and OS. V4.1 supports one concurrent request, so the default of four is reduced to one. Adaptive DSpark replaces standard decoding and uses startup measurements to choose how many draft tokens to verify. The BF16 vision head uses automatic disk streaming. Add :vision=none to omit it.",
       "variant": "ud-iq1-s",
       "draft": "dspark",
       "draft_params": {
@@ -78,7 +36,9 @@
       },
       "inference": {
         "max_num_seqs": 1,
-        "max_disk_mem_gib": 128
+        "max_disk_mem_gib": 128,
+        "max_gpu_mem_util": 0.97,
+        "max_host_mem_gib": 10
       }
     }
   },
@@ -92,41 +52,47 @@
       "precision": "UD-IQ1_M",
       "dir": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
       "modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "source": "gguf",
       "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
       "include": [
-        "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-0000?-of-00005.gguf"
+        "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-0000?-of-00005.gguf",
+        "mmproj-BF16.gguf"
       ],
       "download_bytes": {
-        "none": 250404355421,
-        "dspark": 258910637373
+        "none": 251376563709,
+        "dspark": 259882845661
       },
       "specs": [
         "dspark"
       ],
-      "default_vision_head": "none"
+      "default_vision_head": "BF16",
+      "expert_cache_bytes": 135046266880
     },
     "ud-iq1-s": {
       "precision": "UD-IQ1_S",
       "dir": "DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
       "modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "source": "gguf",
       "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
       "include": [
-        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-0000?-of-00005.gguf"
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-0000?-of-00005.gguf",
+        "mmproj-BF16.gguf"
       ],
       "download_bytes": {
-        "none": 232979612925,
-        "dspark": 241485894877
+        "none": 233951821213,
+        "dspark": 242458103165
       },
       "specs": [
         "dspark"
       ],
-      "default_vision_head": "none"
+      "default_vision_head": "BF16",
+      "expert_cache_bytes": 115228180480
     }
   },
   "specs": {

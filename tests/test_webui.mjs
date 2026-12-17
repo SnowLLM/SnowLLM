@@ -586,3 +586,29 @@ test('missing recipe files prompt before a batch load and download the selected 
   await assert.rejects(context.submitLoad(batch), /Local weights only/);
   assert.equal(requests.length, 2);
 });
+
+test('disk presets warn before selection and show the cache size for the selected precision', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const recipe = JSON.parse(await readFile(new URL('../recipes-v3/deepseek-v4.1-flash-1214.json', import.meta.url)));
+  const rows = Object.entries(recipe.presets).map(([id, preset]) => ({
+    model_id: recipe.id, model: recipe.model, preset: id, id, spec: preset.draft,
+    ...recipe.variants[preset.variant], defaults: preset.inference,
+  }));
+  for (const lang of ['en', 'zh_CN']) {
+    const pack = JSON.parse(await readFile(new URL('../snowllm/daemon/static/locales/' + lang + '.json', import.meta.url)));
+    const context = vm.createContext({weightRevision: () => '',
+      t: (key, ...args) => (pack[key] ?? key).replace(/\{(\d+)\}/g, (_, i) => args[i])});
+    vm.runInContext(app.slice(app.indexOf('function modelChoices('), app.indexOf('function precisionRows(')), context);
+    vm.runInContext(app.slice(app.indexOf('function diskOffloadHelp('), app.indexOf('function specCaption(')), context);
+    assert.equal(context.modelChoices(rows)[0].choices.length, 2);
+    for (const row of rows) {
+      assert.match(context.presetName(row), /\(disk offload\)/);
+      assert.doesNotMatch(context.presetName({...row, defaults: {max_disk_mem_gib: 0}}), /disk offload/);
+      const help = context.diskOffloadHelp(row);
+      assert.match(help, row.precision === 'UD-IQ1_M' ? /126 GiB/ : /108 GiB/);
+      assert.match(help, /NVMe/);
+      assert.match(help, /GPU/);
+    }
+    assert.doesNotMatch(context.diskOffloadHelp(null), /NaN|undefined|128 GiB/);
+  }
+});
