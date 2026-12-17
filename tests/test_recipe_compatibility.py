@@ -199,6 +199,33 @@ class RecipeCompatibilityTests(unittest.TestCase):
             'q4-k-m-dspark-adaptive': {'dflash': '@model/dspark', 'dspark_adaptive': True},
         })
         presets = [r for r in presets if r.raw['model_id'] != 'minicpm5-15b-a2.5b']
+        model = 'b/deepseek-v4.1-flash-1214'
+        self.assertIs(recipes.find(model, book), recipes.find(f'{model}:ud-iq1-m-none', book))
+        for size, total in [('m', 250404355421), ('s', 232979612925)]:
+            base = recipes.find(f'{model}:ud-iq1-{size}-none', book)
+            fixed = recipes.find(f'{model}:ud-iq1-{size}-dspark', book)
+            self.assertEqual(base.dir, f'DeepSeek-V4.1-Flash-1214-UD-IQ1_{size.upper()}')
+            self.assertEqual(fixed.dir, base.dir)
+            self.assertEqual(base.defaults, {'max_num_seqs': 1, 'max_disk_mem_gib': 128})
+            self.assertEqual(fixed.defaults, {
+                **base.defaults, 'dflash': '@model/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf',
+            })
+            self.assertEqual((base.bytes, fixed.bytes), (total, total + 8506281952))
+            adaptive = recipes.find(f'{model}:ud-iq1-{size}-dspark-adaptive', book)
+            self.assertEqual(adaptive.defaults, {**fixed.defaults, 'dspark_adaptive': True})
+            self.assertEqual((adaptive.dir, adaptive.bytes), (fixed.dir, fixed.bytes))
+            self.assertEqual(recipes.source_digest(adaptive), recipes.source_digest(fixed))
+            self.assertEqual(adaptive.raw['parameters']['dspark_adaptive']['values'], [False, True])
+            presets.remove(adaptive)
+            for preset in (base, fixed, adaptive):
+                self.assertEqual(preset.requires, '0.4.8.dev1')
+                with patch.object(recipes, '__version__', '0.4.7'):
+                    self.assertFalse(preset.servable)
+                image = recipes.with_vision(preset, 'bf16')
+                self.assertEqual(image.bytes - preset.bytes, 972208288)
+                self.assertEqual(image.raw['vision_file'], 'vision/mmproj-BF16.gguf')
+                self.assertEqual(image.raw['modalities'], ['text', 'image'])
+            presets.remove(fixed)
         self.assertEqual(len(presets), 34)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:

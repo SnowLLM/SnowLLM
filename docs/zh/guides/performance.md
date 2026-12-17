@@ -37,13 +37,15 @@ MTP 使用模型内置的预测头，部分模型使用独立的 MTP 助手。DF
 | --- | --- | --- |
 | MTP | `--mtp-adaptive` | 根据近期草稿的接受情况增减提议长度。`--num-spec` 设上限。 |
 | DFlash / DFlash2 | `--dflash-adaptive` | 根据验证反馈调整每轮送给主模型的草稿长度。`--dflash-block` 设上限。Inkling 的 DSpark 也用这个开关。 |
-| 带置信度头的 DSpark | `--dspark-adaptive --dflash-p-min 0` | 结合草稿置信度和启动时测得的验证耗时，选择值得送去验证的草稿前缀。`--dflash-block` 限制草稿块大小。 |
+| 带置信度头的 DSpark | `--dspark-adaptive --dflash-p-min 0` | 结合草稿置信度和实测耗时，选择值得送去验证的草稿前缀。`--dflash-block` 限制草稿块大小。 |
 
 带置信度头的 DeepSeek V4 或 MiniCPM-V 4.7 DSpark 可这样开启：
 
 ```sh
 snowllm MODEL --dspark-adaptive --dflash-p-min 0
 ```
+
+DeepSeek V4.1 Flash 1214 的 `ud-iq1-s-dspark-adaptive` 和 `ud-iq1-m-dspark-adaptive` 预设每轮提议 5 个 token，主模型验证其中的前 0 到 5 个。所有放置方式都沿用通用 DSpark 调度器，根据草稿置信度和启动时实测的验证耗时选取前缀。验证长度会影响浮点舍入，候选分数接近时，即使贪心解码也可能产生不同文本。加 `--no-dspark-adaptive` 恢复固定长度。
 
 ### 提示词查找与工具调用草稿 {#speculative-helpers}
 

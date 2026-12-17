@@ -53,7 +53,8 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | `--offload-ratio` | Unset | Host-resident fraction of total final weight bytes, from 0 to 1. Enable offload with `--device-map auto`. Placement rounds to supported weight groups/layers. |
 | `--host-offload` | Legacy | Move at least SIZE of model weights to host memory, e.g. `8GiB`, rounded to weight groups. Independent of disk savings; `0` disables host offload. Alternative to `--offload-ratio` or a fixed `--device-map`. |
 | `--max-disk-offload` | Unset | Maximum expert weights automatically offloaded to disk; does not limit cache file sizes. |
-| `--disk-offload-gpu-cache-experts` | `0` | Keep N routed expert slots in each eligible MoE layer. Use at least the router top-k. The native disk proxy supports decode graphs with dynamic expert routing. |
+| `--disk-offload-gpu-cache-experts` | `0` | GPU cache budget in routed expert slots per eligible layer. DeepSeek V4.1 Flash redistributes this budget across disk layers by default. Use at least the router top-k. The native disk proxy supports decode graphs with dynamic expert routing. |
+| `--dsv41-expert-cache-ratio` | `1.2` | DeepSeek V4.1 Flash only. Target expert slots per full-length layer divided by slots per replay layer. Use a positive finite number or `1.0` for uniform allocation. |
 | `--moe-cache-mode` | `all` | Cache gate/up and down together (`all`), only down (`down`), or select by GPU budget (`auto`). VQ stores all three matrices together and supports `all` and `auto`. |
 | `--prefix-memory-ratio` | `0.08` | Prefix snapshot memory budget as a fraction of base cache memory. |
 | `--num-kv-blocks` | Unset | Set the KV cache block count manually. |

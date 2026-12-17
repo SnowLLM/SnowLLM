@@ -100,7 +100,7 @@ snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 snowllm MODEL --device-map '*=gpu,head=host,experts=disk' --max-host-mem 16GiB --max-disk-offload 32GiB
 ```
 
-未指定的权重默认在 GPU。`head=host` 将输出层放到主机，`experts=disk` 允许从磁盘按需换入路由专家。给出磁盘上限时按实际缺口计算 GPU 缓存槽位；单独将专家显式映射到磁盘时，默认每层保留路由 top-k 个 GPU 槽位。可用 `--disk-offload-gpu-cache-experts N` 固定每层 GPU 缓存数量。所有已配置的容量上限仍生效。
+未指定的权重默认在 GPU。`head=host` 将输出层放到主机，`experts=disk` 允许从磁盘按需换入路由专家。给出磁盘上限时按实际缺口计算 GPU 缓存槽位；单独将专家显式映射到磁盘时，默认每层保留路由 top-k 个 GPU 槽位。可用 `--disk-offload-gpu-cache-experts N` 设置每层 GPU 缓存预算。DeepSeek V4.1 Flash 默认[按层重新分配](../disk-offload#v41-expert-cache)，可用 `--dsv41-expert-cache-ratio 1.0` 恢复均分。所有已配置的容量上限仍生效。
 
 ### 按层放置权重 {#layer-placement}
 

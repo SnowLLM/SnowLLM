@@ -53,7 +53,8 @@ snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block
 | `--offload-ratio` | 未设置 | 最终权重总字节数中驻留主机内存的比例，取值 0–1。通过 `--device-map auto` 开启卸载，实际比例按可放置的权重分组和层取整。 |
 | `--host-offload` | 兼容参数 | 将至少指定大小的模型权重放到主机内存，例如 `8GiB`，按权重分组取整；与 disk 目标独立，`0` 禁用 host 卸载。与 `--offload-ratio`、固定分组的 `--device-map` 互斥。 |
 | `--max-disk-offload` | 未设置 | 自动磁盘卸载的专家权重上限；不限制 cache 文件大小。 |
-| `--disk-offload-gpu-cache-experts` | `0` | 每个可卸载的 MoE 层保留 N 个 routed expert 槽位。通常 N 至少为路由 top-k。原生 disk proxy 支持 decode graph 回放，并按每一步的实际路由换入专家。 |
+| `--disk-offload-gpu-cache-experts` | `0` | 每个可卸载 MoE 层的 GPU 缓存预算，以路由专家槽数计。DeepSeek V4.1 Flash 默认在磁盘层间重新分配预算。指定槽数时至少为路由 top-k。原生磁盘代理支持 Decode 图回放。 |
+| `--dsv41-expert-cache-ratio` | `1.2` | 仅 DeepSeek V4.1 Flash 使用。每个全长层与每个回放层的目标专家缓存槽数比，须为有限正数。设为 `1.0` 恢复均分。 |
 | `--moe-cache-mode` | `all` | `all` 换入 gate/up 和 down，`down` 仅换入 down，`auto` 按显存预算选择。VQ 的三组矩阵共用一个记录，使用 `all` 或 `auto`。 |
 | `--prefix-memory-ratio` | `0.08` | 前缀快照内存预算与基础缓存内存的比例。 |
 | `--num-kv-blocks` | 未设置 | 手动设置 KV 缓存块数。 |

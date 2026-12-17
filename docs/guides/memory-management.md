@@ -185,7 +185,7 @@ snowllm MODEL --max-gpu-mem 64GiB --max-host-mem 16GiB --max-disk-offload 32GiB
 snowllm MODEL --device-map '*=gpu,head=host,experts=disk' --max-host-mem 16GiB --max-disk-offload 32GiB
 ```
 
-Unlisted weights stay on GPU. `head=host` places the output head in host RAM. `experts=disk` allows routed experts to be streamed from disk. With a disk ceiling, the planner sizes the GPU cache for the measured shortfall. An explicit disk assignment alone uses the router top-k as the per-layer GPU cache size. Set `--disk-offload-gpu-cache-experts N` to fix the number of experts cached per layer on GPU. Configured ceilings still apply.
+Unlisted weights stay on GPU. `head=host` places the output head in host RAM. `experts=disk` allows routed experts to be streamed from disk. With a disk ceiling, the planner sizes the GPU cache for the measured shortfall. An explicit disk assignment alone uses the router top-k as the per-layer GPU cache size. Set `--disk-offload-gpu-cache-experts N` for a per-layer GPU cache budget. DeepSeek V4.1 Flash [redistributes this budget](../disk-offload#v41-expert-cache) by default. Use `--dsv41-expert-cache-ratio 1.0` for uniform capacities. Configured ceilings still apply.
 
 ### Place weights by layer {#layer-placement}
 

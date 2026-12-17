@@ -1,6 +1,13 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.8.dev1 — 2026-12-17
+
+- Run DeepSeek V4.1 Flash 1214 with UD-IQ1_S or UD-IQ1_M, optional DSpark and streamed vision. Start with `snowllm b/deepseek-v4.1-flash-1214:ud-iq1-s-none`.
+  支持 DeepSeek V4.1 Flash 1214 的 UD-IQ1_S 和 UD-IQ1_M，可选 DSpark 和流式视觉。使用 `snowllm b/deepseek-v4.1-flash-1214:ud-iq1-s-none` 启动文本模型。
+- Reuse the SSD expert cache across launches of 1214 IQ models. DeepSeek V4.1 Flash now distributes the GPU expert cache across layers automatically. Set `--dsv41-expert-cache-ratio 1` for uniform allocation.
+  1214 IQ 模型可在重启时复用 SSD 专家缓存。DeepSeek V4.1 Flash 默认按层分配显存中的专家缓存，使用 `--dsv41-expert-cache-ratio 1` 可恢复均分。
+
 ## 0.4.7 — 2026-12-13
 
 - This release is solely for Lemonade SDK integration. SnowLLM can now load a GGUF model and its supporting files directly from separate cache directories.
