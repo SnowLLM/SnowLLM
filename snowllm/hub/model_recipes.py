@@ -105,6 +105,11 @@ def expand(model):
         raw.update(id=key, precision=v['precision'], dir=alias.get('dir', v['dir']),
                    modalities=v['modalities'], spec=alias.get('spec_label', draft), bytes=v.get('download_bytes', {}).get(draft, 0),
                    defaults={k: value for k, value in defaults.items() if value is not None})
+        if 'expert_cache_bytes' in v:
+            capacity = v['expert_cache_bytes']
+            if type(capacity) is not int or capacity <= 0:
+                raise ValueError(f"{variant} requires a positive expert cache size in bytes")
+            raw['expert_cache_bytes'] = capacity
         for source in (s, preset):
             raw.update({k: source[k] for k in ('summary', 'note') if k in source})
         raw.update({k: alias[k] for k in ('priority', 'status') if k in alias})

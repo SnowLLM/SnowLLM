@@ -73,6 +73,8 @@
 .recipe-card label select{display:block;margin-top:6px}
 .recipe-card .preset-overrides label{margin:10px 0}
 .load-advanced-fields{padding-top:2px}
+.disk-limit { grid-column:1 / -1; }
+.disk-limit .spec-tooltip { top:auto; bottom:100%; }
 .spec-caption { position:relative; display:flex; align-items:center; gap:5px; margin:18px 0 8px; }
 .spec-caption label, .preset-overrides .spec-caption label { margin:0; }
 .preset-overrides .spec-caption { margin-top:10px; }

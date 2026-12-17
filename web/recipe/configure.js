@@ -26,7 +26,8 @@ function specName(row) {
 function presetName(row) {
   const context = row.inference?.max_model_len;
   const size = context && (context % 1024 === 0 ? context / 1024 + 'K' : String(context));
-  return [row.precision, specName(row), size && t(key('contextPreset'), { size })].filter(Boolean).join(' · ');
+  const precision = row.precision + (row.defaults?.max_disk_mem_gib > 0 ? ' (disk offload)' : '');
+  return [precision, specName(row), size && t(key('contextPreset'), { size })].filter(Boolean).join(' · ');
 }
 function unique(rows, name) {
   const seen = new Set();

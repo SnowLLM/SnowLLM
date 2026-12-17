@@ -345,6 +345,12 @@ class ExpertStore:
         check(lib.snowllm_moe_cache_copy(ctypes.byref(source_desc), ctypes.byref(target_desc),
             int(role == 'down'), capacity, slot, _stream()), 'insert cached expert')
 
+    @property
+    def expert_cache_bytes(self):
+        if not self.active or self.disk_cache is None:
+            return 0
+        return sum(bundle['record'] * bundle['experts'] for bundle in self.disk_cache.bundles.values())
+
     def close(self):
         if self.reader is not None:
             if self.stream is not None:

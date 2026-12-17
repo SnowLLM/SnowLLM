@@ -360,6 +360,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                                  host_total_bytes=host_total(), version=__version__,
                                  max_disk_mem_gib=limits.max_disk_mem_gib,
                                  disk_offloaded_weight_bytes=getattr(store, "disk_weight_bytes", 0),
+                                 disk_expert_cache_bytes=getattr(store, "expert_cache_bytes", 0),
                                  host_offload=host_offload,
                                  host_alloc=host_alloc,
                                  max_model_len=engine.max_model_len,

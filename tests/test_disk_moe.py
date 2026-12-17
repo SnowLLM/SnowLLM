@@ -70,6 +70,7 @@ class DiskExpertTests(unittest.TestCase):
                             records = Records(layout, 'all', buffers, 2)
                             layer = store.layer(0, layout)
                             layer.native = store.register_iq(0, records, Source(parts), gf, df)
+                            self.assertEqual(store.expert_cache_bytes, os.fstat(records.file.fileno()).st_size)
                             self.assertEqual(store.iq_cache.ready, 4)
                             self.assertEqual(store.iq_cache.reused, (0, 1, 4)[cycle])
                             self.assertEqual(os.fstat(records.file.fileno()).st_size, 4096 + 4 * records.size)

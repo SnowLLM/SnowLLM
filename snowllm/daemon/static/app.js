@@ -489,6 +489,7 @@ function renderEffectiveSettings(container, config) {
     const slots = new Set(counts).size > 1 ? `${Math.min(...counts)}–${Math.max(...counts)}` : config.disk_offload_gpu_cache_experts;
     entries.push(['GPU-cached experts per disk-offloaded layer', slots]);
   }
+  if (config.disk_expert_cache_bytes > 0) entries.push(['Expert cache capacity', bytes(config.disk_expert_cache_bytes)]);
   if (Number.isFinite(config.max_disk_mem_gib)) entries.push(['Disk offload limit', bytes(config.max_disk_mem_gib * 2 ** 30)]);
   if (Number.isFinite(config.max_host_mem_bytes)) entries.push(['Host memory limit', bytes(config.max_host_mem_bytes)]);
   for (const [label, value] of entries) { const row = element('div'); row.append(element('dt', '', t(label)), element('dd', '', String(value ?? '—'))); container.append(row); }
@@ -951,7 +952,7 @@ function modelChoices(rows, installedOnly = false) {
   for (const model of models.values()) {
     if (model.choices.some(row => row.model_id)) {
       model.choices = model.choices.filter(row => row.from_receipt || row.compatibility_version || (installedOnly && row.variant)
-        || (row.preset && (Number.isInteger(row.recommend_order) || row.inference?.kv_cache_dtype)))
+        || (row.preset && (Number.isInteger(row.recommend_order) || row.inference?.kv_cache_dtype || row.defaults?.max_disk_mem_gib > 0)))
         .sort((a, b) => (a.recommend_order ?? Infinity) - (b.recommend_order ?? Infinity));
     }
     if (installedOnly) model.choices = model.choices.filter(row => row.loadable);
@@ -985,6 +986,7 @@ function presetName(row) {
     'BF16 + original auxiliary weights': t('BF16 + auxiliary models'),
   }[row.precision] || row.precision;
   const parts = [precision];
+  if (row.defaults?.max_disk_mem_gib > 0) parts[0] += ' (disk offload)';
   const version = row.compatibility_version ? t('{0} legacy', row.compatibility_version) : weightRevision(row);
   if (version) parts[0] += ' (' + version + ')';
   if (row.model_id === 'mineru') parts.push(t('Document parsing'));
@@ -1368,14 +1370,21 @@ function bindHelpTip(group, button, tip) {
   });
   button.addEventListener('blur', () => { if (visibleHelpTip === tip) hideHelpTip(); });
 }
-function specCaption(caption, fieldId, helpKey = caption) {
+function diskOffloadHelp(recipe) {
+  const size = recipe?.expert_cache_bytes;
+  const capacity = Number.isSafeInteger(size) && size > 0
+    ? t('Full expert cache up to {0}', Math.ceil(size / 2 ** 30) + ' GiB')
+    : t('Expert cache size varies');
+  return [t('Disk offload limit help'), capacity, t('NVMe cache help')].join(' ');
+}
+function specCaption(caption, fieldId, help = t(caption + ' help')) {
   const group = element('span', 'spec-caption');
   const label = element('label', '', t(caption));
   label.htmlFor = fieldId;
   const button = element('button', 'spec-help', '?');
   button.type = 'button';
   button.setAttribute('aria-label', t('About {0}', t(caption)));
-  const tip = element('span', 'spec-tooltip', t(helpKey + ' help'));
+  const tip = element('span', 'spec-tooltip', help);
   tip.id = fieldId + '-help';
   tip.setAttribute('role', 'tooltip');
   tip.hidden = true;
@@ -1414,7 +1423,7 @@ function renderSpecFields(card, recipe, defaults, saved) {
     input.id = card.fields['spec-method'].id + '-' + id;
     const wrapper = element('div');
     const inkling = key === 'dflash_adaptive' && recipe?.spec?.startsWith('dspark');
-    wrapper.append(specCaption(caption, input.id, inkling ? 'DSpark verification' : caption));
+    wrapper.append(specCaption(caption, input.id, inkling ? t('DSpark verification help') : undefined));
     if (key === 'dflash_block' && rule.suggestions?.length && input.type === 'number') {
       const controls = element('div', 'input-action');
       controls.append(input);
@@ -1487,6 +1496,7 @@ function renderLoadHints(card, saved) {
   fields['host-budget'].placeholder = defaults.max_host_mem_gib != null ? defaults.max_host_mem_gib + ' GiB' : defaults.max_host_mem_util ?? '';
   fields['weight-map'].placeholder = defaults.device_map || 'auto';
   fields['disk-expert-slots'].placeholder = defaults.moe_cache_experts || '';
+  fields['disk-caption'].replaceChildren(specCaption('Disk offload limit', fields['disk-budget'].id, diskOffloadHelp(recipe)));
   fields['disk-budget'].placeholder = defaults.max_disk_mem_gib != null ? defaults.max_disk_mem_gib + ' GiB' : t('e.g. 16GiB');
   fields['kv-type'].options[0].textContent = t('Default ({0})', (defaults.kv_cache_dtype || 'auto').toUpperCase());
   renderSpecFields(card, recipe, defaults, saved);

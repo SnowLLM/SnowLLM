@@ -5,8 +5,8 @@
   <meta name="color-scheme" content="light"><meta name="theme-color" content="#101820">
   <title>SnowLLM</title>
   <link rel="icon" href="/ui/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/ui/style.css?v=7">
-  <script type="module" src="/ui/app.js?v=15"></script>
+  <link rel="stylesheet" href="/ui/style.css?v=8">
+  <script type="module" src="/ui/app.js?v=16"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -134,7 +134,7 @@
               <div><label data-for="kv-type" data-i18n="KV cache precision">KV cache precision</label><select data-field="kv-type"><option value=""></option><option value="bf16">BF16</option><option value="int8">INT8</option><option value="nvfp4">NVFP4 (Qwen4 MoE)</option><option value="auto">Auto</option></select></div>
               <div><label data-for="gpu-budget" data-i18n="GPU memory limit">GPU memory limit</label><input data-field="gpu-budget"></div>
               <div><label data-for="host-budget" data-i18n="Host memory limit">Host memory limit</label><input data-field="host-budget"></div>
-              <div><label data-for="disk-budget" data-i18n="Disk offload limit">Disk offload limit</label><input data-field="disk-budget"></div>
+              <div class="disk-limit"><div data-field="disk-caption"></div><input data-field="disk-budget"></div>
             </div>
           </details>
           <details class="advanced">

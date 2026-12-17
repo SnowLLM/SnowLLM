@@ -455,6 +455,15 @@ class Store:
             raise SnowLLMError(f'layer {i} expert layout changed after planning')
         return (backend or OffloadMoE)(self, i)
 
+    @property
+    def expert_cache_bytes(self):
+        if not self.active:
+            return 0
+        # VQ reads the checkpoint directly. IQ files include their own headers.
+        return self.iq_cache.capacity + sum(
+            layout.experts * layout.record(self.mode)
+            for i, layout in self.specs.items() if not layout.vq and i not in self.iq_cache.layers)
+
     def _release_layer(self, layer):
         self.unpacked.discard(layer)
         if not self.unpacked:

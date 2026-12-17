@@ -535,7 +535,7 @@ def write_manifest(recipe: Recipe, dest: pathlib.Path, blobs: list[Blob]) -> Non
     profile = recipe.defaults.get("mtp_adaptive") or "model_id" in recipe.raw or 'vision_base' in recipe.raw
     receipt.update({k: recipe.raw[k] for k in ("model_id", "variant", "spec", "spec_label", "preset", "parameters", "recommend_order",
                                                "min_system_gib", "base_defaults", "inference", "draft_params",
-                                               "vision_head", "vision_file", "modalities") if k in recipe.raw})
+                                               "vision_head", "vision_file", "modalities", "expert_cache_bytes") if k in recipe.raw})
     primary = dest / MANIFEST
     path = primary
     if profile:
@@ -762,9 +762,12 @@ def _rows(recipes: list[Recipe], root: pathlib.Path) -> list[tuple[str, ...]]:
     rows = [("RECIPE", "PRECISION", "SIZE", "CONTEXT", "SLOTS", "SPEC", "STATUS", "LOCAL COPY",
              "DIRECTORY")]
     for r in recipes:
+        spec = r.raw.get('spec_label', r.spec) or "-"
+        if r.defaults.get("max_disk_mem_gib"):
+            spec += " (disk offload)"
         rows.append((r.ref, r.precision, human(r.bytes) if r.bytes else "-",
                      str(r.defaults.get("max_model_len", DEFAULT_CONTEXT)),
-                     str(r.defaults.get("max_num_seqs", DEFAULT_SLOTS)), r.raw.get('spec_label', r.spec) or "-",
+                     str(r.defaults.get("max_num_seqs", DEFAULT_SLOTS)), spec,
                      r.state, _on_disk(r, root), _where(r, root)))
     return rows
 
