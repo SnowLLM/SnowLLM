@@ -11,7 +11,7 @@
 
 三种 API 均支持流式输出和工具调用。图片输入需要带视觉模块的模型；可发送 data URL，或通过 `--allow-image-urls` 启用 HTTP(S) 图片下载。
 
-兼容范围限于已实现的推理端点，并非上游 API 的全部功能。Responses 不保存会话状态，请在 `input` 中重新发送完整的历史条目。使用 `item_reference` 或 `previous_response_id` 的请求会返回 HTTP 400。暂不支持后台请求、内置工具、语法约束 JSON 输出与强制工具选择。
+Responses 不保存会话状态，请在每次请求的 `input` 中提供完整的对话历史。
 
 客户端基础地址：
 
@@ -41,6 +41,57 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 完整的客户端配置示例见 [Harness](./harness)。
+
+## 工具调用 {#tool-calling}
+
+默认使用 `auto`，模型可以直接回答。用 `none` 禁用工具。若要保证模型调用已声明的工具，请设置 `tool_choice`。若还要约束参数，请在对应函数上设置 `strict: true`。以下 Chat Completions 请求要求调用一次天气查询函数。
+
+```json
+{
+  "messages": [{"role": "user", "content": "Check the weather in Paris."}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "get_weather",
+      "strict": true,
+      "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": false
+      }
+    }
+  }],
+  "tool_choice": "required",
+  "parallel_tool_calls": false
+}
+```
+
+| API | 严格模式字段 | 至少调用一次 | 指定函数 |
+| --- | --- | --- | --- |
+| Chat Completions | `tools[].function.strict` | `"required"` | `{"type":"function","function":{"name":"get_weather"}}` |
+| Responses | `tools[].strict` | `"required"` | `{"type":"function","name":"get_weather"}` |
+| Messages | `tools[].strict`，参数放在 `input_schema` | `{"type":"any"}` | `{"type":"tool","name":"get_weather"}` |
+
+开启严格模式后，`auto` 仍可直接回答。调用名称限于本次声明的工具，只有标记为严格模式的函数会按参数 Schema 生成。支持对象、数组、基本类型、枚举、必填字段和嵌套的 `anyOf`。严格对象默认禁止额外属性。暂不支持 `$ref` 和 `pattern` 等关键字，不支持的 Schema 会在生成前返回 HTTP 400。
+
+Chat 和 Responses 用 `parallel_tool_calls: false` 限制最多一次调用。Messages 用 `tool_choice.disable_parallel_tool_use: true`。
+
+指定函数时只调用该函数一次。严格模式、强制调用和指定函数均不能与 `vllm_xargs.no_repeat_ngram_size` 的正值同时使用，因为禁止重复可能阻止生成必需的 JSON 字段。
+
+### 流式工具参数
+
+设置 `stream: true` 后，按调用分别拼接参数。片段可能在字符串或转义序列中间断开。受模型输出格式影响，部分参数需要等到值或整个调用生成完毕后才能发出。
+
+| API | 分组依据 | 拼接字段 |
+| --- | --- | --- |
+| Chat Completions | `delta.tool_calls[].index` | `function.arguments` |
+| Responses | `item_id` | `response.function_call_arguments.delta` 事件的 `delta` |
+| Messages | 内容块的 `index` | `input_json_delta` 的 `partial_json` |
+
+即使开启严格模式，生成中的片段也只供预览。请等响应成功结束后再解析参数并执行工具。遇到错误、断流或长度限制时，丢弃未完成的调用。服务端不会为截断的 JSON 补齐括号。
+
+客户端负责检查工具名称、参数和执行权限，再将结果回传。普通 `auto` 下，未声明但格式正确的调用也会传给客户端，方便将错误回传给模型纠正。
 
 ## 默认采样参数 {#sampling-defaults}
 

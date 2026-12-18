@@ -12,7 +12,6 @@ from fastapi import Request as HTTPRequest
 from fastapi.responses import StreamingResponse
 
 from . import generation as gen
-from . import tool_parser
 from .generation import ContentDelta, Finish, ReasoningDelta, ToolCallDone, new_id
 from .protocol import ResponsesRequest
 from ..engine.request import Request
@@ -31,12 +30,11 @@ def _validate(req: ResponsesRequest) -> None:
         raise HTTPException(400, "background responses are unsupported")
     fmt = ((req.text or {}).get("format") or {}).get("type")
     if fmt in ("json_schema", "json_object"):
-        raise HTTPException(400, f"text.format={fmt!r} is unsupported: no grammar-constrained "
-                                 "decoding. Ask for JSON in the prompt instead.")
+        raise HTTPException(400, f"text.format={fmt!r} is unsupported. Schema constraints apply to function tools only.")
 
 
-def _to_chat_tools(tools: list[dict] | None, *, gemma: bool = False) -> list[dict]:
-    fields = ("name", "description", "parameters") + (("strict",) if gemma else ())
+def _to_chat_tools(tools: list[dict] | None) -> list[dict]:
+    fields = ("name", "description", "parameters", "strict")
     out = []
     for t in tools or []:
         if t.get("type") != "function":
@@ -239,13 +237,11 @@ def _function_item(call_id: str, name: str, arguments: str,
 @router.post("/v1/responses", response_model=None)
 async def responses(req: ResponsesRequest, raw: HTTPRequest) -> StreamingResponse | dict:
     _validate(req)
-    chat_tools = None if req.tool_choice == "none" else _to_chat_tools(req.tools, gemma=gen.is_gemma4())
-    chat_tools = gen.select_tools(req, req.tool_choice, chat_tools)
+    chat_tools = None if req.tool_choice == "none" else _to_chat_tools(req.tools)
     messages = _input_to_messages(req.input, req.instructions)
     model = gen.resolve_alias(req.model)[0]
-    prompt, mm = await gen.prepare_prompt(req, messages, gen.template_options(req), chat_tools)
+    prompt, mm, types = await gen.prepare_prompt(req, messages, gen.template_options(req), chat_tools)
     reasoning = gen.thinking_open(prompt)
-    types = tool_parser.tool_types(chat_tools)
 
     req = req.model_copy(update={"max_tokens": req.max_output_tokens})
     rid, created = new_id("resp"), int(time.time())
@@ -306,7 +302,10 @@ async def _response_events(prompt: list[int], req: ResponsesRequest, reasoning: 
         nonlocal cur, out_index
         if cur is None:
             return []
-        if cur == "reasoning":
+        if cur == "function_call":
+            events = []
+            item = _function_item(call.call_id, call.name, cur_text, cur_id, status)
+        elif cur == "reasoning":
             events = [item_ev("response.reasoning_text.done", text=cur_text)]
             item = _reasoning_item(cur_text, cur_id, status)
         else:
@@ -339,21 +338,23 @@ async def _response_events(prompt: list[int], req: ResponsesRequest, reasoning: 
                         yield event
                 cur_text += e.text
                 yield item_ev("response.output_text.delta", logprobs=[], delta=e.text)
-            elif isinstance(e, ToolCallDone):
+            elif isinstance(e, gen.ToolCallStart):
                 for event in close_item():
                     yield event
-                fid = new_id("fc")
+                cur, cur_id, cur_text = "function_call", new_id("fc"), ""
+                call = e
                 yield emit("response.output_item.added", output_index=out_index,
-                           item=_function_item(e.call_id, e.name, "", fid, "in_progress"))
+                           item=_function_item(e.call_id, e.name, "", cur_id, "in_progress"))
+            elif isinstance(e, gen.ToolArgumentDelta):
+                cur_text += e.text
                 yield emit("response.function_call_arguments.delta",
-                           output_index=out_index, item_id=fid, delta=e.arguments)
+                           output_index=out_index, item_id=cur_id, delta=e.text)
+            elif isinstance(e, ToolCallDone):
                 yield emit("response.function_call_arguments.done",
-                           output_index=out_index, item_id=fid, name=e.name,
+                           output_index=out_index, item_id=cur_id, name=e.name,
                            arguments=e.arguments)
-                done = _function_item(e.call_id, e.name, e.arguments, fid)
-                yield emit("response.output_item.done", output_index=out_index, item=done)
-                output.append(done)
-                out_index += 1
+                for event in close_item():
+                    yield event
             elif isinstance(e, Finish):
                 r, fr = e.request, e.finish_reason
         gen.check_finished(r, fr)
@@ -367,7 +368,7 @@ async def _response_events(prompt: list[int], req: ResponsesRequest, reasoning: 
         yield emit("response.failed", response={**base, "status": "failed", "error": error, "output": output})
         return
 
-    for event in close_item():
+    for event in close_item("incomplete" if cur == "function_call" else "completed"):
         yield event
     if not any(it["type"] in ("message", "function_call") for it in output):
         for event in open_item("message") + close_item():

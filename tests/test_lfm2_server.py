@@ -121,8 +121,10 @@ async def main():
                                 stream=True, stream_options={"include_usage": True})
             streamed = [c for e in chunks for choice in e["choices"]
                         for c in choice["delta"].get("tool_calls", [])]
-            check("SSE chat structured tool call", len(streamed) == 1 and
-                  json.loads(streamed[0]["function"]["arguments"]) == {"city": "Paris"})
+            check("SSE chat structured tool call", len(streamed) > 1 and
+                  streamed[0]["function"]["name"] == "get_weather" and
+                  all(c["index"] == 0 for c in streamed) and
+                  json.loads("".join(c["function"]["arguments"] for c in streamed)) == {"city": "Paris"})
             check("SSE tool finish_reason", any(c["finish_reason"] == "tool_calls"
                   for e in chunks for c in e["choices"]))
             check("SSE reasoning separated", any(c["delta"].get("reasoning_content")

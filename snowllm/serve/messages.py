@@ -17,9 +17,8 @@ from jinja2 import TemplateError
 
 from ..engine.request import Request
 from . import generation as gen
-from . import tool_parser
 from .generation import ContentDelta, Finish, ReasoningDelta, ToolCallDone, new_id
-from .protocol import Common, CountTokensRequest, MessagesRequest
+from .protocol import Common, CountTokensRequest, MessagesRequest, ToolRequest
 
 log = logging.getLogger(__name__)
 
@@ -157,8 +156,8 @@ async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common
         policy = {"type": "function", "name": choice.get("name")}
     elif policy not in ("auto", "none"):
         _invalid("Unknown tool_choice type")
-    if choice.get("disable_parallel_tool_use"):
-        _invalid("disable_parallel_tool_use is unsupported")
+    if not isinstance(choice.get("disable_parallel_tool_use", False), bool):
+        _invalid("disable_parallel_tool_use must be a boolean")
     tools = []
     for tool in req.tools or []:
         if tool.get("type") not in (None, "custom"):
@@ -166,11 +165,9 @@ async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common
         if not isinstance(tool.get("name"), str) \
                 or not isinstance(tool.get("input_schema"), dict):
             _invalid("Tools need a name and input_schema object")
-        if tool.get("strict"):
-            _invalid("Strict tool schemas are unsupported")
         tools.append({"type": "function", "function": {
             "name": tool["name"], "description": tool.get("description", ""),
-            "parameters": tool["input_schema"]}})
+            "parameters": tool["input_schema"], **({"strict": tool["strict"]} if "strict" in tool else {})}})
     if req.thinking is not None:
         kind = req.thinking.get("type")
         if kind not in ("enabled", "disabled", "adaptive"):
@@ -180,12 +177,12 @@ async def _prepare(req: MessagesRequest) -> tuple[list[int], dict | None, Common
         kwargs["enable_thinking"] = kwargs["thinking"] = kind != "disabled"
     messages = _messages(req)
     gen.resolve_alias(req.model)
-    common = Common(**{k: getattr(req, k) for k in Common.model_fields
-                       if k in req.model_fields_set and k != "stop"},
-                    stop=req.stop_sequences)
-    tools = gen.select_tools(common, policy, tools or None)
-    prompt, mm = await gen.prepare_prompt(common, messages, kwargs, tools)
-    return prompt, mm, common, tool_parser.tool_types(tools)
+    common = ToolRequest(**{k: getattr(req, k) for k in Common.model_fields
+                            if k in req.model_fields_set and k != "stop"},
+                         stop=req.stop_sequences, tool_choice=policy,
+                         parallel_tool_calls=not choice.get("disable_parallel_tool_use", False))
+    prompt, mm, types = await gen.prepare_prompt(common, messages, kwargs, tools or None)
+    return prompt, mm, common, types
 
 
 def _usage(prompt: list[int], request: Request | None) -> dict:
@@ -288,16 +285,18 @@ async def _sse(events: AsyncIterator[object], prompt: list[int], rid: str, model
                     yield emit("content_block_start", index=index, content_block=_text_block(kind))
                 yield emit("content_block_delta", index=index,
                            delta={"type": f"{kind}_delta", kind: event.text})
+            elif isinstance(event, gen.ToolCallStart):
+                for line in close():
+                    yield line
+                current = "tool_use"
+                yield emit("content_block_start", index=index, content_block={
+                    "type": "tool_use", "id": event.call_id, "name": event.name, "input": {}})
+            elif isinstance(event, gen.ToolArgumentDelta):
+                yield emit("content_block_delta", index=index,
+                           delta={"type": "input_json_delta", "partial_json": event.text})
             elif isinstance(event, ToolCallDone):
                 for line in close():
                     yield line
-                gen.loads_args(event.arguments, event.call_id)
-                yield emit("content_block_start", index=index, content_block={
-                    "type": "tool_use", "id": event.call_id, "name": event.name, "input": {}})
-                yield emit("content_block_delta", index=index,
-                           delta={"type": "input_json_delta", "partial_json": event.arguments})
-                yield emit("content_block_stop", index=index)
-                index += 1
             elif isinstance(event, Finish):
                 request, reason = event.request, event.finish_reason
         gen.check_finished(request, reason)

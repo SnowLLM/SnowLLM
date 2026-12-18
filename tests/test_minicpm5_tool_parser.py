@@ -21,7 +21,10 @@ class MiniCPM5ToolParserTests(unittest.TestCase):
         for i in range(len(text)):
             self.assertEqual(self.parse((text[:i], text[i:])), expected)
 
-    def test_invalid_incomplete_and_undeclared_calls_stay_visible(self):
-        for text in ('<function name="other"></function>', '<function name="lookup"><param',
+    def test_unknown_calls_reach_the_agent(self):
+        self.assertEqual(self.parse(['<function name="other"></function>']), ("", [ToolCall("other", {})]))
+
+    def test_invalid_and_incomplete_calls_stay_visible(self):
+        for text in ('<function name="lookup"><param',
                      '<function name="lookup"><param>a</param></function>'):
             self.assertEqual(self.parse(text), (text, []))

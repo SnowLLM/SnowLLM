@@ -3,9 +3,8 @@
 
 import asyncio
 import json
-import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterable
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, TypeVar
@@ -19,15 +18,22 @@ from ..loading import match_model_name
 from ..engine.mtp_lookup import tool_lookup_passages
 from ..models import multimodal
 from . import tool_parser
-from .protocol import ChatRequest, Common, CompletionRequest, ResponsesRequest
+from .protocol import ChatRequest, Common, CompletionRequest, ResponsesRequest, ToolRequest
 from .state import Alias, serving
+from .tool_constraints import select_tools
+from .tool_stream import ToolFragment
 
 if TYPE_CHECKING:
     from PIL import Image
 
 
-async def prepare_prompt(req: Common, messages, kwargs, tools):
+async def prepare_prompt(req: ToolRequest, messages, kwargs, tools):
     state = serving()
+    tools, policy = select_tools(req, tools)
+    req._tool_constraint = policy
+    if policy:
+        await asyncio.to_thread(policy.compile, state.tokenizer, state.engine.engine.stop_token_ids)
+        messages = policy.prompt(messages)
     function = partial(prompt_with_images, messages, kwargs, tools)
     contents = [message.get('content') if isinstance(message, dict) else message.content for message in messages]
     images = any(part.get('type') in ('image', 'image_url')
@@ -41,11 +47,12 @@ async def prepare_prompt(req: Common, messages, kwargs, tools):
     if getattr(state, "non_thinking_sampling", None):
         req._non_thinking = not thinking_open(prompt)
     check_seed(req)
-    if prefix := req._tool_call_prefix:
-        if thinking_open(prompt):
-            prefix = reasoning_tags(state)[1] + prefix
-        prompt = prompt + state.tokenizer.encode(prefix, add_special_tokens=False)
-    return prompt, mm
+    if policy and thinking_open(prompt):
+        close = state.tokenizer.encode(reasoning_tags(state)[1], add_special_tokens=False)
+        if len(close) != 1:
+            raise HTTPException(400, "This tokenizer needs thinking disabled for constrained tools.")
+        policy.tokens.reasoning_end = close[0]
+    return prompt, mm, tool_parser.tool_types(tools)
 
 
 def new_id(prefix: str) -> str:
@@ -96,6 +103,7 @@ def params(req: Common, want: int) -> SamplingParams:
         top_k=sampling_value(req, "top_k"),
         max_new_tokens=want,
         stop_token_ids=(),
+        constraint=req._tool_constraint.tokens if req._tool_constraint else None,
         presence_penalty=sampling_value(req, "presence_penalty"),
         frequency_penalty=sampling_value(req, "frequency_penalty"),
         repetition_penalty=sampling_value(req, "repetition_penalty"),
@@ -198,6 +206,19 @@ class ContentDelta:
 
 
 @dataclass
+class ToolCallStart:
+    index: int
+    call_id: str
+    name: str
+
+
+@dataclass
+class ToolArgumentDelta:
+    index: int
+    text: str
+
+
+@dataclass
 class ToolCallDone:
     index: int
     call_id: str
@@ -225,13 +246,13 @@ def check_finished(request: Request | None, reason: str) -> None:
 async def _run(
     prompt: list[int], req: Common, mm: dict | None = None, *, native_tools: dict | None = None,
     minicpm5_tools: bool = False,
-) -> AsyncIterator[tuple[str | ContentDelta | ReasoningDelta, Request, tool_parser.ToolCall | None]]:
+) -> AsyncIterator[tuple[str | ContentDelta | ReasoningDelta, Request, tool_parser.ToolCall | ToolFragment | None]]:
     eng = serving().engine
     tok = serving().tokenizer
     at = stops(req)
     channels = (getattr(getattr(serving(), "model", None), "chat_channels", None)
                 if not isinstance(req, CompletionRequest) else None)
-    decode = partial(tok.decode, skip_special_tokens=True) if req.skip_special_tokens else tok.decode
+    decode = partial(tok.decode, skip_special_tokens=True) if req.skip_special_tokens and not req._tool_constraint else tok.decode
     if req.skip_special_tokens and minicpm5_tools:
         tags = ("<function", "</function>", "<param", "</param>")
         hidden = {i for i, token in tok.added_tokens_decoder.items() if token.special and token.content not in tags}
@@ -239,7 +260,7 @@ async def _run(
             return tok.decode([t for t in ids if t not in hidden], skip_special_tokens=False)
     qwen_frames = getattr(tok, "tool_frame_ids", None) if not isinstance(req, CompletionRequest) else None
     in_thinking = bool(qwen_frames and thinking_open(prompt))
-    if qwen_frames:
+    if qwen_frames and not req._tool_constraint:
         channels = {serving().think_close_id: "end"}
 
     r = eng.submit(prompt, params(req, max_new(req, len(prompt))),
@@ -268,12 +289,11 @@ async def _run(
     stream = eng.stream(r)
     if native_tools is not None and qwen_frames:
         stream = tool_parser.qwen4_tool_frames(stream, qwen_frames, in_thinking,
-                                               serving().think_close_id, decode, native_tools, at)
+                                               serving().think_close_id, decode, native_tools, at, stream=req.stream)
     elif native_tools is not None:
-        stream = tool_parser.inkling_tool_frames(stream, channels, serving().model.tool_invoke_id,
-                                                  decode, native_tools, at)
+        stream = tool_parser.inkling_tool_frames(stream, channels, serving().model.tool_invoke_id, decode, at, stream=req.stream)
     async for t in stream:
-        call = isinstance(t, tool_parser.ToolCall)
+        call = isinstance(t, (tool_parser.ToolCall, ToolFragment))
         if not call and t in stop_ids:
             continue
         channel = channels.get(t) if channels and not call and (not qwen_frames or in_thinking) else None
@@ -304,39 +324,60 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
     model = getattr(serving(), "model", None)
     tags = reasoning_tags(serving()) if not isinstance(req, CompletionRequest) else None
     split = ReasoningSplitter(reasoning, detect_open=bool(tags), tags=tags or THINK_TAGS)
+    policy = req._tool_constraint
     framed = (getattr(model, "tool_invoke_id", None) is not None
               or getattr(serving().tokenizer, "tool_frame_ids", None))
     native_tools = types if framed and not isinstance(req, CompletionRequest) else None
     gemma_tools = types is not None and is_gemma4()
     minicpm5_tools = types is not None and getattr(model, "config", {}).get("model_type") == "minicpm5_moe"
-    tp = (tool_parser.StreamingToolParser(types, gemma=gemma_tools, minicpm5=minicpm5_tools)
+    tp = (tool_parser.StreamingToolParser(types, gemma=gemma_tools, minicpm5=minicpm5_tools, stream=req.stream)
           if types is not None and native_tools is None else None)
-    forced = req._tool_call_prefix
-    if forced:
-        tp.push(forced)
     idx = 0
     parallel_tool_calls = getattr(req, "parallel_tool_calls", True)
     r: Request | None = None
 
-    def emit(events: Iterable[str | tool_parser.ToolCall]) -> Iterator[ContentDelta | ToolCallDone]:
-        nonlocal idx
+    active = None
+    fragments = []
+
+    def emit(events: Iterable[str | tool_parser.ToolCall | ToolFragment]):
+        nonlocal idx, active
         for event in events:
             if isinstance(event, str):
-                if event and (not forced or idx):
+                if event:
                     yield ContentDelta(event)
                 continue
-            if gemma_tools and event.name not in types:
-                raise HTTPException(502, "The model called a function outside the allowed tools.")
             if idx and not parallel_tool_calls:
                 continue
-            try:
-                arguments = json.dumps(event.arguments, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError, RecursionError):
+            if isinstance(event, tool_parser.ToolCall):
+                try:
+                    arguments = event.serialize()
+                    arguments.encode("utf-8")
+                except (TypeError, ValueError, OverflowError, RecursionError):
+                    if active:
+                        raise
+                    continue
+            if active is None:
+                active = ToolCallStart(idx, new_id("call"), event.name)
+                yield active
+            if event.name != active.name:
+                raise ValueError("Tool name changed during generation")
+            if isinstance(event, ToolFragment):
+                fragments.append(event.text)
+                yield ToolArgumentDelta(idx, event.text)
                 continue
-            yield ToolCallDone(idx, new_id("call"), event.name, arguments)
+            prefix = "".join(fragments)
+            if not arguments.startswith(prefix):
+                raise ValueError("Streamed arguments do not match the parsed call")
+            if len(prefix) < len(arguments):
+                yield ToolArgumentDelta(idx, arguments[len(prefix):])
+            yield ToolCallDone(idx, active.call_id, event.name, arguments)
+            active = None
+            fragments.clear()
             idx += 1
 
     def emit_content(text: str):
+        if policy:
+            return emit(policy.feed(text))
         return emit(tp.events(text) if tp else (text,))
 
     async for text, r, call in _run(prompt, req, mm, native_tools=native_tools, minicpm5_tools=minicpm5_tools):
@@ -359,13 +400,15 @@ async def generate(prompt: list[int], req: Common, *, reasoning: bool,
         yield ev
     if tp is not None:
         tail, calls = tp.finish()
-        for ev in emit((tail, *calls)):
+        for ev in emit(("" if active else tail, *calls)):
             yield ev
 
     fr = (r.finish_reason if r else "stop") or "stop"
-    if forced and not idx and fr == "stop" and r is not None and r.stop_sequence is None:
-        raise HTTPException(502, "The model did not complete a tool call matching tool_choice "
-                                 f"before generation ended ({fr}).")
+    if policy and fr == "stop" and r is not None and r.stop_sequence is None:
+        for ev in emit(policy.finish()):
+            yield ev
+    if active and fr == "stop":
+        raise HTTPException(502, "Incomplete streamed tool call.")
     if idx and fr == "stop":
         fr = "tool_calls"
     yield Finish(r, fr)
@@ -562,7 +605,7 @@ def prompt_with_images(messages: list[dict], kwargs: dict,
         passages = tool_lookup_passages(msgs, st.tokenizer)
         if passages:
             mm['lookup_passages'] = passages
-    if tools and getattr(engine, 'mtp_tool_draft', False):
+    if tools and getattr(engine, 'mtp_tool_draft', False) and engine.tool_format is not None:
         fmt = engine.tool_format(st.tokenizer, tools, engine.stop_token_ids)
         if fmt is not None:
             mm['tool_draft'] = fmt
@@ -604,41 +647,3 @@ def check_unsupported(req: Common) -> None:
         raise HTTPException(400, f"n={req.n} is unsupported: send one request per choice")
     if req.logprobs is not None and req.logprobs is not False:
         raise HTTPException(400, "logprobs are unsupported")
-
-
-def select_tools(req: Common, choice: str | dict, tools: list[dict] | None) -> list[dict] | None:
-    if choice == "none":
-        return None
-    if tools and is_gemma4() and any(isinstance(fn := t.get("function"), dict) and fn.get("strict") for t in tools):
-        raise HTTPException(400, "Strict tool argument schemas are unsupported.")
-    if choice in ("auto", None):
-        return tools
-    minicpm5 = getattr(getattr(serving(), "model", None), "config", {}).get("model_type") == "minicpm5_moe"
-    if not (is_gemma4() or minicpm5):
-        raise HTTPException(400, f"tool_choice={choice!r} is unsupported for this model; "
-                                 "choose 'auto' or 'none'.")
-    functions = [t for t in tools or [] if t.get("type") == "function" and isinstance(t.get("function"), dict)]
-    if len(functions) != len(tools or []):
-        raise HTTPException(400, "Forced tool_choice requires function tools.")
-    if isinstance(choice, dict) and choice.get("type") == "function":
-        fn = choice.get("function", choice)
-        name = fn.get("name") if isinstance(fn, dict) else None
-        if not isinstance(name, str) or not name:
-            raise HTTPException(400, "Named tool_choice needs a function name.")
-        functions = [t for t in functions if t["function"].get("name") == name]
-    elif choice != "required":
-        raise HTTPException(400, "Expected 'auto', 'none', 'required' or a named function tool_choice.")
-    if not functions:
-        raise HTTPException(400, "tool_choice requires a matching declared function.")
-    names = [t["function"].get("name") for t in functions]
-    if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in names):
-        raise HTTPException(400, "Forced tool_choice requires named function tools.")
-    if minicpm5:
-        req._tool_call_prefix = tool_parser.MINICPM5_OPEN
-        if len(names) == 1:
-            req._tool_call_prefix += names[0] + '">'
-        return functions
-    req._tool_call_prefix = tool_parser.GEMMA_OPEN + "call:"
-    if len(names) == 1:
-        req._tool_call_prefix += names[0] + "{"
-    return functions

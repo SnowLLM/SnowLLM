@@ -17,7 +17,7 @@ class VllmOptions(BaseModel):
 
 class Common(BaseModel):
     _non_thinking: bool = False
-    _tool_call_prefix: str = ""
+    _tool_constraint: object = None
     model: str | None = None
     max_tokens: int | None = Field(None, ge=1)
     temperature: float = 1.0
@@ -68,7 +68,13 @@ def thinking_switch(value):
     return value
 
 
-class ChatRequest(Common):
+class ToolRequest(Common):
+    tools: list[dict] | None = None
+    tool_choice: str | dict = "auto"
+    parallel_tool_calls: bool = True
+
+
+class ChatRequest(ToolRequest):
     messages: list[ChatMessage]
     max_completion_tokens: int | None = Field(None, ge=1)
     chat_template_kwargs: dict = Field(default_factory=dict)
@@ -77,9 +83,6 @@ class ChatRequest(Common):
     reasoning_effort: object = None
     thinking_level: str | None = None
     preserve_thinking: object = None
-    tools: list[dict] | None = None
-    tool_choice: str | dict = "auto"
-    parallel_tool_calls: bool = True
     response_format: dict | None = None
 
     def template_kwargs(self, *, gemma4: bool = False) -> dict:
@@ -106,13 +109,10 @@ class CompletionRequest(Common):
     prompt: str | list[str]
 
 
-class ResponsesRequest(Common):
+class ResponsesRequest(ToolRequest):
     input: str | list[dict]
     instructions: str | None = None
     max_output_tokens: int | None = Field(None, ge=1)
-    tools: list[dict] | None = None
-    tool_choice: str | dict = "auto"
-    parallel_tool_calls: bool = True
     chat_template_kwargs: dict = Field(default_factory=dict)
     store: bool | None = None
     reasoning: dict | None = None

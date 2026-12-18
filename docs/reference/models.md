@@ -25,9 +25,9 @@ The list follows the bundled v3 recipes. Expand **Presets** for recipe IDs. **Bu
 | LFM2.5-8B-A1B | Thinking must stay enabled. Requests that disable it return HTTP 400. |
 | MinerU | `mineru-vlm` serves the VLM alone; `mineru` serves the full bundle. See [MinerU integration](../integrations/mineru). |
 
-For Qwen4, send function definitions in `tools` on `POST /v1/chat/completions`. With `tool_choice="auto"`, a model-generated call appears in `choices[0].message.tool_calls`. Qwen4 also accepts `"none"`. Forcing a call with `"required"` or a function name returns HTTP 400. Tool calling works with speculation disabled. `--spec-tool-draft` accelerates generation of tool markup. The built-in WebUI chat sends no tool definitions.
+For Qwen4, send function definitions in `tools` on `POST /v1/chat/completions`. With `tool_choice="auto"`, a model-generated call appears in `choices[0].message.tool_calls`. Qwen4 also accepts `"none"`. See [Tool calling](../integrations/http-api#tool-calling) for forced calls and strict mode. Tool calling works with speculation disabled. The built-in WebUI chat sends no tool definitions.
 
-Gemma 4 uses the tokenizer and chat template embedded in the GGUF. Its thinking control is a switch. Set `reasoning_effort` or `thinking_level` to `none` to disable it. Values from `minimal` through `max` enable the same thought channel. Chat returns that channel in `reasoning_content`. Chat and Responses expose Gemma function calls as structured output, including streaming calls and tool results in subsequent turns. For `tool_choice="required"` or a named tool, the server starts the native call frame and checks the completed call. Arguments remain model-generated.
+Gemma 4 uses the tokenizer and chat template embedded in the GGUF. Its thinking control is a switch. Set `reasoning_effort` or `thinking_level` to `none` to disable it. Values from `minimal` through `max` enable the same thought channel. Chat returns that channel in `reasoning_content`. Chat and Responses expose Gemma function calls as structured output, including streaming calls and tool results in subsequent turns.
 
 DeepSeek V4.1 and GLM require SnowLLM-Kernels with 64-wide vision attention. Streaming text MoE experts from disk also requires disk expert operators in that build. GLM also uses the Transformers `Glm5NextImageProcessorPil` image processor.
 

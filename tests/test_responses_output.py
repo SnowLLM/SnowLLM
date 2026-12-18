@@ -30,6 +30,8 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_failure_keeps_engine_details_in_server_log(self):
         async def generate(*args, **kwargs):
+            yield gen.ToolCallStart(0, 'call_1', 'lookup')
+            yield gen.ToolArgumentDelta(0, '{}')
             yield gen.ToolCallDone(0, 'call_1', 'lookup', '{}')
             yield gen.ContentDelta('partial')
             raise RuntimeError('backend-only detail')
@@ -98,6 +100,10 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
                                            if line.startswith('data: {')]
                                 calls = [call for choice in choices for call in choice['delta'].get('tool_calls', [])]
                                 self.assertEqual(choices[-1]['finish_reason'], 'tool_calls')
+                                for i in range(len(names)):
+                                    args = ''.join(c['function']['arguments'] for c in calls if c['index'] == i)
+                                    self.assertEqual(args, '{}')
+                                calls = [call for call in calls if 'id' in call]
                                 self.assertEqual([call['index'] for call in calls], list(range(len(names))))
                             else:
                                 choice = reply.json()['choices'][0]

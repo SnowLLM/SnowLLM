@@ -14,7 +14,6 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response
 from jinja2 import TemplateError
 
 from . import generation as gen
-from . import tool_parser
 from .generation import ContentDelta, Finish, ReasoningDelta, ToolCallDone
 from .protocol import ChatRequest, Common, CompletionRequest
 from .state import serving
@@ -142,12 +141,9 @@ async def models() -> dict:
     return {"object": "list", "data": rows}
 
 
-def _tool_calls_field(calls: list[ToolCallDone], streaming: bool) -> list[dict]:
-    def one(c: ToolCallDone) -> dict:
-        d = {"id": c.call_id, "type": "function",
-             "function": {"name": c.name, "arguments": c.arguments}}
-        return {"index": c.index, **d} if streaming else d
-    return [one(c) for c in calls]
+def _tool_calls_field(calls: list[ToolCallDone]) -> list[dict]:
+    return [{"id": c.call_id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+            for c in calls]
 
 
 async def _serve(raw: Request, prompt: list[int], req: Common, chat: bool, reasoning: bool = False,
@@ -185,8 +181,11 @@ async def _serve(raw: Request, prompt: list[int], req: Common, chat: bool, reaso
                         yield chunk({"reasoning_content": ev.text}, None)
                     elif isinstance(ev, ContentDelta):
                         yield chunk({"content": ev.text}, None)
-                    elif isinstance(ev, ToolCallDone):
-                        yield chunk({"tool_calls": _tool_calls_field([ev], streaming=True)}, None)
+                    elif isinstance(ev, gen.ToolCallStart):
+                        yield chunk({"tool_calls": [{"index": ev.index, "id": ev.call_id, "type": "function",
+                                                     "function": {"name": ev.name, "arguments": ""}}]}, None)
+                    elif isinstance(ev, gen.ToolArgumentDelta):
+                        yield chunk({"tool_calls": [{"index": ev.index, "function": {"arguments": ev.text}}]}, None)
                     elif isinstance(ev, Finish):
                         fr, done = ev.finish_reason, ev.request
                 gen.check_finished(done, fr)
@@ -212,7 +211,7 @@ async def _serve(raw: Request, prompt: list[int], req: Common, chat: bool, reaso
         if rc_text:
             msg["reasoning_content"] = rc_text
         if calls:
-            msg["tool_calls"] = _tool_calls_field(calls, streaming=False)
+            msg["tool_calls"] = _tool_calls_field(calls)
         choice["message"] = msg
     else:
         choice["text"] = ct_text
@@ -236,15 +235,12 @@ async def chat_completions(req: ChatRequest, raw: Request) -> StreamingResponse 
         req.model = gen.resolve_alias(req.model)[0]
     fmt = (req.response_format or {}).get("type")
     if fmt in ("json_schema", "json_object"):
-        raise HTTPException(400, f"response_format={fmt!r} is unsupported: no grammar-constrained "
-                                 "decoding. Ask for JSON in the prompt instead.")
+        raise HTTPException(400, f"response_format={fmt!r} is unsupported. Schema constraints apply to function tools only.")
     if req.max_completion_tokens is not None:
         req.max_tokens = req.max_completion_tokens
-    tools = gen.select_tools(req, req.tool_choice, req.tools)
     msgs = _parse_tool_args([m.model_dump(exclude_none=True) for m in req.messages])
-    prompt, mm = await gen.prepare_prompt(req, msgs, gen.template_options(req), tools)
-    return await _serve(raw, prompt, req, chat=True, reasoning=gen.thinking_open(prompt),
-                        types=tool_parser.tool_types(tools), mm=mm)
+    prompt, mm, types = await gen.prepare_prompt(req, msgs, gen.template_options(req), req.tools)
+    return await _serve(raw, prompt, req, chat=True, reasoning=gen.thinking_open(prompt), types=types, mm=mm)
 
 
 @app.post("/v1/completions", response_model=None)

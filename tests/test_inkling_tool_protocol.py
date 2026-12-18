@@ -97,12 +97,16 @@ class InklingToolProtocolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(finish, "tool_calls")
                 self.assertEqual([(c.index, json.loads(c.arguments)) for c in calls], [(0, {"n": 2})])
 
-    async def test_incomplete_unknown_and_invalid_frames(self):
+    async def test_unknown_function_reaches_the_agent(self):
+        frame = self.frame("read", {"name": "read", "args": {}})
+        _, _, calls, _, finish = await self.generate(frame, {"write": {}})
+        self.assertEqual((calls[0].name, finish), ("read", "tool_calls"))
+
+    async def test_incomplete_and_invalid_frames(self):
         good = self.frame("read", {"name": "read", "args": {"path": "access.log"}})
         for tokens, tools, options in (
                 (good[:-1], {"read": {}}, {}),
                 (good[:-2] + [self.END], {"read": {}}, {}),
-                (good, {"write": {}}, {}),
                 (good, None, {}),
                 (good, {"read": {}}, {"stop": ["access"]}),
                 (self.frame("read", {"name": "write", "args": {}}), {"read": {}}, {}),

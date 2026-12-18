@@ -7,7 +7,9 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from .tool_stream import JSONArguments, ToolFragment
 
 MINICPM5_OPEN = '<function name="'
 TOOL_OPEN = "<tool_call>"
@@ -22,25 +24,40 @@ _GEMMA_CALL = re.compile(r"call:\s*([\w.:-]+)\s*(\{.*\})", re.DOTALL)
 _GEMMA_KEY = re.compile(r'"(?:\\.|[^"\\])*"|(?<=[{,])(?P<key>[^{}\[\],:"]+)(?=:)')
 
 _FUNC = re.compile(r"<function=(.*?)>", re.DOTALL)
-_PARAM = re.compile(r"<parameter=(?P<name>.*?)>\n(?P<value>.*?)\n</parameter>", re.DOTALL)
 _DSML_BLOCK = re.compile(r"(<(?:｜DSML｜ ?)?invoke name=.*?)</(?:｜DSML｜ ?)?invoke>", re.DOTALL)
 _TAGGED_FUNC = re.compile(r"^\s*([A-Za-z_][\w.:-]*)\s*(?=<arg_key>|$)", re.DOTALL)
-_TAGGED_PARAM = re.compile(r"<arg_key>(?P<name>.*?)</arg_key>\s*"
-                           r"<arg_value>(?P<value>.*?)</arg_value>", re.DOTALL)
-_DSML_FUNC = re.compile(r"<(?:｜DSML｜ ?)?invoke name=\"(.*?)\">", re.DOTALL)
-_DSML_PARAM = re.compile(r"<(?:｜DSML｜ ?)?parameter name=\"(?P<name>.*?)\" "
-                         r"string=\"(?P<string>true|false)\">(?P<value>.*?)"
-                         r"</(?:｜DSML｜ ?)?parameter>", re.DOTALL)
+_DSML_FUNC = re.compile(r'<(?:｜DSML｜ ?)?invoke name="(.*?)">', re.DOTALL)
+_PARAM_HEADERS = {
+    _FUNC: re.compile(r"<parameter=(?P<name>.*?)>\n", re.DOTALL),
+    _DSML_FUNC: re.compile(r'<(?:｜DSML｜ ?)?parameter name="(?P<name>.*?)" string="(?P<string>true|false)">', re.DOTALL),
+    _TAGGED_FUNC: re.compile(r"<arg_key>(?P<name>.*?)</arg_key>\s*<arg_value>", re.DOTALL),
+}
 _CLOSERS = {TOOL_OPEN: TOOL_CLOSE, DSML_OPEN: "</｜DSML｜tool_calls>",
             "<｜DSML｜ calls>": "</｜DSML｜ calls>", LFM_OPEN: "<|tool_call_end|>", GEMMA_OPEN: GEMMA_CLOSE}
 _NON_GEMMA_OPENINGS = tuple(marker for marker in _CLOSERS if marker != GEMMA_OPEN)
-_FORMATS = ((_DSML_FUNC, _DSML_PARAM), (_FUNC, _PARAM), (_TAGGED_FUNC, _TAGGED_PARAM))
+_ENDS = {
+    _FUNC: ("\n</parameter>",),
+    _DSML_FUNC: ("</｜DSML｜parameter>", "</｜DSML｜ parameter>", "</parameter>"),
+    _TAGGED_FUNC: ("</arg_value>",),
+}
+_PARAMS = {
+    fmt: re.compile(header.pattern + r"(?P<value>.*?)(?:" + "|".join(map(re.escape, _ENDS[fmt])) + ")", re.DOTALL)
+    for fmt, header in _PARAM_HEADERS.items()
+}
 
 
 @dataclass
 class ToolCall:
     name: str
     arguments: dict
+    raw: str | None = field(default=None, compare=False)
+
+    def serialize(self):
+        if self.raw is not None:
+            if _load_finite_json(self.raw) != self.arguments:
+                raise ValueError("Streamed arguments do not match the parsed call")
+            return self.raw
+        return json.dumps(self.arguments, ensure_ascii=False, allow_nan=False)
 
 
 def _load_finite_json(raw: str) -> object:
@@ -60,12 +77,12 @@ def _load_finite_json(raw: str) -> object:
     return value
 
 
-def _inkling_call(frame, invoke_id, decode, tools, stops):
+def _inkling_call(frame, invoke_id, decode, stops):
     if invoke_id not in frame:
         return None
     divider = frame.index(invoke_id)
     name = decode(frame[1:divider])
-    if name not in tools:
+    if not name.strip():
         return None
     if stops:
         text = decode(frame[1:])
@@ -80,16 +97,31 @@ def _inkling_call(frame, invoke_id, decode, tools, stops):
     return None
 
 
-async def inkling_tool_frames(tokens, channels, invoke_id, decode, tools, stops):
-    # A named assistant frame is a tool call only once its JSON channel closes.
+async def inkling_tool_frames(tokens, channels, invoke_id, decode, stops, *, stream=False):
+    preview = None
     frame = []
     async for token in tokens:
         channel = channels.get(token)
         if frame and channel is None:
             frame.append(token)
+            if stream and not stops:
+                if token == invoke_id and preview is None:
+                    preview = JSONArguments("args", {decode(frame[1:-1])})
+                    start, sent = len(frame), 0
+                elif preview:
+                    text = decode(frame[start:])
+                    if not text.endswith("\ufffd"):
+                        for fragment in preview.feed(text[sent:]):
+                            yield fragment
+                        sent = len(text)
             continue
         if frame:
-            call = _inkling_call(frame, invoke_id, decode, tools, stops) if channel == "end" else None
+            call = _inkling_call(frame, invoke_id, decode, stops) if channel == "end" else None
+            if preview and preview.name is not None:
+                if call is None:
+                    raise ValueError("Invalid streamed invoke frame")
+                call.raw = preview.arguments()
+            preview = None
             if call is None:
                 for buffered in frame:
                     yield buffered
@@ -100,11 +132,13 @@ async def inkling_tool_frames(tokens, channels, invoke_id, decode, tools, stops)
             frame.append(token)
         else:
             yield token
-    for buffered in frame:
-        yield buffered
+    if not preview or preview.name is None:
+        for buffered in frame:
+            yield buffered
 
 
-async def qwen4_tool_frames(tokens, frame_ids, reasoning, think_close, decode, tools, stops):
+async def qwen4_tool_frames(tokens, frame_ids, reasoning, think_close, decode, tools, stops, *, stream=False):
+    preview = NativePreview(tools) if stream and not stops else None
     opening, closing = frame_ids
     frame = []
     async for token in tokens:
@@ -118,7 +152,11 @@ async def qwen4_tool_frames(tokens, frame_ids, reasoning, think_close, decode, t
             valid = (text.startswith("\n<function=") and text.endswith("</function>\n")
                      and not any(s and s in text for s in stops))
             calls = _parse_calls(text, tools, TOOL_OPEN) if valid else []
-            if len(calls) == 1 and calls[0].name in tools:
+            if preview:
+                if len(calls) != 1 and preview.name is not None:
+                    raise ValueError("Invalid streamed function frame")
+                preview = NativePreview(tools)
+            if len(calls) == 1:
                 yield calls[0]
             else:
                 for buffered in frame:
@@ -127,8 +165,14 @@ async def qwen4_tool_frames(tokens, frame_ids, reasoning, think_close, decode, t
             frame.clear()
         else:
             frame.append(token)
-    for buffered in frame:
-        yield buffered
+            if preview:
+                text = decode(frame[1:])
+                if text.startswith("\n<function=") and not text.endswith("\ufffd"):
+                    for fragment in preview.feed(TOOL_OPEN, text):
+                        yield fragment
+    if not preview or preview.name is None:
+        for buffered in frame:
+            yield buffered
 
 
 def holdback(buf: str, *markers: str) -> tuple[str, str]:
@@ -166,9 +210,15 @@ def _convert(raw: str, typ: str) -> object:
         return raw
 
 
+def _parameter_type(match, types):
+    key = match["name"].strip()
+    hint = "string" if match.groupdict().get("string") == "true" else ""
+    return key, types.get(key) or hint
+
+
 def _parse_block(body: str, types: dict[str, dict[str, str]] | None) -> ToolCall | None:
     body = body.strip()
-    for func, param in _FORMATS:
+    for func, param in _PARAMS.items():
         if m := func.match(body):
             break
     else:
@@ -184,9 +234,8 @@ def _parse_block(body: str, types: dict[str, dict[str, str]] | None) -> ToolCall
         if rest[end:p.start()].strip():
             return None
         end = p.end()
-        k = p["name"].strip()
-        hint = "string" if p.groupdict().get("string") == "true" else ""
-        args[k] = _convert(p["value"], ptypes.get(k) or hint)
+        k, typ = _parameter_type(p, ptypes)
+        args[k] = _convert(p["value"], typ)
     return None if rest[end:].strip() else ToolCall(name, args)
 
 
@@ -211,14 +260,14 @@ def _parse_calls(body: str, types: dict[str, dict[str, str]] | None,
         if opening == MINICPM5_OPEN:
             element = ET.fromstring(opening + body + "</function>")
             name = element.attrib["name"]
-            if name not in (types or {}) or (element.text or "").strip():
+            if not name.strip() or (element.text or "").strip():
                 return []
             args = {}
             for param in element:
                 if param.tag != "param" or set(param.attrib) != {"name"} or len(param) or (param.tail or "").strip():
                     return []
                 key = param.attrib["name"]
-                args[key] = _convert(param.text or "", types[name].get(key, ""))
+                args[key] = _convert(param.text or "", (types or {}).get(name, {}).get(key, ""))
             return [ToolCall(name, args)]
         if opening == GEMMA_OPEN:
             match = _GEMMA_CALL.fullmatch(body.strip())
@@ -270,7 +319,8 @@ def parse_tool_calls(text: str, types: dict[str, dict[str, str]] | None) -> tupl
 
 class StreamingToolParser:
     def __init__(self, types: dict[str, dict[str, str]] | None, *, gemma: bool | None = None,
-                 minicpm5: bool = False) -> None:
+                 minicpm5: bool = False, stream: bool = False) -> None:
+        self.preview = NativePreview(types) if stream else None
         self.types = types
         self.openings = _CLOSERS.keys()
         if gemma is not None:
@@ -294,7 +344,20 @@ class StreamingToolParser:
         self.gemma_scanned = max(self.gemma_scanned, len(self.buf) - len(GEMMA_CLOSE) + 1)
         return self.buf, "", ""
 
-    def events(self, delta: str) -> Iterator[str | ToolCall]:
+    def events(self, delta: str) -> Iterator[str | ToolCall | ToolFragment]:
+        yield from self._events(delta)
+        if self.preview and self.opening:
+            yield from self.preview.feed(self.opening, self.buf)
+
+    def _calls(self, body):
+        calls = _parse_calls(body, self.types, self.opening)
+        if self.preview:
+            if not calls and self.preview.name is not None:
+                raise ValueError("Invalid streamed tool call")
+            self.preview = NativePreview(self.types)
+        return calls
+
+    def _events(self, delta):
         self.buf += delta
         while self.buf:
             if not self.opening:
@@ -323,7 +386,7 @@ class StreamingToolParser:
                         return
                     pos = end + 3
                 body, rest = self.buf[:close_at], self.buf[close_at + len("</function>"):]
-                calls = _parse_calls(body, self.types, self.opening)
+                calls = self._calls(body)
                 yield from calls or [self.opening + body + "</function>"]
                 self.buf, self.opening = rest, ""
                 continue
@@ -334,15 +397,17 @@ class StreamingToolParser:
             if self.opening in (TOOL_OPEN, LFM_OPEN, GEMMA_OPEN):
                 if not close:
                     return
-                yield from _parse_calls(body, self.types, self.opening)
+                yield from self._calls(body)
             else:
                 end = 0
                 for match in _DSML_BLOCK.finditer(body):
-                    yield from _parse_calls(match.group(1), self.types, self.opening)
+                    yield from self._calls(match.group(1))
                     end = match.end()
                 if not close:
                     self.buf = body[end:]
                     return
+            if self.preview and self.preview.name is not None:
+                raise ValueError("Incomplete streamed tool call")
             self.buf, self.opening = rest, ""
 
     def push(self, delta: str) -> tuple[str, list[ToolCall]]:
@@ -350,7 +415,7 @@ class StreamingToolParser:
         for event in self.events(delta):
             if isinstance(event, str):
                 text.append(event)
-            else:
+            elif isinstance(event, ToolCall):
                 calls.append(event)
         return "".join(text), calls
 
@@ -359,8 +424,127 @@ class StreamingToolParser:
         self.buf = self.opening = ""
         self.gemma_scanned = 0
         self.gemma_quoted = False
+        if self.preview:
+            self.preview = NativePreview(self.types)
         if opening == MINICPM5_OPEN:
             return opening + tail, []
         if opening == LFM_OPEN:
             return "", _parse_calls(tail, self.types, opening)
         return ("" if opening else tail), []
+
+
+_HEADERS = {
+    GEMMA_OPEN: re.compile(r'call:\s*([\w.:-]+)\s*\{'),
+    MINICPM5_OPEN: re.compile(r'([^"&\r\n]+)">'),
+    LFM_OPEN: re.compile(r'\[\s*([\w.]+)\s*\('),
+}
+_STRING_KEYS = {
+    GEMMA_OPEN: re.compile(r'([^{}\[\],:"<]+):\s*<\|"\|>'),
+    LFM_OPEN: re.compile(r"""(\w+)\s*=\s*(['"])"""),
+    MINICPM5_OPEN: re.compile(r'<param name="([^"&\r\n]+)">'),
+}
+
+
+class NativePreview:
+    def __init__(self, types):
+        self.types = types or {}
+        self.name = None
+        self.pos = 0
+        self.first = True
+        self.ends = ()
+        self.paused = False
+
+    def feed(self, opening, body):
+        if self.paused:
+            return
+        if self.name is None:
+            text = body.lstrip()
+            if opening == TOOL_OPEN:
+                fmt = _FUNC if text.startswith("<") else _TAGGED_FUNC
+            else:
+                fmt = _HEADERS.get(opening, _DSML_FUNC)
+            match = fmt.match(text)
+            if not match or (fmt is _TAGGED_FUNC and match.end() == len(text)):
+                return
+            self.name = match[1] if opening == MINICPM5_OPEN else match[1].strip()
+            self.fmt = fmt
+            self.pos = len(body) - len(text) + match.end()
+            yield ToolFragment(self.name, "{")
+        while self.pos < len(body):
+            if self.ends:
+                yield from self._string(opening, body[self.pos:])
+                if self.ends:
+                    return
+            else:
+                part = self._parameter(opening, body)
+                if part is None:
+                    return
+                yield ToolFragment(self.name, ("" if self.first else ", ") + part)
+                self.first = False
+
+    def _string(self, opening, tail):
+        close = min(((i, m) for m in self.ends if (i := tail.find(m)) >= 0), default=None)
+        stable = tail[:close[0]] if close else holdback(tail, *self.ends)[0]
+        # Defer Python escapes, XML entities and line-ending normalization to the full parser.
+        if opening == LFM_OPEN and "\\" in stable:
+            self.paused = True
+            stable = stable.split("\\", 1)[0]
+        elif opening == MINICPM5_OPEN:
+            unsafe = r'[\r<&]' if self.ends == ("</param>",) else r'\r|\]\]>'
+            if match := re.search(unsafe, stable):
+                self.paused = True
+                stable = stable[:match.start()]
+        if stable:
+            yield ToolFragment(self.name, json.dumps(stable, ensure_ascii=False)[1:-1])
+        self.pos += len(stable)
+        if close and not self.paused:
+            self.pos += len(close[1])
+            self.ends = ()
+            yield ToolFragment(self.name, '"')
+
+    def _parameter(self, opening, body):
+        tail = body[self.pos:].lstrip()
+        if not self.first and opening in (LFM_OPEN, GEMMA_OPEN):
+            if not tail.startswith(","):
+                return None
+            tail = tail[1:].lstrip()
+        pos = len(body) - len(tail)
+        types = self.types.get(self.name, {})
+        if opening in _STRING_KEYS:
+            match = _STRING_KEYS[opening].match(tail)
+            if not match:
+                return None
+            key = match[1] if opening == MINICPM5_OPEN else match[1].strip()
+            if opening == MINICPM5_OPEN:
+                if types.get(key) != "string":
+                    self.paused = True
+                    return None
+                if tail.startswith("<![CDATA[", match.end()):
+                    pos += len("<![CDATA[")
+                    self.ends = ("]]></param>",)
+                elif "<![CDATA[".startswith(tail[match.end():]):
+                    return None
+                else:
+                    self.ends = ("</param>",)
+            else:
+                self.ends = (_GEMMA_QUOTE if opening == GEMMA_OPEN else match[2],)
+        else:
+            match = _PARAM_HEADERS[self.fmt].match(tail)
+            if not match:
+                return None
+            key, typ = _parameter_type(match, types)
+            if typ != "string":
+                full = _PARAMS[self.fmt].match(tail)
+                if not full:
+                    return None
+                try:
+                    value = json.dumps(_convert(full["value"], typ), ensure_ascii=False, allow_nan=False)
+                    value.encode("utf-8")
+                except (ValueError, OverflowError, RecursionError):
+                    self.paused = True
+                    return None
+                self.pos = pos + full.end()
+                return json.dumps(key, ensure_ascii=False) + ": " + value
+            self.ends = _ENDS[self.fmt]
+        self.pos = pos + match.end()
+        return json.dumps(key, ensure_ascii=False) + ': "'

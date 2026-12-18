@@ -47,6 +47,9 @@ async def main() -> int:
         for event in events:
             if isinstance(event, Exception):
                 raise event
+            if isinstance(event, gen.ToolCallDone):
+                yield gen.ToolCallStart(event.index, event.call_id, event.name)
+                yield gen.ToolArgumentDelta(event.index, event.arguments)
             yield event
 
     state = SimpleNamespace(model_name="local", aliases={"local": Alias(1, 4096)},
@@ -171,7 +174,7 @@ async def main() -> int:
             print("\n=== messages: errors ===")
             variants = [{"max_tokens": 0}, {"messages": []}, {"temperature": 2},
                         {"tool_choice": {"type": "any"}},
-                        {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}},
+                        {"tool_choice": {"type": "auto", "disable_parallel_tool_use": "invalid"}},
                         {"output_config": {"format": {"type": "json_schema"}}},
                         {"thinking": {"type": "unknown"}}, {"stop_sequences": [""]},
                         {"tools": [{"type": "web_search_20250305", "name": "web_search"}]},

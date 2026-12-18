@@ -10,7 +10,7 @@
 
 All three support streaming and function tool calls. Image input requires a checkpoint with a vision tower; send data URLs, or enable HTTP(S) image fetching with `--allow-image-urls`.
 
-Compatibility covers the implemented inference endpoints, not the entire upstream APIs. Responses is stateless. Resend the full conversation items in `input`. Requests using `item_reference` or `previous_response_id` return HTTP 400. Background requests, built-in tools, grammar-constrained JSON output and forced tool selection are unsupported.
+Responses is stateless, so include the full conversation history in `input` with each request.
 
 Client base URLs:
 
@@ -45,6 +45,57 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 For complete client configurations, see [Harness](./harness).
+
+## Tool calling
+
+With the default `auto` choice, the model can answer directly. Use `none` to disable tools. Set `tool_choice` to require a call and `strict: true` on a function to constrain its arguments. This Chat Completions request requires exactly one weather lookup.
+
+```json
+{
+  "messages": [{"role": "user", "content": "Check the weather in Paris."}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "get_weather",
+      "strict": true,
+      "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": false
+      }
+    }
+  }],
+  "tool_choice": "required",
+  "parallel_tool_calls": false
+}
+```
+
+| API | Strict mode | Require at least one call | Select a function |
+| --- | --- | --- | --- |
+| Chat Completions | `tools[].function.strict` | `"required"` | `{"type":"function","function":{"name":"get_weather"}}` |
+| Responses | `tools[].strict` | `"required"` | `{"type":"function","name":"get_weather"}` |
+| Messages | `tools[].strict` with `input_schema` | `{"type":"any"}` | `{"type":"tool","name":"get_weather"}` |
+
+With a strict tool, `auto` still allows a direct answer. Calls must name a declared function. Argument constraints apply only to functions marked strict. Supported schemas include objects, arrays, scalar types, enums, required fields and nested `anyOf`. Strict objects exclude extra properties by default. Unsupported schemas, including `$ref` and `pattern`, return HTTP 400 before generation.
+
+Use `parallel_tool_calls: false` in Chat and Responses or `tool_choice.disable_parallel_tool_use: true` in Messages to limit the response to one call.
+
+Selecting a named function requests exactly one call to that function. Strict, required and named calls reject a positive `vllm_xargs.no_repeat_ngram_size` because blocking repeated tokens can prevent the model from emitting required JSON fields.
+
+### Streaming tool arguments
+
+With `stream: true`, append each argument fragment to the buffer for that call. A fragment can end inside a string or an escape sequence. Some model formats require buffering a value or an entire call.
+
+| API | Group by | Append |
+| --- | --- | --- |
+| Chat Completions | `delta.tool_calls[].index` | `function.arguments` |
+| Responses | `item_id` | `delta` from `response.function_call_arguments.delta` |
+| Messages | Content block `index` | `partial_json` from `input_json_delta` |
+
+Treat fragments as a preview, even in strict mode. Wait for successful completion before parsing and executing the call. Discard unfinished calls on errors, disconnects or token limits. The server leaves truncated JSON unchanged.
+
+Clients must check names, arguments and permissions before execution and send back the results. Ordinary `auto` calls can include an undeclared function name so the client can report the error to the model.
 
 ## Sampling defaults
 

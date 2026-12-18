@@ -85,3 +85,7 @@ class Qwen4ResponseTests(unittest.IsolatedAsyncioTestCase):
             stream(), (opening, closing), True, think_close,
             lambda ids: "".join(map(chr, ids)), {"lookup": {"count": "integer"}}, [])]
         self.assertEqual(result, [*frame, think_close, *literal, ToolCall("lookup", {"count": 7})])
+        unknown = [item async for item in qwen4_tool_frames(
+            stream(), (opening, closing), True, think_close,
+            lambda ids: "".join(map(chr, ids)), {"other": {}}, [])]
+        self.assertEqual(unknown, result)
