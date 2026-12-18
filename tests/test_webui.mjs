@@ -12,6 +12,21 @@ const { modelLoadCommand } = await import('data:text/javascript;base64,' + Buffe
 const thinking = await readFile(new URL('../snowllm/daemon/static/thinking.js', import.meta.url), 'utf8');
 const { thinkingProfile, thinkingParameters } = await import('data:text/javascript;base64,' + Buffer.from(thinking).toString('base64'));
 
+test('Pi template uses the loaded model and references the API key by name', async () => {
+  const source = (await readFile(new URL('../snowllm/daemon/static/client-config.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '');
+  const { clientConfig } = await import('data:text/javascript;base64,' + Buffer.from(thinking + '\n' + source).toString('base64'));
+  const baseURL = 'http://127.0.0.1:9000/v1';
+  const models = [{ id: 'local-model', context_length: 8192, input_modalities: ['text', 'image'] }];
+  const { snowllm } = clientConfig('pi', { baseURL, models, authenticated: true }).providers;
+  assert.equal(snowllm.baseUrl, baseURL);
+  assert.equal(snowllm.api, 'openai-responses');
+  assert.equal(snowllm.apiKey, '$SNOWLLM_API_KEY');
+  assert.equal(snowllm.authHeader, true);
+  assert.equal(snowllm.models[0].id, 'local-model');
+  assert.equal(snowllm.models[0].contextWindow, 8192);
+  assert.deepEqual(snowllm.models[0].input, ['text', 'image']);
+});
+
 test('copied load command preserves the recipe, target, ID, service address and option boundary', () => {
   assert.equal(modelLoadCommand({model: 'b/example', target: 'gpu', id: 'main', options: ['--max-model-len', '32k']}, 'http://127.0.0.1:9001/#workspace'),
     'snowllm load --admin-host 127.0.0.1 --admin-port 9001 --id=main gpu:b/example -- --max-model-len 32k');

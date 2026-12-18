@@ -19,7 +19,6 @@ from .memory_report import current as memory_report, startup_report
 if TYPE_CHECKING:
     from .serve.state import ServerState
 
-SUBCOMMANDS = ("pull", "recipes", "pi")
 
 
 def _size(x: str) -> int:
@@ -476,7 +475,6 @@ def parser() -> argparse.ArgumentParser:
                     "  recipes           List available models\n"
                     "  recipe            Create, copy, edit and validate local recipes\n"
                     "  preset            Manage presets in a local recipe\n"
-                    "  pi                Start the coding agent\n"
                     "  load MODEL [...]  Add models to the running service\n"
                     "  unload [ID|--all] Unload one model or all models\n"
                     "  default ID        Choose the default loaded model\n"
@@ -833,10 +831,7 @@ def main() -> None:
     if argv and argv[0] in ("recipe", "preset"):
         from .hub.creator_cli import main as creator_main
         raise SystemExit(creator_main(argv[0], argv[1:]))
-    if argv and argv[0] in SUBCOMMANDS:
-        if argv[0] == "pi":
-            from .hub import pi
-            raise SystemExit(pi.main(argv[0], argv[1:]))
+    if argv and argv[0] in ("pull", "recipes"):
         from .hub import recipes
         raise SystemExit(recipes.main(argv[0], argv[1:]))
 

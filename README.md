@@ -116,16 +116,7 @@ Follow the [Docker installation guide](https://snowllm.dev/docs/getting-started/
 | OpenAI Responses | `http://127.0.0.1:8000/v1/responses` |
 | Anthropic Messages | `http://127.0.0.1:8000/v1/messages` |
 
-`snowllm pi` points [Pi](https://pi.dev) at a local server by writing every model to
-`~/.pi/agent/models.json`.
-
-```sh
-snowllm pi --port 8000                        # a server on this machine
-snowllm pi --host 192.168.1.10 --port 8000    # one elsewhere on the network
-```
-
-`--host` is where Pi should reach the server, `localhost` by default; `--port` is the same 8000
-the server listens on.
+To connect [Pi](https://pi.dev), load a model in the Web UI. Open **Settings → Client configuration templates**, choose **Pi**, and merge the copied configuration into `~/.pi/agent/models.json`.
 
 ## Web UI
 
