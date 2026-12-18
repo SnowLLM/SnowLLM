@@ -118,14 +118,15 @@ def _start_with_placement_retry(load, start, kv):
                 if required <= 0:
                     raise
                 store = getattr(model, 'moe_offload_plan', None)
+                saved = store.disk_saved_bytes if store else 0
                 host = 0
-                if kv.get('host_offload_allowed') and getattr(model, '_automatic_placement', False):
+                # Automatic disk placement has already exhausted the initial host plan.
+                if not saved and kv.get('host_offload_allowed') and getattr(model, '_automatic_placement', False):
                     host = min(model.device_map.host_bytes + required, host_budget(model))
                 if host > max(kv.get('minimum_host_savings', 0), getattr(model, '_initial_host_bytes', 0)):
                     kv['minimum_host_savings'] = host
                     _log(f'replanning initial host placement for {host} bytes after GPU allocation pressure')
                 else:
-                    saved = store.disk_saved_bytes if store else 0
                     target = saved + required
                     if (not getattr(model, 'config', {}).get('num_experts_per_tok')
                             or target > (kv.get('max_disk_bytes') or 0)

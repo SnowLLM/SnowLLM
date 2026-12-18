@@ -499,10 +499,43 @@ def _device_map(spec: str, cfg: dict, kv: dict | None,
     return dmap
 
 
+def _disk_allocator_overhead(layout, store, kv):
+    from .. import ops
+    from .._platform import gpu_mem_info, retain_device_cache
+    from ..defaults import DEFAULT_GPU_UTIL
+    from ..host_alloc import enabled
+    if (getattr(store, 'slab', None) is None or ops.drying() is not None or
+            enabled() or retain_device_cache() or not torch.cuda.is_initialized()):
+        return 0
+    # The two expert slabs change with the slot count. Replay only the rest of the load.
+    events = layout.device_allocations((store.slab, store.overflow_slab))
+    release_device_cache()
+    free, total = gpu_mem_info()
+    room = int(total * float(kv.get('util') or DEFAULT_GPU_UTIL)) - (total - free)
+    if layout.peak_device > room:
+        return 0
+    before = torch.cuda.memory_reserved()
+    live = {}
+    try:
+        # Initialize the same device fill used for the cache before measuring free memory again.
+        ops.zero_bytes(1)
+        for tag, n in events:
+            if n > 0:
+                live[tag] = ops.empty_bytes(n)
+            else:
+                del live[tag]
+        release_device_cache()
+        return max(0, torch.cuda.memory_reserved() - before - sum(t.nbytes for t in live.values()))
+    finally:
+        live.clear()
+        release_device_cache()
+
+
 def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(), disk_candidates=None):
     from .. import ops
     from ..capacity import check_host, memory_shortage
     from ..models import placement
+    kv.pop('allocator_overhead', None)
     eligible, by = dict(sizes), {g: dict(v) for g, v in per_layer.items()}
     if cfg.get('model_type') == 'deepseek_v4':
         for group in ('shared', 'shared.gate_up', 'shared.down'):
@@ -564,12 +597,13 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             raise SnowLLMError('this model has no routed experts to offload')
         target = max(target, remaining, disk_floor)
         try:
-            with ops.dry_load():
+            with ops.dry_load() as layout:
+                if 'allocator_overhead' not in kv:
+                    layout.device_events = []
                 probe = build(dmap, offload=target)
                 store = probe.moe_offload_plan
                 stage, weights = store.host_staging_bytes, store.disk_weight_bytes
                 saved = store.disk_saved_bytes
-            del probe
         except SnowLLMError as exc:
             raise SnowLLMError(f'{memory_shortage(remaining)}; {exc}') from exc
         if weights > disk_limit:
@@ -580,6 +614,12 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             reserve = padding + stage
             continue
         check_host(dmap.host_bytes + padding + stage + _host_reserve(kv), ops.host_pinned_bytes())
+        if layout.device_events is not None:
+            kv['allocator_overhead'] = _disk_allocator_overhead(layout, store, kv)
+        del probe
+        if layout.device_events is not None and remaining > 0 and remaining + kv['allocator_overhead'] > saved:
+            # Recompute the target with the initialized driver before tracing this runner.
+            continue
         shortage = dry_need(lambda: build(dmap, offload=target), cfg, kv, 0)
         if shortage <= 0:
             return dmap, target, (eligible, by)

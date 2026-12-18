@@ -368,6 +368,8 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     free, total = gpu_mem_info()
     resident = int(kv.get("draft_resident", kv.get("reserve")) or 0)
     available = int(total * float(kv.get("util") or DEFAULT_GPU_UTIL)) - (total - free)
+    if kv.get("loaded_weight_bytes") is None:
+        available -= kv.get("allocator_overhead", 0)
     room = available - resident + int(kv.get("loaded_weight_bytes") or 0)
     r = _runner_for(model)(
         model, kv.get('blocks'), ops.kv_blocks_for(capacity.per_request, ops.KV_BLOCK_SIZES[0]), max(1, int(kv.get("slots") or 1)),

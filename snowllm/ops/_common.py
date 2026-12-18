@@ -307,6 +307,7 @@ class DryLoad:
         self._peak_device = 0
         self._peak_host = 0
         self._device = self._host = self._pinned_host = self._mapped_host = 0
+        self.device_events: list[tuple[int, int]] | None = None
 
     def _account(self, tag: int, n: int, host: bool, sign: int) -> None:
         if host:
@@ -317,6 +318,17 @@ class DryLoad:
                 self._mapped_host += sign * reserved
         else:
             self._device += sign * n
+            events = self.device_events
+            if events is not None and n:
+                # A view re-notes its storage and meta() can immediately reclassify it as host.
+                if events and events[-1] == (tag, -sign * n):
+                    events.pop()
+                else:
+                    events.append((tag, sign * n))
+
+    def device_allocations(self, exclude):
+        skipped = {self._tag[id(t)] for t in exclude if t is not None}
+        return [(tag, n) for tag, n in self.device_events if tag not in skipped]
 
     def note(self, t: torch.Tensor, host: bool = False, *, host_padding: bool = True) -> torch.Tensor:
         storage = t.untyped_storage()

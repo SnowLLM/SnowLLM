@@ -108,6 +108,19 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(target, 32)
         self.assertEqual(build.call_args.kwargs, {'offload': 32})
 
+    def test_active_disk_plan_skips_ineffective_host_floor(self):
+        from snowllm.cli import _start_with_placement_retry
+        kv = dict(memory_auto=True, host_offload_allowed=True, max_disk_bytes=400)
+        model = SimpleNamespace(config={'num_experts_per_tok': 2}, _automatic_placement=True,
+                                device_map=SimpleNamespace(host_bytes=100), _initial_host_bytes=100,
+                                moe_offload_plan=Mock(disk_saved_bytes=160))
+        start = Mock(side_effect=[CapacityError('GPU', gpu_shortfall=24), 'ready'])
+        with patch.object(placement, 'host_budget', return_value=110), \
+             patch('snowllm._platform.release_device_cache'):
+            self.assertEqual(_start_with_placement_retry(lambda: model, start, kv), (model, 'ready'))
+        self.assertNotIn('minimum_host_savings', kv)
+        self.assertEqual(kv['minimum_disk_savings'], 184)
+
     def test_measured_retry_respects_explicit_settings_and_disk_limit(self):
         from snowllm.cli import _start_with_placement_retry
         from snowllm.errors import CapacityError

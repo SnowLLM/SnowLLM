@@ -15,6 +15,24 @@ from snowllm.ops._common import DryLoad, _host_buffer_size
 
 
 class DryLoadTests(unittest.TestCase):
+    def test_disk_load_trace_excludes_cache_host_and_aliases(self):
+        with ops.dry_load() as dry:
+            dry.device_events = []
+            slab = ops.zero_bytes(4096)
+            spill = ops.zero_bytes(512)
+            host = dry.meta((128,), torch.uint8, host=True)
+            tmp = ops.empty_bytes(256)
+            weight = ops.empty_bytes(64)
+            view = tmp[1:]
+            del tmp
+            self.assertEqual([n for _, n in dry.device_allocations((slab, spill))], [256, 64])
+            del view
+            events = dry.device_allocations((slab, spill))
+            self.assertEqual([n for _, n in events], [256, 64, -256])
+            self.assertEqual(events[0][0], events[-1][0])
+            self.assertEqual(dry.device, slab.nbytes + spill.nbytes + weight.nbytes)
+            self.assertEqual(dry.host, host.nbytes)
+
     def assert_totals(self, dry):
         self.assertEqual(dry.device, sum(n for n, h in dry._live.values() if not h))
         self.assertEqual(dry.host, sum(n for n, h in dry._live.values() if h))
@@ -94,6 +112,26 @@ class DryLoadTests(unittest.TestCase):
 
 
 class WeightCapacityTests(unittest.TestCase):
+    def test_disk_plan_rechecks_slots_before_loading(self):
+        from types import SimpleNamespace
+        targets = []
+        def build(dmap, *, offload):
+            targets.append(offload)
+            store = SimpleNamespace(host_staging_bytes=0, disk_weight_bytes=offload,
+                                    disk_saved_bytes=offload)
+            return SimpleNamespace(moe_offload_plan=store)
+        def need(make, cfg, kv, budget):
+            model = make()
+            return 40 + kv.get('allocator_overhead', 0) - (model.moe_offload_plan.disk_saved_bytes or 0)
+        kv = dict(max_disk_bytes=100)
+        with patch.object(loader, 'dry_need', side_effect=need), \
+             patch.object(placement, 'auto_budget', return_value=0), \
+             patch.object(loader, '_disk_allocator_overhead', return_value=12) as measure:
+            _, target, _ = loader._memory_device_map({'num_experts_per_tok': 2}, kv, build, {}, {}, 0)
+        measure.assert_called_once()
+        self.assertEqual(target, 52)
+        self.assertEqual([t for t in targets if t], [40, 52, 52])
+
     def test_weight_shortage_skips_build_and_gives_relevant_advice(self):
         build = unittest.mock.Mock(side_effect=AssertionError('model rebuilt'))
         kv = dict(util=1., host_offload_allowed=True, draft_weight_bytes=20, host_taken=5)
@@ -234,6 +272,8 @@ class RemainingBudgetTests(unittest.TestCase):
                     self.assertEqual(record.call_args.kwargs['room'], 4*unit)
                     need = engine.carve_out_need(model, {}, kv, 1, 2*unit, load_peak=4*unit+1)
                     self.assertEqual(need, 0 if loaded else 1)
+                    kv['allocator_overhead'] = 1
+                    self.assertEqual(engine.carve_out_need(model, {}, kv, 1, 2*unit), 0 if loaded else 1)
 
 
 if __name__ == '__main__':
