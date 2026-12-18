@@ -101,6 +101,7 @@ class Gemma4Vision(GatedVisionTower):
     merge = 3
     min_tokens, max_tokens = 1, 280
     rope_dim = 72
+    theta = 100.0
     pixel_dtype = torch.bfloat16
 
     def __init__(self, rd, weights, max_images, budgets):
@@ -155,13 +156,15 @@ class Gemma4Vision(GatedVisionTower):
         resize = image.width * image.height * 4 + w * self.patch_size * image.height * 4 + rgb_bytes * 2
         return max(resize, rgb_bytes * (1 + 4 + 4 + 2))
 
-    def patches(self, image, h, w):
+    def patches(self, image, h, w, *, out=None):
         from PIL import Image
         import numpy as np
         p = self.patch_size
         rgb = image.convert("RGB").resize((w*p, h*p), resample=Image.Resampling.BICUBIC)
         pixels = torch.from_numpy(np.array(rgb))
         del rgb
+        if out is not None:
+            return self.workspace.normalize(pixels.view(h, p, w, p, 3), out, channels_first=False)
         px = pixels.float().div_(255).sub_(0.5).mul_(2)
         del pixels
         return px.view(h, p, w, p, 3).transpose(1, 2).reshape(h*w, -1).to(self.pixel_dtype)
@@ -174,11 +177,15 @@ class Gemma4Vision(GatedVisionTower):
     def encode(self, patches, h, w, out, *, estimate=False):
         a = ops.Arena()
         rows = h * w
-        device = 'meta' if estimate else 'cpu'
-        y, x = torch.meshgrid(torch.arange(h, device=device), torch.arange(w, device=device), indexing="ij")
-        coords = torch.stack((x.flatten(), y.flatten()), dim=1)
-        inv = 100.0 ** (-torch.arange(0, self.rope_dim // 2, 2, device=device).float() / (self.rope_dim // 2))
-        tables = ops.vision_rope_table(coords, inv)
+        workspace = None if estimate else self.workspace
+        if workspace is not None:
+            coords, tables = workspace.rope(self, h, w, xy=True)
+        else:
+            device = 'meta' if estimate else 'cpu'
+            y, x = torch.meshgrid(torch.arange(h, device=device), torch.arange(w, device=device), indexing="ij")
+            coords = torch.stack((x.flatten(), y.flatten()), dim=1)
+            inv = 100.0 ** (-torch.arange(0, self.rope_dim // 2, 2, device=device).float() / (self.rope_dim // 2))
+            tables = ops.vision_rope_table(coords, inv)
 
         def walk():
             x = a.new(rows, self.hidden)
@@ -205,4 +212,6 @@ class Gemma4Vision(GatedVisionTower):
         if estimate:
             a.plan(("gemma4_vision",), rows, walk, lifetimes="uses")
             return a.planner.high
+        if workspace is not None:
+            return workspace.execute(a, ("gemma4_vision",), rows, walk)
         return execute_vision(a, ("gemma4_vision",), rows, walk, self.streamed)

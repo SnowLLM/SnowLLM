@@ -41,19 +41,27 @@ def capture_allocations():
         yield allocations
 
 
-def apply_device_map(model, allocations, dmap):
-    import torch
-    moved = {}
+def _move_sources(allocations, dmap):
+    sources = {}
     for ref, group, layer in allocations:
         tensor = ref()
-        if tensor is None or not dmap.on_host(group, layer):
-            continue
-        key = tensor.untyped_storage()._cdata
-        if key not in moved:
-            with ops.host_memory():
-                host = ops.empty_bytes(tensor.nbytes)
-            host.copy_(tensor.reshape(-1).view(torch.uint8))
-            moved[key] = host
+        if tensor is not None and dmap.on_host(group, layer):
+            sources.setdefault(tensor.untyped_storage()._cdata, tensor)
+    return sources
+
+
+def apply_device_map(model, allocations, dmap):
+    _move_weights(model, _move_sources(allocations, dmap))
+
+
+def _move_weights(model, sources):
+    import torch
+    moved = {}
+    for key, tensor in sources.items():
+        with ops.host_memory():
+            host = ops.empty_bytes(tensor.nbytes)
+        host.copy_(tensor.reshape(-1).view(torch.uint8))
+        moved[key] = host
     memo = {}
     def replace(obj):
         if id(obj) in memo:
@@ -99,14 +107,25 @@ def ensure_room(model, shortage: int, *, budget: int | None = None) -> bool:
     current = model.device_map
     budget = host_budget(model) if budget is None else budget
     sizes, by = getattr(model, '_placement_eligibility', (current.sizes, current.per_layer))
-    revised = plan(sizes, budget, current.host_bytes + shortage,
-                   by, previous=current,
-                   frozen=getattr(model, '_placement_frozen_groups', ()))
-    revised = dataclasses.replace(revised, sizes=current.sizes, per_layer=current.per_layer)
-    check_budget(revised, budget)
-    if revised.host_bytes <= current.host_bytes:
-        return False
-    apply_device_map(model, model._placement_allocations, revised)
+    from ..ops._common import _host_buffer_size
+    have, limit = current.host_bytes, budget
+    while True:
+        revised = plan(sizes, limit, have + shortage, by, previous=current,
+                       frozen=getattr(model, '_placement_frozen_groups', ()))
+        revised = dataclasses.replace(revised, sizes=current.sizes, per_layer=current.per_layer)
+        check_budget(revised, budget)
+        if revised.host_bytes <= have:
+            return False
+        sources = _move_sources(model._placement_allocations, revised)
+        # GPU savings exclude the per-storage padding charged to the host.
+        cost = sum(_host_buffer_size(t.nbytes) for t in sources.values())
+        if cost <= budget - have:
+            break
+        limit = min(limit, revised.host_bytes) - 1
+        if limit <= have:
+            return False
+    _move_weights(model, sources)
+    del sources
     model.device_map = revised
     from .. import term
     release_device_cache()

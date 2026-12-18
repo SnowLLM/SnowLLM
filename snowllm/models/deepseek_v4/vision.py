@@ -64,8 +64,8 @@ class _V41Vision(GatedVisionTower):
         resize = converted + 4 * target_width * im.height + 2 * rgb_bytes * 4 // 3
         return max(resize, rgb_bytes * (1 + 1 + 4 + 2))
 
-    def patches(self, im, h, w):
-        return image_processing.patches(im, h, w, self.patch_size)
+    def patches(self, im, h, w, *, out=None):
+        return image_processing.patches(im, h, w, self.patch_size, workspace=self.workspace, out=out)
 
 
 class DeepSeekV41Vision(_V41Vision):

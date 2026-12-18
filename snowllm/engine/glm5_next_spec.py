@@ -15,6 +15,9 @@ class Glm5NextSpecDecoder(SpecDecoder):
         if window:
             raise SnowLLMError("GLM MTP uses its learned sparse selection; mtp_window must be 0")
         super().__init__(runner,sampler,slots,tables,stage,num_spec=num_spec,window=window,sinks=sinks,adaptive=adaptive)
+        self.messages.reserve("canonical", runner.max_num_seqs, torch.int32)
+        self.messages.reserve("scratch", runner.max_num_seqs, torch.int32)
+        self.messages.reserve("last", runner.max_num_seqs)
         self.accept_hist = []
 
     def _states(self, requests):

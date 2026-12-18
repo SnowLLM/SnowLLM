@@ -91,19 +91,24 @@ class TableMirror:
 
 
 class Staging:
-    def __init__(self) -> None:
+    def __init__(self, capacity=0) -> None:
         self.cap = 0
         self.done = torch.cuda.Event()
+        self.fixed = bool(capacity)
+        self.reserve(capacity)
 
     def reserve(self, n):
         if n <= self.cap:
             return
-        self.cap = max(n,2*self.cap)
+        if self.cap and self.fixed:
+            raise ops.SnowLLMError("scheduler batch exceeds its planned capacity")
         from .host_io import pinned_tensor
-        self.h64 = pinned_tensor((self.cap,),torch.int64)
-        self.h32 = pinned_tensor((self.cap,),torch.int32)
-        self.d64 = torch.empty(self.cap,dtype=torch.int64,device='cuda')
-        self.d32 = torch.empty(self.cap,dtype=torch.int32,device='cuda')
+        size = max(n, 2*self.cap)
+        h64 = pinned_tensor((size,), torch.int64)
+        h32 = pinned_tensor((size,), torch.int32)
+        d64 = torch.empty(size, dtype=torch.int64, device='cuda')
+        d32 = torch.empty(size, dtype=torch.int32, device='cuda')
+        self.cap, self.h64, self.h32, self.d64, self.d32 = size, h64, h32, d64, d32
 
     def __call__(self, i64s: tuple[list[int], ...],
                  i32s: tuple[list[int], ...]) -> list[torch.Tensor]:

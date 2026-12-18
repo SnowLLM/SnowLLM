@@ -359,8 +359,9 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
         return 0
     from ..context import ContextCapacity
     capacity = ContextCapacity.for_model(model, ctx)
+    num_spec = int(kv.get("num_spec") or 0)
     if getattr(model, "mtp", False) is None and kv.get("draft_geo") is None:
-        kv = dict(kv, num_spec=0)
+        num_spec = 0
     chunk = kv.get('chunk', 'auto')
     if chunk != 'auto':
         chunk = min(int(chunk), capacity.per_request)
@@ -370,7 +371,7 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     room = available - resident + int(kv.get("loaded_weight_bytes") or 0)
     r = _runner_for(model)(
         model, kv.get('blocks'), ops.kv_blocks_for(capacity.per_request, ops.KV_BLOCK_SIZES[0]), max(1, int(kv.get("slots") or 1)),
-        max_prefill_tokens=chunk, num_spec=int(kv.get("num_spec") or 0),
+        max_prefill_tokens=chunk, num_spec=num_spec, batch_prefill=kv.get("batch_prefill", False),
         kv_int8=bool(kv.get("kv_int8")), kv_cache_dtype=kv.get("kv_cache_dtype"), gpu_memory_utilization=1.0, reserve_bytes=resident,
         load_peak_bytes=int(kv.get("reserve") or 0) if "draft_resident" in kv else 0,
         tap_layers=tuple(kv.get("taps") or ()), draft_geo=kv.get("draft_geo"),
@@ -464,7 +465,7 @@ class Engine:
                           if _dspark(self.dflash_geo) else draft_peak)
         self.runner = cls(
                              model, num_kv_blocks, self.max_blocks, max_num_seqs,
-                             max_prefill_tokens=mpt,
+                             max_prefill_tokens=mpt, batch_prefill=batch_prefill,
                              num_spec=(self._draft_n() if dflash_path else num_spec),
                              kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
                              gpu_memory_utilization=gpu_memory_utilization,
@@ -505,7 +506,6 @@ class Engine:
                                                 dflash_p_min, dspark_adaptive, mtp_window, mtp_sinks,
                                                 dflash_adaptive=dflash_adaptive)
             if self.dflash is not None:
-                model._placement_host_reserve = 0
                 self.runner.load_peak_bytes = 0
                 self.runner.reserve_bytes = (self.dflash.workspace_bytes()
                                              if isinstance(self.dflash, DFlashDecoder) else 0)
@@ -526,6 +526,14 @@ class Engine:
                             num_spec=self.num_spec, window=mtp_window, sinks=mtp_sinks,
                             **spec_options)
                 if self.num_spec else None)
+            visual = getattr(model, 'visual', None)
+            if hasattr(visual, 'reserve_workspace'):
+                self.runner.resources.add(
+                    lambda slabs: visual.reserve_workspace(max_model_len, max_num_seqs),
+                    [(visual, ('workspace',))]).allocate()
+                # The physical allocation now accounts for the prior capacity deduction.
+                self.runner.vision_bytes = 0
+            model._placement_host_reserve = 0
             if mtp_prompt_lookup:
                 self._prompt_lookups = self.spec.lookups if self._adaptive_sources else {}
 

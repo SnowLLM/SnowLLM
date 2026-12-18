@@ -98,13 +98,13 @@ class SpecTerminalTests(unittest.TestCase):
                 engine.dflash = None
                 engine.slots = StateSlots(2, 3, 6)
                 engine.stage, engine.tables = Staging(), TableMirror(2, 2)
-                runner = engine.runner = SimpleNamespace(block_size=4, prev_context=0, max_num_seqs=2)
+                runner = engine.runner = SimpleNamespace(
+                    block_size=4, prev_context=0, max_num_seqs=2, max_prefill_tokens=8,
+                    dummy_slot=6, geo=SimpleNamespace(hidden=16), model=Mock())
                 runner.gather_hidden = lambda hidden, rows: hidden[rows]
                 engine.sampler = Sampler((), seed=31)
                 engine.sampler.reserve(2, 16)
-                engine.spec = object.__new__(cls)
-                SpecDecoder.__init__(engine.spec, runner, engine.sampler, engine.slots, engine.tables,
-                                     engine.stage, num_spec=2)
+                engine.spec = cls(runner, engine.sampler, engine.slots, engine.tables, engine.stage, num_spec=2)
                 near = Request([1] * 6, SamplingParams(max_new_tokens=2, temperature=0),
                                out=[2], blocks=[2, 3], num_prefilled=6)
                 live = Request([1, 2], SamplingParams(max_new_tokens=5, temperature=0),
@@ -235,7 +235,8 @@ class SpecTerminalTests(unittest.TestCase):
         decoder.sampler.stop_token_ids = set()
         decoder.sampler.sample = Mock(return_value=torch.tensor([13, 30, 77, 80]))
         decoder.propose = Mock()
-        with patch.object(ops, 'spec_accept', return_value=torch.tensor([2, 1])):
+        decoder.d_accept = torch.empty(2, dtype=torch.int64)
+        with patch.object(ops, 'spec_accept', side_effect=lambda *a, out: out.copy_(torch.tensor([2, 1]))):
             decoder.verify_step([a, b], lengths)
         batch, = decoder.runner.forward.call_args.args
         self.assertEqual(batch.host_ids, [12, 13, 12, 23])
@@ -358,6 +359,7 @@ class SpecTerminalTests(unittest.TestCase):
                 decoder.init_adaptive(False, decoder.p_min, True)
                 decoder.runner = engine.runner = Mock(block_size=16, prev_context=0, roll_forward=kind is DFlashDecoder)
                 decoder.stage, decoder.tables = Staging(), TableMirror(2, 1)
+                decoder.context_stage = Staging()
                 decoder.slots = StateSlots(2, 1, 2)
                 decoder.sampler = Sampler((), seed=7)
                 decoder.sampler.reserve(8, 16)

@@ -11,6 +11,31 @@ from snowllm.engine.runner import BaseRunner, CapacityError
 
 
 class PlacementTests(unittest.TestCase):
+    def test_measured_relocation_preserves_draft_reader_room(self):
+        import torch
+        import weakref
+        from snowllm.ops._common import _host_buffer_size
+
+        weights = [torch.empty(128, dtype=torch.uint8) for _ in range(2)]
+        refs = [(weakref.ref(t), 'dense', i) for i, t in enumerate(weights)]
+        refs.append(refs[0])
+        initial = placement.DeviceMap(frozenset(), {'dense': 256}, per_layer={'dense': {0: 128, 1: 128}})
+        reader = 48 << 20
+        model = SimpleNamespace(_automatic_placement=True, device_map=initial,
+                                _placement_host_reserve=reader, _placement_allocations=refs)
+        for available, expected in [(_host_buffer_size(128) - 1, 0),
+                                    (_host_buffer_size(128), 128),
+                                    (2 * _host_buffer_size(128), 256)]:
+            model.device_map = initial
+            with self.subTest(available=available), patch.object(placement, 'auto_budget', return_value=reader + available), \
+                 patch.object(placement, '_move_weights') as move, patch.object(placement, 'release_device_cache'):
+                self.assertEqual(placement.ensure_room(model, 256), bool(expected))
+                self.assertEqual(model.device_map.host_bytes, expected)
+                if expected:
+                    self.assertEqual(len(move.call_args.args[1]), expected // 128)
+                else:
+                    move.assert_not_called()
+
     def test_weight_map_preserves_explicit_groups_when_gpu_has_room(self):
         from snowllm.checkpoint import loader
         rule = '*=gpu,dense=gpu,head=host,experts=disk'

@@ -33,15 +33,22 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
 
     last = [end - 1 for end in cu[1:]]
     lengths = [hi - lo for _, lo, hi in spans]
-    if inputs is not None and not visual:
-        d_ids, d_pos, d_last, d_map, d_lens, d_states, d_cu, d_resume = inputs(
-            (ids, pos * 3, last), (mapping, lens, states, cu, resuming))
+    d_embed_rows = None
+    if inputs is not None:
+        from ..ops.attention_full import prefill_q_host_map
+        if visual:
+            chunks = [r.prefill_positions(lo, hi).tolist() for r, lo, hi in spans]
+            positions = [p for axis in range(3) for chunk in chunks for p in chunk[axis]]
+        else:
+            positions = pos * 3
+        total, queries = prefill_q_host_map(lengths) if plan_query_tiles else (0, ())
+        d_ids, d_pos, d_last, d_embed_rows, d_map, d_lens, d_states, d_cu, d_resume, qmap = inputs(
+            (ids, positions, last, embed_rows), (mapping, lens, states, cu, resuming, queries))
+        if not plan_query_tiles:
+            qmap = None
         positions = d_pos.view(3, -1)
         tables = inputs.tables([r.blocks for r, _, _ in spans])
-        total, qmap = inputs.q_plan("prefill_qmap", lengths) if plan_query_tiles else (0, None)
     else:
-        # Draft/verify paths can retain these tensors across asynchronous calls;
-        # give each prefill its own device storage rather than reuse staging.
         d_ids, d_last = i64(ids), i64(last)
         if visual:
             positions = torch.empty(3, len(ids), dtype=torch.int64, device="cuda")
@@ -54,7 +61,16 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
         tables = block_tables([r for r, _, _ in spans])
         total, qmap = ops.prefill_q_plan(lengths) if plan_query_tiles else (0, None)
 
-    batch_embeds = torch.cat(embeds) if len(embeds) > 1 else next(iter(embeds), None)
+    batch_embeds = next(iter(embeds), None)
+    if len(embeds) > 1:
+        dest = getattr(inputs, 'embeds', None)
+        if dest is None:
+            batch_embeds = torch.cat(embeds)
+        else:
+            batch_embeds = dest[:len(embed_rows)]
+            if len(batch_embeds) != len(embed_rows):
+                raise ValueError('image batch exceeds the planned prefill capacity')
+            torch.cat(embeds, out=batch_embeds)
     return Batch(
         input_ids=d_ids, positions=positions, slot_mapping=d_map, block_tables=tables,
         seq_lens=d_lens, is_prefill=True, num_tokens=len(ids), state_indices=d_states,
@@ -63,7 +79,7 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
         host_ids=ids, host_seq_lens=lens, host_cu_seqlens=cu,
         need_logits=all(hi == r.prefill_len and not r.replay for r, _, hi in spans),
         embeds=batch_embeds,
-        embed_rows=i64(embed_rows) if embed_rows else None,
+        embed_rows=(d_embed_rows if inputs is not None else i64(embed_rows)) if embed_rows else None,
         prev_ids=([list(r.prefill_src[max(0, lo - prev_context):lo]) for r, lo, _ in spans]
                   if prev_context else None))
 

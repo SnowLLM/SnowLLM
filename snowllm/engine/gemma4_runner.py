@@ -13,6 +13,7 @@ from .cache_resources import QwenResources
 from .forward_context import PLAN_DECODE, PLAN_MAIN, PLAN_MTP_DECODE, ForwardContext
 from .gemma4_spec import Gemma4SpecDecoder
 from .graphs import GraphCase, GraphInputs
+from .host_io import HostArena
 from .inputs import synthetic_batch
 from .prefix_cache import NoResidue, Residue, copy_window
 from .qwen_runner import QwenRunner
@@ -161,27 +162,26 @@ class Gemma4Runner(QwenRunner):
 
     def create_inputs(self):
         result = super().create_inputs()
-        if self.inputs is not None:
-            if getattr(self.model, "visual", None) is not None:
-                self.inputs.reserve("gemma4_image_lookahead", self.max_prefill_tokens, torch.int32)
-            for _, dim in self.model.kv_geometry.values():
-                tile = layout(dim, self.max_num_seqs)[0]
-                n = self.max_num_seqs + (self.max_prefill_tokens - 1) // tile
-                self.inputs.reserve(("gemma4_queries", dim), 2*n, torch.int32)
+        messages = self.history_inputs = self.inputs or HostArena(fixed=True)
+        if getattr(self.model, "visual", None) is not None:
+            messages.reserve("gemma4_image_lookahead", self.max_prefill_tokens, torch.int32)
+        for _, dim in self.model.kv_geometry.values():
+            tile = min(layout(dim, n)[0] for n in range(1, self.max_num_seqs + 1))
+            n = self.max_num_seqs + (self.max_prefill_tokens - 1) // tile
+            messages.reserve(("gemma4_queries", dim), 2*n, torch.int32)
         return result
+
+    def _input_scope(self):
+        return self.history_inputs.reading()
 
     def prefill_batch(self, spans, slots):
         b = super().prefill_batch(spans, slots)
-        if self.inputs is not None:
-            self.inputs.begin()
+        messages = self.history_inputs
+        messages.begin()
         if b.embeds is not None:
             from ..models.gemma4.vision import image_lookahead
-            values = image_lookahead(spans)
-            if self.inputs is not None:
-                b.image_lookahead = self.inputs.tensor("gemma4_image_lookahead", values, torch.int32)
-            else:
-                b.image_lookahead = torch.tensor(values, device=b.input_ids.device, dtype=torch.int32)
-        b.plans = self._query_maps([hi-lo for _, lo, hi in spans], self.inputs)
+            b.image_lookahead = messages.tensor("gemma4_image_lookahead", image_lookahead(spans), torch.int32)
+        b.plans = self._query_maps([hi-lo for _, lo, hi in spans], messages)
         return b
 
     def _activation_cases(self, rows):

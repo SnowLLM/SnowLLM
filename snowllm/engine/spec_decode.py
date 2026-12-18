@@ -16,9 +16,10 @@ from ..models.geometry import Qwen4ExpGeometry
 from .. import ops
 from .._capi import SnowLLMError
 from .block_manager import BlockAllocator, StateSlots, Staging, TableMirror
-from .forward_context import Batch, DecodeShape, i32, i64, positions
+from .forward_context import Batch, DecodeShape, i32, i64
 from .request import Request
 from .host_io import HostArena
+from ..ops.attention_full import prefill_q_host_map
 from .dflash_sampling import DFlashSampling
 from .dspark_schedule import InklingVerifyPolicy, PrefixScheduler
 
@@ -94,6 +95,14 @@ class DSparkScheduling:
                 raise RuntimeError("draft KV pool exhausted")
         return self.draft_tables([r.draft_blocks for r in batch])
 
+    def _reserve_context_inputs(self):
+        rows = max(self.runner.max_prefill_tokens, self.runner.max_num_seqs*(self.block+1))
+        if self.windowed:
+            rows = max(rows, self.geo.stack.sliding_window)
+        self.d_accept = torch.empty(self.runner.max_num_seqs, dtype=torch.int64, device="cuda")
+        self.context_stage = Staging(2*rows + self.runner.max_num_seqs)
+        self.context_slots = torch.empty(rows, dtype=torch.int32, device="cuda")
+
     def _write_ctx(self, rows: int | list[int], seqs: list[int], cache_pos: list[int],
                    rope_pos: list[int], bt: torch.Tensor) -> None:
         if not rows:
@@ -101,18 +110,16 @@ class DSparkScheduling:
         if self.windowed:
             capacity = self.max_blocks_per_seq * self.runner.block_size
             cache_pos = [p % capacity for p in cache_pos]
+        gather, rope, seq, cache = self.context_stage(
+            ((() if isinstance(rows, int) else rows), rope_pos), (seqs, cache_pos))
         with self.runner.arena.frame():
             taps = self.runner.taps
-            if isinstance(rows, int):
-                selected = taps[:rows]
-            else:
-                selected = ops.gather_rows(taps, i64(rows),
-                                           out=self.runner.draft_taps[:len(rows)])
+            selected = (taps[:rows] if isinstance(rows, int) else
+                        ops.gather_rows(taps, gather, out=self.runner.draft_taps[:len(rows)]))
             feat = self.draft.context_feature(selected)
-            seqs, cache_pos = i32(seqs),i32(cache_pos)
-            local = self._local_slots(bt.size(0),seqs,cache_pos) if getattr(self, "local_table", None) is not None else {}
-            self.draft.write_context(feat, positions(rope_pos)[0].contiguous(),
-                                     ops.resolve_slots(bt, seqs, cache_pos, self.runner.block_size), **local)
+            local = self._local_slots(bt.size(0), seq, cache) if getattr(self, "local_table", None) is not None else {}
+            slots = ops.resolve_slots(bt, seq, cache, self.runner.block_size, out=self.context_slots[:seq.numel()])
+            self.draft.write_context(feat, rope, slots, **local)
 
     def _store_proposals(self, batch, drafts, confidence):
         for i, (r, row) in enumerate(zip(batch, drafts)):
@@ -222,12 +229,12 @@ class DSparkScheduling:
             at.extend((r, r.num_cached+t) for t in range(n))
             cu.append(len(ids))
         ends = [r.num_cached+n for r, n in zip(batch, lengths)]
-        d_ids, pos, drafted, slots, seq, sidx, ones, d_cu = self.stage(
+        total, queries = prefill_q_host_map(lengths)
+        d_ids, pos, drafted, slots, seq, sidx, ones, d_cu, qmap = self.stage(
             (ids, [p + r.pos_delta for r, p in at] * 3,
              [d for r, n in zip(batch, lengths) for d in r.drafts[:n-1]]),
             ([r.blocks[p // bs] * bs + p % bs for r, p in at], ends,
-             [self.slots.name(r, 1)[0] for r in batch], [1]*B, cu))
-        total, qmap = ops.prefill_q_plan(lengths)
+             [self.slots.name(r, 1)[0] for r in batch], [1]*B, cu, queries))
         b = Batch(input_ids=d_ids, positions=pos.view(3, -1), slot_mapping=slots,
                   block_tables=self.tables([r.blocks for r in batch]), seq_lens=seq,
                   is_prefill=False, num_tokens=len(ids), state_indices=sidx,
@@ -239,7 +246,7 @@ class DSparkScheduling:
         tokens = self.sampler.sample(self.runner.forward(b),
                                      [r for r, n in zip(batch, lengths) for _ in range(n)])
         width = lengths[0]
-        acc = (ops.spec_accept(tokens.view(B, width), drafted.view(B, width-1)).tolist()
+        acc = (ops.spec_accept(tokens.view(B, width), drafted.view(B, width-1), out=self.d_accept[:B]).tolist()
                if all(n == width for n in lengths) else None)
         got = tokens.tolist()
         kept = []
@@ -270,9 +277,12 @@ class SpecDecoder:
         self.adaptive = adaptive
         self.verify_hist = [0] * (num_spec + 1)
         self.window, self.sinks = window, sinks
-        self.messages = HostArena()
+        self.messages = HostArena(fixed=True)
 
         S = runner.max_num_seqs
+        for name in ('cached', 'delta', 'first', 'accepted'):
+            self.messages.reserve(name, S)
+        self.messages.reserve('mtp_next', max(S, runner.max_prefill_tokens))
         self.d_drafts = torch.zeros(S, max(num_spec, 1), dtype=torch.int64, device="cuda")
         self.d_c = torch.zeros(S, dtype=torch.int64, device="cuda")
         self.d_pd = torch.zeros(S, dtype=torch.int64, device="cuda")
@@ -338,7 +348,7 @@ class SpecDecoder:
             state_indices=d_sidx,
             num_accepted=ones if k else None,
             cu_seqlens=cu if k else None,
-            total_q_blocks=(self.messages.q_plan(("verify", B, T), [T] * B)[0]
+            total_q_blocks=(prefill_q_host_map([T] * B)[0]
                             if k and self.runner.plan_query_tiles else 0),
             chunk_decode=bool(k),
             prev_ids=self._ngram_context(batch, T),
@@ -527,9 +537,10 @@ class SpecDecoder:
                               sampled: int | None = None
                               ) -> tuple[torch.Tensor, torch.Tensor]:
         nxt = r.tokens[lo + 1:hi] + [sampled] if sampled is not None else r.tokens[lo + 1:hi + 1]
-        ids_next=i64(nxt+[0]*(M-len(nxt)))
-        return self.runner.mtp_draft(self.runner.last_hidden, ids_next,
-                                     replace(b, input_ids=ids_next, greedy_draft=True))
+        with self.messages.reading(reuse=True):
+            ids_next = self.messages.tensor('mtp_next', nxt + [0]*(M-len(nxt)))
+            return self.runner.mtp_draft(self.runner.last_hidden, ids_next,
+                                         replace(b, input_ids=ids_next, greedy_draft=True))
 
     def attn_window(self, batch: list[Request], ends: list[int]) -> tuple[torch.Tensor,
                                                                          torch.Tensor]:
@@ -606,6 +617,7 @@ class DFlashDecoder(DSparkScheduling):
 
         S = runner.max_num_seqs
         M = S * self.draft_width
+        self._reserve_context_inputs()
         self.d_i64 = torch.zeros(3 * M, dtype=torch.int64, device="cuda")
         self.d_i32 = torch.zeros(4 * M, dtype=torch.int32, device="cuda")
         self.d_len = torch.zeros(S, dtype=torch.int32, device="cuda")
@@ -617,6 +629,7 @@ class DFlashDecoder(DSparkScheduling):
             physical = [[slot*pages + p%pages for p in range(max_blocks_per_seq)] for slot in range(S)]
             self.ring_tables = torch.tensor(physical,device="cuda",dtype=torch.int32)
             self.local_table = torch.zeros_like(self.ring_tables)
+            self.local_slots = self.context_slots.new_empty(max(M, self.context_slots.numel()))
 
         if self.geo.inkling:
             self.initial_zeros = torch.zeros(M, H, dtype=torch.bfloat16, device="cuda")
@@ -626,7 +639,12 @@ class DFlashDecoder(DSparkScheduling):
                                    dtype=torch.int64, device="cuda")
         self.d_conf = (torch.empty(S, block, dtype=torch.float32, device="cuda")
                        if self.dspark and (self.p_min > 0 or self.adaptive or self.inkling_policy is not None) else None)
-        self.messages=HostArena()
+        self.messages = HostArena(fixed=True)
+        self.messages.reserve('draft_requests', 4*S)
+        if self.local_table is not None:
+            self.messages.reserve('inkling_ring_slots', S, torch.int32)
+        if self.geo.inkling:
+            self.messages.reserve('inkling_last_taps', S)
         self.noise = torch.zeros(M, H, dtype=torch.bfloat16, device="cuda")
         self.ctx_rows = (i64([i * self.draft_width + j for i in range(S) for j in range(self.width)])
                          if self.width < self.draft_width else None)
@@ -657,7 +675,8 @@ class DFlashDecoder(DSparkScheduling):
     def _local_slots(self, B, seqs, positions):
         if self.local_table is None:
             return {}
-        return {"local_slots": ops.resolve_slots(self.local_table[:B], seqs, positions, self.runner.block_size)}
+        return {"local_slots": ops.resolve_slots(self.local_table[:B], seqs, positions, self.runner.block_size,
+                                                 out=self.local_slots[:seqs.numel()])}
 
     def workspace_bytes(self) -> int:
         arena = self.runner.arena
@@ -731,7 +750,8 @@ class DFlashDecoder(DSparkScheduling):
             T = min(T)
         if isinstance(T, list):
             b, kept = self.verify_prefixes(batch, T)
-            self.runner.linear_advance(b.state_indices, i32(kept), len(batch), max(T), b.cu_seqlens)
+            accepted, = self.context_stage((), (kept,))
+            self.runner.linear_advance(b.state_indices, accepted, len(batch), max(T), b.cu_seqlens)
             self._propose_prefixes(batch, kept, T)
             return
         B = len(batch)
@@ -764,7 +784,7 @@ class DFlashDecoder(DSparkScheduling):
             state_indices=d_sidx,
             num_accepted=ones if T > 1 else None,
             cu_seqlens=cu if T > 1 else None,
-            total_q_blocks=ops.prefill_q_plan([T] * B)[0] if T > 1 and self.runner.plan_query_tiles else 0,
+            total_q_blocks=prefill_q_host_map([T] * B)[0] if T > 1 and self.runner.plan_query_tiles else 0,
             chunk_decode=T > 1,
             roll_forward=roll,
             prev_ids=self._ngram_context(batch, T),
@@ -778,7 +798,7 @@ class DFlashDecoder(DSparkScheduling):
             tv, nacc = self.sampling.verify(logits, batch, drafted.view(B, T - 1))
         else:
             tv = self.sampler.sample(logits, [r for r in batch for _ in range(T)]).view(B, T)
-            nacc = ops.spec_accept(tv, drafted.view(B, T - 1))
+            nacc = ops.spec_accept(tv, drafted.view(B, T - 1), out=self.d_accept[:B])
 
         acc, got = nacc.tolist(), tv.tolist()
         keep = []
@@ -790,7 +810,8 @@ class DFlashDecoder(DSparkScheduling):
             if not roll:
                 r.state_head = sidx[i * T + kept - 1]
         if roll:
-            self.runner.linear_advance(i32(sidx), i32(keep), B, T)
+            accepted, = self.context_stage((), (keep,))
+            self.runner.linear_advance(d_sidx, accepted, B, T)
 
         self.verify_hist[T - 1] += B
         if self.adaptive_verification:

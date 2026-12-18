@@ -9,6 +9,51 @@ from snowllm.models.glm5_next.vision import Glm5NextVision
 
 
 class VisionBudgetTest(unittest.TestCase):
+    def test_workspace_reserves_reader_and_keeps_output_views_live(self):
+        import gc
+        gc.collect()
+        from snowllm import capacity, ops
+        from snowllm.models.gemma4.vision import Gemma4Vision
+        for cls in (DeepSeekV41Vision, Glm5NextVision, Gemma4Vision):
+            tower = object.__new__(cls)
+            tower.max_images, tower.min_tokens, tower.max_tokens = 2, 1, 12
+            tower.patch_size, tower.out_hidden, tower.theta = 14, 64, 10000.
+            tower._budgets, tower.streamed = {}, True
+            tower.encode = Mock(return_value=4096)
+            before = capacity._host_reserved
+            amount = tower.workspace_host_bytes(32, 1)
+            self.assertEqual(before, capacity._host_reserved)
+            ws = tower.reserve_workspace(32, 1)
+            self.assertEqual(before+amount, capacity._host_reserved)
+            h = w = tower.merge*2
+            if cls is not Glm5NextVision:
+                from PIL import Image
+                image = Image.frombytes("RGB", (32, 16), bytes(range(256))*6)
+                expected = tower.patches(image, h, w)
+                result = tower.patches(image, h, w, out=ws.pixels[:h*w])
+                self.assertTrue(torch.equal(expected, result))
+                del result
+            xy = cls is Gemma4Vision
+            coords, tables = ws.rope(tower, h, w, xy=xy)
+            y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing='ij')
+            pos = torch.stack((x, y) if xy else (y, x), dim=-1)
+            expected = pos if xy else tower.patch_coordinates(pos)
+            ref = ops.vision_rope_table(expected.reshape(-1, 2), ws.inv)
+            for actual, want in zip(tables, ref):
+                torch.testing.assert_close(actual, want)
+            owner = ws.acquire(4)
+            view = owner[1:]
+            del owner
+            with self.assertRaisesRegex(ValueError, 'in use'):
+                ws.acquire(1)
+            del view
+            self.assertEqual(ws.acquire(1).shape, (1, 64))
+            with self.assertRaisesRegex(ValueError, 'context'):
+                ws.acquire(25)
+            ws.close()
+            del tables, actual, coords, ws, tower
+            self.assertEqual(before, capacity._host_reserved)
+
     def test_encoding_peak_and_embeddings_across_slots(self):
         for tower_cls, merge, columns, channels, dtype in (
             (Glm5NextVision, 2, 12, 6, torch.float32), (DeepSeekV41Vision, 3, 9, 3, torch.bfloat16)

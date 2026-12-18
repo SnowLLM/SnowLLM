@@ -363,7 +363,7 @@ def _check_iq_layer(g, geo, layer):
         require("engram_kv.weight", ((geo.hc_mult + 1) * h, 6144), {"Q6_K"})
 
 
-def load(rd, geo, progress=None, device_map=None, *, target=None):
+def load(rd, geo, progress=None, device_map=None, *, target=None, tables=None):
     from .. import placement
     from .deepseek4_weights import _bf16, _f32, _moe, _output_a, KQUANT
     from .engram import Engram, Tables
@@ -387,7 +387,8 @@ def load(rd, geo, progress=None, device_map=None, *, target=None):
             raise ops.SnowLLMError("V4.1 currently requires VQ routed experts")
         if target is None and rd.gguf[f"blk.{i}.attn_output_a.weight"].quant.name != "Q4_K":
             raise ops.SnowLLMError("V4.1 currently requires Q4_K attention output projections")
-    tables = Tables(rd.gguf) if geo.engram_layer_ids else None
+    if tables is None and geo.engram_layer_ids:
+        tables = Tables(rd.gguf)
     rope, layers = Rope(geo), []
     for i in range(geo.num_layers):
         p = f"blk.{i}."

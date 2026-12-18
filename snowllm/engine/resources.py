@@ -68,11 +68,14 @@ class Resource:
         key = (args, tuple(sorted(kwargs.items())))
         if key not in self._sizes:
             with dry_alloc() as dry, self.temporary(*args, **kwargs) as probe:
-                self._sizes[key] = dry.device, tuple(pool.committed for pool in probe.slabs.pools)
+                self._sizes[key] = dry.device, tuple(pool.committed for pool in probe.slabs.pools), dry.pinned_host
         return self._sizes[key]
 
     def bytes_for(self, *args, **kwargs):
         return self._layout(args, kwargs)[0]
+
+    def host_bytes_for(self, *args, **kwargs):
+        return self._layout(args, kwargs)[2]
 
     def slab_sizes(self, *args, **kwargs):
         return self._layout(args, kwargs)[1]

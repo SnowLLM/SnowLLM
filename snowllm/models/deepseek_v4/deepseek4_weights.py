@@ -242,7 +242,7 @@ def validate_config(cfg: dict) -> None:
 def load_gguf_weights(rd: GGUFReader, cfg: dict, want: range, progress: Progress = None,
                       device_map: placement.DeviceMap | None = None, mtp: bool = False,
                       moe_cache_experts: int = 0, moe_cache_mode: str = 'all',
-                      disk_offload: int | None = None
+                      disk_offload: int | None = None, engram=None
                       ) -> DeepSeekV4ForCausalLM:
     geo = DeepSeekV4Geometry.from_config(cfg)
     if tuple(want) != tuple(range(geo.num_layers)):
@@ -250,7 +250,7 @@ def load_gguf_weights(rd: GGUFReader, cfg: dict, want: range, progress: Progress
         geo = dataclasses.replace(geo, num_layers=len(want))
     model = load(rd, geo, progress=progress, device_map=device_map,
                  moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
-                 disk_offload=disk_offload)
+                 disk_offload=disk_offload, engram=engram)
     model.config = dict(cfg)
     return model
 
@@ -274,21 +274,21 @@ def _transient_need(rd: GGUFReader, geo: DeepSeekV4Geometry, cache_store=None) -
 def load(rd: GGUFReader, geo: DeepSeekV4Geometry, progress: Progress = None,
          embed: torch.Tensor | None = None, head: ops.KQuantExpertWeight | None = None,
          device_map: placement.DeviceMap | None = None, moe_cache_experts: int = 0,
-         moe_cache_mode: str = 'all', disk_offload: int | None = None
+         moe_cache_mode: str = 'all', disk_offload: int | None = None, engram=None
          ) -> DeepSeekV4ForCausalLM:
     if (moe_cache_experts or disk_offload) and (geo.v41 or any(
             name.endswith("ffn_exps_vq.blob") for name in rd.gguf.tensors)):
         from ...ops.disk_moe import Catalog, Store, building
         catalog = Catalog()
         with ops.dry_load(), building(catalog):
-            load(rd, geo, None, embed, head, device_map)
+            load(rd, geo, None, embed, head, device_map, engram=engram)
         from .v41_cache import V41ExpertCache
         policy = V41ExpertCache(max(geo.kv_source_layers), geo.sliding_window) if geo.v41 else None
         store = Store(catalog, device_map, geo.moe_topk, moe_cache_mode, moe_cache_experts, disk_offload,
                       cache_policy=policy)
         try:
             with building(store):
-                model = load(rd, geo, progress, embed, head, device_map)
+                model = load(rd, geo, progress, embed, head, device_map, engram=engram)
             model.moe_offload_plan = store
             return model
         except BaseException:
@@ -296,7 +296,7 @@ def load(rd: GGUFReader, geo: DeepSeekV4Geometry, progress: Progress = None,
             raise
     if geo.v41:
         from .v41 import load as load_v41
-        return load_v41(rd, geo, progress, device_map)
+        return load_v41(rd, geo, progress, device_map, tables=engram)
     if geo.tie_word_embeddings:
         raise SnowLLMError("this checkpoint ties the LM head to the embedding, which the "
                            "DeepSeek-V4 path does not read yet")

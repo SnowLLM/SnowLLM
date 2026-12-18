@@ -14,6 +14,10 @@ class Gemma4SpecDecoder(AdaptiveMtpDecoder):
         if window:
             raise SnowLLMError("Gemma 4 MTP uses the target layer windows and requires --mtp-window 0")
         super().__init__(*args, window=window, **kwargs)
+        self.messages.reserve("gemma4_slots", self.runner.max_num_seqs, torch.int32)
+        self.messages.reserve("gemma4_seed", 1)
+        self.messages.reserve("gemma4_position", 3)
+        self.messages.reserve("gemma4_first", self.runner.max_num_seqs)
 
     def rows_needed(self, rows):
         return rows

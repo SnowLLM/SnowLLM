@@ -107,10 +107,12 @@ class MappedBuffer:
                     _mapped_hosts.pop(ptr,None)
             _mapped_hosts[ptr] = weakref.ref(host,retire)
 
-    def write(self, values):
+    def write(self, values, *, fixed=False):
         codes = {torch.int64: "q", torch.int32: "i", torch.float32: "f"}
         flat = array.array(codes[self.dtype], values)
         n = len(flat)
+        if fixed and n > self.capacity:
+            raise SnowLLMError("scheduler message exceeds its planned capacity")
         self.reserve(max(n, 1))
         if n and self.host.device.type != 'meta':
             ctypes.memmove(self.host.data_ptr(), flat.buffer_info()[0], n*flat.itemsize)
@@ -118,7 +120,8 @@ class MappedBuffer:
 
 
 class HostArena:
-    def __init__(self):
+    def __init__(self, *, fixed=False):
+        self.fixed = fixed
         self.buffers = {}
         self.done = torch.cuda.Event()
         self.pending = False
@@ -132,8 +135,10 @@ class HostArena:
     def tensor(self, name, values, dtype=torch.int64):
         key = (name, dtype)
         if key not in self.buffers:
+            if self.fixed:
+                raise SnowLLMError(f"unplanned scheduler message {name}")
             self.buffers[key] = MappedBuffer(dtype)
-        return self.buffers[key].write(values)
+        return self.buffers[key].write(values, fixed=self.fixed)
 
     def reserve(self, name, n, dtype=torch.int64):
         key = (name, dtype)

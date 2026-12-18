@@ -18,23 +18,26 @@ class _Range(ctypes.Structure):
 
 
 @operator
-def metadata_ranges(groups,*,table=None,page=0):
+def metadata_ranges(groups,*,table=None,page=0,out=None):
     """Build logical integer vectors from CPU range descriptors in one native entry.
 
     Each group is (dtype, [(first, step, rows), ...]); outputs concatenate its ranges.
     The descriptors describe scheduler values, never a launch or kernel variant.
     """
     outputs=[];jobs=[]
-    for dtype,ranges in groups:
+    for index,(dtype,ranges) in enumerate(groups):
         count=sum(r[2] for r in ranges)
-        out=empty(count,dtype=dtype,device='cuda');outputs.append(out);off=0
+        dst=empty(count,dtype=dtype,device='cuda') if out is None else out[index][:count]
+        _chk(dst, 'metadata output', dtype, count)
+        outputs.append(dst)
+        off=0
         for r in ranges:
             first,step,n=r[:3]
             sequence=r[3] if len(r)>3 else -1
             if sequence>=0:
                 _chk(table,'metadata page table',torch.int32,table.shape[0],table.shape[1])
                 if sequence>=table.shape[0]:raise SnowLLMError('metadata sequence is outside the page table')
-            jobs.append(_Range(_p(out)+off*out.element_size(),first,step,n,_TYPES.get(dtype,-1),
+            jobs.append(_Range(_p(dst)+off*dst.element_size(),first,step,n,_TYPES.get(dtype,-1),
                                _p(table) if sequence>=0 else 0,0 if table is None else table.shape[1],page,sequence))
             off+=n
     array=(_Range*len(jobs))(*jobs)
@@ -203,10 +206,12 @@ def gather_rows(src,ids,*,out=None):
 
 
 @operator
-def causal_compress_mask(positions,lengths,seq,ratio,stride):
+def causal_compress_mask(positions,lengths,seq,ratio,stride,*,out=None):
     m=positions.numel();_chk(positions,'mask positions',torch.int64,m)
     _chk(lengths,'compressed lengths',torch.int32,lengths.numel());_chk(seq,'mask sequences',torch.int32,m)
-    out=empty(m,stride,dtype=torch.int8,device=positions.device)
+    out=(empty(m,stride,dtype=torch.int8,device=positions.device) if out is None
+         else out[:m*stride].view(m,stride))
+    _chk(out, 'compressed mask', torch.int8, m, stride)
     check(lib.snowllm_causal_compress_mask(_p(positions),_p(lengths),_p(seq),_p(out),m,
           lengths.numel(),stride,ratio,_stream()),'causal_compress_mask')
     return out

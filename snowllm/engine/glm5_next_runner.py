@@ -69,6 +69,15 @@ class Glm5NextRunner(GraphRunner):
     def _act_statics(self, rows):
         return self._activation_plan(rows)[2]
 
+    def create_inputs(self):
+        result = super().create_inputs()
+        if self.num_spec:
+            self.inputs.reserve("hidden_rows", self.max_num_seqs)
+            self.inputs.reserve("mtp_ids", self.max_prefill_tokens)
+            self.inputs.reserve("mtp_slot", 1, torch.int32)
+            self.inputs.reserve("mtp_last", 1)
+        return result
+
     def host_tensor(self, name, values, dtype=torch.int64):
         self.inputs.begin()
         return self.inputs.tensor(name, values, dtype)

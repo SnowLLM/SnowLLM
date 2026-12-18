@@ -752,6 +752,7 @@ _SIGS += [sig for sig in (
      [P, c_int64] + [P]*12 + [c_int64]*5 + [c_float, P, c_int64, S]),
     ("snowllm_file_reader_readv", c_int, [P]*5 + [c_int64, S]),
     ("snowllm_file_reader_create_host", P, [c_int, c_int64, c_int]),
+    ("snowllm_file_reader_prepare_rows", c_int, [P, c_char_p, c_int64]),
     ("snowllm_file_reader_readv_workspace_bytes", c_int64, [c_int64]),
     ("snowllm_file_reader_readv_host", c_int, [P]*5 + [c_int64]),
     ("snowllm_file_reader_read_rows_host", c_int,

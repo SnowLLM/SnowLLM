@@ -5,6 +5,7 @@ import weakref
 import torch
 
 from .. import ops
+from ..ops.attention_full import prefill_q_host_map
 from .forward_context import Batch
 from .graphs import GraphCase, GraphInputs
 from .inputs import i32
@@ -17,6 +18,8 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
         if runner.geo.hidden == 2048:
             self.max_native_depth = 7
         self.indexer = getattr(runner.model.mtp.layer.attn, 'indexer', None)
+        if self.indexer is not None:
+            self.messages.reserve('draft_states', runner.max_num_seqs, torch.int32)
         first_scratch = runner.dummy_slot + 1
         self.scratch_states = i32(list(range(first_scratch, first_scratch + runner.max_num_seqs)))
         self.selected_states = torch.empty_like(self.scratch_states)
@@ -61,7 +64,7 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
         states = self.graph_states[:rows]
         inputs = GraphInputs(dict(positions=pos, seq_lens=seq, block_tables=table, cu_seqlens=cu,
                                   state_indices=states))
-        total = ops.prefill_q_plan([width] * batch)[0]
+        total = prefill_q_host_map([width] * batch)[0]
         for depth in depths:
             yield GraphCase(self.graph_key(batch, width, depth),
                             f'MTP proposals graph B={batch} T={width} K={depth}',
@@ -95,7 +98,11 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
         return self.scratch_states[:batch]
 
     def _draft_states(self, batch):
-        return self._copy_carry(i32([r.state_head for r in batch]), len(batch))
+        if self.indexer is None:
+            return self.slots.dummy_indices(len(batch))
+        with self.messages.reading(reuse=True):
+            states = self.messages.tensor('draft_states', [r.state_head for r in batch], torch.int32)
+            return self._copy_carry(states, len(batch))
 
     def _first_proposal(self, batch, source, selected):
         batch.last_row = selected
@@ -172,7 +179,7 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
             table = self.tables([r.blocks for r in batch])
             if graph is None:
                 return self._run_proposals(B, width, draft_k, pos, cu,
-                                           total_q_blocks or ops.prefill_q_plan([width] * B)[0],
+                                           total_q_blocks or prefill_q_host_map([width] * B)[0],
                                            seq, table, states)
             graph.replay(dict(positions=pos, seq_lens=seq, block_tables=table, cu_seqlens=cu,
                               state_indices=states))

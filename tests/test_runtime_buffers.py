@@ -11,6 +11,113 @@ from snowllm.errors import SnowLLMError
 
 
 class RuntimeBufferTests(unittest.TestCase):
+    def test_prefill_and_history_reuse_device_and_host_storage(self):
+        from snowllm import _capi, capacity
+        from snowllm.engine.inputs import history_batch
+        from snowllm.engine.runner import BaseRunner
+        from snowllm.models.deepseek_v4.compression import Compression
+        _capi.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
+        runner = SimpleNamespace(max_num_seqs=1, max_prefill_tokens=512, T=6, host_messages=False,
+                                 max_blocks_per_seq=32, block_size=16, prev_context=0,
+                                 text_only=False, plan_query_tiles=True)
+        _, verify = BaseRunner.create_inputs(runner)
+        messages = Compression.create_inputs(SimpleNamespace(slots=1, table_cap={}), 512)
+        request = SimpleNamespace(prefill_src=list(range(512)), prefill_len=512, replay=False,
+                                  embeds=None, mrope=None, embed_rows=[], pos_delta=0, blocks=list(range(32)))
+        slots = SimpleNamespace(name=lambda *_: [0])
+        host = capacity._host_reserved
+        gpu = torch.cuda.memory_stats()['allocation.all.allocated']
+        for n in (6, 512, 1):
+            b = BaseRunner.prefill_batch(runner, [(request, 0, n)], slots)
+            with messages.reading(reuse=True):
+                hist = history_batch(b.input_ids, b.positions[0], [0], [n], [0],
+                                     b.block_tables, b.slot_mapping, messages=messages)
+                verify(([999],), ([42],))
+                self.assertEqual(b.input_ids.tolist(), list(range(n)))
+                self.assertEqual(hist.seq_lens.tolist(), [n])
+                self.assertEqual(hist.q_block_map.tolist(), b.q_block_map.tolist())
+        self.assertEqual(torch.cuda.memory_stats()['allocation.all.allocated'], gpu)
+        self.assertEqual(capacity._host_reserved, host)
+
+    def test_batched_image_prefill_uses_planned_destination(self):
+        from snowllm import _capi, capacity
+        from snowllm.engine.runner import BaseRunner
+        from snowllm.engine.request import Request
+        _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
+        visual = SimpleNamespace(max_images=1, max_tokens=4, out_hidden=16, reserve_workspace=None)
+        runner = SimpleNamespace(max_num_seqs=2, max_prefill_tokens=8, T=1, host_messages=True,
+                                 max_blocks_per_seq=4, block_size=16, prev_context=0,
+                                 text_only=False, plan_query_tiles=True, batch_prefill=True,
+                                 model=SimpleNamespace(visual=visual))
+        BaseRunner.create_inputs(runner)
+        spans = [(Request([1, 2, 3], SamplingParams(), blocks=[i], embed_rows=[1, 2],
+                          embeds=torch.full((2, 16), i, dtype=torch.bfloat16, device='cuda')), 0, 3)
+                 for i in range(2)]
+        host = capacity._host_reserved
+        before = torch.cuda.memory_stats()['allocation.all.allocated']
+        batch = BaseRunner.prefill_batch(runner, spans, SimpleNamespace(name=lambda *_: [0]))
+        self.assertEqual(torch.cuda.memory_stats()['allocation.all.allocated'], before)
+        self.assertEqual(capacity._host_reserved, host)
+        self.assertEqual(batch.embed_rows.tolist(), [1, 2, 4, 5])
+        self.assertEqual(batch.embeds.cpu()[:, 0].tolist(), [0, 0, 1, 1])
+
+    def test_dspark_reuses_context_and_proposal_inputs(self):
+        from snowllm import capacity, ops
+        from snowllm.engine.dspark_decode import DSparkDecoder
+        decoder = object.__new__(DSparkDecoder)
+        decoder.block, decoder.mask = 5, 100
+        decoder.adaptive = decoder.windowed = False
+        decoder.pre = decoder.dconf = None
+        decoder.noise = torch.empty(5, 1, dtype=torch.int64, device='cuda')
+        decoder.dlogits = torch.empty_like(decoder.noise)
+        decoder.runner = SimpleNamespace(max_prefill_tokens=32, max_num_seqs=1, block_size=16,
+            arena=ops.Arena(), taps=decoder.noise, draft_taps=decoder.dlogits,
+            model=SimpleNamespace(embed=lambda ids, out: out[:, 0].copy_(ids)))
+        seen = []
+        decoder.draft = SimpleNamespace(context_feature=lambda taps: taps,
+            write_context=lambda feat, rope, slots: seen.append((rope.tolist(), slots.tolist())),
+            forward=lambda noise, *args, **kwargs: noise,
+            stack=SimpleNamespace(lm_head=lambda arena, hid, out: hid),
+            markov=lambda base, last, *args: base.view(1, -1))
+        decoder._reserve_context_inputs()
+        table = torch.tensor([[2, 1]], device='cuda', dtype=torch.int32)
+        req = SimpleNamespace(last=42, num_cached=14, pos_delta=2, done=False)
+        host = capacity._host_reserved
+        before = torch.cuda.memory_stats()['allocation.all.allocated']
+        for _ in range(2):
+            decoder._write_ctx(2, [0, 0], [15, 16], [17, 18], table)
+            decoder._block([req], table)
+            self.assertEqual(seen[-1], ([17, 18], [47, 16]))
+            self.assertEqual(req.drafts, [42, 100, 100, 100, 100])
+        self.assertEqual(capacity._host_reserved, host)
+        self.assertEqual(torch.cuda.memory_stats()['allocation.all.allocated'], before)
+
+    def test_startup_reserve_tracks_live_allocations(self):
+        from snowllm import _capi, capacity
+        from snowllm.checkpoint.loader import _host_reserve
+        from snowllm.engine.capacity import auxiliary_bytes
+        from snowllm.engine.runner import BaseRunner
+        _capi.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
+        class Runner(SimpleNamespace):
+            create_inputs = BaseRunner.create_inputs
+
+        r = Runner(max_num_seqs=1, max_prefill_tokens=512, T=6, host_messages=False,
+                            max_blocks_per_seq=256, ctx_cap=4096, context_capacity=None,
+                            geo=SimpleNamespace(vocab_size=129280), model=None, vision_bytes=0,
+                            arena=object(), num_spec=0)
+        kv = dict(host_taken=48<<20, reader_bytes=96<<20, engram_bytes=7<<20)
+        before = capacity._host_reserved
+        auxiliary_bytes(r, kv)
+        self.assertEqual(capacity._host_reserved, before)
+        sampler = Sampler(())
+        sampler.reserve(r.T, r.geo.vocab_size, max_requests=1, max_tokens=r.ctx_cap+r.T, arena=r.arena)
+        tables, stage = r.create_inputs()
+        peak = capacity._host_reserved - before + kv['host_taken']
+        self.assertEqual(_host_reserve(kv, loaded=True), peak)
+        self.assertEqual(_host_reserve(kv), 0)
+        kv['reader_bytes'] = peak + kv['engram_bytes'] - 1
+        self.assertEqual(_host_reserve(kv), 1)
+
     def test_sampling_seeds_across_engines(self):
         def draws(seed):
             return Sampler((), seed)._uniform(16).cpu()
@@ -21,6 +128,7 @@ class RuntimeBufferTests(unittest.TestCase):
     def test_scheduler_messages_are_reserved_before_first_batch(self):
         from snowllm import _capi, capacity
         from snowllm.engine.runner import BaseRunner
+        from snowllm.ops.attention_full import prefill_q_host_map
         _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
         runner = SimpleNamespace(host_messages=True, max_prefill_tokens=8,
                                  max_num_seqs=2, T=3, max_blocks_per_seq=4)
@@ -29,10 +137,10 @@ class RuntimeBufferTests(unittest.TestCase):
         host_before = capacity._host_reserved
         for n in (1, 8, 3):
             values = list(range(n))
-            ids, positions, last, mapping, lengths, states, cu, resuming = stage(
-                (values, values*3, [n-1]), (values, [n], [0], [0, n], [0]))
+            total, queries = prefill_q_host_map([n])
+            ids, positions, last, mapping, lengths, states, cu, resuming, qmap = stage(
+                (values, values*3, [n-1]), (values, [n], [0], [0, n], [0], queries))
             tables([[0]])
-            total, qmap = stage.q_plan('prefill_qmap', [n])
             self.assertEqual(ids.cpu().tolist(), values)
             self.assertEqual(positions.numel(), 3*n)
             self.assertEqual(qmap.numel(), 2*total)
@@ -62,6 +170,21 @@ class RuntimeBufferTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'pinned allocation failed'):
                 pinned_tensor((2, 3), torch.int32)
         self.assertEqual(capacity._host_reserved, before)
+
+    def test_planned_inputs_reject_growth_and_remain_usable(self):
+        from snowllm.engine.host_io import HostArena
+        messages = HostArena(fixed=True)
+        messages.reserve("ids", 2)
+        stage = Staging(2)
+        with patch('snowllm.capacity.reserve_host', side_effect=AssertionError('late allocation')):
+            with self.assertRaisesRegex(SnowLLMError, 'capacity'):
+                messages.tensor("ids", [1, 2, 3])
+            with self.assertRaisesRegex(SnowLLMError, 'unplanned'):
+                messages.tensor("missing", [1])
+            with self.assertRaisesRegex(SnowLLMError, 'capacity'):
+                stage(([1, 2, 3],), ())
+            self.assertEqual(messages.tensor("ids", [1, 2]).tolist(), [1, 2])
+            self.assertEqual(stage(([3, 4],), ())[0].tolist(), [3, 4])
 
     def test_staging_reuses_reserved_storage(self):
         stage = Staging()

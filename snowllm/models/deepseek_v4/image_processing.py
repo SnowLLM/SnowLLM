@@ -27,7 +27,7 @@ def image_grid(width, height, patch, merge, min_pixels, max_tokens):
     return h, w
 
 
-def patches(image, h, w, patch):
+def patches(image, h, w, patch, *, workspace=None, out=None):
     rgb = ImageOps.pad(
         image if image.mode == 'RGB' else image.convert('RGB'),
         (w * patch, h * patch),
@@ -35,6 +35,8 @@ def patches(image, h, w, patch):
     )
     pixels = torch.frombuffer(bytearray(rgb.tobytes()), dtype=torch.uint8).view(h, patch, w, patch, 3)
     del rgb
+    if out is not None:
+        return workspace.normalize(pixels, out, channels_first=True)
     return pixels.permute(0, 2, 4, 1, 3).reshape(h * w, -1).float().div_(255).sub_(0.5).div_(0.5).bfloat16()
 
 

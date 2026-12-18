@@ -69,7 +69,7 @@ def find_gguf(root: str | pathlib.Path) -> pathlib.Path | None:
 
 
 def is_dflash(g: GGUF) -> bool:
-    return (g.arch == ARCH and "output_hc_base.weight" not in g and "markov_w1.weight" not in g
+    return (g.arch == ARCH and "output_hc_base.weight" not in g and not g.get("{arch}.hyper_connection.count")
             and ("fc.weight" in g or (g.get("tokenizer.ggml.pre") == "inkling2" and "joint_proj.weight" in g)))
 
 

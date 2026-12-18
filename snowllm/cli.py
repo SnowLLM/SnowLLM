@@ -227,7 +227,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     draft_kv = dict(draft_resident=draft.device_bytes) if _dspark(draft.geo) else {}
     kv = dict(ctx=max_model_len, slots=max_num_seqs, max_images=limit_mm_per_prompt,
               util=gpu_memory_utilization,
-              chunk=prefill_chunk, reserve=draft.load_peak_bytes,
+              chunk=prefill_chunk, batch_prefill=batch_prefill, reserve=draft.load_peak_bytes,
               dsv41_expert_cache_ratio=dsv41_expert_cache_ratio,
               draft_weight_bytes=draft.device_bytes, draft_host_weight_bytes=draft.host_bytes,
               taps=draft.geo.tap_layers if dflash else (), draft_geo=draft.geo,

@@ -15,12 +15,21 @@ from .host_io import HostArena, MappedBuffer
 from .request import Request
 
 
+def _request_rows(rows, include):
+    groups = {}
+    for i, request in enumerate(rows):
+        if include(request.params):
+            groups.setdefault(id(request), (request, []))[1].append(i)
+    return groups.values()
+
+
 class Sampler:
     """Native sampling reads host parameters and publishes tokens directly to the CPU."""
     def __init__(self, stop_token_ids, seed=None, *, native_rng=False):
         self.stop_token_ids = stop_token_ids
         self.native_rng = native_rng
-        self._init_rng(seed)
+        if ops.drying() is None:
+            self._init_rng(seed)
         self.inputs = HostArena()
         self.output = MappedBuffer(torch.int64)
 
@@ -43,6 +52,7 @@ class Sampler:
     def reserve(self, rows, vocab, *, max_tokens=None, max_requests=None, arena=None):
         self.reserve_device(rows, vocab,arena=arena)
         self.output.reserve(rows)
+        self.inputs.fixed = True
         for name, dtype in (("top_k", torch.int32), ("top_p", torch.float32),
                             ("temperature", torch.float32)):
             self.inputs.reserve(name, rows, dtype)
@@ -55,10 +65,11 @@ class Sampler:
         self._penalty_rows, self._penalty_requests, self._penalty_limit = rows,requests,limit
         self._penalty_id_bytes = requests*limit*8
         self._penalty_slab = MappedBuffer(torch.uint8)
-        self._penalty_slab.reserve(self._penalty_id_bytes+rows*limit*4,exact=True)
-        self._penalty_ids = self._penalty_slab.device[:self._penalty_id_bytes].view(torch.int64).view(requests,limit)
-        self._penalty_counts = self._penalty_slab.device[self._penalty_id_bytes:].view(torch.int32).view(rows,limit)
-        self._ngram_slab = None
+        penalty_bytes = self._penalty_id_bytes + rows*limit*4
+        self._penalty_slab.reserve(max(penalty_bytes, rows*vocab), exact=True)
+        storage = self._penalty_slab.device[:penalty_bytes]
+        self._penalty_ids = storage[:self._penalty_id_bytes].view(torch.int64).view(requests,limit)
+        self._penalty_counts = storage[self._penalty_id_bytes:].view(torch.int32).view(rows,limit)
 
     def reserve_device(self, rows, vocab, *, arena=None):
         self.uniforms = torch.empty(rows,dtype=torch.float32,device="cuda")
@@ -93,16 +104,35 @@ class Sampler:
                 if values is not None:
                     values[i, :1].fill_(1.)
 
+    def _filter(self, logits, rows):
+        penalized = any(r.params.penalized() for r in rows)
+        if penalized:
+            self._penalize(logits, rows, prepared=True)
+        ngrams = any(r.params.no_repeat_ngram_size for r in rows)
+        if not ngrams:
+            return
+        # Finish all penalty reads before reusing the shared slab for token masks.
+        if penalized:
+            self.inputs.used()
+            self.inputs.begin()
+        host = self._penalty_slab.host[:logits.numel()].view(logits.shape).numpy()
+        device = self._penalty_slab.device[:logits.numel()].view(torch.bool).view(logits.shape)
+        if ngrams:
+            for r, indices in _request_rows(rows, lambda p: p.no_repeat_ngram_size):
+                for depth, i in enumerate(indices):
+                    banned = banned_ngram_tokens(r.tokens + r.drafts[:depth], r.params.no_repeat_ngram_size)
+                    if banned:
+                        host[i].fill(0)
+                        host[i, [t for t in banned if 0 <= t < logits.shape[1]]] = 1
+                        logits[i].masked_fill_(device[i], float("-inf"))
+
     def sample(self, logits, rows, *, out=None):
         if out is None and self.output.device is not None:
             out = self.output.device[:len(rows)]
         with span("sample"):
             self.inputs.begin()
             try:
-                if any(r.params.penalized() for r in rows):
-                    self._penalize(logits,rows,prepared=True)
-                if any(r.params.no_repeat_ngram_size for r in rows):
-                    self._mask_ngrams(logits, rows)
+                self._filter(logits, rows)
                 if all(r.params.temperature<=0 for r in rows):
                     return ops.argmax(logits,out=out)
                 k, top_p, temp, width = self._parameters(rows, logits.shape[1])
@@ -117,10 +147,7 @@ class Sampler:
 
     def probabilities(self, logits, rows, out, indices):
         with self.inputs.reading(reuse=True):
-            if any(r.params.penalized() for r in rows):
-                self._penalize(logits, rows, prepared=True)
-            if any(r.params.no_repeat_ngram_size for r in rows):
-                self._mask_ngrams(logits, rows)
+            self._filter(logits, rows)
             top_k, top_p, temp, width = self._parameters(rows, logits.shape[1])
             n = len(rows) * width
             values, ids = out[:n].view(-1, width), indices[:n].view(-1, width)
@@ -134,6 +161,8 @@ class Sampler:
         if not n:
             return []
         self.inputs.begin()
+        if self.inputs.fixed and n > self.output.capacity:
+            raise SnowLLMError("sampling batch exceeds its planned capacity")
         self.output.reserve(n)
         out = self.output.device[:n]
         try:
@@ -165,30 +194,6 @@ class Sampler:
             if not prepared:
                 self.inputs.used()
 
-    def _mask_ngrams(self, logits, rows):
-        from ..ops.sampling import mask_tokens
-        if self._ngram_slab is None:
-            self._ngram_slab = MappedBuffer(torch.int64)
-            self._ngram_slab.reserve(self._penalty_rows * self._penalty_limit, exact=True)
-        depths = Counter()
-        for row, request in enumerate(rows):
-            size = request.params.no_repeat_ngram_size
-            depth = depths[id(request)]
-            depths[id(request)] += 1
-            if not size:
-                continue
-            tokens = request.tokens + request.drafts[:depth]
-            banned = banned_ngram_tokens(tokens, size)
-            if not banned:
-                continue
-            if len(banned) > self._penalty_limit:
-                raise SnowLLMError('n-gram token capacity exceeded')
-            values = array.array('q', banned)
-            offset = row * self._penalty_limit
-            ctypes.memmove(self._ngram_slab.host.data_ptr() + offset * 8,
-                           values.buffer_info()[0], len(values) * 8)
-            mask_tokens(logits[row], self._ngram_slab.device[offset:offset + len(values)])
-
     def _penalty_write(self, values, code, offset):
         if len(values)>self._penalty_limit:
             raise SnowLLMError('penalty token capacity exceeded')
@@ -200,13 +205,10 @@ class Sampler:
     def _penalize_rows(self, logits, rows):
         if len(rows)>self._penalty_rows:
             raise SnowLLMError('penalty row capacity exceeded')
-        groups = {}
-        for i,r in enumerate(rows):
-            if r.params.penalized():
-                groups.setdefault(id(r),(r,[]))[1].append(i)
+        groups = _request_rows(rows, lambda p: p.penalized())
         if len(groups)>self._penalty_requests:
             raise SnowLLMError('penalty request capacity exceeded')
-        for slot,(r,indices) in enumerate(groups.values()):
+        for slot,(r,indices) in enumerate(groups):
             if not hasattr(r,'_sample_prompt_tokens'):
                 r._sample_prompt_tokens=set(r.prompt)
             counts=Counter(r.out)

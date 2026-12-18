@@ -92,14 +92,17 @@ def auxiliary_bytes(r, kv):
     from .spec_decode import SpecDecoder, DFlashDecoder
     from .dspark_decode import DSparkDecoder
     with ops.dry_load() as dry:
-        sampler = object.__new__(Sampler)
-        sampler.reserve_device(r.max_num_seqs*r.T, r.geo.vocab_size,arena=r.arena)
+        sampler = Sampler(())
+        context = r.context_capacity.per_request if r.context_capacity else r.ctx_cap
+        sampler.reserve(r.max_num_seqs*r.T, r.geo.vocab_size, arena=r.arena,
+                        max_tokens=context+r.T, max_requests=r.max_num_seqs)
         tables, stage = r.create_inputs()
+        before_draft = dry.pinned_host
         spec = None
         geo = kv.get('draft_geo')
         if geo is not None:
             block = draft_block(geo, kv.get('dflash_block', 0))
-            width = draft_table_blocks(geo, r.ctx_cap, block, r.block_size)
+            width = draft_table_blocks(geo, context, block, r.block_size)
             if _dspark(geo):
                 draft = SimpleNamespace(geo=geo, tap_layers=geo.tap_layers,
                     conf_proj=object() if kv.get('dspark_adaptive') or kv.get('dflash_p_min') else None)
@@ -120,4 +123,11 @@ def auxiliary_bytes(r, kv):
             decoder = getattr(r, 'spec_decoder_type', SpecDecoder)
             spec = decoder(r, sampler, None, tables, stage, num_spec=r.num_spec,
                            window=kv.get('mtp_window', 0), sinks=kv.get('mtp_sinks', 64))
+        # The draft reader closes before decoder buffers become resident.
+        visual = getattr(r.model, 'visual', None)
+        vision_host = (visual.workspace_host_bytes(context, r.max_num_seqs)
+                       if r.vision_bytes and hasattr(visual, 'workspace_host_bytes') else 0)
+        draft_load = before_draft + int(kv.get('host_taken') or 0)
+        inference = dry.pinned_host + vision_host + int(kv.get('draft_host_weight_bytes') or 0)
+        kv['aux_host_peak'] = getattr(r, 'support_host_bytes', 0) + max(draft_load, inference)
         return dry.device + getattr(r, 'vision_bytes', 0)

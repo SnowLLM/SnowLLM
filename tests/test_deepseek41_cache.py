@@ -5,7 +5,7 @@ import unittest
 import torch
 
 from snowllm import ops, _capi
-from snowllm.engine.cache import PageWindow, RequestState
+from snowllm.engine.cache import PagedHistory, PageWindow, RequestState
 from snowllm.engine.forward_context import i32
 from snowllm.engine.inputs import synthetic_batch
 from snowllm.engine.dsv4_runner import Dsv4Runner
@@ -18,6 +18,43 @@ from snowllm.models.deepseek_v4.pools import create_cache
 
 
 class DeepSeek41CacheTests(unittest.TestCase):
+    def test_compression_inputs_follow_chunk_and_verify_shapes(self):
+        from snowllm import capacity
+        ops.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
+        page = ops.KV_BLOCK_SIZES[0]
+        geo = SimpleNamespace(v41=True, compress_ratios=(1, 2, 4), is_indexed=lambda i: i != 2)
+
+        def make_plan():
+            history = PagedHistory({1: 16, 2: 8, 4: 4}, page)
+            plan = Compression(geo, 16, page, 1, 6, 16*page, history, RequestState(), {})
+            plan.arm()
+            return plan
+
+        reference, actual = make_plan(), make_plan()
+        messages = actual.messages = actual.create_inputs(128)
+        table = torch.arange(16, device='cuda', dtype=torch.int32).view(1, -1)
+        pos = torch.arange(16*page, device='cuda')
+        mapping = pos.int()
+        for start, n in ((0, 128), (128, 13), (141, 6), (144, 1)):
+            rows = slice(start, start+n)
+            args = (pos[rows], pos[rows], [start], [n], [0], table, mapping[rows])
+            expected = reference.batch(*args, spec=n <= 6)
+            before = torch.cuda.memory_stats()['allocation.all.allocated']
+            host = capacity._host_reserved
+            with messages.reading(reuse=True):
+                result = actual.batch(*args, spec=n <= 6)
+                self.assertEqual(torch.cuda.memory_stats()['allocation.all.allocated'], before)
+                self.assertEqual(capacity._host_reserved, host)
+                for ratio, plan in result.plans.items():
+                    for name, value in vars(expected.plans[ratio]).items():
+                        if isinstance(value, torch.Tensor):
+                            got = getattr(plan, name)
+                            if name == 'table':
+                                got = got[:, :value.shape[1]]
+                            self.assertTrue(torch.equal(got, value), (start, ratio, name))
+            for target in (reference, actual):
+                target.commit(0, start+min(n, 3) if n <= 6 else start+n)
+
     def test_request_metadata_preserves_slot_defaults_and_snapshots(self):
         state = RequestState()
         counts = state.counter('counts', (1, 4), 2)

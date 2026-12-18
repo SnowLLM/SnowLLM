@@ -80,11 +80,12 @@ class BaseRunner:
                  kv_int8=False, block_size=None, gpu_memory_utilization=DEFAULT_GPU_UTIL,
                  reserve_bytes=0, tap_layers=(), draft_geo=None, prefix_memory_ratio=0.,
                  plan_activations=True, load_peak_bytes=0, draft_workspace: DraftWorkspace | None = None,
-                 context_capacity=None, mtp_window=0, mtp_sinks=64, kv_cache_dtype=None):
+                 context_capacity=None, mtp_window=0, mtp_sinks=64, kv_cache_dtype=None, batch_prefill=False):
         self._check_seqs(max_num_seqs)
         if num_spec < 0:
             raise SnowLLMError('num_spec must be nonnegative')
         self.model, self.geo = model, model.geo
+        self.batch_prefill = batch_prefill and max_num_seqs > 1 and not num_spec
         self.max_num_seqs, self.max_blocks_per_seq = max_num_seqs, max_blocks_per_seq
         self.block_size = self._pick_block_size(block_size)
         self.ctx_cap = max_blocks_per_seq * self.block_size
@@ -149,15 +150,19 @@ class BaseRunner:
             self.shared_workspace = current_workspace()
         self.model.runtime_resources = self.resources
         self.resources.add(lambda slabs: self,
-            [(self, ('graphs', 'last_hidden', 'inputs', '_pool'))],
+            [(self, ('graphs', 'last_hidden', 'inputs', 'prefill_inputs', 'history_inputs', '_pool'))],
             dispose=lambda r: r.arena.release() if r.arena is not None else None).allocate()
         self.slabs = self.model.kv_slabs = self.resources
         self._allow = self._allowance()
         persistent = sum(part.bytes_for() for part in self.resources.support)
+        self.support_host_bytes = sum(part.host_bytes_for() for part in self.resources.support)
         if ops.drying() is None:
             self._persistent_capacity(persistent)
         for part in self.resources.support:
             part.allocate()
+        if ops.drying() is None and self.support_host_bytes:
+            reserve = getattr(self.model, '_placement_host_reserve', 0)
+            self.model._placement_host_reserve = max(0, reserve - self.support_host_bytes)
         chunk = self._check_chunk(self.candidates()[0])
         self.max_prefill_tokens = chunk
         with dry_alloc(), self.resources.planning():
@@ -179,13 +184,22 @@ class BaseRunner:
         if not self.host_messages:
             from .block_manager import Staging, TableMirror
             self.inputs = None
-            stage = Staging()
-            stage.reserve(capacity)
+            # Verification can retain the preceding prefill batch.
+            self.prefill_inputs = Staging(5*rows + 4*self.max_num_seqs + 1)
+            self.prefill_inputs.tables = TableMirror(self.max_num_seqs, self.max_blocks_per_seq)
+            stage = Staging(8*self.max_num_seqs*self.T + 4*self.max_num_seqs)
             return TableMirror(self.max_num_seqs, self.max_blocks_per_seq), stage
         self.inputs = SchedulerInputs(self.max_num_seqs, self.max_blocks_per_seq)
+        self.prefill_inputs = self.inputs
+        self.inputs.fixed = True
         self.inputs.reserve('stage64', capacity)
         self.inputs.reserve('stage32', capacity, torch.int32)
-        self.inputs.reserve('prefill_qmap', 2*rows, torch.int32)
+        if getattr(self, 'batch_prefill', False):
+            visual = getattr(self.model, 'visual', None)
+            if hasattr(visual, 'reserve_workspace'):
+                images = self.max_num_seqs * visual.max_images
+                count = min(self.max_prefill_tokens, images * visual.max_tokens)
+                self.inputs.embeds = torch.empty(count, visual.out_hidden, dtype=torch.bfloat16, device="cuda")
         return self.inputs.tables, self.inputs
 
     def _input_scope(self):
@@ -194,7 +208,7 @@ class BaseRunner:
     def prefill_batch(self, spans, slots):
         if self.text_only and any(r.embeds is not None or r.mrope is not None for r, _, _ in spans):
             raise SnowLLMError(f"{type(self).__name__} accepts text inputs only")
-        return prefill_batch(spans, slots, self.block_size, self.inputs, self.prev_context,
+        return prefill_batch(spans, slots, self.block_size, self.prefill_inputs, self.prev_context,
                              plan_query_tiles=self.plan_query_tiles)
 
     def _init_stats(self) -> None:

@@ -43,7 +43,7 @@ class DeepSeek41IQTests(unittest.TestCase):
         g.arch = "dflash"
         self.assertTrue(is_dflash(g))
         g["markov_w1.weight"] = tensor((129280, 256), "BF16")
-        self.assertFalse(is_dflash(g))
+        self.assertTrue(is_dflash(g))
         fields = {"block_count": 3, "embedding_length": 5120, "context_length": 1048576,
                   "rope.dimension_count": 64, "rope.freq_base": 10000, "block_size": 5,
                   "target_layers": [37, 38, 39], "expert_count": 128, "expert_used_count": 3,
@@ -55,6 +55,7 @@ class DeepSeek41IQTests(unittest.TestCase):
                   "attention.q_lora_rank": 1280, "attention.output_lora_rank": 1024,
                   "attention.output_group_count": 8, "attention.sliding_window": 128}
         g.update({"{arch}." + k: v for k, v in fields.items()})
+        self.assertFalse(is_dflash(g))
         geo = DSparkGeometry.from_config(config(g))
         self.assertTrue(geo.windowed_only and geo.stack.v41)
         self.assertEqual((geo.block_size, geo.tap_layers, geo.markov_rank), (5, (37, 38, 39), 256))

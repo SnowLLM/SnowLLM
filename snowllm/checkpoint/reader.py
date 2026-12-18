@@ -119,6 +119,8 @@ def host_buffer(nbytes):
 
 
 class FileReader:
+    _row_capacity = 0
+
     def __init__(self, queue_depth, chunk_bytes, num_buffers, *, host_only=False):
         from ..capacity import reserve_host
         if queue_depth <= 0 or chunk_bytes <= 0 or chunk_bytes % 4096 or num_buffers <= queue_depth:
@@ -176,38 +178,69 @@ class FileReader:
         finally:
             release_host(scratch)
 
+    @staticmethod
+    def row_workspace_bytes(count, columns):
+        scratch = lib.snowllm_file_reader_readv_workspace_bytes(count * columns)
+        if scratch < 0:
+            raise SnowLLMError('indexed file reads exceed the native workspace limit')
+        return scratch + 16 * columns
+
+    def prepare_rows(self, path, count, columns):
+        from ..capacity import reserve_host, release_host
+        if not hasattr(lib, 'snowllm_file_reader_prepare_rows'):
+            raise SnowLLMError('Static row reads require a newer SnowLLM-Kernels build')
+        size = self.row_workspace_bytes(count, columns)
+        reserve_host(size)
+        try:
+            check(lib.snowllm_file_reader_prepare_rows(self._r, os.fsencode(path), count * columns),
+                  'prepare indexed host reads')
+        except BaseException:
+            release_host(size)
+            raise
+        self._io_bytes += size
+        self._row_capacity = count
+
     def read_rows_host(self, path, ids, offsets, widths, rows, destination, merge_gap=0):
         from ..capacity import reserve_host, release_host
         count, columns = len(ids), len(offsets)
         if not self._r or not self._host_only or not columns or len(widths) != columns:
             raise SnowLLMError('indexed file reads require an open host reader and matching columns')
-        scratch = lib.snowllm_file_reader_readv_workspace_bytes(count * columns)
-        if scratch < 0:
-            raise SnowLLMError('indexed file reads exceed the native workspace limit')
-        reserve_host(scratch + 16 * columns)
+        scratch = 0
+        if self._row_capacity:
+            if count > self._row_capacity:
+                raise SnowLLMError('indexed file read exceeds the planned row capacity')
+        else:
+            scratch = self.row_workspace_bytes(count, columns)
+            reserve_host(scratch)
         try:
-            offsets = (ctypes.c_int64 * columns)(*offsets)
-            widths = (ctypes.c_int64 * columns)(*widths)
+            if scratch:
+                offsets = (ctypes.c_int64 * columns)(*offsets)
+                widths = (ctypes.c_int64 * columns)(*widths)
             check(lib.snowllm_file_reader_read_rows_host(
                 self._r, ctypes.c_char_p(os.fsencode(path)), ids, count, rows, offsets, widths,
                 columns, destination, merge_gap), 'read indexed host rows')
         finally:
-            release_host(scratch + 16 * columns)
+            if scratch:
+                release_host(scratch)
 
 
 class RowReader:
     def __init__(self):
         self._reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="row-read")
 
-    def submit(self, ids):
+    def submit(self, ids, *, destination=None):
         # The caller owns the IDs and must leave them unchanged until completion.
-        return self._reads.submit(self.read, ids)
+        if destination is None:
+            return self._reads.submit(self.read, ids)
+        return self._reads.submit(self.read, ids, destination)
 
     def close(self):
         self._reads.shutdown(wait=True, cancel_futures=True)
 
 
 class RowTable(RowReader):
+    _io = (64, 65536, 68)
+
     def __init__(self, path, rows, offsets, widths, *, merge_gap=0):
         if (rows < 0 or not widths or len(offsets) != len(widths) or any(w <= 0 for w in widths)
                 or any(o < 0 for o in offsets) or merge_gap < 0 or merge_gap % 4096):
@@ -226,10 +259,29 @@ class RowTable(RowReader):
         with self.lock:
             self._close()
 
+    def workspace_bytes(self, count):
+        _, chunk, buffers = self._io
+        return chunk * buffers + FileReader.row_workspace_bytes(count, len(self.widths))
+
+    def prepare_rows(self, count):
+        with self.lock:
+            if not self._close.alive or self.reader is not None or count <= 0:
+                raise SnowLLMError('row table must be prepared before its first read')
+            with contextlib.ExitStack() as resources:
+                reader = resources.enter_context(FileReader(*self._io, host_only=True))
+                reader.prepare_rows(self.path, count, len(self.widths))
+                vector = ctypes.c_int64 * len(self.widths)
+                self._columns = vector(*self.offsets), vector(*self.widths)
+                self.resources.enter_context(resources.pop_all())
+                self.reader = reader
+
     def read(self, ids, destination=None):
         with self.lock:
             if not self._close.alive:
                 raise SnowLLMError('row table is closed')
+            if self.reader is not None and self.reader._row_capacity and (
+                    destination is None or not isinstance(ids, memoryview) or ids.readonly):
+                raise SnowLLMError('prepared row reads require writable IDs and a destination')
             try:
                 source = memoryview(ids)
             except TypeError:
@@ -247,10 +299,11 @@ class RowTable(RowReader):
             if result.readonly or not result.c_contiguous or result.nbytes != count * self.row_bytes:
                 raise SnowLLMError('row destination must be writable and match the requested byte count')
             if self.reader is None:
-                self.reader = self.resources.enter_context(FileReader(64, 65536, 68, host_only=True))
+                self.reader = self.resources.enter_context(FileReader(*self._io, host_only=True))
             ids = (ctypes.c_int64 * count).from_buffer(source)
             out = (ctypes.c_uint8 * result.nbytes).from_buffer(result)
-            self.reader.read_rows_host(self.path, ids, self.offsets, self.widths, self.rows, out,
+            offsets, widths = getattr(self, '_columns', (self.offsets, self.widths))
+            self.reader.read_rows_host(self.path, ids, offsets, widths, self.rows, out,
                                       self.merge_gap if count >= 4096 else 0)
             return result
 

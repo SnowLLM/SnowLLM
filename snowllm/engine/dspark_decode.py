@@ -9,7 +9,6 @@ from ..defaults import DEFAULT_DSPARK_P_MIN
 
 from .. import ops
 from .block_manager import BlockAllocator, StateSlots, Staging, TableMirror
-from .forward_context import i32, i64, positions
 from .request import Request
 from .spec_decode import SPEC_MAX_STEP_ROWS, DSparkScheduling, SpecDecoder
 from .resources import draft_cache_window
@@ -42,6 +41,7 @@ class DSparkDecoder(DSparkScheduling):
 
         S, H = runner.max_num_seqs, self.geo.stack.hidden
         M = S * self.block
+        self._reserve_context_inputs()
         runner.walker.tap_at = {layer: j for j, layer in enumerate(draft.tap_layers)}
         self.noise = torch.empty(M, H, dtype=torch.bfloat16, device="cuda")
         self.draft_tables = TableMirror(S, max_blocks_per_seq, allow_holes=bool(self.cache_window))
@@ -101,10 +101,7 @@ class DSparkDecoder(DSparkScheduling):
         B, blk = len(batch), self.block
         M = B * blk
         c = [r.num_cached for r in batch]
-        ids = i64([t for r in batch for t in [r.last] + [self.mask] * (blk - 1)])
-        self.runner.model.embed(ids, self.noise[:M])
-        rope = positions([c[i] + t + batch[i].pos_delta
-                          for i in range(B) for t in range(blk)])[0].contiguous()
+        rope_pos = [c[i] + t + batch[i].pos_delta for i in range(B) for t in range(blk)]
         if self.windowed:
             page = self.runner.block_size
             first = [max(0, (p - self.geo.stack.sliding_window) // page) for p in c]
@@ -113,14 +110,16 @@ class DSparkDecoder(DSparkScheduling):
                  for j in range(ops.kv_blocks_for(p - start * page + blk, page))]
                 for r, p, start in zip(batch, c, first)])
             c = [p - start * page for p, start in zip(c, first)]
-        slots = ops.resolve_slots(
-            bt, i32([i for i in range(B) for _ in range(blk)]),
-            i32([c[i] + t for i in range(B) for t in range(blk)]), self.runner.block_size)
+        ids, rope, last, seq, cache, ends = self.context_stage(
+            ([t for r in batch for t in [r.last] + [self.mask] * (blk - 1)], rope_pos,
+             [r.last for r in batch]),
+            ([i for i in range(B) for _ in range(blk)], [p+t for p in c for t in range(blk)],
+             [p+blk for p in c]))
+        self.runner.model.embed(ids, self.noise[:M])
+        slots = ops.resolve_slots(bt, seq, cache, self.runner.block_size, out=self.context_slots[:M])
         pre = None if self.pre is None else self.pre[:M]
-        hid = self.draft.forward(self.noise[:M], rope, slots, bt,
-                                 i32([c[i] + blk for i in range(B)]),
-                                 pre_head=pre)
+        hid = self.draft.forward(self.noise[:M], rope, slots, bt, ends, pre_head=pre)
         base = self.draft.stack.lm_head(self.runner.arena, hid, self.dlogits)
         conf = None if self.dconf is None else self.dconf[:B]
-        drafts = self.draft.markov(base, i64([r.last for r in batch]), blk, pre, conf)
+        drafts = self.draft.markov(base, last, blk, pre, conf)
         self._store_proposals(batch, drafts.tolist(), None if conf is None else conf.tolist())

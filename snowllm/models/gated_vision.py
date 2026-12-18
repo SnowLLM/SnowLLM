@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from contextlib import ExitStack
+import threading
+import weakref
 from dataclasses import dataclass
 
 import torch
@@ -55,8 +57,112 @@ def gated_projection(a, x, gate, up, down, limit, out):
     down.forward(g, out, None)
 
 
+class VisionWorkspace:
+    reader_shape = (1, 1 << 20, 2)
+
+    def __init__(self, tower, context, slots, *, measure):
+        from ..checkpoint.reader import FileReader, host_buffer
+        self.host_bytes = 0
+        self.reader = None
+        self.context = context
+        self.limit = 0
+        total = tower.request_bytes(context, slots)
+        if not total:
+            return
+        tokens = min(context - 1, tower.max_tokens)
+        rows = (tokens - tower.token_count(1, 0)) * tower.merge**2
+        self.limit = min(context - 1, tower.max_images * tower.max_tokens)
+        width = tower.patch_size**2 * 3 * tower.temporal_planes
+        def host(n, dtype):
+            size = n * dtype.itemsize
+            self.host_bytes += size
+            if not measure:
+                return torch.frombuffer(host_buffer(size), dtype=dtype)
+        self.pixels = host(rows * width, tower.pixel_dtype)
+        self.coords = host(rows * 2, torch.int64)
+        self.axis = host(rows, torch.int64)
+        self.inv = host(tower.rope_dim // 4, torch.float32)
+        self.angles = host(rows * tower.rope_dim, torch.float32)
+        self.cos = host(rows * tower.rope_dim, torch.float32)
+        self.sin = host(rows * tower.rope_dim, torch.float32)
+        self.boundaries = host(tower.max_images+1, torch.int32)
+        if tower.streamed:
+            depth, chunk, count = self.reader_shape
+            self.host_bytes += chunk * count
+            if not measure:
+                self.reader = FileReader(depth, chunk, count)
+        if measure:
+            return
+        self.pixels = self.pixels.view(rows, width)
+        torch.arange(rows, out=self.axis)
+        dim = tower.rope_dim // 2
+        self.inv.copy_(tower.theta ** (-torch.arange(0, dim, 2).float() / dim))
+        self.outputs = torch.empty((slots, self.limit, tower.out_hidden), device='cuda', dtype=torch.bfloat16)
+        self.buffer = torch.empty(total - self.outputs.nbytes, dtype=torch.uint8, device='cuda')
+        self.users = [None] * slots
+        self.lock = threading.Lock()
+        self.ready = torch.cuda.Event()
+
+    def close(self):
+        if self.reader is not None:
+            self.reader.close()
+
+    def acquire(self, tokens):
+        if tokens > self.limit:
+            raise ValueError('image tokens exceed the configured context')
+        for i, ref in enumerate(self.users):
+            if ref is None or ref() is None:
+                # A separate storage handle keeps the slot leased through every output view.
+                view = torch.from_dlpack(torch.utils.dlpack.to_dlpack(self.outputs[i, :tokens]))
+                self.users[i] = weakref.ref(view.untyped_storage())
+                return view
+        raise ValueError('all image request slots are in use')
+
+    def normalize(self, pixels, out, *, channels_first):
+        h, p, w, _, _ = pixels.shape
+        dest = (out.view(h, w, 3, p, p).permute(0, 3, 1, 4, 2) if channels_first
+                else out.view(h, w, p, p, 3).transpose(1, 2))
+        # Position angles are unused until all images have been normalized.
+        count = h*w*p*3
+        work = self.angles[:count].view(h, w, p, 3)
+        for i in range(p):
+            work.copy_(pixels[:, i]).div_(255).sub_(0.5).mul_(2)
+            dest[:, i].copy_(work)
+        return out
+
+    def rope(self, tower, h, w, offset=0, *, xy=False):
+        rows, dim = h*w, tower.rope_dim
+        coords = self.coords[:2*rows].view(h, w, 2)
+        coords[:, :, int(xy)].copy_(self.axis[:h, None])
+        coords[:, :, int(not xy)].copy_(self.axis[None, :w])
+        positions = coords if xy else tower.patch_coordinates(coords)
+        angles = self.angles[:rows*dim].view(rows, dim)
+        half = angles[:, :dim//2]
+        torch.mul(positions.unsqueeze(-1), self.inv, out=half.view(*positions.shape, -1))
+        angles[:, dim//2:].copy_(half)
+        cos, sin = (t.view(-1, dim)[offset:offset+rows] for t in (self.cos, self.sin))
+        torch.cos(angles, out=cos)
+        torch.sin(angles, out=sin)
+        return coords.view(rows, 2), (cos, sin)
+
+    def execute(self, arena, key, rows, walk):
+        def admit(size):
+            if size > self.buffer.numel():
+                raise ValueError('image encoding exceeds the planned workspace')
+        arena.buf, arena.vision_reader = self.buffer, self.reader
+        return arena.execute(key, rows, walk, admit=admit)
+
+
 class GatedVisionTower:
+    workspace = None
     rope_dim = 64
+
+    def workspace_host_bytes(self, context, slots):
+        return VisionWorkspace(self, context, slots, measure=True).host_bytes
+
+    def reserve_workspace(self, context, slots):
+        self.workspace = VisionWorkspace(self, context, slots, measure=False)
+        return self.workspace
 
     @classmethod
     def attach(cls, model, rd, **options):
@@ -137,18 +243,29 @@ class GatedVisionTower:
         from ..checkpoint.reader import FileReader
 
         width = self.hidden
+        workspace = None if estimate else self.workspace
         device = 'meta' if estimate else 'cpu'
-        inv = self.theta ** (-torch.arange(0, 32, 2, device=device).float() / 32)
+        if workspace is None:
+            inv = self.theta ** (-torch.arange(0, 32, 2, device=device).float() / 32)
         offsets = [0]
         tables = []
         grids = [self.merged_grid(h, w) for _, h, w, _ in images]
         cells = sum(gh * gw for gh, gw in grids)
         for _, h, w, _ in images:
-            row, col = torch.meshgrid(torch.arange(h, device=device), torch.arange(w, device=device), indexing='ij')
-            coords = torch.stack((row, col), dim=-1)
-            tables.append(ops.vision_rope_table(self.patch_coordinates(coords).reshape(-1, 2), inv))
+            if workspace is None:
+                row, col = torch.meshgrid(torch.arange(h, device=device), torch.arange(w, device=device), indexing='ij')
+                coords = torch.stack((row, col), dim=-1)
+                pair = ops.vision_rope_table(self.patch_coordinates(coords).reshape(-1, 2), inv)
+            else:
+                _, pair = workspace.rope(self, h, w, offsets[-1])
+            tables.append(pair)
             offsets.append(offsets[-1] + h * w)
-        boundaries = torch.tensor(offsets, dtype=torch.int32, device=device)
+        if workspace is None:
+            boundaries = torch.tensor(offsets, dtype=torch.int32, device=device)
+        else:
+            boundaries = workspace.boundaries[:len(offsets)]
+            for i, value in enumerate(offsets):
+                boundaries[i] = value
         rows = offsets[-1]
         a = ops.Arena()
 
@@ -180,6 +297,8 @@ class GatedVisionTower:
         if estimate:
             a.plan(('vision',), rows, walk, lifetimes='uses')
             return a.planner.high
+        if workspace is not None:
+            return workspace.execute(a, ('vision',), rows, walk)
         from .._platform import release_device_cache
         try:
             with ExitStack() as resources:
@@ -205,7 +324,10 @@ class GatedVisionTower:
         sizes = [self.token_count(*self.merged_grid(h, w)) for h, w in grids]
         total = sum(sizes)
         before, after = self.image_delimiters(tokenizer)
-        if len(ids) + (len(before) + len(after) - 1) * len(images) + total >= tokenizer.model_max_length:
+        context = tokenizer.model_max_length
+        if self.workspace is not None:
+            context = min(context, self.workspace.context)
+        if len(ids) + (len(before) + len(after) - 1) * len(images) + total >= context:
             raise ValueError("the text and image tokens fill the model context")
         prompt, indices = [], []
         counts = iter(sizes)
@@ -218,6 +340,18 @@ class GatedVisionTower:
                 prompt.extend(after)
             else:
                 prompt.append(token)
+        if self.workspace is not None:
+            workspace = self.workspace
+            if total > workspace.limit:
+                raise ValueError('image tokens exceed the configured context')
+            with workspace.lock:
+                workspace.ready.wait()
+                embeds = workspace.acquire(total)
+                try:
+                    self._encode_request(images, grids, sizes, embeds)
+                finally:
+                    workspace.ready.record()
+            return dict(prompt=prompt, embeds=embeds, embed_rows=indices)
         check_vision_room(total * self.out_hidden * 2)
         embeds = self.blocks[0].attn_norm.new_empty(total, self.out_hidden)
         offset = 0
@@ -257,3 +391,29 @@ class GatedVisionTower:
             if batch:
                 self.encode_images(batch)
         return dict(prompt=prompt, embeds=embeds, embed_rows=indices)
+
+    def _encode_request(self, images, grids, sizes, embeds):
+        from ..capacity import check_host
+        peak = max(self.preprocessing_bytes(im, w, h*w*self.patch_size**2*3)
+                   for im, (h, w) in zip(images, grids))
+        try:
+            check_host(peak, ops.host_pinned_bytes())
+        except SnowLLMError as exc:
+            raise ValueError(str(exc)) from exc
+        batch = []
+        used = offset = tokens = 0
+        for im, (h, w), n in zip(images, grids, sizes):
+            if batch and tokens + n > self.max_tokens:
+                self.encode_images(batch)
+                batch.clear()
+                used = tokens = 0
+            if used + h*w > self.workspace.pixels.shape[0]:
+                raise ValueError('image grid exceeds the planned workspace')
+            pixels = self.workspace.pixels[used:used+h*w]
+            self.patches(im, h, w, out=pixels)
+            batch.append((pixels, h, w, embeds[offset:offset+n]))
+            offset += n
+            used += h*w
+            tokens += n
+        if batch:
+            self.encode_images(batch)

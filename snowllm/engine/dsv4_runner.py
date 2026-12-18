@@ -45,17 +45,23 @@ class Dsv4Runner(GraphRunner):
     def host_messages(self) -> bool:
         return not (self.num_spec or self.num_taps)
 
+    def create_inputs(self):
+        result = super().create_inputs()
+        rows = max(self.max_prefill_tokens, self.max_num_seqs*self.T)
+        self.history_inputs = self.cache.plan.create_inputs(rows)
+        return result
+
     @contextlib.contextmanager
     def _input_scope(self):
-        if self.inputs is not None and self.cache.plan.messages is None:
-            self.cache.plan.messages = HostArena()
-            for ratio, width in self.cache.plan.table_cap.items():
-                self.cache.plan.messages.reserve(("compression_table", ratio),
-                                                 self.max_num_seqs * max(1, width), torch.int32)
-        messages = self.cache.plan.messages
-        with super()._input_scope(), (messages.reading() if messages is not None
-                                     else contextlib.nullcontext()):
-            yield
+        # Graph capture builds independent inputs outside this scope.
+        plan = self.cache.plan
+        messages = self.history_inputs
+        with super()._input_scope(), messages.reading(reuse=True):
+            plan.messages = messages
+            try:
+                yield
+            finally:
+                plan.messages = None
 
     def _configure(self):
         if self.geo.v41:

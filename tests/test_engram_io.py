@@ -16,7 +16,7 @@ import torch
 from snowllm import capacity, ops
 from snowllm.checkpoint.reader import FileReader, RowTable
 from snowllm.errors import SnowLLMError
-from snowllm.models.deepseek_v4.engram import Table, Tables
+from snowllm.models.deepseek_v4.engram import EngramWorkspace, Table, Tables
 
 
 class EngramIOTests(unittest.TestCase):
@@ -43,6 +43,95 @@ class EngramIOTests(unittest.TestCase):
 
     def expected(self, ids):
         return b"".join(self.rows[i] + self.scales[i] for i in ids)
+
+    def test_workspace_rejects_one_byte_short_at_startup(self):
+        table = self.table()
+        ws = EngramWorkspace([table, table], 8, 6)
+        gc.collect()
+        before = capacity._host_reserved
+        limit = before + ops.host_pinned_bytes() + ws.nbytes - 1
+        budget = capacity.MemoryBudget(max_host_mem_gib=limit / (1 << 30))
+        with patch.object(capacity, "budget", budget):
+            with self.assertRaisesRegex(SnowLLMError, "host memory budget"):
+                ws.allocate()
+        table.close()
+        del ws
+        gc.collect()
+        self.assertEqual(capacity._host_reserved, before)
+
+    def test_decode_larger_than_chunk_keeps_both_tables_live(self):
+        tables = [self.table(), self.table()]
+        ws = EngramWorkspace(tables, 2, 6)
+        gc.collect()
+        before = capacity._host_reserved
+        ws.allocate()
+        self.assertEqual(capacity._host_reserved - before, ws.nbytes)
+        self.assertEqual(ws.result_bytes, 2 * 6 * 24 * 264)
+        with patch.object(capacity, 'reserve_host', side_effect=AssertionError("late allocation")):
+            results = []
+            for i, table in enumerate(tables):
+                ids = ws.ids[i]
+                ids[0] = i + 1
+                dst = ws.destination(i, len(ids), False)
+                results.append(table.read(ids, dst))
+            for i, result in enumerate(results):
+                self.assertEqual(result, self.expected([i + 1] + [0] * (6 * 24 - 1)))
+            with self.assertRaisesRegex(SnowLLMError, "capacity"):
+                ws.destination(0, 2 * 24 + 1, True)
+
+    def test_planned_engram_reads_do_not_grow_the_host_budget(self):
+        table = RowTable(self.path, 8, (8 + len(json.dumps(self.header)),), (144,))
+        self.addCleanup(table.close)
+        tables = object.__new__(Tables)
+        tables.tables, tables.layers, tables.pad = [table, table], (14, 1), 0
+        tables.constants = dict(token_map=tuple(range(8)), multipliers=(1, 3, 5, 7)*2,
+                                primes=(4,)*48, offsets=(0,)*24 + (4,)*24)
+        ws = tables.workspace = EngramWorkspace(tables.tables, 8192, 6)
+        gc.collect()
+        before = capacity._host_reserved
+        ws.allocate()
+        self.assertEqual(capacity._host_reserved - before, ws.nbytes)
+        self.assertEqual(ws.nbytes, table.workspace_bytes(8192*24) + 8192*24*(144 + 3*8))
+        state = dict(next=[0], recent=[()], pending=[None])
+        batch = SimpleNamespace(batch_size=1, host_seq_lens=[8192], host_ids=[1]*8192, is_prefill=True)
+        ctx = SimpleNamespace(M=8192, modality_runs=(), batch=batch,
+                              cache=SimpleNamespace(plan=SimpleNamespace(engram=state)))
+        with patch.object(capacity, 'reserve_host', side_effect=AssertionError("late allocation")):
+            batch.ple_lookahead = (batch.host_ids, [])
+            tables.prefetch_next(ctx)
+            with patch.object(table, 'submit', wraps=table.submit) as submit:
+                rows = tables.prepare(ctx)
+                self.assertEqual(submit.call_count, 0)
+                self.assertEqual(rows._read(1).nbytes, 8192*24*144)
+                rows._prefetch()
+                self.assertEqual(rows._read(0).nbytes, 8192*24*144)
+            tables.prefetch_next(ctx)
+            batch.host_ids, batch.host_seq_lens, ctx.M = list(range(6)), [8198], 6
+            batch.is_prefill = False
+            expected, _ = tables.hash_tokens(batch.host_ids, state["recent"][0])
+            raw = self.path.read_bytes()[table.offsets[0]:]
+            for i, result in enumerate(tables.decode_inputs(ctx)):
+                self.assertEqual(result.numpy().tobytes(), b''.join(
+                    raw[j*144:(j+1)*144] for token in expected for j in token[i]))
+            ctx.M = 8193
+            batch.is_prefill, batch.host_seq_lens = True, [8193]
+            with self.assertRaisesRegex(SnowLLMError, 'capacity'):
+                tables.prepare(ctx)
+        table.close()
+        del result, rows, tables, ws, submit
+        gc.collect()
+        self.assertEqual(capacity._host_reserved, before)
+
+    def test_prepared_reader_rejects_oversize_without_reallocating(self):
+        table = self.table()
+        table.prepare_rows(2)
+        ids = memoryview(bytearray(24)).cast('q')
+        out = bytearray(3*264)
+        with patch.object(capacity, 'reserve_host', side_effect=AssertionError("late allocation")):
+            with self.assertRaisesRegex(SnowLLMError, 'capacity'):
+                table.read(ids, out)
+            ids[1] = 7
+            self.assertEqual(table.read(ids[:2], memoryview(out)[:528]), self.expected([0, 7]))
 
     def test_repeated_rows_use_one_shared_batch(self):
         table, ids = self.table(), [7, 1, 7, 0]

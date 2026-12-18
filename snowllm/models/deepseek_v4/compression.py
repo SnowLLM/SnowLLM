@@ -8,6 +8,7 @@ import torch
 from ... import ops
 from ...engine.block_manager import pad_table
 from ...engine.inputs import history_batch
+from ...engine.host_io import HostArena
 from ...engine.forward_context import Batch
 from ..geometry import COFF, V41_MOE_CHUNK
 
@@ -59,6 +60,26 @@ class Compression:
         self.table_cap = {r: ops.kv_blocks_for(self.n_comp_cap[r], block_size) for r in self.ratios}
         self.mask_cap = {r: mask_stride(self.n_comp_cap[r]) for r in self.ratios}
         self.raw_table_cap = ops.kv_blocks_for(self._ctx_cap, block_size) if self._ctx_cap else 0
+
+    def create_inputs(self, rows):
+        messages = HostArena(fixed=True)
+        for key, size in (('row_sequences', rows), ('cumulative_lengths', self.slots+1),
+                          ('lengths', self.slots), ('state_slots', self.slots), ('query_blocks', 2*rows)):
+            messages.reserve(key, size, torch.int32)
+        messages.ranges = {}
+        messages.masks = {}
+        for ratio, width in self.table_cap.items():
+            messages.reserve(('compression_table', ratio), self.slots * max(1, width), torch.int32)
+            carry = self.slots * self.stride(ratio)
+            compressed = rows // ratio + self.slots
+            sizes = (rows, compressed, compressed, compressed, compressed, carry, carry,
+                     rows + carry, carry, carry, carry, carry, self.slots, 1)
+            messages.ranges[ratio] = [
+                torch.empty(n, dtype=torch.int32 if i in (1, 2, 3, 7, 12, 13) else torch.int64,
+                            device='cuda') for i, n in enumerate(sizes)]
+            if not self.indexed[ratio]:
+                messages.masks[ratio] = torch.empty(rows*self.mask_cap[ratio], dtype=torch.int8, device='cuda')
+        return messages
 
     def arm(self) -> int:
         self.max_len = self._ctx_cap
@@ -203,8 +224,10 @@ class Compression:
                 (torch.int32,sr),(torch.int64,kdc),(torch.int64,ksc),
                 (torch.int64,kdn),(torch.int64,ksn),
                 (torch.int32,[(v,0,1) for v in comp_lens]),(torch.int32,[(actual,0,1)])]
+        ranges = self.messages.ranges[ratio] if self.messages is not None else None
+        mask = self.messages.masks.get(ratio) if self.messages is not None else None
         (new_dst,cur_t,prev_t,out_slots,pos_t,keep_dst,keep_src,src_row,carry_dst,carry_src,
-         new_keep_dst,new_keep_src,lens_t,n_work_dev)=ops.metadata_ranges(groups,table=table,page=self.block_size)
+         new_keep_dst,new_keep_src,lens_t,n_work_dev)=ops.metadata_ranges(groups,table=table,page=self.block_size,out=ranges)
         n_new=cap if fixed else actual
         stride = self.mask_cap[ratio] if fixed else mask_stride(max(comp_lens))
         reach = self.n_comp_cap[ratio] if fixed else max(comp_lens)
@@ -219,7 +242,7 @@ class Compression:
             keep_new=(new_keep_dst,new_keep_src) if kdn else None,
             comp_lens=lens_t, table=table, stride=stride,
             mask=(None if self.indexed[ratio]
-                  else ops.causal_compress_mask(positions, lens_t, seq_of_row, ratio, stride)),
+                  else ops.causal_compress_mask(positions, lens_t, seq_of_row, ratio, stride, out=mask)),
             n_new=n_new, max_n_comp=reach, n_comp_now=max(comp_lens),
             n_work_dev=n_work_dev, inplace=inplace,
             stride_cap=self.mask_cap[ratio],

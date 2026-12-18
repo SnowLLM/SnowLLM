@@ -113,8 +113,9 @@ class Glm5NextVision(GatedVisionTower):
         # Patchification and concatenation can hold both float32 temporal planes twice.
         return max(convert, resize, source_pixels * 3 + rgb_bytes * (1 + 2 * 2 * 4))
 
-    def patches(self, image, h, w):
+    def patches(self, image, h, w, *, out=None):
         enc = self.processor(images=image, return_tensors='np')
         if enc.image_grid_thw.tolist() != [[1, h, w]]:
             raise ValueError("GLM image processor and planned grid disagree")
-        return torch.from_numpy(enc.pixel_values)
+        pixels = torch.from_numpy(enc.pixel_values)
+        return pixels if out is None else out.copy_(pixels)

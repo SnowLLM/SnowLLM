@@ -10,7 +10,10 @@ class DFlashSampling:
         self.sampler = sampler
         self.block = block
         self.length = block - 1
-        self.inputs = HostArena()
+        self.inputs = HostArena(fixed=True)
+        self.inputs.reserve("draft_temperature", max_seqs, torch.float32)
+        for name in ("draft_slots", "verify_slots", "verify_valid"):
+            self.inputs.reserve(name, max_seqs, torch.int32)
         self.proposals = [None] * max_seqs
         self.temperature = torch.zeros(max_seqs, dtype=torch.float32, device="cuda")
         self.slots = torch.arange(max_seqs, dtype=torch.int32, device="cuda")
