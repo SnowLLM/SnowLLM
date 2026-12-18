@@ -28,7 +28,13 @@ def spawn(root, command, env, models, catalogue, install, pipes, memory, check_a
             mount(path)
     if sys.base_prefix != '/usr':
         mount(Path(sys.base_prefix) / 'lib')
-        mount(Path(sys._base_executable))
+        executable = Path(sys._base_executable)
+        mount(executable)
+        # A venv may point at the unversioned alias of the mounted interpreter.
+        for name in ('python', 'python3'):
+            alias = executable.with_name(name)
+            if alias != executable and alias.is_symlink() and alias.resolve() == executable.resolve():
+                args += ['--symlink', str(executable), str(alias)]
     mount(root, '--bind' if install else '--ro-bind')
     if install:
         mount(install)

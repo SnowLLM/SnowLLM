@@ -251,6 +251,27 @@ class Sandbox(unittest.TestCase):
             self.assertEqual(memory_limit(), 256 << 20)
 
     @unittest.skipUnless(sys.platform == 'linux', 'requires Linux')
+    def test_venv_interpreter_alias(self):
+        from snowllm_sandbox import linux
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            binary = prefix / 'bin'
+            binary.mkdir()
+            exe = binary / 'python3.12'
+            exe.touch()
+            (binary / 'python').symlink_to(exe.name)
+            (binary / 'python3').symlink_to('unrelated')
+            with patch.object(sys, 'base_prefix', tmp), patch.object(sys, '_base_executable', str(exe)), \
+                    patch.object(shutil, 'which', return_value='bwrap'), patch.object(subprocess, 'Popen') as popen:
+                linux.spawn(prefix / 'guest', ['python'], {}, [], None, None, False, None, lambda path: None)
+            args = popen.call_args.args[0]
+            pos = args.index('--symlink')
+            self.assertEqual(args[pos:pos+3], ['--symlink', str(exe), str(binary / 'python')])
+            self.assertNotIn(str(binary / 'python3'), args)
+            self.assertNotIn(str(binary), args)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux')
     def test_memory_scope_requires_effective_limits(self):
         from snowllm_sandbox.linux import check_memory_limit
         from unittest.mock import patch
