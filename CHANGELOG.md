@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.8.dev3 — 2026-12-18
+
+- Try the optional SnowLLM Sandbox preview on Linux or Windows. Install `snowllm-sandbox==0.1.0.dev1` separately to run inference in an isolated process. The regular SnowLLM installation stays independent.
+  新增可选的 SnowLLM Sandbox 预览版。Linux 和 Windows 用户可单独安装 `snowllm-sandbox==0.1.0.dev1`，在隔离进程中运行推理。常规安装无需额外依赖。
+- Check GGUF metadata, split files and tensor ranges before loading weights.
+  加载权重前检查 GGUF 元数据、分片及张量范围。
+- The `snowllm pi` command has been removed. To configure Pi, open **Settings → Client configuration templates** in the Web UI.
+  移除 `snowllm pi` 命令。配置 Pi 请使用 Web UI 的「设置 → 客户端配置模板」。
+
 ## 0.4.8.dev2 — 2026-12-18
 
 - Create and edit local recipes in the Web UI or CLI. Copy an existing recipe and save your own presets without duplicating model weights.
