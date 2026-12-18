@@ -18,6 +18,15 @@ from .files import _RANGE_RE, part_number, split_parts, unsharded_name
 MAGIC = b"GGUF"
 VERSIONS = (2, 3)
 DEFAULT_ALIGNMENT = 32
+MAX_GGUF_HEADER_BYTES = 64 << 20
+MAX_GGUF_STRING_BYTES = 8 << 20
+MAX_GGUF_NAME_BYTES = 1024
+MAX_GGUF_ARRAY_ITEMS = 4 << 20
+MAX_GGUF_ARRAY_DEPTH = 8
+MAX_GGUF_KV = 65536
+MAX_GGUF_TENSORS = 131072
+MAX_GGUF_DIMS = 4
+MAX_INT64 = (1 << 63) - 1
 
 (U8, I8, U16, I16, U32, I32, F32, BOOL, STRING, ARRAY, U64, I64, F64) = range(13)
 
@@ -96,13 +105,19 @@ class Tensor:
         self.offset = offset
         self.numel = 1
         for d in dims:
+            if d <= 0 or d > MAX_INT64 // self.numel:
+                raise SnowLLMError(f"{name}: invalid GGUF tensor dimensions {dims}")
             self.numel *= d
         if quant.name == "FP8_32X32":
             if len(dims) != 2:
                 raise SnowLLMError(f"{name}: FP8_32X32 requires a matrix")
             self.nbytes = self.numel + -(-dims[0] // 32) * -(-dims[1] // 32)
         else:
+            if not dims or dims[0] % quant.block:
+                raise SnowLLMError(f"{name}: incomplete {quant.name} block in GGUF tensor row")
             self.nbytes = quant.nbytes(self.numel)
+        if self.nbytes > MAX_INT64:
+            raise SnowLLMError(f"{name}: GGUF tensor byte size exceeds int64")
 
     @property
     def rows(self) -> int:
@@ -116,11 +131,21 @@ class Tensor:
         return f"<Tensor {self.name} {self.shape} {self.quant.name}>"
 
 
+class _HeaderBudget:
+    def __init__(self):
+        self.bytes = MAX_GGUF_HEADER_BYTES
+        self.items = MAX_GGUF_ARRAY_ITEMS
+        self.pairs = MAX_GGUF_KV
+
+
 class _Cursor:
-    def __init__(self, buf: memoryview) -> None:
+    def __init__(self, buf: memoryview, budget: _HeaderBudget) -> None:
         self.buf, self.at = buf, 0
+        self.budget = budget
 
     def take(self, n: int) -> memoryview:
+        if self.at + n > self.budget.bytes:
+            raise SnowLLMError("GGUF header exceeds the byte limit")
         if self.at + n > len(self.buf):
             raise SnowLLMError("GGUF header ends in the middle of a field; the file is truncated")
         out = self.buf[self.at:self.at + n]
@@ -130,25 +155,33 @@ class _Cursor:
     def scalar(self, fmt: str) -> int | float | bool:
         return struct.unpack(fmt, self.take(struct.calcsize(fmt)))[0]
 
-    def string(self) -> str:
-        return bytes(self.take(self.scalar("<Q"))).decode("utf-8", "replace")
+    def string(self, limit: int = MAX_GGUF_STRING_BYTES) -> str:
+        size = self.scalar("<Q")
+        if size > limit:
+            raise SnowLLMError(f"GGUF string exceeds {limit} bytes")
+        return bytes(self.take(size)).decode("utf-8", "replace")
 
-    def value(self, kind: int) -> str | int | float | bool | list:
+    def value(self, kind: int, depth: int = 0) -> str | int | float | bool | list:
         if kind == STRING:
             return self.string()
         if kind == ARRAY:
+            if depth >= MAX_GGUF_ARRAY_DEPTH:
+                raise SnowLLMError("GGUF array nesting limit exceeded")
             elem = self.scalar("<I")
             count = self.scalar("<Q")
+            if count > self.budget.items:
+                raise SnowLLMError("GGUF array element limit exceeded")
+            self.budget.items -= count
             if elem == STRING:
                 return [self.string() for _ in range(count)]
             if elem == ARRAY:
-                return [self.value(ARRAY) for _ in range(count)]
+                return [self.value(ARRAY, depth + 1) for _ in range(count)]
             fmt = _SCALAR.get(elem)
             if fmt is None:
                 raise SnowLLMError(f"GGUF array of unknown value type {elem}")
             n = struct.calcsize(fmt)
-            raw = self.take(n * count)
-            return list(struct.unpack(f"<{count}{fmt[1]}", raw))
+            with self.take(n * count) as raw:
+                return list(struct.unpack(f"<{count}{fmt[1]}", raw))
         fmt = _SCALAR.get(kind)
         if fmt is None:
             raise SnowLLMError(f"GGUF value of unknown type {kind}")
@@ -161,27 +194,30 @@ class GGUF:
         self.parts = split_parts(self.path)
         self.byte_ranges = _RANGE_RE.match(self.path.name) is not None
         self._ends = []
-        for p in self.parts:
-            self._ends.append((self._ends[-1] if self._ends else 0) + p.stat().st_size)
         self.kv: dict = {}
         self.tensors: dict[str, Tensor] = {}
         self._vq_layouts = {}
         self._bf16_exact = {}
         self.data_start: list[int] = []
         self._part: dict[str, int] = {}
+        budget = _HeaderBudget()
         for i, p in enumerate(self.parts[:1] if self.byte_ranges else self.parts):
             with open(p, "rb") as f:
-                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            buf = memoryview(mm)
-            try:
-                self._parse(buf, p, i)
-            finally:
-                buf.release()
-                mm.close()
+                size = os.fstat(f.fileno()).st_size
+                if not size:
+                    raise SnowLLMError(f"{p.name}: empty GGUF file")
+                if self.byte_ranges:
+                    self._ends.append(size)
+                    for other in self.parts[1:]:
+                        self._ends.append(self._ends[-1] + other.stat().st_size)
+                if not budget.bytes:
+                    raise SnowLLMError("GGUF header exceeds the byte limit")
+                length = min(size, budget.bytes)
+                with mmap.mmap(f.fileno(), length, access=mmap.ACCESS_READ) as mm, memoryview(mm) as buf:
+                    self._parse(_Cursor(buf, budget), p, i, self._ends[-1] if self.byte_ranges else size)
         self._check_split()
 
-    def _parse(self, buf: memoryview, path: pathlib.Path, part: int) -> None:
-        c = _Cursor(buf)
+    def _parse(self, c: _Cursor, path: pathlib.Path, part: int, size: int) -> None:
         if bytes(c.take(4)) != MAGIC:
             raise SnowLLMError(f"{path} does not start with {MAGIC.decode()}, so it is not a "
                                f"GGUF file")
@@ -191,20 +227,28 @@ class GGUF:
                                f"{', '.join(map(str, VERSIONS))}")
         n_tensors = c.scalar("<Q")
         n_kv = c.scalar("<Q")
+        if n_tensors > MAX_GGUF_TENSORS - len(self.tensors):
+            raise SnowLLMError(f"{path.name}: GGUF tensor count limit exceeded")
+        if n_kv > c.budget.pairs:
+            raise SnowLLMError(f"{path.name}: GGUF metadata count limit exceeded")
+        c.budget.pairs -= n_kv
 
         kv: dict = {}
         for _ in range(n_kv):
-            key = c.string()
+            key = c.string(MAX_GGUF_NAME_BYTES)
             kv[key] = c.value(c.scalar("<I"))
 
-        alignment = int(kv.get("general.alignment", DEFAULT_ALIGNMENT))
-        if alignment <= 0 or alignment & (alignment - 1):
-            raise SnowLLMError(f"{path}: general.alignment is {alignment}, which is not "
-                               f"a power of two")
+        alignment = kv.get("general.alignment", DEFAULT_ALIGNMENT)
+        if type(alignment) is not int or not 0 < alignment < (1 << 32) or alignment & (alignment - 1):
+            raise SnowLLMError(f"{path}: invalid GGUF general.alignment")
 
+        tensors = []
         for _ in range(n_tensors):
-            name = c.string()
-            dims = tuple(c.scalar("<Q") for _ in range(c.scalar("<I")))
+            name = c.string(MAX_GGUF_NAME_BYTES)
+            rank = c.scalar("<I")
+            if not 1 <= rank <= MAX_GGUF_DIMS:
+                raise SnowLLMError(f"{name}: invalid GGUF tensor rank {rank}")
+            dims = tuple(c.scalar("<Q") for _ in range(rank))
             kind = c.scalar("<I")
             quant = TYPES.get(kind)
             # Legacy VQ blob tensors reuse Q2_0's numeric type ID.
@@ -216,30 +260,37 @@ class GGUF:
             if name in self.tensors:
                 raise SnowLLMError(f"{path.name} and {self.parts[self._part[name]].name} both "
                                    f"carry a tensor named {name!r}")
-            self.tensors[name] = Tensor(name, dims, quant, c.scalar("<Q"))
+            offset = c.scalar("<Q")
+            if offset % alignment:
+                raise SnowLLMError(f"{name}: unaligned GGUF tensor offset")
+            tensor = Tensor(name, dims, quant, offset)
+            tensors.append(tensor)
+            self.tensors[name] = tensor
             self._part[name] = part
 
+        c.budget.bytes -= c.at
         if part == 0:
             self.version, self.alignment, self.kv = version, alignment, kv
-        self.data_start.append(c.at + (-c.at % alignment))
+        data_start = c.at + (-c.at % alignment)
+        self.data_start.append(data_start)
+        available = min(size, MAX_INT64) - data_start
+        end = 0
+        tensors.sort(key=lambda t: t.offset)
+        for t in tensors:
+            if t.offset < end:
+                raise SnowLLMError(f"{path.name}: overlapping GGUF tensor {t.name}")
+            if t.nbytes > available - t.offset:
+                raise SnowLLMError(f"{path.name}: truncated or out-of-range GGUF tensor {t.name}")
+            end = t.offset + t.nbytes
 
     def _check_split(self) -> None:
-        if self.byte_ranges:
-            end = max((self.data_start[0] + t.offset + t.nbytes for t in self.tensors.values()),
-                      default=self.data_start[0])
-            if end > self._ends[-1]:
-                raise SnowLLMError(f"{self.path.name}: byte-range GGUF is truncated")
-            return
-        if len(self.parts) == 1:
-            return
-        want = int(self.kv.get("split.count", len(self.parts)))
-        if want != len(self.parts):
-            raise SnowLLMError(f"{self.path.name} says split.count is {want} but its name says "
-                               f"{len(self.parts)} parts")
+        shards = 1 if self.byte_ranges else len(self.parts)
+        want = self.kv.get("split.count", shards)
+        if type(want) is not int or want != shards:
+            raise SnowLLMError(f"{self.path.name}: split.count does not match the GGUF parts")
         total = self.kv.get("split.tensors.count")
-        if total is not None and int(total) != len(self.tensors):
-            raise SnowLLMError(f"{self.path.name} declares {int(total)} tensors across its "
-                               f"{want} parts and they hold {len(self.tensors)}")
+        if total is not None and (type(total) is not int or total != len(self.tensors)):
+            raise SnowLLMError(f"{self.path.name}: split.tensors.count does not match the GGUF tensors")
 
     def part_of(self, name: str) -> int:
         self[name]

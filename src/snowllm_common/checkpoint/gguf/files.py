@@ -6,6 +6,7 @@ from ...common import SnowLLMError
 from ...model_files import visible
 
 SIDECARS = ("mmproj", "mtp-", "dspark-")
+MAX_GGUF_PARTS = 256
 
 
 _SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<no>\d{5})-of-(?P<total>\d{5})(?i:\.gguf)$")
@@ -33,6 +34,8 @@ def split_parts(path: pathlib.Path) -> list[pathlib.Path]:
     total, width = int(m["total"]), len(m["no"])
     if not 1 <= int(m["no"]) <= total:
         raise SnowLLMError(f"Invalid GGUF shard: {path.name}")
+    if total > MAX_GGUF_PARTS:
+        raise SnowLLMError(f"{path.name}: GGUF exceeds the limit of {MAX_GGUF_PARTS} parts")
     parts = []
     for i in range(1, total + 1):
         number = f"{i:0{width}d}"

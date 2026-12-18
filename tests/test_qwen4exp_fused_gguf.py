@@ -148,15 +148,20 @@ class FusedProjectionTests(unittest.TestCase):
             self.assertEqual(len(list(g.ranges(inject))), 2)
             self.assertEqual(g.read('blk.0.hc_attn_down.weight') + g.read(inject), raw)
 
-    def test_rejects_wrong_shapes_ambiguous_members_and_partial_quant_rows(self):
+    def test_rejects_partial_quant_rows_before_projection(self):
+        name = 'blk.0.hc_attn_down_inject.weight'
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'model.gguf'
+            checkpoint(path, [(name, (128, 6), 21, payload(21, 6, 128))])
+            with self.assertRaisesRegex(SnowLLMError, 'incomplete IQ3_S block'):
+                GGUF(path)
+
+    def test_rejects_wrong_shapes_and_ambiguous_members(self):
         name = 'blk.0.hc_attn_down_inject.weight'
         cases = [([(name, (512, 6), 21, payload(21, 6, 512))], META, 'shape'),
                  ([(name, (512, 5), 21, payload(21, 5, 512)),
                    ('blk.0.hc_attn_inject.weight', (512, 2), 21, payload(21, 2, 512))], META,
-                  'also carries'),
-                 ([(name, (128, 6), 21, payload(21, 6, 128))],
-                  dict(META, **{'qwen4exp.embedding_length': 64,
-                                'qwen4exp.hyper_connection.low_rank': 4}), 'cannot be split')]
+                  'also carries')]
         for specs, meta, error in cases:
             with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
                 path = pathlib.Path(directory) / 'model.gguf'
