@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.8.dev2 — 2026-12-18
+
+- Reduce repeated loading at startup with disk offload. Fix a host memory budget error that could interrupt long prompts on DeepSeek V4.1 Flash 1214.
+  减少磁盘卸载模式下启动时的重复加载。修复 DeepSeek V4.1 Flash 1214 处理长提示词时可能因主机内存预算不足而中断的问题。
+- Chat Completions, Responses and Messages now support required and named tool calls, strict JSON Schema validation and streaming of tool arguments.
+  Chat Completions、Responses 和 Messages 现已支持强制调用工具、指定函数、严格 JSON Schema 校验和工具参数增量输出。
+- Enable Tool Draft and Prompt Lookup in the adaptive DSpark presets for DeepSeek V4.1 Flash 1214 and MiniCPM5.
+  DeepSeek V4.1 Flash 1214 和 MiniCPM5 的自适应 DSpark 预设默认启用工具调用草稿和提示词查找。
+
 ## 0.4.8.dev1 — 2026-12-17
 
 - Run DeepSeek V4.1 Flash 1214 with Unsloth’s UD-IQ1_S or UD-IQ1_M GGUF, adaptive DSpark and streamed BF16 vision. (Plan for 192 GiB of system RAM or enable disk offload, preferably with two NVMe SSDs.)
