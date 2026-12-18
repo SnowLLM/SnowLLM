@@ -54,6 +54,7 @@ class ToolDraftTests(unittest.TestCase):
                 ('deepseek_v4', '<｜DSML｜ calls>\n', '<｜DSML｜ invoke name="list_names">\n'),
                 ('deepseek_v4', '<｜DSML｜tool_calls>\n', '<｜DSML｜invoke name="list_names">\n'),
                 ('lfm2_moe', '<|tool_call_start|>', '[list_names('),
+                ('minicpm5_moe', '<function', ' name="list_names">'),
                 ('gemma4', '<|tool_call>', 'call:list_names{')):
             fmt = module.TOOL_DRAFT_FORMATS[model](self.tok, self.tools, ())
             state = fmt.new_state()
@@ -67,6 +68,17 @@ class ToolDraftTests(unittest.TestCase):
             self.assertEqual(state.propose(8), expected[3:11])
             state.advance(self.enc('!'))
             self.assertEqual(state.propose(8), [])
+
+    def test_minicpm5_only_drafts_the_common_xml_header(self):
+        tools = [tool('lookup'), tool('write')]
+        fmt = module.TOOL_DRAFT_FORMATS['minicpm5_moe'](self.tok, tools, ())
+        state = fmt.new_state()
+        state.advance(self.enc('<function'))
+        self.assertEqual(state.propose(32), self.enc(' name="'))
+        state.advance(self.enc(' name="w'))
+        self.assertEqual(state.propose(32), self.enc('rite">'))
+        state.advance(self.enc('rite"><param name="body">'))
+        self.assertEqual(state.propose(32), [])
 
     def test_inkling_only_drafts_json_for_the_committed_tool(self):
         fmt = module.TOOL_DRAFT_FORMATS['inkling2_loop'](self.tok, [tool('read-file'), tool('write')], ())

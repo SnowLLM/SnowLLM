@@ -196,9 +196,9 @@ class RecipeCompatibilityTests(unittest.TestCase):
         minicpm5 = {r.raw['preset']: r.defaults for r in presets if r.raw['model_id'] == 'minicpm5-15b-a2.5b'}
         self.assertEqual(minicpm5, {
             'q4-k-m-dspark': {'dflash': '@model/dspark'},
-            'q4-k-m-dspark-adaptive': {'dflash': '@model/dspark', 'dspark_adaptive': True},
+            'q4-k-m-dspark-adaptive': {'dflash': '@model/dspark', 'dspark_adaptive': True,
+                                      'mtp_prompt_lookup': True, 'mtp_tool_draft': True},
         })
-        presets = [r for r in presets if r.raw['model_id'] != 'minicpm5-15b-a2.5b']
         model = 'b/deepseek-v4.1-flash-1214'
         rows = [r for r in presets if r.raw['model_id'] == model[2:]]
         self.assertEqual({r.precision for r in rows}, {'UD-IQ1_S', 'UD-IQ1_M'})
@@ -210,6 +210,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual(preset.defaults, {
                 'max_num_seqs': 1, 'max_disk_mem_gib': 128, 'max_gpu_mem_util': 0.97,
                 'max_host_mem_gib': 10, 'dspark_adaptive': True,
+                'mtp_prompt_lookup': True, 'mtp_tool_draft': True,
                 'dflash': '@model/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf',
             })
             self.assertEqual(preset.requires, '0.4.8.dev1')
@@ -221,9 +222,9 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual(preset.raw['vision_file'], 'mmproj-BF16.gguf')
             self.assertEqual(preset.raw['modalities'], ['text', 'image'])
             self.assertEqual(recipes.with_vision(preset, 'none').bytes, total)
-            self.assertEqual(preset.raw['parameters']['dspark_adaptive']['values'], [False, True])
-            presets.remove(preset)
-        self.assertEqual(len(presets), 34)
+            for option in ('dspark_adaptive', 'mtp_tool_draft', 'mtp_prompt_lookup'):
+                self.assertEqual(preset.raw['parameters'][option]['values'], [False, True])
+        self.assertEqual(len(presets), 38)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
                 name = f'{variant}:{draft}'
@@ -236,9 +237,17 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual(vision.raw['modalities'], ['text', 'image'])
             self.assertEqual(vision.sources[0].include, [*text.sources[0].include, 'mmproj-BF16.gguf'])
             self.assertEqual(vision.bytes - text.bytes, 641805760)
-        for r in presets:
-            self.assertTrue(r.defaults['mtp_prompt_lookup'] and r.defaults['mtp_tool_draft'], r.id)
-            self.assertTrue(any(r.defaults.get(k) for k in ('dspark_adaptive', 'dflash_adaptive', 'mtp_adaptive')), r.id)
+        for r in book:
+            if 'model_id' not in r.raw:
+                continue
+            adaptive = any(r.defaults.get(k) for k in ('dspark_adaptive', 'dflash_adaptive', 'mtp_adaptive'))
+            if not adaptive:
+                if r.raw.get('preset') and r.spec != 'none':
+                    self.assertEqual(r.id, 'minicpm5-15b-a2.5b:q4-k-m-dspark')
+                continue
+            for key in ('mtp_prompt_lookup', 'mtp_tool_draft'):
+                self.assertIs(r.defaults.get(key), True, r.id)
+                self.assertEqual(r.raw['parameters'][key]['values'], [False, True], r.id)
 
     def test_published_sources_reject_mutable_or_missing_revisions(self):
         for update in ({'revision': 'main'}, {'revision': ''},

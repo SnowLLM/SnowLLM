@@ -258,18 +258,23 @@ class BundledRecipeTests(unittest.TestCase):
             self.assertEqual(args.max_model_len, 8192)
             self.assertTrue(args.dspark_adaptive)
 
-    def test_flash_next_dspark_enables_adaptive_verification_for_tool_drafting(self):
+    def test_dspark_presets_enable_adaptive_verification_for_tool_drafting(self):
         from snowllm.cli import prepare
 
         book = recipes.catalogue(bundle=True)
-        entries = [r for r in book if r.raw.get('model_id') == 'qwen3.8-flash-next' and r.spec == 'dspark']
-        self.assertTrue(entries)
+        entries = [r for r in book if 'model_id' in r.raw and r.defaults.get('dspark_adaptive')]
+        self.assertIn('minicpm5-15b-a2.5b', {r.raw['model_id'] for r in entries})
         for recipe in entries:
             with self.subTest(recipe=recipe.id):
                 self.assertEqual(recipe.raw['parameters']['dspark_adaptive']['values'], [False, True])
                 with patch.object(recipes, 'locate', return_value=(Path('/example'), recipe)), contextlib.redirect_stdout(io.StringIO()):
                     _, args, _, _ = prepare([recipe.ref], managed=True)
-                    self.assertTrue(args.dspark_adaptive and args.mtp_tool_draft)
+                    self.assertTrue(args.dspark_adaptive and args.mtp_tool_draft and args.mtp_prompt_lookup)
+                    for flag, tool, lookup in (('--no-spec-tool-draft', False, True),
+                                               ('--no-mtp-prompt-lookup', True, False)):
+                        _, args, _, _ = prepare([recipe.ref, flag], managed=True)
+                        self.assertTrue(args.dspark_adaptive)
+                        self.assertEqual((args.mtp_tool_draft, args.mtp_prompt_lookup), (tool, lookup))
                     _, args, _, _ = prepare([recipe.ref, '--no-dspark-adaptive'], managed=True)
                     self.assertFalse(args.dspark_adaptive)
 

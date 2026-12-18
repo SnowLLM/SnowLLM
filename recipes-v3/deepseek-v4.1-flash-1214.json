@@ -13,11 +13,13 @@
   "presets": {
     "ud-iq1-m-dspark-adaptive": {
       "summary": "UD-IQ1_M with adaptive DSpark and streamed BF16 vision (disk offload).",
-      "note": "Allow up to 126 GiB of extra SSD space for GPU-ready experts and about 0.9 GiB for streamed vision. On a 96 GiB GPU, the 125.8 GiB of routed experts exceed VRAM. This preset enables disk offload with a 128 GiB weight limit and host offload with a 10 GiB budget, both disabled by default. The reference plan uses 9.69 GiB of host weights, 118.2 GiB of expert cache and about 92.6 GiB of GPU memory. The GPU limit increases from 90% to 97% to fit this placement. Leave additional RAM for the process and OS. V4.1 supports one concurrent request, so the default of four is reduced to one. Adaptive DSpark replaces standard decoding and uses startup measurements to choose how many draft tokens to verify. The BF16 vision head uses automatic disk streaming. Add :vision=none to omit it.",
+      "note": "Allow up to 126 GiB of extra SSD space for GPU-ready experts and about 0.9 GiB for streamed vision. On a 96 GiB GPU, the 125.8 GiB of routed experts exceed VRAM. This preset enables disk offload with a 128 GiB weight limit and host offload with a 10 GiB budget, both disabled by default. The reference plan uses 9.69 GiB of host weights, 118.2 GiB of expert cache and about 92.6 GiB of GPU memory. The GPU limit increases from 90% to 97% to fit this placement. Leave additional RAM for the process and OS. V4.1 supports one concurrent request, so the default of four is reduced to one. Adaptive DSpark replaces standard decoding and uses startup measurements to choose how many draft tokens to verify. Like the 1017 adaptive DSpark preset, this preset enables two options that are off by default. Tool Draft proposes native tool call headers, and Prompt Lookup reuses matching text from the prompt or tool results. The BF16 vision head uses automatic disk streaming. Add :vision=none to omit it.",
       "variant": "ud-iq1-m",
       "draft": "dspark",
       "draft_params": {
-        "dspark_adaptive": true
+        "dspark_adaptive": true,
+        "mtp_prompt_lookup": true,
+        "mtp_tool_draft": true
       },
       "inference": {
         "max_num_seqs": 1,
@@ -28,11 +30,13 @@
     },
     "ud-iq1-s-dspark-adaptive": {
       "summary": "UD-IQ1_S with adaptive DSpark and streamed BF16 vision (disk offload).",
-      "note": "Allow up to 108 GiB of extra SSD space for GPU-ready experts and about 0.9 GiB for streamed vision. On a 96 GiB GPU, the 107.3 GiB of routed experts exceed VRAM. This preset enables disk offload with a 128 GiB weight limit and host offload with a 10 GiB budget, both disabled by default. The reference plan uses 9.79 GiB of host weights, 97.5 GiB of expert cache and about 92.7 GiB of GPU memory. The GPU limit increases from 90% to 97% to fit this placement. Leave additional RAM for the process and OS. V4.1 supports one concurrent request, so the default of four is reduced to one. Adaptive DSpark replaces standard decoding and uses startup measurements to choose how many draft tokens to verify. The BF16 vision head uses automatic disk streaming. Add :vision=none to omit it.",
+      "note": "Allow up to 108 GiB of extra SSD space for GPU-ready experts and about 0.9 GiB for streamed vision. On a 96 GiB GPU, the 107.3 GiB of routed experts exceed VRAM. This preset enables disk offload with a 128 GiB weight limit and host offload with a 10 GiB budget, both disabled by default. The reference plan uses 9.79 GiB of host weights, 97.5 GiB of expert cache and about 92.7 GiB of GPU memory. The GPU limit increases from 90% to 97% to fit this placement. Leave additional RAM for the process and OS. V4.1 supports one concurrent request, so the default of four is reduced to one. Adaptive DSpark replaces standard decoding and uses startup measurements to choose how many draft tokens to verify. Like the 1017 adaptive DSpark preset, this preset enables two options that are off by default. Tool Draft proposes native tool call headers, and Prompt Lookup reuses matching text from the prompt or tool results. The BF16 vision head uses automatic disk streaming. Add :vision=none to omit it.",
       "variant": "ud-iq1-s",
       "draft": "dspark",
       "draft_params": {
-        "dspark_adaptive": true
+        "dspark_adaptive": true,
+        "mtp_prompt_lookup": true,
+        "mtp_tool_draft": true
       },
       "inference": {
         "max_num_seqs": 1,
@@ -107,6 +111,12 @@
         "dflash": "@model/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"
       },
       "parameters": {
+        "mtp_prompt_lookup": {
+          "values": [false, true]
+        },
+        "mtp_tool_draft": {
+          "values": [false, true]
+        },
         "dspark_adaptive": {
           "values": [
             false,

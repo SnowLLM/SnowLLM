@@ -26,10 +26,13 @@
     },
     "q4-k-m-dspark-adaptive": {
       "summary": "Uses confidence and measured verification costs to select how many DSpark candidates to verify per request. Enables dspark_adaptive, which defaults to false for fixed-width DSpark.",
+      "note": "This adaptive preset enables Tool Draft and Prompt Lookup, both off by default. They let DSpark use native tool call headers and matching text from the prompt or tool results as additional draft candidates. Each option can be disabled independently.",
       "variant": "q4-k-m",
       "draft": "dspark",
       "draft_params": {
-        "dspark_adaptive": true
+        "dspark_adaptive": true,
+        "mtp_prompt_lookup": true,
+        "mtp_tool_draft": true
       },
       "inference": {}
     }
@@ -81,6 +84,12 @@
       "checkpoint": "dspark",
       "spec_label": "DSpark",
       "parameters": {
+        "mtp_prompt_lookup": {
+          "values": [false, true]
+        },
+        "mtp_tool_draft": {
+          "values": [false, true]
+        },
         "dspark_adaptive": {
           "values": [
             false,
