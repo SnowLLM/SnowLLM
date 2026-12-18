@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: Apache-2.0
+from contextlib import ExitStack
+import ctypes as c
+from ctypes import byref, sizeof, wintypes as w
+import msvcrt
+import os
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+kernel = c.WinDLL('kernel32', use_last_error=True)
+userenv = c.WinDLL('userenv', use_last_error=True)
+advapi = c.WinDLL('advapi32', use_last_error=True)
+kernel.CreateJobObjectW.restype = w.HANDLE
+
+SECURITY_CAPABILITIES = 0x20009
+HANDLE_LIST = 0x20002
+KILL_ON_JOB_CLOSE = 0x2000
+JOB_MEMORY = 0x200
+EXTENDED_STARTUPINFO_PRESENT = 0x80000
+CREATE_UNICODE_ENVIRONMENT = 0x400
+CREATE_SUSPENDED = 0x4
+
+
+class SecurityCapabilities(c.Structure):
+    _fields_ = [('sid', w.LPVOID), ('capabilities', w.LPVOID),
+                ('count', w.DWORD), ('reserved', w.DWORD)]
+
+
+class StartupInfoEx(c.Structure):
+    _fields_ = [('cb', w.DWORD), ('reserved', w.LPWSTR), ('desktop', w.LPWSTR),
+                ('title', w.LPWSTR), ('coordinates', w.DWORD * 7), ('flags', w.DWORD),
+                ('show', w.WORD), ('size', w.WORD), ('data', w.LPVOID),
+                ('stdin', w.HANDLE), ('stdout', w.HANDLE), ('stderr', w.HANDLE),
+                ('attributes', w.LPVOID)]
+
+
+class ProcessInfo(c.Structure):
+    _fields_ = [('process', w.HANDLE), ('thread', w.HANDLE), ('pid', w.DWORD), ('tid', w.DWORD)]
+
+
+class JobLimits(c.Structure):
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION on Win64.
+    _fields_ = [('time_limits', c.c_int64 * 2), ('flags', w.DWORD),
+                ('working_sets', c.c_size_t * 2), ('active_processes', w.DWORD),
+                ('affinity', c.c_size_t), ('priority', w.DWORD), ('scheduling', w.DWORD),
+                ('io_counters', c.c_uint64 * 6), ('process_memory', c.c_size_t),
+                ('job_memory', c.c_size_t), ('peak_memory', c.c_size_t * 2)]
+
+
+def check(ok):
+    if not ok:
+        raise c.WinError(c.get_last_error())
+
+
+class SecurityAttributes(c.Structure):
+    _fields_ = [('length', w.DWORD), ('descriptor', w.LPVOID), ('inherit', w.BOOL)]
+
+
+def private_desktop(name, startup):
+    # USER32 needs a desktop even for console Python in non-interactive SSH sessions.
+    user = c.WinDLL('user32', use_last_error=True)
+    user.GetProcessWindowStation.restype = user.CreateDesktopW.restype = w.HANDLE
+    security = SecurityAttributes(sizeof(SecurityAttributes), None, True)
+    # DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
+    desktop = w.HANDLE(user.CreateDesktopW(name, None, None, 0, 0x83, byref(security)))
+    check(desktop)
+    startup.callback(user.CloseDesktop, desktop)
+    station = w.HANDLE()
+    self_handle = w.HANDLE(-1)
+    # WINSTA_READATTRIBUTES only. Never inherit the host desktop.
+    check(kernel.DuplicateHandle(self_handle, w.HANDLE(user.GetProcessWindowStation()),
+                                 self_handle, byref(station), 2, True, 0))
+    startup.callback(user.CloseWindowStation, station)
+    return station, desktop
+
+
+class Process:
+    returncode = stdin = stdout = stderr = None
+
+    def poll(self):
+        try:
+            return self.wait(0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            result = kernel.WaitForSingleObject(self.handle, -1 if timeout is None else int(timeout * 1000))
+            if result == 258:
+                raise subprocess.TimeoutExpired('SnowLLM', timeout)
+            check(result == 0)
+            code = w.DWORD()
+            check(kernel.GetExitCodeProcess(self.handle, byref(code)))
+            self.returncode = code.value
+            self.cleanup.close()
+        return self.returncode
+
+    def kill(self):
+        check(kernel.TerminateJobObject(self.job, 1))
+
+
+def grant_access(cleanup, system, principal, root, models, catalogue, install, check_access):
+    def icacls(path, *arguments):
+        subprocess.run([str(system / 'icacls.exe'), str(path), *arguments], check=True, stdout=subprocess.DEVNULL)
+
+    grants = {root: 'M' if install else 'RX', **{path: 'RX' for path in models}}
+    if install:
+        grants[install] = 'RX'
+    if catalogue:
+        grants[catalogue.parent] = 'RX'
+    base = Path(sys.base_prefix)
+    if not base.is_relative_to(Path(os.environ['ProgramFiles'])):
+        grants[base] = 'RX'
+    for path in grants:
+        check_access(path)
+    for path, rights in grants.items():
+        icacls(path, '/grant', f'{principal}:(OI)(CI)({rights})')
+        cleanup.callback(icacls, path, '/remove:g', principal)
+    if install:
+        # Only the new private venv needs low-integrity writes during pip install.
+        icacls(root, '/setintegritylevel', '(OI)(CI)L')
+        cleanup.callback(icacls, root, '/setintegritylevel', '(OI)(CI)M')
+
+
+def standard_handles(startup, process, pipes):
+    def inherit(fd):
+        handle = os.dup(fd)
+        startup.callback(os.close, handle)
+        os.set_inheritable(handle, True)
+        return msvcrt.get_osfhandle(handle)
+
+    def pipe(read):
+        r, wfd = os.pipe()
+        local, remote = (r, wfd) if read else (wfd, r)
+        startup.callback(os.close, remote)
+        return os.fdopen(local, 'rb' if read else 'wb'), inherit(remote)
+
+    info = StartupInfoEx(cb=sizeof(StartupInfoEx), flags=subprocess.STARTF_USESTDHANDLES)
+    if pipes:
+        process.stdin, info.stdin = pipe(False)
+    else:
+        info.stdin = inherit(startup.enter_context(open(os.devnull, 'rb')).fileno())
+    if pipes or sys.stdout.isatty():
+        process.stdout, info.stdout = pipe(True)
+    else:
+        info.stdout = inherit(sys.stdout.fileno())
+    if sys.stderr.isatty():
+        process.stderr, info.stderr = pipe(True)
+    else:
+        info.stderr = inherit(sys.stderr.fileno())
+    return info
+
+
+def spawn(root, command, env, models, catalogue, install, pipes, memory, check_access):
+    if sizeof(w.HANDLE) != 8:
+        raise RuntimeError('64-bit Windows is required')
+    process = Process()
+    with ExitStack() as cleanup, ExitStack() as startup:
+        name = 'SnowLLM.' + uuid.uuid4().hex
+        caps = SecurityCapabilities()
+        sid = w.LPVOID()
+        hr = userenv.CreateAppContainerProfile(name, name, name, None, 0, byref(sid))
+        if hr:
+            raise c.WinError(hr)
+        cleanup.callback(userenv.DeleteAppContainerProfile, name)
+        startup.callback(advapi.FreeSid, sid)
+        caps.sid = sid.value
+        text = w.LPWSTR()
+        check(advapi.ConvertSidToStringSidW(sid, byref(text)))
+        startup.callback(kernel.LocalFree, text)
+        principal = '*' + text.value
+        system = Path(os.environ['SystemRoot']) / 'System32'
+        work = Path(os.environ['LOCALAPPDATA']) / 'Packages' / name / 'AC' / 'Temp'
+        work.mkdir(parents=True, exist_ok=True)
+        env.update(SystemRoot=os.environ['SystemRoot'], PATH=f'{root}/Scripts;{system}',
+                   USERPROFILE=str(work), TEMP=str(work), TMP=str(work), APPDATA=str(work),
+                   LOCALAPPDATA=os.environ['LOCALAPPDATA'])
+        grant_access(cleanup, system, principal, root, models, catalogue, install, check_access)
+        info = standard_handles(startup, process, pipes)
+        ui = private_desktop(name, startup)
+        env['SNOWLLM_DESKTOP_HANDLES'] = ','.join(str(h.value) for h in ui)
+        handles = (w.HANDLE * 5)(info.stdin, info.stdout, info.stderr, *ui)
+
+        size = c.c_size_t()
+        kernel.InitializeProcThreadAttributeList(None, 2, 0, byref(size))
+        attributes = c.create_string_buffer(size.value)
+        check(kernel.InitializeProcThreadAttributeList(attributes, 2, 0, byref(size)))
+        startup.callback(kernel.DeleteProcThreadAttributeList, attributes)
+        info.attributes = c.addressof(attributes)
+        for kind, value in [(SECURITY_CAPABILITIES, caps), (HANDLE_LIST, handles)]:
+            check(kernel.UpdateProcThreadAttribute(attributes, 0, kind, byref(value), sizeof(value), None, None))
+
+        job = w.HANDLE(kernel.CreateJobObjectW(None, None))
+        check(job)
+        cleanup.callback(kernel.CloseHandle, job)
+        limits = JobLimits(flags=KILL_ON_JOB_CLOSE)
+        if memory is not None:
+            limits.flags |= JOB_MEMORY
+            limits.job_memory = memory
+        check(kernel.SetInformationJobObject(job, 9, byref(limits), sizeof(limits)))
+        if memory is not None:
+            applied = JobLimits()
+            check(kernel.QueryInformationJobObject(job, 9, byref(applied), sizeof(applied), None))
+            if not applied.flags & JOB_MEMORY or applied.job_memory != memory:
+                raise RuntimeError('Sandbox job memory limit was not applied')
+        block = c.create_unicode_buffer(''.join(f'{k}={v}\0' for k, v in sorted(env.items())))
+        line = c.create_unicode_buffer(subprocess.list2cmdline(command))
+        child = ProcessInfo()
+        flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+        check(kernel.CreateProcessW(command[0], line, None, None, True, flags, block, str(work),
+                                    byref(info), byref(child)))
+        process.handle, process.job = w.HANDLE(child.process), job
+        thread = w.HANDLE(child.thread)
+        startup.callback(kernel.CloseHandle, thread)
+        cleanup.callback(kernel.CloseHandle, process.handle)
+        try:
+            check(kernel.AssignProcessToJobObject(job, process.handle))
+            check(kernel.ResumeThread(thread) != -1)
+        except BaseException:
+            kernel.TerminateProcess(process.handle, 1)
+            raise
+        process.cleanup = cleanup.pop_all()
+        return process

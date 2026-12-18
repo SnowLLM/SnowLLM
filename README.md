@@ -108,6 +108,12 @@ See [switching channels with pip](docs/getting-started/installation.md#change-ch
 The SnowLLM container image includes Python and ROCm PyTorch for all five GPU targets.
 Follow the [Docker installation guide](https://snowllm.dev/docs/getting-started/installation#container) to choose a SnowLLM version and start the Web UI.
 
+### Working from a checkout
+
+The native package lives in `src/snowllm/`. With the matching PyTorch and kernel dependencies installed, run `python -m pip install -e .` from the repository root for development. To run tests directly from the checkout, `scripts/run-tests.sh` sets `PYTHONPATH` for you.
+
+The optional [sandbox launcher](sandbox/README.md) lives in `src/snowllm_sandbox/`. Install it with `python -m pip install ./sandbox` in a separate environment. The standard-library modules used by both packages live in `src/snowllm_common/`. Each wheel includes its own copy under its own package name. The launcher allowlist is in `sandbox/backend.py`.
+
 ## Integrations
 
 | API | Endpoint |

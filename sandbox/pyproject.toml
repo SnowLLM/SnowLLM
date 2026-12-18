@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "backend"
+backend-path = ["."]
+
+[project]
+name = "snowllm-sandbox"
+dynamic = ["version"]
+description = "Isolated SnowLLM launcher and model manager"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+snowllm-sandbox = "snowllm_sandbox.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "snowllm_sandbox.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["snowllm_sandbox*"]
+
+[tool.setuptools.package-data]
+snowllm_sandbox = ["hub/bundle/*.json", "static/*", "static/locales/*.json"]
