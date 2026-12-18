@@ -60,7 +60,7 @@ _RECIPE_PART = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 
 class Pull(BaseModel):
     recipe: str = Field(pattern=(
-        rf"^(?:b/)?{_RECIPE_PART}"
+        rf"^(?:(?:b|local)/)?{_RECIPE_PART}"
         rf"(?::{_RECIPE_PART}(?::{_RECIPE_PART}(?:@{_RECIPE_PART})?)?)?"
         rf"(?::vision={_RECIPE_PART})?$"
     ))
@@ -157,15 +157,23 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
         return JSONResponse(record['rows'] if results_only else record,
                             headers={'Content-Disposition': f'attachment; filename="snowllm-bench-{run_id}.json"'})
 
+    from .creator import creator_routes
+    app.include_router(creator_routes(manager))
+
     @app.get("/daemon/recipes")
-    async def catalogue(refresh: bool = False, bundle: bool = False):
+    async def catalogue(refresh: bool = False, bundle: bool = False, local: bool = False):
         from ..hub import recipes
         from ..errors import SnowLLMError
 
         def inventory():
             roots = [Path(value) for value in getattr(manager, 'models_dirs', [manager.models_dir])]
             url = manager.status()["recipes_url"]
-            book = recipes.catalogue(url=url, refresh=refresh, bundle=bundle, roots=roots)
+            errors = []
+            if local:
+                from ..hub.local_recipes import Store
+                book = Store(manager.config_path).book(errors=errors)
+            else:
+                book = recipes.catalogue(url=url, refresh=refresh, bundle=bundle, roots=roots)
             from ..hub.model_recipes import recommended, system_memory_gib
             candidates = {}
             for recipe in book:
@@ -188,9 +196,15 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
                         "downloaded": recipes.complete(recipe, path), "exists": path.is_dir()}
 
             rows = []
-            for recipe, recipe_type in recipes.catalogue_for_display(book, url, bundle=bundle):
+            display = ([(r, r.raw.get('type')) for r in book] if local else
+                       recipes.catalogue_for_display(book, url, bundle=bundle))
+            for recipe, recipe_type in display:
                 row = {**recipe.raw, **local_state(recipe), "type": recipe_type,
                        "servable": recipe.servable, "recommended": recipe.ref in picks, "from_receipt": recipe.from_receipt}
+                if local:
+                    row['model'] = f"{recipe.model} · {recipe.raw['model_id']}"
+                    if 'local_path' in recipe.raw:
+                        row['parameters'] = None
                 heads = recipe.raw.get('vision_heads')
                 if heads and 'vision_base' not in recipe.raw:
                     options = []
@@ -208,7 +222,7 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
             defaults = {key: cli.get_default(key) for key in recipes.SETTABLE}
             defaults['max_gpu_mem_util'] = DEFAULT_GPU_UTIL
             defaults['dflash_p_min'] = cli.get_default('dflash_p_min')
-            return {"recipe_types": recipes.RECIPE_TYPES, "recipes": rows, "load_defaults": defaults}
+            return {"recipe_types": recipes.RECIPE_TYPES, "recipes": rows, "load_defaults": defaults, "errors": errors}
         try:
             return await asyncio.to_thread(inventory)
         except (SnowLLMError, OSError, ValueError) as exc:

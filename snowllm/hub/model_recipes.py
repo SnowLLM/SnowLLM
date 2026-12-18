@@ -6,6 +6,50 @@ from pathlib import Path
 from ..errors import SnowLLMError
 
 
+_PLACEMENT_ALTERNATIVES = (
+    {'max_gpu_mem_util', 'max_gpu_mem_gib'},
+    {'max_host_mem_util', 'max_host_mem_gib'},
+    {'host_offload', 'offload_ratio'},
+    {'host_offload', 'device_map'},
+)
+_OFFLOAD_FIELDS = {'device_map', 'host_offload', 'offload_ratio', 'moe_cache_experts', 'moe_cache_mode', 'max_disk_mem_gib'}
+
+
+def _placement_overrides(options):
+    from ..weight_map import WeightMap
+    replaced = set()
+    for fields in _PLACEMENT_ALTERNATIVES:
+        if fields.intersection(options):
+            replaced.update(fields)
+    if options.get('host_alloc'):
+        replaced.update(_OFFLOAD_FIELDS)
+    if _OFFLOAD_FIELDS.intersection(options):
+        replaced.add('host_alloc')
+    # A disk budget replaces a fixed cache size, but an explicit size can use an inherited budget.
+    if 'max_disk_mem_gib' in options:
+        replaced.add('moe_cache_experts')
+    if 'device_map' in options and (placement := WeightMap.parse(options['device_map'])):
+        replaced.add('offload_ratio')
+        if not placement.disk_experts:
+            replaced.update(('moe_cache_experts', 'moe_cache_mode'))
+    return replaced
+
+
+def _draft_overrides(defaults, options):
+    replaced = set()
+    disable_mtp = options.get('num_spec') == 0 or 'dflash' in options
+    if disable_mtp:
+        replaced.add('mtp_head_shortlist')
+    if defaults.get('mtp_adaptive') and (disable_mtp or options.get('mtp_adaptive') is False):
+        replaced.update(('mtp_adaptive', 'mtp_prompt_lookup', 'mtp_tool_draft'))
+    return replaced
+
+
+def overridden_defaults(defaults, options):
+    replaced = options.keys() | _placement_overrides(options) | _draft_overrides(defaults, options)
+    return defaults.keys() & replaced
+
+
 def version(v: str) -> tuple[tuple[int, ...], bool, int]:
     release, dev, serial = v.partition(".dev")
     parts = tuple(int(n) for n in re.findall(r"\d+", release)[:3])
@@ -64,9 +108,16 @@ def variant_specs(specs, variant):
     return [name for name in dict.fromkeys([*local, *shared]) if name not in excluded]
 
 
+def draft_methods(model):
+    specs = draft_specs(model)
+    # Flattened v3 catalogues can specify a different draft definition for each precision.
+    return {name: v['drafts'] if 'drafts' in v else {k: specs[k] for k in variant_specs(specs, v)}
+            for name, v in model['variants'].items()}
+
+
 def expand(model):
-    presets, variants, specs = model['presets'], model['variants'], draft_specs(model)
-    supported = {name: variant_specs(specs, variant) for name, variant in variants.items()}
+    presets, variants = model['presets'], model['variants']
+    methods = draft_methods(model)
     rule = model['recommended']
     if rule['mode'] == 'fixed':
         candidates, tiers = [rule['preset']], {}
@@ -80,9 +131,9 @@ def expand(model):
         raise ValueError('invalid recommended presets')
 
     def resolve(key, variant, draft, preset, alias):
-        v, s = variants[variant], specs[draft]
-        if draft not in supported[variant]:
+        if draft not in methods[variant]:
             raise ValueError(f"{variant} does not support {draft}")
+        v, s = variants[variant], methods[variant][draft]
         raw = {k: model[k] for k in ('model', 'type', 'family', 'serve_as', 'runtime') if k in model}
         raw['sources'] = [model['sources'][n] for n in v.get('sources', []) + s.get('sources', [])]
         if 'local_files' in v:
@@ -137,10 +188,10 @@ def expand(model):
 
     for name, preset in presets.items():
         draft = preset['draft']
-        parameters = specs[draft].get('parameters', {})
+        row = resolve(model['id'] + ':' + name, preset['variant'], draft, preset, {})
+        parameters = methods[preset['variant']][draft].get('parameters', {})
         for k, v in preset['draft_params'].items():
             validate_parameter(k, v, parameters[k])
-        row = resolve(model['id'] + ':' + name, preset['variant'], draft, preset, {})
         row.update(model_id=model['id'], variant=preset['variant'], preset=name, parameters=parameters,
                    inference=preset['inference'], draft_params=preset['draft_params'])
         if name in candidates:
@@ -148,13 +199,13 @@ def expand(model):
             row.update(recommend_order=candidates.index(name), min_system_gib=tier)
         yield row
     covered = {(p['variant'], p['draft']) for p in presets.values()}
-    for variant, methods in supported.items():
-        for draft in methods:
+    for variant, choices in methods.items():
+        for draft in choices:
             if (variant, draft) in covered:
                 continue
             key = f"{model['id']}:{variant}:{draft}"
             row = resolve(key, variant, draft, {}, {})
-            row.update(model_id=model['id'], variant=variant, parameters=specs[draft].get('parameters', {}))
+            row.update(model_id=model['id'], variant=variant, parameters=choices[draft].get('parameters', {}))
             yield row
     for key, alias in model.get('legacy_ids', {}).items():
         preset = presets[alias['preset']] if 'preset' in alias else {}

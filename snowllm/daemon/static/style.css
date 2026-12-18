@@ -741,3 +741,38 @@ body:has(#page-chat:not([hidden])) :is(#load-advice, #bench-exclusive) { display
 @media (forced-colors: active) {
   .action-icon, .icon-button::before { background: ButtonText; forced-color-adjust: none; }
 }
+
+#recipe-creator { width: min(680px, 94vw); max-height: 90dvh; padding: 24px; }
+#recipe-creator .dialog-heading { align-items: center; margin-bottom: 12px; }
+#recipe-creator label { margin: 0; min-width: 0; }
+#recipe-creator label input:not([type=checkbox]), #recipe-creator select { margin-top: 6px; font-weight: 400; }
+#recipe-creator input:read-only { color: var(--muted); background: var(--paper); }
+#recipe-creator .banner { white-space: pre-line; overflow-wrap: anywhere; margin-top: 12px; }
+.creator-form, .creator-presets { display: grid; gap: 14px; }
+.creator-presets { border-top: 1px solid var(--line); padding-top: 16px; }
+.creator-presets p { margin: 10px 0 0; }
+.creator-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.creator-path { display: flex; align-items: end; gap: 8px; }
+.creator-path label { flex: 1; }
+.creator-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+#recipe-creator > .creator-actions { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
+.creator-presets .creator-actions, .recipe-card .creator-actions { justify-content: flex-start; }
+.creator-json { font: 13px/1.5 ui-monospace, monospace; }
+@media(max-width:600px) {
+  .creator-grid { grid-template-columns: 1fr; }
+  #recipe-creator { padding: 16px; }
+  #page-models .page-heading { flex-wrap: wrap; }
+}
+.creator-weights:not(:empty) { display: grid; gap: 10px; }
+.creator-weights > p { margin: 0; }
+.creator-weights > button { order: 1; justify-self: start; }
+#recipe-creator > .dialog-heading, #recipe-creator > .creator-actions { position: sticky; background: white; z-index: 1; }
+#recipe-creator > .dialog-heading { top: -24px; padding: 16px 0; margin-top: -12px; }
+#recipe-creator > .creator-actions { bottom: -24px; padding-bottom: 16px; margin-bottom: -12px; }
+#recipe-creator { scroll-padding-block: 80px; }
+@media(max-width:600px) {
+  .creator-path { flex-wrap: wrap; justify-content: flex-end; }
+  .creator-path label { flex-basis: 100%; }
+  #recipe-creator > .dialog-heading { top: -16px; }
+  #recipe-creator > .creator-actions { bottom: -16px; }
+}

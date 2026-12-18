@@ -612,3 +612,29 @@ test('disk presets warn before selection and show the cache size for the selecte
     assert.doesNotMatch(context.diskOffloadHelp(null), /NaN|undefined|128 GiB/);
   }
 });
+
+test('local presets stay selectable with distinct names on the same weight variant', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function modelChoices('), app.indexOf('function precisionRows(')), context);
+  const row = {model: 'Custom', model_id: 'local/mine', variant: 'q4', spec: 'none'};
+  const choices = context.modelChoices([
+    {...row, id: 'local/mine:long', preset: 'long', label: '长上下文'},
+    {...row, id: 'local/mine:fast', preset: 'fast', recommend_order: 0},
+    {...row, id: 'local/mine:q4:mtp', spec: 'mtp'},
+  ])[0].choices;
+  assert.deepEqual(Array.from(choices, context.presetName), ['fast', '长上下文 · long']);
+});
+
+test('saving a preset preserves explicit options but omits the instance and catalogue selection', async () => {
+  const app = await readFile(new URL('../snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const context = vm.createContext({
+    loadKey: () => 'b/test:other', recipes: [{id: 'b/test:base', preset: 'base', inference: {}}],
+    manualPreset: '@manual', inferenceOptions: {'context-length': 'max-model-len'}, parseOptions: () => []
+  });
+  vm.runInContext(app.slice(app.indexOf('function modelLoadRequest('), app.indexOf('function renderLoadCards(')), context);
+  const fields = {'load-id': {value: 'instance'}, 'served-model-name': {value: 'alias'}, 'load-recipe': {value: 'b/test:base'},
+    'context-length': {value: '32k'}, 'load-target': {value: 'gpu'}, 'extra-options': {value: ''}};
+  const card = {source: 'recipe', fields, specInputs: {mtp_adaptive: {value: 'off'}}};
+  assert.deepEqual(Array.from(context.modelLoadRequest(card, true).options), ['--max-model-len', '32k', '--no-mtp-adaptive']);
+});

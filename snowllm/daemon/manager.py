@@ -739,8 +739,12 @@ class DaemonManager:
                     active = self.model if Path(self.model).is_absolute() else str(root / self.model)
                     from ..hub import recipes
                     try:
-                        match = next((r for r in recipes.catalogue(url=self.status()["recipes_url"],
-                            bundle=self.model.startswith("b/"), roots=roots) if r.ref == self.model), None)
+                        if self.model.startswith("local/"):
+                            from ..hub.local_recipes import Store
+                            match = recipes.find(self.model, Store(self.config_path).book(self.model))
+                        else:
+                            match = next((r for r in recipes.catalogue(url=self.status()["recipes_url"],
+                                bundle=self.model.startswith("b/"), roots=roots) if r.ref == self.model), None)
                         if match:
                             active = str(recipes.installed(match, roots) or match.path(root))
                     except Exception:

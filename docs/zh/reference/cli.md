@@ -25,6 +25,20 @@ snowllm pull b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital
 snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block 12
 ```
 
+### 本地配方 {#local-recipes}
+
+用模型目录或首个 GGUF 分片创建本地配方，再添加一个 64K 上下文预设并启动。
+
+```sh
+snowllm recipe create my-model --model /models/MyModel
+snowllm preset create my-model:long --max-model-len 64k
+snowllm local/my-model:long
+```
+
+也可以用 `snowllm recipe clone b/qwen4-35b-a3b my-qwen` 复制内置配方。副本独立保存配置，共用原有权重。
+
+用 `snowllm recipes --local` 查看本地配方，`snowllm local/ID` 启动默认预设。CLI 和 Web UI 共用[配置文件](./configuration)旁的 `recipes/ID.json`。
+
 ## 服务 {#serving}
 
 | 选项 | 默认值 | 说明 |

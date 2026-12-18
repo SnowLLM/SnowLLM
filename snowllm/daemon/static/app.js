@@ -9,6 +9,7 @@ import { writeClipboard } from './clipboard.js';
 import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
 import { createTaskUI } from './tasks.js';
+import { recipeCreator } from './creator.js';
 import { renderMarkdown } from './markdown.js';
 
 const $ = (id) => document.getElementById(id);
@@ -103,6 +104,7 @@ function loadSettingsKey(card) {
 }
 function saveLoadSettings(card, notify = true) {
   if (!loadKey(card)) { toast(t('Choose a recipe or enter a checkpoint directory.')); return; }
+  if (!notify && loadKey(card).startsWith('local/')) return;
   loadSettings[loadSettingsKey(card)] = {...Object.fromEntries(loadFieldIds.map(id => [id, card.fields[id].value])),
     ...Object.fromEntries(Object.entries(card.specInputs).map(([key, input]) => [key, input.value]))};
   try { localStorage.setItem('snowllm.load-settings', JSON.stringify(loadSettings)); if (notify) toast(t('Load settings saved')); } catch { toast(t('Browser storage unavailable · this conversation is temporary')); }
@@ -127,23 +129,24 @@ function resetLoadSettings(card) {
 function updateTargetSettings(card) {
   const npu = card.fields['load-target'].value === 'npu';
   card.fields['npu-load-hint'].hidden = !npu;
+  if (card.fields['save-preset']) card.fields['save-preset'].disabled = npu;
   for (const id of Object.keys(inferenceOptions)) card.fields[id].disabled = npu;
   card.fields['vision-placement'].disabled = npu || card.fields['vision-placement-row'].hidden;
   for (const input of Object.values(card.specInputs)) input.disabled = npu;
   for (const button of card.fields['spec-fields'].querySelectorAll('.input-action button')) button.disabled = npu;
   card.fields['spec-method'].disabled = npu || !card.fields['spec-method'].options.length;
 }
-function modelLoadRequest(card) {
+function modelLoadRequest(card, saving = false) {
   const fields = card.fields;
   const model = loadKey(card).trim();
   if (!model && card.source === 'recipe' && fields['load-recipe'].value === manualPreset) throw new Error(t('Choose a weight precision…'));
   if (!model) throw new Error(t('Choose a recipe or enter a checkpoint directory.'));
   const options = [];
   const servedName = fields['served-model-name'].value.trim();
-  if (servedName) options.push('--served-model-name=' + servedName);
+  if (!saving && servedName) options.push('--served-model-name=' + servedName);
   const preset = card.source === 'recipe' && recipes.find(row => row.id === fields['load-recipe'].value);
-  if (card.source === 'recipe' && fields['load-recipe'].value === manualPreset) options.push('--no-recipe-preset');
-  else if (preset?.inference && preset.id !== model) options.push('--recipe-preset', preset.preset);
+  if (!saving && card.source === 'recipe' && fields['load-recipe'].value === manualPreset) options.push('--no-recipe-preset');
+  else if (!saving && preset?.inference && preset.id !== model) options.push('--recipe-preset', preset.preset);
   for (const [id, flag] of Object.entries(inferenceOptions)) {
     if (!fields[id].disabled && fields[id].value.trim()) options.push('--' + flag, fields[id].value.trim());
   }
@@ -219,6 +222,16 @@ function addLoadCard(selection = null) {
       selectLoadModel(card);
     }
   });
+  fields['save-preset'].addEventListener('click', () => action(fields['save-preset'], async () => {
+    const {model, options} = modelLoadRequest(card, true);
+    if (card.source === 'path') return creator.open({path: model, load: {options}, card});
+    const row = recipes.find(r => r.id === model);
+    if (!row?.model_id) throw new Error(t('Choose a v3 recipe or a local path.'));
+    const preset = recipes.find(r => r.id === fields['load-recipe'].value);
+    const source = (row.id.startsWith('b/') ? 'b/' : '') + row.model_id;
+    return creator.open({source, card, load: {options, base: preset?.preset,
+      variant: row.variant, draft: row.spec, vision: row.vision_head}});
+  }));
   fields['save-load-settings'].addEventListener('click', () => saveLoadSettings(card));
   fields['copy-load-command'].addEventListener('click', () => action(fields['copy-load-command'], () => copyText(modelLoadCommand(modelLoadRequest(card), location.href))));
   fields['reset-load-settings'].addEventListener('click', () => resetLoadSettings(card));
@@ -904,7 +917,7 @@ async function refreshCatalog(refresh, sourceChanged = false) {
   catalogLoading = true; $('refresh-recipes').disabled = true;
   const root = JSON.stringify(status?.models_dirs || [status?.models_dir]);
   try {
-    const [catalog, local] = await Promise.allSettled([api(`/daemon/recipes?refresh=${refresh}&bundle=${bundleCatalog}`), api('/daemon/local-models')]);
+    const [catalog, local] = await Promise.allSettled([api(`/daemon/recipes?refresh=${refresh}&bundle=${bundleCatalog}${$('catalog-source')?.value === 'local' ? '&local=true' : ''}`), api('/daemon/local-models')]);
     if (request !== catalogRequest) return;
     if (root !== JSON.stringify(status?.models_dirs || [status?.models_dir])) return;
     if (catalog.status === 'fulfilled') {
@@ -912,7 +925,8 @@ async function refreshCatalog(refresh, sourceChanged = false) {
         ({...row, ...option, recommended: false, vision_base: row.id}))]);
       cliDefaults = catalog.value.load_defaults || {};
       recipeTypes = catalog.value.recipe_types || {};
-      $('catalog-error').hidden = true;
+      $('catalog-error').hidden = !catalog.value.errors?.length;
+      if (catalog.value.errors?.length) $('catalog-error').textContent = catalog.value.errors.join(' · ');
       renderRecipeOptions();
       renderRecipes(); loadCards.forEach(card => renderLoadHints(card));
     } else {
@@ -952,7 +966,7 @@ function modelChoices(rows, installedOnly = false) {
   for (const model of models.values()) {
     if (model.choices.some(row => row.model_id)) {
       model.choices = model.choices.filter(row => row.from_receipt || row.compatibility_version || (installedOnly && row.variant)
-        || (row.preset && (Number.isInteger(row.recommend_order) || row.inference?.kv_cache_dtype || row.defaults?.max_disk_mem_gib > 0)))
+        || (row.preset && (row.id.startsWith('local/') || Number.isInteger(row.recommend_order) || row.inference?.kv_cache_dtype || row.defaults?.max_disk_mem_gib > 0)))
         .sort((a, b) => (a.recommend_order ?? Infinity) - (b.recommend_order ?? Infinity));
     }
     if (installedOnly) model.choices = model.choices.filter(row => row.loadable);
@@ -980,6 +994,7 @@ function presetSelect(select, choices, selected, forLoad = false) {
   select.disabled = !choices.length;
 }
 function presetName(row) {
+  if (row.id?.startsWith('local/') && row.preset) return row.label ? row.label + ' · ' + row.preset : row.preset;
   if ((!row.preset && !row.compatibility_version) || !row.precision) return row.preset || row.id;
   const precision = {
     mix_q3gud_im: 'Mix Q3GUD IM',
@@ -1018,6 +1033,7 @@ function weightRevision(row) {
   return match ? (match[1] || '') + 'UD' + match[2] : '';
 }
 function weightPrecision(row) {
+  if (row?.local_path) return row.precision.toLowerCase() === row.variant.toLowerCase() ? row.precision : row.precision + ' · ' + row.variant;
   const version = weightRevision(row);
   return version ? version + ' · ' + row.precision : row?.precision;
 }
@@ -1171,7 +1187,8 @@ function renderRecipes() {
     section.append(title, grid);
     list.append(section);
   }
-  if (!visible.length) list.append(element('p', 'empty-state', t("No recipes match your filters.")));
+  if (!visible.length) list.append(element('p', 'empty-state', t(!recipes.length && $('catalog-source').value === 'local'
+    ? 'No local recipes yet. Create one from local weights or copy a catalogue recipe.' : 'No recipes match your filters.')));
   controls();
 }
 function localRecipeCard(model) {
@@ -1232,6 +1249,7 @@ function modelCard(model) {
     const recipe = recipes.find(row => row.id === (vision.selectedOptions[0]?.dataset.recipe || method.selectedOptions[0]?.dataset.recipe));
     card.classList.toggle('local', Boolean(recipe?.loadable));
     if (recipe) renderRecipeDetails(card, recipe, select.value, method.value, precision.value, vision.value);
+    else renderCreatorActions(card, model.choices[0], select.value);
   }
   for (const field of [precision, method, vision]) field.addEventListener('change', () => {
     render({precision: precision.value, method: method.value, vision: vision.value});
@@ -1254,9 +1272,26 @@ function effectiveDefaults(recipe, selection) {
   const preset = recipes.find(row => row.id === selection);
   if (preset?.inference && recipe?.base_defaults && recipe.id !== preset.id) {
     const draft = recipe.spec === preset.spec ? preset.draft_params : {};
-    return {...cliDefaults, ...recipe.base_defaults, ...draft, ...preset.inference};
+    const values = {...recipe.base_defaults, ...draft, ...preset.inference};
+    for (const key of preset.engine_defaults || []) delete values[key];
+    return {...cliDefaults, ...values};
   }
   return {...cliDefaults, ...recipe?.defaults};
+}
+function renderCreatorActions(card, recipe, preset) {
+  if (recipe?.model_id && !recipe.from_receipt) {
+    const source = (recipe.id.startsWith('b/') ? 'b/' : '') + recipe.model_id;
+    const selected = recipes.find(row => row.id === preset)?.preset;
+    const tools = element('div', 'creator-actions');
+    const add = (title, copy) => {
+      const button = element('button', 'button secondary', t(title));
+      button.onclick = () => action(button, () => creator.open({source, selected, copy}));
+      tools.append(button);
+    };
+    if (source.startsWith('local/')) add('Edit recipe', false);
+    add('Copy recipe', true);
+    card.append(tools);
+  }
 }
 function renderRecipeDetails(card, recipe, preset, method, precision, vision) {
   const top = element('div', 'recipe-card-top');
@@ -1288,6 +1323,7 @@ function renderRecipeDetails(card, recipe, preset, method, precision, vision) {
     const use = element('button', 'button secondary', t("Configure & load")); use.dataset.use = recipe.id;
     use.addEventListener('click', () => configureModel('recipe', recipe.id, preset, method, precision, vision)); buttons.append(use);
   }
+  renderCreatorActions(card, recipe, preset);
   if (recipe.repo === 'TBD') {
     footer.append(element('span', 'field-hint', t('Local weights only')), buttons);
     card.append(footer);
@@ -1309,6 +1345,9 @@ function renderLocal() {
     if (model.loadable === false) { use.textContent = t('Partial download'); delete use.dataset.use; }
     use.addEventListener('click', () => configureModel('path', model.path));
     const buttons = element('div', 'local-actions'); buttons.append(use);
+    const create = element('button', 'button secondary', t('Create recipe'));
+    create.onclick = () => action(create, () => creator.open({path: model.path}));
+    buttons.append(create);
     if (model.deletable !== false) {
       const remove = element('button', 'button secondary danger', t('Delete model'));
       remove.addEventListener('click', () => { if (confirm(t('Delete {0}? This permanently removes its files.', model.name))) action(remove, async () => { await post('/daemon/models/delete', {path: model.path}); await refreshCatalog(false); storageSpace(); toast(t('Model deleted')); }); });
@@ -1461,7 +1500,7 @@ function renderLoadAvailability(card) {
       if (progress?.total_bytes > 0) hint += ` · ${Math.min(100, 100 * progress.done_bytes / progress.total_bytes).toFixed(1)}%`;
     }
     else if (recipe.loadable) hint = t('Local copy available.');
-    else if (recipe.repo === 'TBD') hint = t('Local weights only');
+    else if (recipe.repo === 'TBD') hint = t(recipe.local_path ? 'Missing local weights' : 'Local weights only');
     else if (download?.exit_code) hint = t('Download stopped or failed (exit {0}). View output for details; a new download resumes partial files.', download.exit_code);
     else hint = t(recipe.partial ? 'Partial copy' : 'Not downloaded') + (recipe.bytes ? ' · ' + bytes(recipe.bytes) : '');
   }
@@ -1855,6 +1894,43 @@ $('retry-load').addEventListener('click', () => action($('retry-load'), async ()
 $('dismiss-load-advice').addEventListener('click', () => { $('load-advice').hidden = true; });
 $('model-search').addEventListener('input', renderRecipes); $('installed-only').addEventListener('change', renderRecipes);
 $('refresh-state').addEventListener('click', () => action($('refresh-state'), refreshStatus));
+const creator = recipeCreator({post, element, openDirectory, saved: async (ref, key, card) => {
+  if (card && loadCards.some(other => other !== card && other.source === 'recipe' &&
+      loadKey(other) && !loadKey(other).startsWith('local/'))) {
+    toast(t('Recipe saved · {0}', ref));
+    return;
+  }
+  bundleCatalog = false;
+  document.querySelectorAll('[data-catalog-source]').forEach(control => { control.value = 'local'; });
+  $('model-search').value = '';
+  $('installed-only').checked = false;
+  libraryOverrides.clear();
+  libraryPresets.clear();
+  await refreshCatalog(false, true);
+  const row = recipes.find(r => r.id === ref + ':' + key);
+  if (row) {
+    libraryPresets.set(row.model, row.id);
+    renderRecipes();
+    if (card) {
+      chooseSource(card, 'recipe');
+      card.fields['load-model'].value = row.model;
+      renderPresetOptions(card, row.id);
+      delete loadSettings[loadSettingsKey(card)];
+      try { localStorage.setItem('snowllm.load-settings', JSON.stringify(loadSettings)); } catch {}
+      selectLoadModel(card);
+    }
+  }
+  toast(ref ? t('Recipe saved · {0}', ref) : t('Recipe deleted'));
+}});
+$('new-recipe').onclick = event => action(event.currentTarget, () => creator.open());
+$('import-recipe').onclick = () => $('recipe-file').click();
+$('recipe-file').onchange = () => action($('import-recipe'), async () => {
+  const file = $('recipe-file').files[0];
+  if (!file) return;
+  $('recipe-file').value = '';
+  const imported = JSON.parse(await file.text());
+  await creator.open({imported});
+});
 $('refresh-recipes').addEventListener('click', () => refreshCatalog(true));
 document.querySelectorAll('[data-catalog-source]').forEach(select => select.addEventListener('change', () => {
   bundleCatalog = select.value === 'bundle';
@@ -2026,7 +2102,9 @@ if (sessions.some(item => item.id === sessionId)) selectSession(sessionId);
 else saveConversation();
 benchmarkUI = createBenchmarkUI({api, post, action, toast, getStatus: () => status, renderSettings: renderEffectiveSettings, refreshStatus});
 taskUI = createTaskUI({api, post, action, refreshStatus, onBenchmark: id => { benchmarkUI.select(id); location.hash = 'benchmark'; }});
-if (savedLoadSelection?.source === 'recipe' && (savedLoadSelection.bundle || savedLoadSelection.model.startsWith('b/'))) {
+if (savedLoadSelection?.source === 'recipe' && savedLoadSelection.model.startsWith('local/')) {
+  document.querySelectorAll('[data-catalog-source]').forEach(select => { select.value = 'local'; });
+} else if (savedLoadSelection?.source === 'recipe' && (savedLoadSelection.bundle || savedLoadSelection.model.startsWith('b/'))) {
   bundleCatalog = true;
   document.querySelectorAll('[data-catalog-source]').forEach(select => { select.value = 'bundle'; });
 }

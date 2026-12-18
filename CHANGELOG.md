@@ -3,6 +3,8 @@
 
 ## 0.4.8.dev2 — 2026-12-18
 
+- Create and edit local recipes in the Web UI or CLI. Copy an existing recipe and save your own presets without duplicating model weights.
+  在 Web UI 或命令行中创建和编辑本地配方。复制已有配方后可保存自己的预设，无需重复存储模型权重。
 - Reduce repeated loading at startup with disk offload. Fix a host memory budget error that could interrupt long prompts on DeepSeek V4.1 Flash 1214.
   减少磁盘卸载模式下启动时的重复加载。修复 DeepSeek V4.1 Flash 1214 处理长提示词时可能因主机内存预算不足而中断的问题。
 - Chat Completions, Responses and Messages now support required and named tool calls, strict JSON Schema validation and streaming of tool arguments.

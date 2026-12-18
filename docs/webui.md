@@ -50,6 +50,12 @@ Conversations and UI preferences stay in the current browser. The UI needs no ex
 
 Deletion requires confirmation. Loaded models, their drafters and symlinks are protected; stop downloads before deleting files.
 
+### Local recipes {#local-recipes}
+
+In **Models**, select **Create recipe** to start with a checkpoint directory or a GGUF file on the server. You can also choose **Copy recipe** on a model card or **Import JSON**. Switch the source to **Local recipes** to edit, export or delete a copy. A copy stays independent of catalogue updates and shares the existing weights.
+
+In **Load model**, adjust the settings and select **Save as preset**. For a read-only recipe, choose a local recipe ID and a preset ID in one step. For a local recipe, enter a new preset ID or choose **Update selected preset**. The optional display name can contain spaces. **Save in browser** only remembers the load form in this browser. [Manage the same recipes from the CLI](./reference/cli#local-recipes).
+
 ## Monitoring
 
 **Overview → Resource history** is off by default. When enabled, the Web UI server samples every two seconds, even with no model loaded or browser open. It saves the last ten minutes beside the Web UI configuration every 30 seconds and on a normal shutdown, then restores the unexpired samples at startup. Turning recording off pauses sampling, and existing samples remain visible until they age out. It shows CPU and integrated GPU utilization and temperature, integrated GPU power, and used host RAM and integrated GPU memory. Hover or touch to inspect history. The ≈ symbol marks interpolated values. Select **Expand** to open a larger chart. Press Esc, click ×, or click outside the chart to close it.

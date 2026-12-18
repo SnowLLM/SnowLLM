@@ -39,7 +39,7 @@ SCHEMA = 3
 MANIFEST = "snowllm-recipe.json"
 _PROFILE_DIR = ".snowllm-recipes"
 SETTABLE = ("num_spec", "mtp_head_shortlist", "mtp_adaptive", "mtp_prompt_lookup", "mtp_tool_draft", "max_model_len", "max_num_seqs", "max_num_batched_tokens", "device_map",
-            "dflash", "dflash_block", "dflash_adaptive", "dspark_adaptive", "kv_cache_dtype", "max_gpu_mem_util", "max_gpu_mem_gib", "max_host_mem_util", "max_host_mem_gib", "max_disk_mem_gib",
+            "vision_placement", "dflash_p_min", "dflash", "dflash_block", "dflash_adaptive", "dspark_adaptive", "kv_cache_dtype", "max_gpu_mem_util", "max_gpu_mem_gib", "max_host_mem_util", "max_host_mem_gib", "max_disk_mem_gib",
             "prefix_memory_ratio", "mtp_window", "mtp_sinks", "moe_cache_experts", "moe_cache_mode",
             "offload_ratio", "host_offload", "host_alloc", "enforce_eager", "limit_mm_per_prompt")
 TIMEOUT = 30.0
@@ -200,6 +200,8 @@ class Recipe:
         return f"needs {self.requires}" if self.stale else SUPPORTED
 
     def path(self, root: pathlib.Path | None = None) -> pathlib.Path:
+        if 'local_path' in self.raw:
+            return pathlib.Path(self.raw['local_path']).expanduser()
         return (root or models_root()) / self.dir
 
     def source(self) -> str:
@@ -253,11 +255,13 @@ def on_disk(root=None) -> list[Recipe]:
     for directory in models_roots(root):
         for d in sorted(directory.glob("*")):
             for recipe in _installed_profiles(d):
+                if recipe.id.startswith("local/"):
+                    continue
                 profiles.setdefault(recipe.id, recipe)
     return list(profiles.values())
 
 
-def _bundled_entries() -> list[dict]:
+def bundled_models() -> list[dict]:
     directory = pathlib.Path(__file__).with_name("bundle")
     if not directory.is_dir():
         directory = pathlib.Path(__file__).resolve().parents[2] / "recipes-v3"
@@ -268,7 +272,11 @@ def _bundled_entries() -> list[dict]:
         raise SnowLLMError(f"bundled recipes: {exc}") from exc
     if not entries:
         raise SnowLLMError("no bundled recipes found; reinstall snowllm")
-    return _model_entries(entries, "bundled recipes")
+    return entries
+
+
+def _bundled_entries() -> list[dict]:
+    return _model_entries(bundled_models(), "bundled recipes")
 
 
 def catalogue_for_display(book: list[Recipe], url: str, *, bundle: bool) -> list[tuple[Recipe, str | None]]:
@@ -293,6 +301,11 @@ def catalogue(url: str | None = None, refresh: bool = False, *, bundle: bool = F
         url = recipes_source(override=url)[0]
     except (OSError, ValueError) as exc:
         raise SnowLLMError(str(exc)) from exc
+    raw = catalogue_data(url, refresh, roots)
+    return raw if isinstance(raw, list) else _catalogue(raw, url)
+
+
+def catalogue_data(url, refresh=False, roots=None):
     remote = url.startswith(("http://", "https://"))
     cached = cached_at(url)
     fresh = False
@@ -328,7 +341,9 @@ def catalogue(url: str | None = None, refresh: bool = False, *, bundle: bool = F
         except (OSError, ValueError) as e:
             raise SnowLLMError(f"{url}: {e}") from e
 
-    return _catalogue(raw, url)
+    if not isinstance(raw, dict):
+        raise SnowLLMError(f"{url}: expected a catalogue object")
+    return raw
 
 
 def _model_entries(models, source):
@@ -349,6 +364,8 @@ def _catalogue(raw: dict, url: str, *, bundle: bool = False) -> list[Recipe]:
             f"{url} is schema {raw['schema']}, this snowllm understands {SCHEMA}. "
             f"Upgrade: pip install --upgrade snowllm")
     entries = _model_entries(raw["models"], url) if "models" in raw else raw.get("recipes", [])
+    if any("local_path" in r or r.get("id", "").startswith("local/") for r in entries):
+        raise SnowLLMError("local/ references are reserved for local recipes")
     out = [Recipe(r, bundle=bundle) for r in entries]
     seen = {r.id for r in out}
     if len(seen) != len(out):
@@ -426,9 +443,11 @@ def find(name: str, recipes: list[Recipe], *, memory_gib=None) -> Recipe:
             return matches[0]
         if matches:
             raise SnowLLMError(f"{name!r} matches multiple recipes: {', '.join(r.ref for r in matches)}")
-    candidates = [r for r in recipes if r.raw.get('model_id') == name.lower()]
+    candidates = [r for r in recipes if r.raw.get('model_id') == (name if name.startswith('local/') else name.lower())]
     if candidates:
         return recommended(name, candidates, memory_gib)
+    if name.startswith('local/'):
+        raise SnowLLMError(f"unknown local recipe or preset {name!r}")
     near = [r for r in recipes if name.casefold() in r.id.casefold()]
     # A new preset can contain a shorthand that uniquely identified a flat recipe.
     legacy = [r for r in near if 'model_id' not in r.raw]
@@ -548,7 +567,7 @@ def write_manifest(recipe: Recipe, dest: pathlib.Path, blobs: list[Blob]) -> Non
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-    if not profile:
+    if not profile or recipe.id.startswith("local/"):
         return
 
     # Presets sharing weights retain separate receipts and the existing primary profile.
@@ -708,6 +727,10 @@ NOT_DOWNLOADED = "not downloaded"
 
 
 def local_copy(recipe, root):
+    if path := recipe.raw.get('local_path'):
+        from .local_recipes import checkpoint_error
+        path = pathlib.Path(path).expanduser()
+        return path, INCOMPLETE if checkpoint_error(path, recipe) else DOWNLOADED
     partial = None
     explicit = {entry['path'] for entry in recipe.files}
     for directory in models_roots(root):
@@ -727,6 +750,8 @@ def local_copy(recipe, root):
 
 def installed(recipe: Recipe, root: pathlib.Path) -> pathlib.Path | None:
     path, status = local_copy(recipe, root)
+    if 'local_path' in recipe.raw:
+        return path if status == DOWNLOADED else None
     if status == DOWNLOADED or (not recipe.files and path is not None and loadable(path)):
         return path
     # Older manual checkpoints can have filenames outside the recipe's download patterns.
@@ -867,6 +892,7 @@ def _parser(cmd: str) -> argparse.ArgumentParser:
     storage.add_argument('--models-dirs', nargs='+', metavar='DIR',
                          help='ordered model roots; downloads use the first, reads search all')
     if cmd == "recipes":
+        p.add_argument("--local", action="store_true", help="list local recipes without fetching the catalogue")
         p.add_argument("--json", action="store_true", help="print the catalogue as JSON")
         return p
     p.add_argument("--recipe-memory", type=positive_gib, metavar="GiB",
@@ -899,8 +925,18 @@ def main(cmd: str, argv: list[str]) -> int:
         root = roots[0]
         name = getattr(a, "recipe", None)
         bundle = a.bundle or bool(name and name.startswith("b/"))
-        recipes = catalogue(a.catalogue, a.refresh, bundle=bundle, roots=roots)
-        if not recipes:
+        local = getattr(a, 'local', False) or bool(name and name.startswith('local/'))
+        if local:
+            from .local_recipes import Store
+            if bundle or a.catalogue:
+                raise SnowLLMError("local recipes cannot use --bundle or --catalogue")
+            errors = [] if not name else None
+            recipes = Store().book(name, errors)
+            for message in errors or ():
+                print(message, file=sys.stderr)
+        else:
+            recipes = catalogue(a.catalogue, a.refresh, bundle=bundle, roots=roots)
+        if not recipes and not local:
             raise SnowLLMError("the catalogue is empty")
         if cmd == "recipes":
             if a.json:
@@ -912,6 +948,8 @@ def main(cmd: str, argv: list[str]) -> int:
 
         recipe = (find(name, recipes, memory_gib=a.recipe_memory) if name else
                   choose(recipes, roots, memory_gib=a.recipe_memory))
+        if local and ('local_path' in recipe.raw or a.dir):
+            raise SnowLLMError("local checkpoints cannot be downloaded or redirected with --dir")
         dest = pathlib.Path(a.dir).expanduser() if a.dir else recipe.path(root)
         if not recipe.servable and not a.dry_run:
             print(f"{term.stamp()} {why(recipe)}\n{term.stamp()} the weights download either way.",
@@ -919,6 +957,9 @@ def main(cmd: str, argv: list[str]) -> int:
         pull(recipe, dest, jobs=a.jobs, verify=not a.no_verify, force=a.force,
              dry_run=a.dry_run)
         if recipe.servable and not a.dry_run:
+            if local and (a.models_dir or a.models_dirs):
+                print(f"{term.stamp()} include {dest.parent} in your model directories to serve {recipe.ref}.")
+                return 0
             command = ["snowllm", recipe.ref]
             if a.dir or a.models_dir or a.models_dirs or a.catalogue:
                 command.extend(["--dir", str(dest.resolve())])
@@ -939,7 +980,11 @@ def checkpoint(name: str) -> pathlib.Path:
 
 def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
            directory: pathlib.Path | None = None) -> tuple[pathlib.Path, "Recipe | None"]:
-    if name.startswith("b/"):
+    local = name.startswith("local/")
+    if local:
+        if bundle or directory is not None:
+            raise SnowLLMError("local recipes cannot use --bundle or --dir")
+    elif name.startswith("b/"):
         bundle = True
         name = name[2:]
     elif directory is None:
@@ -950,10 +995,13 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
                 raise SnowLLMError("preset selection requires a model recipe")
             return here, None
     here = pathlib.Path(name).expanduser()
-    if os.sep in name or name.startswith("~"):
+    if not local and (os.sep in name or name.startswith("~")):
         raise SnowLLMError(f"no checkpoint directory or GGUF file at {here}")
 
-    if directory is None:
+    if local:
+        from .local_recipes import Store
+        book = Store().book(name)
+    elif directory is None:
         book = catalogue(bundle=bundle)
     else:
         directory = directory.expanduser().resolve()
@@ -972,6 +1020,8 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
             raise SnowLLMError(f"cannot apply preset {preset!r} to {recipe.id}")
         draft = base.raw['draft_params'] if base.spec == recipe.spec else {}
         defaults = recipe.raw['base_defaults'] | draft | base.raw['inference']
+        for key in base.raw.get('engine_defaults', []):
+            defaults.pop(key, None)
         minimum = max(recipe.requires, base.requires, key=version)
         recipe = Recipe({**recipe.raw, 'defaults': defaults, 'requires': minimum}, bundle=recipe.bundle)
     if not recipe.servable:
@@ -980,6 +1030,12 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
         if not all(_matches_file(directory, entry) for entry in recipe.files):
             raise SnowLLMError(f"{directory} is an incomplete copy of {recipe.id}")
         return directory, recipe
+    if local and 'local_path' in recipe.raw:
+        from .local_recipes import checkpoint_error
+        path = recipe.path()
+        if error := checkpoint_error(path, recipe):
+            raise SnowLLMError(error)
+        return path, recipe
     roots = models_roots()
     root = roots[0]
     dest = installed(recipe, roots)

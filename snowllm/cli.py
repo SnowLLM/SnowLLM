@@ -474,6 +474,8 @@ def parser() -> argparse.ArgumentParser:
                     "  webui             Open model management and chat in your browser\n"
                     "  pull [RECIPE]     Download a model\n"
                     "  recipes           List available models\n"
+                    "  recipe            Create, copy, edit and validate local recipes\n"
+                    "  preset            Manage presets in a local recipe\n"
                     "  pi                Start the coding agent\n"
                     "  load MODEL [...]  Add models to the running service\n"
                     "  unload [ID|--all] Unload one model or all models\n"
@@ -682,7 +684,6 @@ def prepare(argv, *, managed=False):
         from .targets import NPU_UNAVAILABLE
         p.error(NPU_UNAVAILABLE)
     from .capacity import MemoryBudget, placement_options
-    from .weight_map import WeightMap
     from .errors import SnowLLMError
     def check_allocation(*, complete=True):
         try:
@@ -714,55 +715,27 @@ def prepare(argv, *, managed=False):
     except KeyboardInterrupt:
         p.exit(130, "\n")
 
-    unset = object()
-    given = p.parse_args(argv, namespace=argparse.Namespace(**dict.fromkeys(recipes.SETTABLE, unset)))
+    from .hub.model_recipes import overridden_defaults, validate_parameter
+    given = p.parse_args(argv, namespace=argparse.Namespace(**dict.fromkeys(recipes.SETTABLE)))
+    overrides = {k: v for k, v in vars(given).items() if k in recipes.SETTABLE and v is not None}
     for key, rule in (getattr(recipe, 'raw', {}) or {}).get('parameters', {}).items():
-        value = getattr(given, key, unset)
-        if value is not unset and not (key == 'num_spec' and value == 0):
-            from .hub.model_recipes import validate_parameter
+        value = overrides.get(key)
+        if value is not None and not (key == 'num_spec' and value == 0):
             try:
                 validate_parameter(key, value, rule)
             except SnowLLMError as e:
                 p.error(str(e))
     if recipe and recipe.defaults:
         def _at(v: object) -> object:
-            return model + v[len("@model"):] if isinstance(v, str) and v.startswith("@model") \
-                else v
+            if not isinstance(v, str) or not (v == '@model' or v.startswith('@model/')):
+                return v
+            root = pathlib.Path(model)
+            return str(root.parent if root.is_file() else root) + v[len('@model'):]
 
-        used = {k: _at(v) for k, v in recipe.defaults.items()
-                if k in recipes.SETTABLE and getattr(given, k) is unset}
-        if recipe.defaults.get('mtp_adaptive') and (
-                given.mtp_adaptive is False or given.num_spec == 0 or given.dflash is not unset):
-            for key in ('mtp_adaptive', 'mtp_prompt_lookup', 'mtp_tool_draft'):
-                used.pop(key, None)
-        if given.num_spec == 0 or given.dflash is not unset:
-            used.pop('mtp_head_shortlist', None)
-        for group in (('max_gpu_mem_util', 'max_gpu_mem_gib'),
-                      ('max_host_mem_util', 'max_host_mem_gib')):
-            if any(getattr(given, key) is not unset for key in group):
-                for key in group:
-                    used.pop(key, None)
-        if given.max_disk_mem_gib is not unset:
-            used.pop('moe_cache_experts', None)
-        if given.host_offload is not unset:
-            used.pop('offload_ratio', None)
-            used.pop('device_map', None)
-        if given.offload_ratio is not unset or given.device_map is not unset:
-            used.pop('host_offload', None)
-        if given.device_map is not unset and (explicit := WeightMap.parse(given.device_map)):
-            used.pop('offload_ratio', None)
-            if not explicit.disk_experts:
-                used.pop('moe_cache_experts', None)
-                used.pop('moe_cache_mode', None)
-        if given.host_alloc is not unset and a.host_alloc:
-            for key in ('device_map', 'host_offload', 'offload_ratio',
-                        'moe_cache_experts', 'moe_cache_mode', 'max_disk_mem_gib'):
-                used.pop(key, None)
-        if any(getattr(given, key) is not unset for key in
-               ('device_map', 'host_offload', 'offload_ratio', 'moe_cache_experts', 'moe_cache_mode', 'max_disk_mem_gib')):
-            used.pop('host_alloc', None)
-        for k, v in used.items():
-            setattr(a, k, v)
+        replaced = overridden_defaults(recipe.defaults, overrides)
+        for key, value in recipe.defaults.items():
+            if key in recipes.SETTABLE and key not in replaced:
+                setattr(a, key, _at(value))
 
     if a.mtp_head and (a.dflash or a.num_spec <= 0):
         p.error("--mtp-head requires a positive --num-spec and cannot be used with --dflash")
@@ -857,6 +830,9 @@ def main() -> None:
     if argv and argv[0] in ("webui", "load", "unload", "default", "status"):
         from .daemon.cli import main as daemon_main
         raise SystemExit(daemon_main(argv))
+    if argv and argv[0] in ("recipe", "preset"):
+        from .hub.creator_cli import main as creator_main
+        raise SystemExit(creator_main(argv[0], argv[1:]))
     if argv and argv[0] in SUBCOMMANDS:
         if argv[0] == "pi":
             from .hub import pi

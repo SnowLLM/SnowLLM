@@ -25,6 +25,20 @@ snowllm pull b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital
 snowllm b/qwen3.8-flash-next:ud-q3-k-xl-ud3.1:DFlash2@san-digital --dflash-block 12
 ```
 
+### Local recipes {#local-recipes}
+
+Create a local recipe from a model directory or the first GGUF shard, then add and run a preset with a 64K context.
+
+```sh
+snowllm recipe create my-model --model /models/MyModel
+snowllm preset create my-model:long --max-model-len 64k
+snowllm local/my-model:long
+```
+
+You can also copy a bundled recipe with `snowllm recipe clone b/qwen4-35b-a3b my-qwen`. The copy has its own settings and shares the original weights.
+
+Use `snowllm recipes --local` to list local recipes and `snowllm local/ID` to run the default preset. The CLI and Web UI share `recipes/ID.json` next to the active [configuration file](./configuration).
+
 ## Serving
 
 | Option | Default | Description |

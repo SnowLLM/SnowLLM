@@ -5,8 +5,8 @@
   <meta name="color-scheme" content="light"><meta name="theme-color" content="#101820">
   <title>SnowLLM</title>
   <link rel="icon" href="/ui/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/ui/style.css?v=8">
-  <script type="module" src="/ui/app.js?v=16"></script>
+  <link rel="stylesheet" href="/ui/style.css?v=9">
+  <script type="module" src="/ui/app.js?v=17"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -100,7 +100,7 @@
     <dialog id="load-dialog" class="load-panel" aria-labelledby="load-dialog-title">
       <div class="panel-heading load-panel-heading"><h2 id="load-dialog-title" data-i18n="Load models">Load models</h2><button id="close-load-dialog" type="button" class="button secondary icon-button" data-icon="close" aria-label="Close" data-i18n-aria-label="Close" autofocus></button></div>
       <form id="load-form">
-        <div class="load-catalog"><label for="load-catalog-source" data-i18n="Recipe source">Recipe source</label><select id="load-catalog-source" data-catalog-source><option value="server" data-i18n="snowllm.dev">snowllm.dev</option><option value="bundle" data-i18n="Bundled">Bundled</option></select></div>
+        <div class="load-catalog"><label for="load-catalog-source" data-i18n="Recipe source">Recipe source</label><select id="load-catalog-source" data-catalog-source><option value="server" data-i18n="snowllm.dev">snowllm.dev</option><option value="bundle" data-i18n="Bundled">Bundled</option><option value="local" data-i18n="Local recipes">Local recipes</option></select></div>
         <div id="load-models"></div>
         <div class="load-footer"><button id="add-load-model" type="button" class="button secondary" data-i18n="+ Add model">+ Add model</button><div class="load-submit"><span id="load-model-count" class="muted"></span><button id="load-button" class="button primary" type="submit" data-i18n="Load model">Load model</button></div></div>
         <p id="load-feedback" class="message-error" role="alert"></p>
@@ -153,15 +153,20 @@
           </details>
         </fieldset>
         <div class="load-preset-actions">
-          <button data-field="save-load-settings" type="button" class="button secondary" data-i18n="Save load settings">Save load settings</button>
+          <button data-field="save-preset" type="button" class="button primary" data-i18n="Save as preset">Save as preset</button>
+          <button data-field="save-load-settings" type="button" class="button secondary" data-i18n="Save in browser">Save in browser</button>
           <button data-field="reset-load-settings" type="button" class="button secondary" data-i18n="Reset load settings">Reset load settings</button>
           <button data-field="copy-load-command" type="button" class="button secondary" data-i18n="Copy CLI command">Copy CLI command</button>
         </div>
       </section></template>
     </dialog>
+    <dialog id="recipe-creator" aria-labelledby="creator-title"></dialog>
     <section id="page-models" class="page" hidden>
-      <div class="page-heading"><div><h1><span data-i18n="Models">Models</span></h1></div><button id="refresh-recipes" class="button secondary icon-button" data-icon="refresh" aria-label="Refresh catalog" data-i18n-aria-label="Refresh catalog"></button></div>
-      <div class="catalog-source"><label for="catalog-source"><span data-i18n="Recipe source">Recipe source</span></label><select id="catalog-source" data-catalog-source><option value="server" data-i18n="snowllm.dev">snowllm.dev</option><option value="bundle" data-i18n="Bundled">Bundled</option></select></div>
+      <div class="page-heading"><div><h1><span data-i18n="Models">Models</span></h1></div><div class="creator-actions"><button type="button" id="new-recipe" class="button primary" data-i18n="Create recipe">Create recipe</button>
+        <button type="button" id="import-recipe" class="button secondary" data-i18n="Import JSON">Import JSON</button>
+        <input id="recipe-file" type="file" accept=".json,application/json" hidden>
+        <button id="refresh-recipes" class="button secondary icon-button" data-icon="refresh" aria-label="Refresh catalog" data-i18n-aria-label="Refresh catalog"></button></div></div>
+      <div class="catalog-source"><label for="catalog-source"><span data-i18n="Recipe source">Recipe source</span></label><select id="catalog-source" data-catalog-source><option value="server" data-i18n="snowllm.dev">snowllm.dev</option><option value="bundle" data-i18n="Bundled">Bundled</option><option value="local" data-i18n="Local recipes">Local recipes</option></select></div>
       <article id="download-card" class="download-card" hidden><div><div class="eyebrow"><span data-i18n="DOWNLOAD">DOWNLOAD</span></div><h2 id="download-name">—</h2><p id="download-state">—</p><progress id="download-progress" max="100" aria-label="Download progress" data-i18n-aria-label="Download progress" hidden></progress><p id="download-progress-detail" hidden></p></div><div class="download-actions"><button id="download-logs-button" class="button secondary"><span data-i18n="View output">View output</span></button><button id="cancel-download" class="button secondary"><span data-i18n="Cancel download">Cancel download</span></button></div></article>
       <div class="library-tools"><label class="search-box"><span aria-hidden="true">⌕</span><input id="model-search" type="search" placeholder="Search models, recipes, or precision" data-i18n-placeholder="Search models, recipes, or precision" aria-label="Search models" data-i18n-aria-label="Search models"></label><label class="check-label"><input id="installed-only" type="checkbox"><span data-i18n="Available locally">Available locally</span></label><span id="recipe-count" class="muted">—</span></div>
       <p id="catalog-error" class="banner error" hidden></p>
