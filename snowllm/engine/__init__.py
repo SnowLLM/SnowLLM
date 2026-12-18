@@ -517,9 +517,7 @@ class Engine:
             self.mtp_prompt_lookup = mtp_prompt_lookup
             model_type = model.config.get('model_type')
             self.tool_format = TOOL_DRAFT_FORMATS.get(model_type)
-            if mtp_tool_draft and self.tool_format is None:
-                print(f"[snowllm] Disabling --spec-tool-draft: no tool format registered for {model_type!r}.", flush=True)
-            self.mtp_tool_draft = mtp_tool_draft and self.tool_format is not None
+            self.mtp_tool_draft = mtp_tool_draft
             spec_options = {'adaptive': True} if mtp_adaptive else {}
             if self._adaptive_sources:
                 spec_options['prompt_lookup'] = mtp_prompt_lookup
@@ -743,13 +741,14 @@ class Engine:
                 raise ValueError("prefill chunk must hold every soft token of one Gemma image")
         if tool_draft is not None and not self.mtp_tool_draft:
             raise ValueError('tool_draft requires mtp_tool_draft=True')
+        source = p.constraint if p.constraint is not None and self.mtp_tool_draft else tool_draft
         r = Request(prompt=list(prompt), params=p, rope_factor=rope_factor, mrope=mrope,
                     pos_delta=pos_delta, embeds=embeds, embed_rows=list(embed_rows or []),
                     whole_image_ranges=whole_image_ranges,
-                    system_prefix_len=system_prefix_len, tool_draft=tool_draft,
+                    system_prefix_len=system_prefix_len, tool_draft=source,
                     lookup_passages=lookup_passages)
-        if tool_draft is not None and not self._adaptive_sources:
-            r.tool_state = ToolDraft(tool_draft)
+        if source is not None and not self._adaptive_sources:
+            r.tool_state = ToolDraft(source)
         if queue:
             self.waiting.append(r)
         return r

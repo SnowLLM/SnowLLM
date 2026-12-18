@@ -10,6 +10,7 @@ from .. import ops
 from ..metrics import RequestTiming
 
 if TYPE_CHECKING:
+    from .constraints import TokenConstraint
     from .mtp_tool import MtpToolFormat, ToolDraft, ToolHeaders
 
 
@@ -25,6 +26,7 @@ class SamplingParams:
     frequency_penalty: float = 0.0
     repetition_penalty: float = 1.0
     no_repeat_ngram_size: int = 0
+    constraint: "TokenConstraint | None" = field(default=None, repr=False)
 
     def penalized(self) -> bool:
         return bool(self.presence_penalty or self.frequency_penalty
@@ -78,7 +80,7 @@ class Request:
     embeds: torch.Tensor | None = None
     embed_rows: list[int] = field(default_factory=list)
     whole_image_ranges: tuple[tuple[int, int], ...] = ()
-    tool_draft: "MtpToolFormat | ToolHeaders | None" = field(default=None, repr=False)
+    tool_draft: "MtpToolFormat | ToolHeaders | TokenConstraint | None" = field(default=None, repr=False)
     tool_state: "ToolDraft | None" = field(default=None, init=False, repr=False)
     lookup_passages: tuple[list[int], ...] = field(default=(), repr=False)
 

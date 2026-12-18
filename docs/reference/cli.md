@@ -99,7 +99,7 @@ These are planning ceilings, not OS-enforced allocation quotas. Allocator and gr
 | `--num-spec` / `--num-speculative-tokens` | `2` | MTP draft tokens per step, or the cap with `--mtp-adaptive`. Use `0` to disable MTP. |
 | `--mtp-adaptive` | Off | Adjust native MTP depth on Qwen3.6, Qwen3.8 and GLM-5.3-Flash from target verification feedback. Set the cap with `--num-spec` (positive integer). |
 | `--mtp-prompt-lookup` | Off | Reuse matching request text and tool results as target-verified drafts. |
-| `--spec-tool-draft` | Off | Draft tool-call markup for Flash-Next, Qwen and MiniCPM, or tool headers for DeepSeek V4, LFM2.5, GLM-5.3-Flash and Inkling-2-Mini. The target verifies every proposed token. |
+| `--spec-tool-draft` | Off | With adaptive speculation, draft native tool-call markup or tokens determined by the tool schema. The target verifies every proposed token. |
 | `--mtp-head FILE` | Automatic | Select a separate GGUF MTP head. Requires positive `--num-spec` and no `--dflash`. |
 | `--dflash` | Unset | DFlash or DSpark draft file or directory. A Safetensors draft needs `config.json` next to it. Replaces MTP and shares the memory budget. |
 | `--dflash-block` | `0` | DFlash/DFlash2 block size, including the anchor. Omit to use the recipe setting. Set `0` for 8 (DSpark uses its checkpoint size). |

@@ -572,7 +572,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--mtp-prompt-lookup", action=argparse.BooleanOptionalAction, default=False,
                    help='Reuse matching request text and tool results with MTP, DFlash or DSpark.')
     g.add_argument("--spec-tool-draft", "--mtp-tool-draft", dest="mtp_tool_draft", action=argparse.BooleanOptionalAction, default=False,
-                   help='Draft registered tool-call formats with adaptive MTP, DFlash or DSpark.')
+                   help='Draft native tool calls and schema-constrained tokens with adaptive MTP, DFlash or DSpark.')
     g.add_argument("--dflash", metavar="PATH", default=None,
                    help='Draft checkpoint for DFlash or DSpark; replaces MTP.')
     g.add_argument("--dflash-block", type=int, default=0, metavar="N",

@@ -109,8 +109,9 @@ class Sampler:
         if penalized:
             self._penalize(logits, rows, prepared=True)
         ngrams = any(r.params.no_repeat_ngram_size for r in rows)
-        if not ngrams:
+        if not ngrams and not any(r.params.constraint is not None for r in rows):
             return
+        import numpy as np
         # Finish all penalty reads before reusing the shared slab for token masks.
         if penalized:
             self.inputs.used()
@@ -125,6 +126,19 @@ class Sampler:
                         host[i].fill(0)
                         host[i, [t for t in banned if 0 <= t < logits.shape[1]]] = 1
                         logits[i].masked_fill_(device[i], float("-inf"))
+        for r, indices in _request_rows(rows, lambda p: p.constraint is not None):
+            if r.params.no_repeat_ngram_size:
+                raise SnowLLMError('no_repeat_ngram_size conflicts with constrained tool calls')
+            constraint = r.params.constraint
+            for i, bias in zip(indices, constraint.masks(r.drafts[:len(indices)-1])):
+                if bias is None:
+                    for token in constraint.eos:
+                        logits[i, token].fill_(float("-inf"))
+                    continue
+                n = min(len(bias), logits.shape[1])
+                np.equal(np.frombuffer(bias, dtype=np.uint8, count=n), 0, out=host[i, :n])
+                host[i, n:] = 1
+                logits[i].masked_fill_(device[i], float("-inf"))
 
     def sample(self, logits, rows, *, out=None):
         if out is None and self.output.device is not None:
@@ -245,8 +259,12 @@ class Sampler:
         return tok in self.stop_token_ids or tok in r.params.stop_token_ids
 
     def append(self, r: Request, tok: int) -> None:
+        constraint = r.params.constraint
+        if constraint is not None and not constraint.advance(tok):
+            r.done, r.finish_reason = True, "error"
+            return
         r.out.append(tok)
-        if self.is_stop(r, tok):
+        if self.is_stop(r, tok) or (constraint is not None and constraint.complete()):
             r.done, r.finish_reason = True, "stop"
         elif len(r.out) >= r.params.max_new_tokens:
             r.done, r.finish_reason = True, "length"

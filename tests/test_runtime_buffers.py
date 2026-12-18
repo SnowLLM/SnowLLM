@@ -11,6 +11,24 @@ from snowllm.errors import SnowLLMError
 
 
 class RuntimeBufferTests(unittest.TestCase):
+    def test_ngram_reuses_penalty_and_constraint_storage(self):
+        from snowllm import capacity
+        sampler = Sampler((), seed=1)
+        sampler.reserve(3, 16, max_tokens=16, max_requests=2)
+        first = SimpleNamespace(params=SamplingParams(no_repeat_ngram_size=2, repetition_penalty=1.1),
+                                tokens=[1, 2, 1], prompt=[1, 2], out=[1], drafts=[2])
+        constraint = SimpleNamespace(masks=lambda _: iter([bytes([1]*15+[0])]))
+        other = SimpleNamespace(params=SamplingParams(constraint=constraint), drafts=[])
+        logits = torch.ones((3, 16), device='cuda')
+        before = capacity._host_reserved
+        with patch('snowllm.capacity.reserve_host', side_effect=AssertionError('late host allocation')):
+            for _ in range(2):
+                logits.fill_(1.)
+                with sampler.inputs.reading(reuse=True):
+                    sampler._filter(logits, [first, first, other])
+                self.assertEqual(torch.isneginf(logits).nonzero().tolist(), [[0, 2], [1, 1], [2, 15]])
+        self.assertEqual(capacity._host_reserved, before)
+
     def test_prefill_and_history_reuse_device_and_host_storage(self):
         from snowllm import _capi, capacity
         from snowllm.engine.inputs import history_batch
@@ -217,6 +235,34 @@ class RuntimeBufferTests(unittest.TestCase):
         self.assertEqual(before, torch.cuda.memory_stats().get('allocation.all.allocated', 0))
         self.assertEqual(host_before, capacity._host_reserved)
         self.assertEqual(sampler._penalty_slab.capacity,16*(8+2*4))
+
+    def test_constrained_and_plain_rows_share_sampling_buffers(self):
+        from snowllm import capacity
+        from snowllm.engine.request import Request
+        sampler = Sampler((), seed=123)
+        sampler.reserve(3, 128, max_tokens=5, max_requests=2)
+        def masks(drafts):
+            self.assertEqual(drafts, [7])
+            for token in (7, 4):
+                yield bytes(int(i == token) for i in range(100))
+        params = SamplingParams(temperature=0, top_k=8, frequency_penalty=.1,
+                                constraint=SimpleNamespace(masks=masks))
+        constrained = Request([7], params, drafts=[7])
+        plain = Request([1], SamplingParams(temperature=0))
+        rows = [constrained, constrained, plain]
+        source = torch.arange(384, dtype=torch.float32, device="cuda").view(3, 128)
+        logits = torch.empty_like(source)
+        values = torch.empty(24, device="cuda")
+        indices = torch.empty(24, device="cuda", dtype=torch.int64)
+        host_before = capacity._host_reserved
+        before = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+        self.assertEqual(sampler.sample_list(logits.copy_(source), rows), [7, 4, 127])
+        params.temperature = .6
+        p, ids = sampler.probabilities(logits.copy_(source), rows, values, indices)
+        self.assertEqual(ids.cpu()[:, 0].tolist(), [7, 4, 127])
+        self.assertEqual(p.cpu()[:, 0].tolist(), [1., 1., 1.])
+        self.assertEqual(before, torch.cuda.memory_stats().get("allocation.all.allocated", 0))
+        self.assertEqual(host_before, capacity._host_reserved)
 
     def test_graph_replay_and_eager_sampling_share_reserved_buffers(self):
         from snowllm.engine.graphs import capture_graph
