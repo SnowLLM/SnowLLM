@@ -233,7 +233,7 @@ function addLoadCard(selection = null) {
       variant: row.variant, draft: row.spec, vision: row.vision_head}});
   }));
   fields['save-load-settings'].addEventListener('click', () => saveLoadSettings(card));
-  fields['copy-load-command'].addEventListener('click', () => action(fields['copy-load-command'], () => copyText(modelLoadCommand(modelLoadRequest(card), location.href))));
+  fields['copy-load-command'].addEventListener('click', () => action(fields['copy-load-command'], () => copyText(modelLoadCommand(modelLoadRequest(card), location.href, status?.sandbox))));
   fields['reset-load-settings'].addEventListener('click', () => resetLoadSettings(card));
   fields['browse-model'].addEventListener('click', () => openDirectory(fields['load-path'].id));
   fields['remove-model'].addEventListener('click', () => {
@@ -574,7 +574,7 @@ function renderLoadError(next) {
   const banner = $('model-error');
   banner.hidden = !next.error;
   $('adjust-load-settings').hidden = !next.last_load;
-  const missing = next.error?.match(/Run `snowllm pull ((?:b\/)?[a-z0-9][a-z0-9.:=_-]*)` to download it\./i)?.[1];
+  const missing = next.error?.match(/Run `snowllm(?:-sandbox)? pull ((?:b\/)?[a-z0-9][a-z0-9.:=_-]*)` to download it\./i)?.[1];
   const download = $('download-missing-model');
   download.hidden = !missing || recipes.some(row => row.id === missing && (row.loadable || row.repo === 'TBD' || !row.servable));
   if (missing) download.dataset.download = missing;
@@ -728,6 +728,15 @@ function renderStatus(next) {
   const oldModel = status?.model;
   const oldState = status?.state;
   status = next;
+  if (next.sandbox) {
+    $('bench-copy').hidden = true;
+    document.body.classList.add('sandbox');
+    document.querySelectorAll('[data-catalog-source] option[value="local"]').forEach(option => option.remove());
+    for (const id of ['storage-form', 'recipes-settings-form', 'library-settings-form',
+                      'offload-dir-form', 'moe-cache-settings-form', 'profiling-settings-form']) {
+      for (const input of $(id).elements) input.disabled = true;
+    }
+  }
   benchmarkUI?.update(next);
   renderUpdate(next.update);
   renderLoadAdvice(next.load_advice);
@@ -1347,7 +1356,7 @@ function renderLocal() {
     const buttons = element('div', 'local-actions'); buttons.append(use);
     const create = element('button', 'button secondary', t('Create recipe'));
     create.onclick = () => action(create, () => creator.open({path: model.path}));
-    buttons.append(create);
+    if (!status?.sandbox) buttons.append(create);
     if (model.deletable !== false) {
       const remove = element('button', 'button secondary danger', t('Delete model'));
       remove.addEventListener('click', () => { if (confirm(t('Delete {0}? This permanently removes its files.', model.name))) action(remove, async () => { await post('/daemon/models/delete', {path: model.path}); await refreshCatalog(false); storageSpace(); toast(t('Model deleted')); }); });

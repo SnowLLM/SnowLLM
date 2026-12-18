@@ -5,15 +5,16 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
-const source = await readFile(new URL('../src/snowllm/daemon/static/stream.js', import.meta.url), 'utf8');
+const assets = new URL('../src/snowllm/daemon/static/', import.meta.url);
+const source = await readFile(new URL('stream.js', assets), 'utf8');
 const { parseOptions, readEvents } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-const commands = await readFile(new URL('../src/snowllm/daemon/static/commands.js', import.meta.url), 'utf8');
+const commands = await readFile(new URL('commands.js', assets), 'utf8');
 const { modelLoadCommand } = await import('data:text/javascript;base64,' + Buffer.from(commands).toString('base64'));
-const thinking = await readFile(new URL('../src/snowllm/daemon/static/thinking.js', import.meta.url), 'utf8');
+const thinking = await readFile(new URL('thinking.js', assets), 'utf8');
 const { thinkingProfile, thinkingParameters } = await import('data:text/javascript;base64,' + Buffer.from(thinking).toString('base64'));
 
 test('Pi template uses the loaded model and references the API key by name', async () => {
-  const source = (await readFile(new URL('../src/snowllm/daemon/static/client-config.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '');
+  const source = (await readFile(new URL('client-config.js', assets), 'utf8')).replace(/^import .*;\n/gm, '');
   const { clientConfig } = await import('data:text/javascript;base64,' + Buffer.from(thinking + '\n' + source).toString('base64'));
   const baseURL = 'http://127.0.0.1:9000/v1';
   const models = [{ id: 'local-model', context_length: 8192, input_modalities: ['text', 'image'] }];
@@ -34,6 +35,8 @@ test('copied load command preserves the recipe, target, ID, service address and 
     'snowllm load --admin-host ::1 --admin-port 8001 npu:/models/example');
   assert.equal(modelLoadCommand({model: 'b/example', target: 'gpu', options: []}, 'https://models.example/#workspace'),
     'snowllm load --admin-url https://models.example gpu:b/example');
+  assert.equal(modelLoadCommand({model: 'tiny', target: 'gpu', options: ['--flag']}, 'http://localhost:8301/', true),
+    'snowllm-sandbox load --admin-host localhost --admin-port 8301 gpu:tiny -- --flag');
 });
 
 test('copied load commands preserve shell metacharacters as literal arguments', () => {
@@ -69,7 +72,7 @@ test('thinking options offer On only when there is no enabling effort level', ()
 });
 
 test('saved chat IDs and aliases take precedence over legacy model sources', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('function hasChatModelName('), app.indexOf('function chatModelReady(')), context);
   const resolve = context.resolveSavedChatModel;
@@ -83,7 +86,6 @@ test('saved chat IDs and aliases take precedence over legacy model sources', asy
 });
 
 test('chat summaries label total elapsed time for new and saved replies', async () => {
-  const assets = new URL('../src/snowllm/daemon/static/', import.meta.url);
   const app = await readFile(new URL('app.js', assets), 'utf8');
   const metrics = {completion_tokens: 22164, prefill_tok_s: 345.4, decode_tok_s: 72.8};
   for (const [locale, expected] of [
@@ -139,7 +141,7 @@ test('a stream closed without the completion marker preserves partial events', a
 });
 
 test('update banner renders both channels, their notes and exact commands without HTML interpretation', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const render = app.slice(app.indexOf('function renderUpdate('), app.indexOf('function renderStatus('));
   function element(tag, className = '', textContent = '') {
     return { tag, className, textContent, dataset: {}, children: [],
@@ -189,7 +191,7 @@ test('update banner renders both channels, their notes and exact commands withou
 });
 
 test('switching to bundled recipes completes while the server is pending and ignores its late response', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const refresh = app.slice(app.indexOf('async function refreshCatalog('), app.indexOf('function renderRecipeOptions('));
   const elements = new Map(['refresh-recipes', 'load-recipe', 'catalog-error', 'local-list'].map(id => [id, { value: '', disabled: false }]));
   const requests = [];
@@ -235,7 +237,7 @@ test('benchmark commands preserve the selected model, settings and shell quoting
 });
 
 test('benchmark step metrics use measured step time and only derive it when AL is known', async () => {
-  const source = (await readFile(new URL('../src/snowllm/daemon/static/benchmark-results.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '');
+  const source = (await readFile(new URL('benchmark-results.js', assets), 'utf8')).replace(/^import .*;\n/gm, '');
   const { resultMetrics } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
   const row = {decode_tok_s: 100, accept_unit: 'AL', accept_mean: 2.5, prefill_tok_s: 2000, ttft_s: 0.5};
   assert.deepEqual(resultMetrics({...row, step_s: 0.02}), {
@@ -255,7 +257,7 @@ test('benchmark step metrics use measured step time and only derive it when AL i
 });
 
 test('benchmark comparisons expose outdated, incomplete and mismatched measurements', async () => {
-  const source = (await readFile(new URL('../src/snowllm/daemon/static/benchmark.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '');
+  const source = (await readFile(new URL('benchmark.js', assets), 'utf8')).replace(/^import .*;\n/gm, '');
   const { comparisonDifferences, parseLengths } = await import('data:text/javascript;base64,' + Buffer.from('const t = key => key;\n' + source).toString('base64'));
   assert.deepEqual(parseLengths('1k, 8K,1m'), [1024,8192,1048576]);
   assert.throws(() => parseLengths('1k,0'), /positive/);
@@ -281,7 +283,7 @@ test('benchmark comparisons expose outdated, incomplete and mismatched measureme
 });
 
 test('model load sends explicit spec overrides and inherits recipe defaults', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const fields = Object.fromEntries(['context-length', 'gpu-budget', 'vision-placement', 'host-budget', 'disk-budget', 'weight-map', 'disk-expert-slots', 'kv-type', 'max-num-seqs',
     'max-num-batched-tokens', 'load-target', 'load-id', 'served-model-name', 'extra-options'].map(id => [id, {value: ''}]));
   const specInputs = {mtp_prompt_lookup: {value: ''}, mtp_tool_draft: {value: ''}, dflash_block: {value: ''}};
@@ -322,7 +324,7 @@ test('model load sends explicit spec overrides and inherits recipe defaults', as
 });
 
 test('adjusting a failed batch edits the failed and skipped requests in submission order', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const batch = [
     {model: '/large', id: null, target: 'gpu', options: []},
     {model: '/small', id: 'helper', target: 'gpu', options: ['--max-model-len', '32768']},
@@ -349,7 +351,7 @@ test('adjusting a failed batch edits the failed and skipped requests in submissi
 });
 
 test('restoring a load puts the primary API name in the form and preserves additional aliases', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const fields = {};
   const card = {source: 'path', fields, specInputs: {}};
   const context = vm.createContext({addLoadCard: () => card, updateTargetSettings() {}, loadKey: () => '/models/qwen', parseOptions});
@@ -367,7 +369,7 @@ test('restoring a load puts the primary API name in the form and preserves addit
 });
 
 test('batch retry distinguishes implicit service names sharing the same checkpoint', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('function pendingBatchLoads('), app.indexOf('function restoreBatchCard(')), context);
   const item = {model: '/small', target: 'gpu', options: ['--served-model-name=helper=2', '--served-model-name', 'second-alias']};
@@ -385,7 +387,7 @@ test('batch retry distinguishes implicit service names sharing the same checkpoi
 });
 
 test('reset clears the selected override and restores the saved settings of the default recipe', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const fields = {'load-recipe': {value: 'ink:dspark'}, 'load-model': {value: 'Inkling'},
     'spec-method': {selectedOptions: [{dataset: {recipe: 'ink:none'}}]}, 'vision-head': {selectedOptions: []},
     'load-precision': {}, 'load-target': {value: 'gpu'}, 'context-length': {value: '4096'}};
@@ -408,7 +410,7 @@ test('reset clears the selected override and restores the saved settings of the 
 });
 
 test('model library lists recommended presets first and includes explicit KV cache alternatives', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('function modelChoices('), app.indexOf('function presetSelect(')), context);
   const groups = context.modelChoices([
@@ -428,7 +430,7 @@ test('model library lists recommended presets first and includes explicit KV cac
 });
 
 test('local library lists installed draft and vision choices even without a matching recommended preset', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('function modelChoices('), app.indexOf('function presetSelect(')), context);
   const q4 = {model: 'Inkling', model_id: 'ink', variant: 'q4', id: 'ink:q4-none', loadable: true};
@@ -440,7 +442,7 @@ test('local library lists installed draft and vision choices even without a matc
 });
 
 test('v3 preset selection recommends by memory and allows an explicit manual choice', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const context = vm.createContext({manualPreset: '@manual', t: key => key,
     Option: class { constructor(label, value) { this.value = value; } }});
   vm.runInContext(app.slice(app.indexOf('function presetSelect('), app.indexOf('function precisionRows(')), context);
@@ -462,7 +464,7 @@ test('v3 preset selection recommends by memory and allows an explicit manual cho
 });
 
 test('library and loader group models by family across architectures', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const context = vm.createContext({recipeTypes: {glm: 'GLM'}, t: text => text});
   vm.runInContext(app.slice(app.indexOf('function groupRecipes('), app.indexOf('function presetSelect(')), context);
   const rows = [{id: 'flash', family: 'Qwen', type: 'qwen38fn'}, {id: 'glm', type: 'glm'},
@@ -473,7 +475,7 @@ test('library and loader group models by family across architectures', async () 
 });
 
 test('inheriting a preset and explicitly choosing its draft method remain distinct', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const rows = ['none', 'dflash2', 'mtp-adaptive'].map(spec => ({id: 'test:' + spec, model_id: 'test', variant: 'q3', precision: 'Q3', spec}));
   rows[2].preset = 'fast';
   rows.push({id: 'test:q4-dflash', model_id: 'test', variant: 'q4', precision: 'Q4', spec: 'dflash2', preset: 'q4-dflash'},
@@ -543,7 +545,7 @@ test('inheriting a preset and explicitly choosing its draft method remain distin
 });
 
 test('vision selection follows the draft and the resolved recipe is the load key', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const base = {id: 'b/ink:dspark', vision_head: 'none', vision_heads: {BF16: {}}};
   const plain = {...base, id: 'b/ink:plain'};
   const rows = [base, plain, ...[base, plain].map(row =>
@@ -575,7 +577,7 @@ test('vision selection follows the draft and the resolved recipe is the load key
 });
 
 test('missing recipe files prompt before a batch load and download the selected configuration', async () => {
-  const app = await readFile(new URL('../src/snowllm/daemon/static/app.js', import.meta.url), 'utf8');
+  const app = await readFile(new URL('app.js', assets), 'utf8');
   const row = {id: 'b/example:mtp:vision=bf16', loadable: false, servable: true};
   const batch = {models: [{model: '/local/checkpoint'}, {model: row.id, options: ['--num-spec', '3']}]};
   const requests = [];
