@@ -1,2 +1,3 @@
+recursive-include src/snowllm_common *.py
 recursive-include recipes-v3 *.json
 include benchmarks/data/pg19_context_bench.txt

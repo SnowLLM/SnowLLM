@@ -6,7 +6,7 @@ import random
 import unittest
 
 spec = importlib.util.spec_from_file_location(
-    'dspark_schedule', Path(__file__).parents[1] / 'snowllm/engine/dspark_schedule.py')
+    'dspark_schedule', Path(__file__).parents[1] / 'src/snowllm/engine/dspark_schedule.py')
 schedule = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(schedule)
 

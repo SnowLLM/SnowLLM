@@ -19,7 +19,7 @@ import _harness
 
 from snowllm.hub import download
 from snowllm.hub import recipes  # noqa: E402
-from snowllm._capi import SnowLLMError  # noqa: E402
+from snowllm.errors import SnowLLMError  # noqa: E402
 
 check = _harness.Checks(69)
 
@@ -198,7 +198,7 @@ def main() -> int:
                     caught = str(e)
             check("invalid or repeated Content-Range cannot publish an unchecked file",
                   "Content-Range" in caught and not path.exists(), repr(header))
-            download.forget(blob, CHUNK)
+            download._Part(blob, CHUNK).discard()
 
         Handler.ignore_range = True
         try:
@@ -432,10 +432,10 @@ def main() -> int:
         check("a half-finished file counts the bytes it holds", 0 < got < half.size, str(got))
         check("and reads the same before and after a plan is drawn",
               download.held(half, CHUNK) == got)
-        download.forget(half, CHUNK)
-        check("forgetting one drops its partial as well as the file",
-              download.held(half, CHUNK) == 0
-              and not (five / ("big.gguf" + download.PART_SUFFIX)).exists())
+        partial = download._Part(half, CHUNK)
+        partial.discard()
+        check("discarding a partial removes its data and progress",
+              download.held(half, CHUNK) == 0 and not partial.path.exists() and not partial.marks.exists())
 
         fetched = recipes.manifest(first, first.path(root))["bytes"]
         wider = recipes.Recipe(dict(
@@ -443,8 +443,8 @@ def main() -> int:
             sources=[{"repo": SIDE_REPO, "include": ["preprocessor_config.json"]}]))
         check("a directory fetched before its recipe grew a source is short, not finished",
               recipes.shortfall(wider, first.path(root)) == (1 << 20))
-        check("and the listing calls it incomplete rather than downloaded",
-              recipes._on_disk(wider, root) == recipes.INCOMPLETE, recipes._on_disk(wider, root))
+        _, state = recipes.installation(wider, root)
+        check("and the listing calls it incomplete rather than downloaded", state == recipes.INCOMPLETE, state)
         check("a byte count that merely drifted is not a missing file",
               recipes.shortfall(recipes.Recipe(dict(first.raw, bytes=fetched + 775)),
                                 first.path(root)) == 0)

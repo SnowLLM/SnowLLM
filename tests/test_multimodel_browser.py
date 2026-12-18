@@ -42,7 +42,7 @@ async def main():
     done = threading.Event()
     sent = []
     app = FastAPI()
-    assets = Path(__file__).resolve().parents[1] / 'snowllm' / 'daemon' / 'static'
+    assets = Path(__file__).resolve().parents[1] / 'src' / 'snowllm' / 'daemon' / 'static'
     app.mount('/ui', StaticFiles(directory=assets))
 
     @app.get('/')

@@ -485,7 +485,7 @@ class HTTPClientTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as folder:
                 fast.save_pretrained(folder)
                 outputs = []
-                for entry in ['benchmarks/bench_context.py', 'snowllm/benchmark/context.py']:
+                for entry in ['benchmarks/bench_context.py', 'src/snowllm/benchmark/context.py']:
                     output = Path(folder)/('legacy.json' if entry.startswith('benchmarks/') else 'package.json')
                     arguments = [entry, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
                                  '--model', 'model', '--tokenizer', folder, '--isl', '128,192',

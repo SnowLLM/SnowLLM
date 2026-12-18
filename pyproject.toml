@@ -43,12 +43,12 @@ Issues = "https://github.com/SnowLLM/SnowLLM/issues"
 
 
 [tool.setuptools.dynamic]
-version = { attr = "snowllm._version.__version__" }
+version = { attr = "snowllm_common._version.__version__" }
 readme = { file = ["README.md", "CHANGELOG.md"], content-type = "text/markdown" }
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["snowllm*"]
+where = ["src"]
+include = ["snowllm", "snowllm.*"]
 
 [tool.setuptools.cmdclass]
 build_py = "snowllm._build.BundleRecipes"

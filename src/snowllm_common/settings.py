@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+
+def default_config_path() -> Path:
+    if custom := os.environ.get("SNOWLLM_CONFIG"):
+        return Path(custom).expanduser().resolve()
+    legacy = Path.home() / ".config" / "snowllm" / "config.json"
+    if sys.platform == "win32":
+        roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        current = roaming / "SnowLLM" / "config.json"
+        # Existing Windows daemon installations keep their saved configuration.
+        return legacy if legacy.is_file() and not current.exists() else current
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "snowllm" / "config.json"
+
+
+def read_config(path: Path | None = None) -> dict:
+    path = (path or default_config_path()).expanduser().resolve()
+    if not path.exists():
+        return {}
+    try:
+        values = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON configuration at {path}: {exc}") from exc
+    if not isinstance(values, dict):
+        raise ValueError(f"configuration at {path} must be a JSON object")
+    if "models_dir" in values and (not isinstance(values["models_dir"], str) or not values["models_dir"].strip()):
+        raise ValueError(f"models_dir in {path} must be a non-empty string")
+    if "models_dirs" in values:
+        if not isinstance(values['models_dirs'], list):
+            raise ValueError(f'models_dirs in {path} must be a list of paths')
+        _model_paths(values['models_dirs'], 'models_dirs')
+    url = values.get('recipes_url')
+    if url is not None and (not isinstance(url, str) or not url.strip()):
+        raise ValueError(f"recipes_url in {path} must be a non-empty string or null")
+    return values
+
+
+def _model_paths(value, name):
+    paths = [value] if isinstance(value, (str, os.PathLike)) else value
+    if not isinstance(paths, (list, tuple)) or not paths or any(
+            not isinstance(item, (str, os.PathLike)) or not str(item).strip() for item in paths):
+        raise ValueError(f'{name} must be a non-empty list of non-empty paths')
+    return [os.fspath(item) for item in paths]
+
+
+def normalize_model_directories(value, base: Path | None = None) -> list[Path]:
+    result, seen = [], set()
+    for item in _model_paths(value, 'model directories'):
+        directory = Path(item).expanduser()
+        if base is not None and not directory.is_absolute():
+            directory = base / directory
+        directory = directory.resolve()
+        identity = os.path.normcase(str(directory))
+        if identity not in seen:
+            result.append(directory)
+            seen.add(identity)
+    return result
+
+
+def models_directories(path: Path | None = None, values: dict | None = None,
+                       override: str | list[str] | None = None) -> tuple[list[Path], str]:
+    path = (path or default_config_path()).expanduser().resolve()
+    values = read_config(path) if values is None else values
+    if override is not None and override != '':
+        raw, source = override, "command-line"
+    elif environment := os.environ.get("SNOWLLM_MODEL_DIRS"):
+        try:
+            raw = json.loads(environment)
+        except ValueError as exc:
+            raise ValueError('SNOWLLM_MODEL_DIRS must be a JSON array of paths') from exc
+        if not isinstance(raw, list):
+            raise ValueError('SNOWLLM_MODEL_DIRS must be a JSON array of paths')
+        _model_paths(raw, 'SNOWLLM_MODEL_DIRS')
+        source = 'environment'
+    elif environment := os.environ.get("SNOWLLM_MODELS"):
+        raw, source = environment, "environment"
+    elif values.get('models_dirs') is not None:
+        raw, source = values['models_dirs'], 'config'
+    elif values.get("models_dir"):
+        raw, source = values["models_dir"], "config"
+    else:
+        raw, source = "~/models", "default"
+    return normalize_model_directories(raw, path.parent if source == 'config' else None), source
+
+
+def atomic_write(path: Path, text: str, *, sync=False):
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(text)
+            if sync:
+                stream.flush()
+                os.fsync(stream.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def write_config(path: Path, values: dict) -> None:
+    path = path.expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, json.dumps(values, ensure_ascii=False, indent=2) + "\n", sync=True)
+
+
+DEFAULT_RECIPES_URL = "https://snowllm.dev/recipe-v3.json"
+
+
+def configured_value(key: str, environment: str, default=None, path: Path | None = None,
+                     values: dict | None = None, override: str | None = None,
+                     filesystem: bool = False) -> tuple[str | None, str]:
+    path = (path or default_config_path()).expanduser().resolve()
+    values = read_config(path) if values is None else values
+    if override:
+        raw, source = override, "command-line"
+    elif raw := os.environ.get(environment):
+        source = "environment"
+    elif raw := values.get(key):
+        source = "config"
+    else:
+        raw, source = default, "default"
+    if raw and (filesystem or (key == "recipes_url" and not raw.startswith(("http://", "https://")))):
+        resolved = Path(raw).expanduser()
+        if source == "config" and not resolved.is_absolute():
+            resolved = path.parent / resolved
+        raw = str(resolved.resolve())
+    return raw, source
+
+
+def recipes_source(path=None, values=None, override=None):
+    url, source = configured_value("recipes_url", "SNOWLLM_RECIPES_URL", DEFAULT_RECIPES_URL,
+                                   path, values, override)
+    if source == "config" and url in ("https://snowllm.dev/recipe.json", "https://snowllm.dev/recipe-v2.json"):
+        url = DEFAULT_RECIPES_URL
+    return url, source

@@ -332,6 +332,14 @@ class RecipeCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.defaults, {'max_gpu_mem_util': .95})
         self.assertEqual(raw['defaults'], {'gpu_memory_utilization': .95})
 
+    def test_runtime_validates_placement_before_loading(self):
+        with self.assertRaisesRegex(SnowLLMError, 'max-gpu-mem'):
+            recipes.Recipe(recipe(defaults={'max_gpu_mem_util': 2}))
+        with self.assertRaisesRegex(SnowLLMError, 'device-map'):
+            recipes.Recipe(recipe(defaults={'device_map': 'unknown=gpu'}))
+        self.assertEqual(recipes.Recipe(recipe(defaults={'host_offload': '1GiB'})).defaults,
+                         {'host_offload': 1 << 30})
+
     def test_conflicting_memory_limits_are_rejected(self):
         with self.assertRaisesRegex(SnowLLMError, 'conflicting'):
             recipes.Recipe(recipe(defaults={'gpu_memory_utilization': .9, 'max_gpu_mem_util': .95}))

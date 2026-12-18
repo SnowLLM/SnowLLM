@@ -49,7 +49,9 @@ def check(wheel, root=None):
                     allowed = False
             if not allowed:
                 raise ValueError(f'unexpected public wheel entry: {name}')
-            if root and name.endswith('.py') and not (root / name).is_file():
+            if root and name.endswith('.py') and not any(
+                    (root / 'src' / package / path.relative_to('snowllm')).is_file()
+                    for package in ('snowllm', 'snowllm_common')):
                 raise ValueError(f'wheel module is absent from source: {name}')
             blob = archive.read(name)
             for category, pattern in SENSITIVE.items():

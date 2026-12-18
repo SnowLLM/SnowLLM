@@ -60,7 +60,7 @@ run_logged() {
     shift
     exec {log_fd}> >(tee "$file")
     log_pid=$!
-    PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "${RUN[@]}" "$@" >&"$log_fd" 2>&1 &
+    PYTHONPATH="$ROOT/src:$ROOT${PYTHONPATH:+:$PYTHONPATH}" "${RUN[@]}" "$@" >&"$log_fd" 2>&1 &
     ACTIVE_JOB=$!
     wait "$ACTIVE_JOB"; rc=$?
     ACTIVE_JOB=""

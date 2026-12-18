@@ -10,16 +10,18 @@ on:
       - package-lock.json
       - recipes/**
       - recipes-v3/**
-      - snowllm/hub/model_recipes.py
+      - src/snowllm_common/hub/model_recipes.py
       - benchmarks/runs/*.json
       - benchmarks/runs/*.json.outdated
       - install.sh
       - CHANGELOG.md
       - README.md
       - pyproject.toml
-      - snowllm/hub/recipes.py
-      - snowllm/config.py
-      - snowllm/_version.py
+      - src/snowllm_common/hub/recipes.py
+      - src/snowllm_common/hub/recipe_cli.py
+      - src/snowllm/config.py
+      - src/snowllm_common/settings.py
+      - src/snowllm_common/_version.py
       - scripts/build-sitemap.py
       - scripts/check-site.py
       - scripts/build-recipes.py
@@ -67,7 +69,7 @@ jobs:
       - name: Recipe compatibility with published clients
         run: |
           python -m pip install 'httpx>=0.27,<1'
-          python -m unittest discover -s tests -p test_recipe_compatibility.py
+          PYTHONPATH=src python -m unittest discover -s tests -p test_recipe_compatibility.py
           for version in 0.3.13 0.3.27 0.4.0 0.4.1 0.4.2; do
             python -m pip download --no-deps --only-binary=:all: -d "$RUNNER_TEMP/recipe-clients" "snowllm==$version"
           done

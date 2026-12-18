@@ -177,6 +177,21 @@ class ModelDirectoryLookupTests(unittest.TestCase):
         self.assertFalse(is_gguf(dest))
         self.assertTrue(recipes.loadable(dest))
 
+    def test_native_linked_snapshot_is_read_only(self):
+        dest = self.roots[0]
+        (dest / 'config.json').write_text('{}')
+        blob = self.root / 'blob'
+        blob.touch()
+        index = self.root / 'index'
+        index.write_text(json.dumps({'weight_map': {'a': 'part.safetensors'}}))
+        (dest / 'model.safetensors.index.json').symlink_to(index)
+        (dest / 'part.safetensors').symlink_to(blob)
+        self.assertTrue(recipes.loadable(dest))
+        with self.assertRaises(recipes.SnowLLMError):
+            recipes.under(dest, 'part.safetensors')
+        index.write_text(json.dumps({'weight_map': {'a': '../blob'}}))
+        self.assertFalse(recipes.loadable(dest))
+
     def test_missing_safetensors_shard_does_not_shadow_complete_copy(self):
         recipe = recipes.Recipe({**self.recipe.raw, 'include': ['*.safetensors', 'config.json']})
         shard_map = {'weight_map': {'a': 'part1.safetensors', 'b': 'part2.safetensors'}}

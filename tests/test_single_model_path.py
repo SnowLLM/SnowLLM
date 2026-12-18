@@ -34,7 +34,7 @@ class FakeEngine:
 
 def async_engine_class():
     package = ModuleType("snowllm.engine")
-    package.__path__ = [str(Path(__file__).resolve().parents[1] / "snowllm" / "engine")]
+    package.__path__ = [str(Path(__file__).resolve().parents[1] / "src" / "snowllm" / "engine")]
     package.Engine = FakeEngine
     package.EngineStats = package.Request = package.SamplingParams = SimpleNamespace
     path = Path(package.__path__[0]) / "async_engine.py"

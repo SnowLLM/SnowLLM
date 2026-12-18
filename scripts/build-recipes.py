@@ -10,7 +10,7 @@ import urllib.request
 from datetime import date
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 from snowllm.hub.model_recipes import draft_specs, expand, variant_specs
 from snowllm.hub.recipes import RECIPE_TYPES, SCHEMA, SETTABLE, _catalogue, recipe_rank, version as parts
 
@@ -19,7 +19,7 @@ OUT = ROOT / "web" / "recipe-v2.json"
 UNVERSIONED_CLIENT = "0.3.13"
 ENDPOINT = "https://huggingface.co"
 VERSION = re.search(r'__version__ = "([^"]+)"',
-                    (ROOT / "snowllm/_version.py").read_text()).group(1)
+                    (ROOT / "src/snowllm_common/_version.py").read_text()).group(1)
 
 
 # These field sets are wire contracts for clients already on PyPI.
@@ -248,7 +248,7 @@ def rank(r: dict) -> tuple:
 
 def updated() -> str:
     try:
-        stamp = subprocess.run(["git", "log", "-1", "--format=%cs", "--", "recipes", "scripts/build-recipes.py", "snowllm/hub/recipes.py"],
+        stamp = subprocess.run(["git", "log", "-1", "--format=%cs", "--", "recipes", "scripts/build-recipes.py", "src/snowllm_common/hub/recipes.py"],
                                cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         stamp = ""

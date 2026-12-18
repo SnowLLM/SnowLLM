@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 
-SOURCE = Path(__file__).resolve().parents[1] / "snowllm/ops/miopen.py"
+SOURCE = Path(__file__).resolve().parents[1] / "src/snowllm/ops/miopen.py"
 
 
 class MIOpenLoaderTests(unittest.TestCase):

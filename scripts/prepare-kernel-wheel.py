@@ -35,7 +35,7 @@ def prepare(public_wheel, kernel_dist, stage, root):
         raise ValueError(f'expected one compatible snowllm-kernels=={pin.version} wheel in '
                          f'{kernel_dist}, found {len(candidates)}; '
                          'set SNOWLLM_KERNELS_DIST to the verified release directory')
-    tree = ast.parse((root / 'snowllm/_capi.py').read_text())
+    tree = ast.parse((root / 'src/snowllm/_capi.py').read_text())
     abi, = [node.value.value for node in tree.body if isinstance(node, ast.Assign)
             and isinstance(node.value, ast.Constant) and type(node.value.value) is int
             and any(isinstance(target, ast.Name) and target.id == 'ABI_VERSION'

@@ -12,7 +12,7 @@ import sys
 import torch
 from safetensors import safe_open
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
 from snowllm.checkpoint.gguf.names import LAYER, PAIRED  # noqa: E402
 

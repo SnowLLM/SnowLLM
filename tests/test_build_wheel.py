@@ -26,8 +26,8 @@ class KernelWheelSelectionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.root = self.base / 'SnowLLM'
-        (self.root / 'snowllm').mkdir(parents=True)
-        (self.root / 'snowllm/_capi.py').write_text('ABI_VERSION = 7\nABI_VERSION = _check_abi()\n')
+        (self.root / 'src/snowllm').mkdir(parents=True)
+        (self.root / 'src/snowllm/_capi.py').write_text('ABI_VERSION = 7\nABI_VERSION = _check_abi()\n')
         checker = self.base / 'SnowLLM-Kernels/scripts/check-wheel.py'
         checker.parent.mkdir(parents=True)
         checker.write_text('')
@@ -101,8 +101,10 @@ class PublicWheelInputTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / 'snowllm').mkdir()
-        (self.root / 'snowllm/__init__.py').write_text('VALUE = 1\n')
+        (self.root / 'src/snowllm').mkdir(parents=True)
+        (self.root / 'src/snowllm/__init__.py').write_text('VALUE = 1\n')
+        (self.root / 'src/snowllm_common').mkdir()
+        (self.root / 'src/snowllm_common/common.py').write_text('VALUE = 3\n')
         (self.root / 'recipes-v3').mkdir()
         (self.root / 'recipes-v3/example.json').write_text('{"id": "example", "repo": "a/b"}\n')
         (self.root / 'MANIFEST.in').write_text('recursive-include recipes-v3 *.json\n')
@@ -116,7 +118,7 @@ class PublicWheelInputTests(unittest.TestCase):
             '[build-system]\nrequires = ["setuptools>=64"]\nbuild-backend = "setuptools.build_meta"\n'
             '[project]\nname = "snowllm"\nversion = "1.0.0"\ndynamic = ["readme"]\n'
             '[tool.setuptools.dynamic]\nreadme = {file = ["README.md", "CHANGELOG.md"], content-type = "text/markdown"}\n'
-            '[tool.setuptools.packages.find]\ninclude = ["snowllm*"]\n')
+            '[tool.setuptools.packages.find]\nwhere = ["src"]\ninclude = ["snowllm", "snowllm.*"]\n')
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
         subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True)
         subprocess.run(['git', '-C', str(self.root), '-c', 'user.name=Test',
@@ -129,22 +131,28 @@ class PublicWheelInputTests(unittest.TestCase):
                               capture_output=True, text=True)
 
     def test_untracked_package_module_blocks_build(self):
-        (self.root / 'snowllm/private_experiment.py').write_text('VALUE = 2\n')
+        (self.root / 'src/snowllm/private_experiment.py').write_text('VALUE = 2\n')
         result = self.build()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('uncommitted changes or untracked files', result.stderr)
         self.assertFalse((self.root / 'dist').exists())
 
+    def test_modified_shared_module_blocks_build(self):
+        (self.root / 'src/snowllm_common/common.py').write_text('VALUE = 4\n')
+        result = self.build()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('uncommitted changes or untracked files', result.stderr)
+
     def test_modified_tracked_package_blocks_build(self):
-        (self.root / 'snowllm/__init__.py').write_text('VALUE = 2\n')
+        (self.root / 'src/snowllm/__init__.py').write_text('VALUE = 2\n')
         result = self.build()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('uncommitted changes or untracked files', result.stderr)
         self.assertFalse((self.root / 'dist').exists())
 
     def test_ignored_package_module_also_blocks_build(self):
-        (self.root / '.git/info/exclude').write_text('snowllm/private_experiment.py\n')
-        (self.root / 'snowllm/private_experiment.py').write_text('VALUE = 2\n')
+        (self.root / '.git/info/exclude').write_text('src/snowllm/private_experiment.py\n')
+        (self.root / 'src/snowllm/private_experiment.py').write_text('VALUE = 2\n')
         result = self.build()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('uncommitted changes or untracked files', result.stderr)
@@ -152,8 +160,8 @@ class PublicWheelInputTests(unittest.TestCase):
 
     def test_clean_checkout_builds_public_wheel(self):
         (self.root / '.git/info/exclude').write_text('__pycache__/\n*.pyc\n')
-        (self.root / 'snowllm/__pycache__').mkdir()
-        (self.root / 'snowllm/__pycache__/cache.pyc').write_bytes(b'ignored')
+        (self.root / 'src/snowllm/__pycache__').mkdir()
+        (self.root / 'src/snowllm/__pycache__/cache.pyc').write_bytes(b'ignored')
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         wheel, = (self.root / 'dist').glob('snowllm-*.whl')
@@ -245,7 +253,7 @@ class BundledRecipeWheelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / 'source'
-            shutil.copytree(ROOT / 'snowllm', source / 'snowllm',
+            shutil.copytree(ROOT / 'src', source / 'src',
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
             shutil.copytree(ROOT / 'recipes-v3', source / 'recipes-v3')
             (source / 'benchmarks/data').mkdir(parents=True)
@@ -268,6 +276,12 @@ class BundledRecipeWheelTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     wheel, = wheels.glob('snowllm-*.whl')
                     with zipfile.ZipFile(wheel) as archive:
+                        common = source / 'src/snowllm_common'
+                        for path in common.rglob('*.py'):
+                            name = path.relative_to(common).as_posix()
+                            self.assertEqual(archive.read(f'snowllm/{name}'), path.read_bytes(), name)
+                        self.assertFalse(any(name.startswith(('snowllm_sandbox/', 'snowllm_common/'))
+                                             for name in archive.namelist()))
                         actual = {Path(name).name: json.loads(archive.read(name)) for name in archive.namelist()
                                   if name.startswith('snowllm/hub/bundle/') and name.endswith('.json')}
                         self.assertEqual(actual, expected)

@@ -15,7 +15,7 @@ CONTENT_INPUTS = {
     "docs/zh/development/changelog.html": ("CHANGELOG.md",),
     "index.html": ("web/locales", "web/install-ui.js", "web/install-releases.js"),
     "recipe/index.html": ("web/locales", "recipes/*.json", "scripts/build-recipes.py",
-                          "snowllm/_version.py", "snowllm/hub/recipes.py", "web/site.js"),
+                          "src/snowllm_common/_version.py", "src/snowllm_common/hub/recipes.py", "web/site.js"),
     "benchmark/index.html": ("web/locales", "benchmarks/runs/*.json", "benchmarks/runs/*.json.outdated",
                              "scripts/build-benchmarks.py", "web/site.js"),
 }

@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 V3_CLIENTS = ('0.4.0', '0.4.1', '0.4.2')
 CLIENTS = ('0.3.13', '0.3.27', *V3_CLIENTS)
 PROBE = '''

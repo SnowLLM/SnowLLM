@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import unittest
 
-path = Path(__file__).resolve().parents[1] / 'snowllm/engine/mtp_tool.py'
+path = Path(__file__).resolve().parents[1] / 'src/snowllm/engine/mtp_tool.py'
 spec = importlib.util.spec_from_file_location('mtp_tool', path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

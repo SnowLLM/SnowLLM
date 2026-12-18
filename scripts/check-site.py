@@ -14,11 +14,11 @@ PYPROJECT = (ROOT / "pyproject.toml").read_text()
 PAGE = (ROOT / "web" / "index.html").read_text() + (ROOT / "web" / "install-ui.js").read_text()
 RECIPE_PAGE = (ROOT / "web" / "recipe" / "index.html").read_text()
 BENCHMARK_PAGE = (ROOT / "web" / "benchmark" / "index.html").read_text()
-RECIPES = (ROOT / "snowllm" / "hub" / "recipes.py").read_text()
-CONFIG = (ROOT / "snowllm" / "config.py").read_text()
+RECIPES = (ROOT / "src" / "snowllm_common" / "hub" / "recipes.py").read_text()
+CONFIG = (ROOT / "src" / "snowllm_common" / "settings.py").read_text()
 BUILDER = (ROOT / "scripts" / "build-recipes.py").read_text()
 VERSION = re.search(r'__version__ = "([^"]+)"',
-                    (ROOT / "snowllm" / "_version.py").read_text()).group(1)
+                    (ROOT / "src" / "snowllm_common" / "_version.py").read_text()).group(1)
 SOURCE = ROOT / "recipes"
 
 problems = []
@@ -149,15 +149,15 @@ def check_catalogue() -> None:
 
     builder = runpy.run_path(str(ROOT / "scripts" / "build-recipes.py"))
     ours = builder["SCHEMA"]
-    theirs = need(r"^SCHEMA = (\d+)$", RECIPES, "SCHEMA in snowllm/hub/recipes.py")
+    theirs = need(r"^SCHEMA = (\d+)$", RECIPES, "SCHEMA in src/snowllm_common/hub/recipes.py")
     if theirs and ours != int(theirs.group(1)):
         problems.append(f"build-recipes.py writes schema {ours}, "
-                        f"snowllm/hub/recipes.py reads schema {theirs.group(1)}")
+                        f"src/snowllm_common/hub/recipes.py reads schema {theirs.group(1)}")
 
     need(r'^CATALOGUE_URL = DEFAULT_RECIPES_URL$', RECIPES,
-         "CATALOGUE_URL alias in snowllm/hub/recipes.py")
+         "CATALOGUE_URL alias in src/snowllm_common/hub/recipes.py")
     url = need(r'^DEFAULT_RECIPES_URL = "https://([^/]+)/([^"]+)"$', CONFIG,
-               "DEFAULT_RECIPES_URL in snowllm/config.py")
+               "DEFAULT_RECIPES_URL in src/snowllm_common/settings.py")
     out = need(r'OUT\.with_name\("([^"]+)"\)', BUILDER, "OUT in scripts/build-recipes.py")
     if url:
         domain = (ROOT / "web" / "CNAME").read_text().strip()
@@ -197,9 +197,11 @@ def check_flags() -> None:
                 if line.startswith("| `"):
                     named.extend(re.findall(r"--[a-z][a-z0-9-]*|[A-Z][A-Z0-9_]+", line.split("|")[1]))
     hay = "".join((ROOT / f).read_text(errors="replace")
-                  for f in ("snowllm/auth.py", "snowllm/cli.py", "snowllm/daemon/cli.py",
-                            "snowllm/config.py", "snowllm/telemetry.py", "snowllm/updates.py",
-                            "snowllm/hub/recipes.py", "snowllm/ops/_common.py", "install.sh"))
+                  for f in ("src/snowllm_common/access.py", "src/snowllm/auth.py", "src/snowllm/cli.py",
+                            "src/snowllm_common/control.py", "src/snowllm/daemon/cli.py", "src/snowllm/config.py",
+                            "src/snowllm_common/settings.py", "src/snowllm/telemetry.py", "src/snowllm_common/usage.py",
+                            "src/snowllm/updates.py", "src/snowllm_common/hub/recipes.py", "src/snowllm_common/hub/recipe_cli.py",
+                            "src/snowllm/ops/_common.py", "install.sh"))
     for cell in named:
         for token in cell.split():
             if token.startswith("--") and not any(f"{q}{token}{q}" in hay for q in ('"', "'")):
@@ -281,4 +283,4 @@ if problems:
     sys.exit(f"\ncheck-site.py: {len(problems)} disagreement(s) between web/ and the tree")
 
 print("check-site.py: web/ agrees with install.sh, pyproject.toml, README.md, recipes/ and "
-      "snowllm/hub/recipes.py")
+      "src/snowllm_common/hub/recipes.py")
