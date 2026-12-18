@@ -35,6 +35,7 @@ if args == ['--version']:
     sys.exit(0)
 assert 'HF_TOKEN' not in os.environ and 'SNOWLLM_ADMIN_API_KEY' not in os.environ
 if args[0] not in ('webui', 'direct'):
+    assert sys.stdin.buffer.read(1) == b''
     root = Path(json.loads(os.environ['SNOWLLM_MODEL_DIRS'])[0])
     assert (root / 'visible').read_text() == 'approved'
     try:

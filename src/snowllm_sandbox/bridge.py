@@ -189,7 +189,10 @@ def child():
         handles = list(map(int, os.environ['SNOWLLM_DESKTOP_HANDLES'].split(',')))
         info = subprocess.STARTUPINFO(lpAttributeList={'handle_list': handles})
     proc = subprocess.Popen([sys.executable, '-I', '-u', '-m', 'snowllm.cli', *sys.argv[3:]],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, startupinfo=info)
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, startupinfo=info)
+    # AppContainer can deny access to NUL. A closed pipe gives the child EOF.
+    proc.stdin.close()
+
     def listen():
         try:
             bridge.read()
