@@ -5,7 +5,7 @@ import re
 from ...common import SnowLLMError
 from ...model_files import visible
 
-SIDECARS = ("mmproj", "mtp-", "dspark-")
+SIDECARS = ("mmproj", "mtp-", "dspark-", "dflash-", "dflash2-")
 MAX_GGUF_PARTS = 256
 
 
@@ -26,7 +26,7 @@ def unsharded_name(name: str) -> str:
     return name
 
 
-def split_parts(path: pathlib.Path) -> list[pathlib.Path]:
+def part_paths(path):
     byte_range = _RANGE_RE.match(path.name)
     m = byte_range or _SPLIT_RE.match(path.name)
     if not m:
@@ -40,9 +40,17 @@ def split_parts(path: pathlib.Path) -> list[pathlib.Path]:
     for i in range(1, total + 1):
         number = f"{i:0{width}d}"
         part = path.with_name(path.name[:m.start("no")] + number + path.name[m.end("no"):])
+        parts.append(part)
+    return parts
+
+
+def split_parts(path: pathlib.Path) -> list[pathlib.Path]:
+    if part_number(path.name) is None:
+        return [path]
+    parts = part_paths(path)
+    for part in parts:
         if not visible(part) or not part.is_file():
             raise SnowLLMError(f"{path.name}: missing GGUF part {part.name}")
-        parts.append(part)
     return parts
 
 

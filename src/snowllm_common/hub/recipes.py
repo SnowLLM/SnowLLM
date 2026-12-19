@@ -36,7 +36,7 @@ SCHEMA = 3
 MANIFEST = "snowllm-recipe.json"
 _PROFILE_DIR = ".snowllm-recipes"
 SETTABLE = (
-    "num_spec", "mtp_head_shortlist", "mtp_adaptive", "mtp_prompt_lookup", "mtp_tool_draft",
+    "num_spec", "mtp_head", "mtp_head_shortlist", "mtp_adaptive", "mtp_prompt_lookup", "mtp_tool_draft",
     "max_model_len", "max_num_seqs", "max_num_batched_tokens", "device_map",
     "vision_placement", "dflash_p_min", "dflash", "dflash_block", "dflash_adaptive", "dspark_adaptive", "kv_cache_dtype",
     "max_gpu_mem_util", "max_gpu_mem_gib", "max_host_mem_util", "max_host_mem_gib", "max_disk_mem_gib",
@@ -144,11 +144,12 @@ class Recipe:
         self.defaults = dict(raw.get("defaults") or {})
         if not self.stale:
             self._validate_defaults()
-        self.sources = [Source(raw)] if raw.get("repo") else []
+        self.local_path = pathlib.Path(raw['local_path']).expanduser() if 'local_path' in raw else None
+        self.sources = [Source(raw)] if raw.get("repo") and not self.local_path else []
         self.sources.extend(Source(item) for item in raw.get("sources") or [])
-        if not self.sources and not self.files:
+        if not self.sources and not self.files and not self.local_path:
             raise SnowLLMError(f"recipe {self.id!r} names neither a repo nor any files")
-        self.repo = self.sources[0].repo if self.sources else ""
+        self.repo = self.sources[0].repo if self.sources else ("TBD" if self.local_path else "")
         self.revision = self.sources[0].revision if self.sources else "main"
         if len(relative_parts(self.dir)) != 1:
             raise SnowLLMError(f"recipe {self.id!r} has an unusable dir {self.dir!r}")
@@ -200,8 +201,8 @@ class Recipe:
         return f"needs {self.requires}" if self.stale else SUPPORTED
 
     def path(self, root: pathlib.Path | None = None) -> pathlib.Path:
-        if 'local_path' in self.raw:
-            return pathlib.Path(self.raw['local_path']).expanduser()
+        if self.local_path and not self.sources:
+            return self.local_path
         return (root or models_root()) / self.dir
 
     def offline(self):
@@ -432,14 +433,26 @@ def with_vision(recipe: Recipe, choice: str) -> Recipe:
     new = heads.get(selected, {})
     include = [name for name in raw['include'] if name != old.get('file')]
     sources = list(raw.get('sources', []))
+    local = recipe.id.startswith('local/')
+    if old and raw.get('vision_file') == 'vision/' + old['file']:
+        sources = [s for s in sources if not (s.get('subdir') == 'vision' and s.get('include') == [old['file']])]
     path = 'none'
     included = new.get('file') in include
-    if included:
+    if local and new.get('local_path'):
+        path = new['local_path']
+    elif included:
         path = new['file']
     elif new:
         path = 'vision/' + new['file']
-        sources.append(dict(repo=recipe.repo, revision=recipe.revision, subdir='vision', include=[new['file']]))
-    size = recipe.bytes + (0 if included else new.get('bytes', 0)) - old.get('bytes', 0) if recipe.bytes else 0
+        sources.append(dict(repo=new.get('repo', recipe.repo) if local else recipe.repo,
+                            revision=new.get('revision', recipe.revision) if local else recipe.revision,
+                            subdir='vision', include=[new['file']]))
+    size = recipe.bytes
+    if size or local:
+        if not included and not (local and new.get('local_path')):
+            size += new.get('bytes', 0)
+        if not (local and old.get('local_path')):
+            size -= old.get('bytes', 0)
     return Recipe({**raw, 'id': recipe.id + ':vision=' + selected.lower(),
                    'vision_base': recipe.id, 'vision_head': selected, 'vision_file': path,
                    'include': include, 'sources': sources, 'bytes': size,
@@ -633,6 +646,15 @@ def plan(blobs: list[Blob], dest: pathlib.Path, *, verify: bool = True,
 def pull(recipe: Recipe, dest: pathlib.Path, jobs: int = DEFAULT_JOBS, verify: bool = True,
          force: bool = False, dry_run: bool = False,
          log: Callable[..., None] = print) -> pathlib.Path:
+    if not LAUNCHER and recipe.id.startswith('local/'):
+        from .local_recipes import local_error
+        if error := local_error(recipe):
+            raise SnowLLMError(error)
+        if recipe.local_path:
+            path = recipe.local_path.resolve()
+            target = dest.resolve()
+            if not recipe.sources or target.is_relative_to(path) or path.is_relative_to(target):
+                raise SnowLLMError("cannot download into a local checkpoint")
     if linked(dest):
         raise SnowLLMError(f"Refusing linked model directory: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
@@ -735,20 +757,26 @@ def loadable(path: pathlib.Path, recipe: Recipe | None = None, *, scan=directory
 DOWNLOADED = "downloaded"
 INCOMPLETE = "incomplete"
 NOT_DOWNLOADED = "not downloaded"
+LOCAL_UNAVAILABLE = "local weights unavailable"
 
 
 def local_copy(recipe, root, *, scan=directory_files):
-    if not LAUNCHER and (path := recipe.raw.get('local_path')):
-        from .local_recipes import checkpoint_error
-        path = pathlib.Path(path).expanduser()
-        return path, INCOMPLETE if checkpoint_error(path, recipe) else DOWNLOADED
+    if not LAUNCHER and recipe.id.startswith('local/'):
+        from .local_recipes import local_error
+        if local_error(recipe):
+            return None, LOCAL_UNAVAILABLE
+        if recipe.local_path and not recipe.sources:
+            return recipe.local_path, DOWNLOADED
     partial = None
     explicit = {entry['path'] for entry in recipe.files}
     for directory in models_roots(root):
         here = recipe.path(directory)
         if not visible(here) or not here.is_dir():
             continue
-        if loadable(here, recipe, scan=scan):
+        if recipe.local_path:
+            if not unfetched(recipe, here, scan=scan) and complete(recipe, here, allow_manual=True):
+                return here, DOWNLOADED
+        elif loadable(here, recipe, scan=scan):
             return here, DOWNLOADED
         if partial is None:
             for path in _on_disk_files(here, recipe, include_partial=True, scan=scan):
@@ -761,7 +789,7 @@ def local_copy(recipe, root, *, scan=directory_files):
 
 def installation(recipe, root):
     path, status = local_copy(recipe, root)
-    if 'local_path' in recipe.raw:
+    if recipe.id.startswith('local/'):
         return (path if status == DOWNLOADED else None), status
     if status == DOWNLOADED or (not recipe.files and path is not None and loadable(path)):
         return path, status

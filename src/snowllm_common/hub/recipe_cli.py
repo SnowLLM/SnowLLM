@@ -166,7 +166,7 @@ def main(cmd: str, argv: list[str]) -> int:
 
         recipe = (hub.find(name, recipes, memory_gib=a.recipe_memory) if name else
                   choose(recipes, roots, memory_gib=a.recipe_memory))
-        if local and ('local_path' in recipe.raw or a.dir):
+        if local and (recipe.repo == 'TBD' or a.dir):
             raise SnowLLMError("local checkpoints cannot be downloaded or redirected with --dir")
         dest = pathlib.Path(a.dir).expanduser().resolve() if a.dir else hub.under(root, recipe.dir)
         if not recipe.servable and not a.dry_run:

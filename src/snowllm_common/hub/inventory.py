@@ -27,10 +27,15 @@ def catalogue_rows(book, roots, url, *, bundle, packaged=None, local=False):
     def local_state(recipe):
         path, state = recipes.local_copy(recipe, roots, scan=scan)
         path = path or recipe.path(roots[0])
-        return {'id': recipe.ref, 'path': str(path), 'bytes': recipe.bytes,
+        data = {'id': recipe.ref, 'path': str(recipe.local_path or path), 'bytes': recipe.bytes,
                 'download_path': str(recipe.path(roots[0])),
                 'loadable': state == recipes.DOWNLOADED, 'partial': state == recipes.INCOMPLETE,
                 'downloaded': recipes.complete(recipe, path), 'exists': recipes.visible(path) and path.is_dir()}
+        if local:
+            data.update(repo=recipe.repo, local_unavailable=state == recipes.LOCAL_UNAVAILABLE)
+            if recipe.raw.get('managed_draft'):
+                data['draft_root'] = str(path)
+        return data
 
     rows = []
     for recipe, recipe_type in recipes.catalogue_for_display(book, url, bundle=bundle or local, packaged=packaged):

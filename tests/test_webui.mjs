@@ -708,7 +708,7 @@ test('local presets stay selectable with distinct names on the same weight varia
     {...row, id: 'local/mine:fast', preset: 'fast', recommend_order: 0},
     {...row, id: 'local/mine:q4:mtp', spec: 'mtp'},
   ])[0].choices;
-  assert.deepEqual(Array.from(choices, context.presetName), ['fast', '长上下文 · long']);
+  assert.deepEqual(Array.from(choices, context.presetName), ['fast', '长上下文']);
 });
 
 test('saving a preset preserves explicit options but omits the instance and catalogue selection', async () => {
@@ -722,4 +722,225 @@ test('saving a preset preserves explicit options but omits the instance and cata
     'context-length': {value: '32k'}, 'load-target': {value: 'gpu'}, 'extra-options': {value: ''}};
   const card = {source: 'recipe', fields, specInputs: {mtp_adaptive: {value: 'off'}}};
   assert.deepEqual(Array.from(context.modelLoadRequest(card, true).options), ['--max-model-len', '32k', '--no-mtp-adaptive']);
+});
+
+const resourceURL = 'data:text/javascript;base64,' + (await readFile(new URL('creator-resources.js', assets))).toString('base64');
+const {addHubWeights, hubResources, resourcePool} = await import(resourceURL);
+const weightEditor = (await readFile(new URL('creator-weights.js', assets), 'utf8'))
+  .replace('./creator-resources.js', resourceURL)
+  .replace("import { t } from './i18n.js';", 'const t = key => key;');
+const {suggestRecipeId, weightLabel, weightEditor: createWeights} = await import('data:text/javascript;base64,' + Buffer.from(weightEditor).toString('base64'));
+
+test('creator disambiguates weights with their paths or revisions instead of generated IDs', () => {
+  const model = {sources: {hub: {repo: 'org/demo'}}, variants: {
+    local: {precision: 'Q4', local_path: '/a/model.gguf'},
+    'local-1': {precision: 'Q4', local_path: '/b/model.gguf'},
+    'hf-1': {precision: 'Q4', source: 'hub', revision: 'a'.repeat(40), include: ['model.gguf']},
+    'hf-2': {precision: 'Q4', source: 'hub', revision: 'b'.repeat(40), include: ['model.gguf']},
+  }};
+  assert.equal(weightLabel(model, 'local-1'), 'Q4 · Local weights · /b/model.gguf');
+  assert.equal(weightLabel(model, 'hf-1'), 'Q4 · org/demo · aaaaaaaa · model.gguf');
+  delete model.variants['hf-2'];
+  assert.equal(weightLabel(model, 'hf-1'), 'Q4 · org/demo');
+});
+
+test('HF lookup fills only a blank, editable recipe ID and updates its path preview', () => {
+  const input = new EventTarget();
+  const edits = [];
+  input.addEventListener('input', () => edits.push(input.value));
+  input.value = '  ';
+  suggestRecipeId(input, 'unsloth/gemma-4-E4B-it-GGUF');
+  assert.equal(input.value, 'gemma-4-e4b-it');
+  input.value = 'my-choice';
+  suggestRecipeId(input, 'org/other');
+  assert.equal(input.value, 'my-choice');
+  input.readOnly = true;
+  input.value = '';
+  suggestRecipeId(input, 'org/other');
+  assert.deepEqual(edits, ['gemma-4-e4b-it']);
+  input.readOnly = false;
+  suggestRecipeId(input, 'org/_DeepSeek-V4.1-Flash-1214');
+  assert.equal(input.value, 'deepseek-v4.1-flash-1214');
+});
+
+test('only selected resources become preset options and survive a v3 round trip', () => {
+  const model = {sources: {}, variants: {}, presets: {}}, methods = {};
+  const main = {format: 'GGUF', key: 'hf-1', precision: 'Q4', files: ['model.gguf'], bytes: 10};
+  const lookup = {repo: 'org/model', revision: 'a'.repeat(40), vision: {bf16: {file: 'mmproj-BF16.gguf', bytes: 2}},
+    drafts: [{key: 'hf-222222222222', name: 'dspark/dspark-Q8.gguf', files: ['dspark/dspark-Q8.gguf'], bytes: 3, kind: 'dspark'},
+      {key: 'hf-333333333333', name: 'mtp-Q8.gguf', files: ['mtp-Q8.gguf'], bytes: 1, kind: 'mtp'}]};
+  const {drafts, vision} = hubResources(lookup);
+  const pool = resourcePool(model, methods);
+  const row = addHubWeights(model, lookup, main);
+  methods[main.key] = row.drafts;
+  assert.deepEqual(row.download_bytes, {auto: 10});
+  assert.equal(model.vision_heads, undefined);
+  pool.add(drafts[0]);
+  pool.add(vision[0]);
+  assert.equal(row.revision, lookup.revision);
+  assert.deepEqual(row.include, main.files);
+  assert.deepEqual(row.download_bytes, {auto: 10, [drafts[0].key]: 13});
+  assert.equal(row.drafts[drafts[0].key].defaults.dflash, '@model/dspark/dspark-Q8.gguf');
+  assert.equal(row.default_vision_head, 'none');
+  assert.throws(() => addHubWeights(model, lookup, main), /already/);
+  pool.setLocal(drafts[0], '/draft.gguf');
+  pool.setLocal(vision[0], '/vision.gguf');
+  const copy = structuredClone(model);
+  const saved = resourcePool(copy, {[main.key]: copy.variants[main.key].drafts});
+  assert.equal(saved.selected.size, 2);
+  assert(saved.has(vision[0]) && saved.has(drafts[0]) && !saved.has(drafts[1]));
+  assert.deepEqual([...saved.selected.values()].map(f => f.local_path), ['/draft.gguf', '/vision.gguf']);
+  saved.setLocal(vision[0], '');
+  assert(!('local_path' in copy.vision_heads[main.key].bf16));
+  assert.equal(copy.variants[main.key].drafts[drafts[0].key].local_path, '/draft.gguf');
+  saved.remove(vision[0]);
+  saved.add(drafts[1]);
+  assert.equal(copy.vision_heads[main.key], undefined);
+  assert.equal(copy.variants[main.key].drafts[drafts[1].key].defaults.mtp_head, '@model/drafts/hf-333333333333/mtp-Q8.gguf');
+  copy.presets.test = {variant: main.key, draft: drafts[1].key};
+  assert.deepEqual(saved.usedBy(drafts[1]), ['test']);
+});
+
+test('Safetensors drafts can be shared between local and Hugging Face main weights', () => {
+  const local = {local_files: ['*'], drafts: {auto: {}}};
+  const model = {sources: {}, variants: {local}}, methods = {local: local.drafts};
+  const pool = resourcePool(model, methods);
+  const draft = {key: 'hf-444444444444', repo: 'org/draft', revision: 'b'.repeat(40), kind: 'dflash',
+    format: 'Safetensors', files: ['config.json', 'model.safetensors'], bytes: 4};
+  pool.add(draft);
+  assert.equal(pool.unmatched(), undefined);
+  const row = addHubWeights(model, {repo: 'org/main', revision: 'a'.repeat(40)},
+    {key: 'main', files: ['main.gguf'], bytes: 20, precision: 'Q4'});
+  methods.main = row.drafts;
+  pool.sync();
+  assert.equal(pool.unmatched(), undefined);
+  assert.equal(local.download_bytes[draft.key], 4);
+  assert.equal(local.drafts[draft.key].defaults.dflash, '@model/drafts/' + draft.key);
+  pool.setLocal(draft, '/local/draft');
+  assert.equal(row.drafts[draft.key].local_path, '/local/draft');
+  assert.equal(local.drafts[draft.key].local_path, '/local/draft');
+  pool.setLocal(draft, '');
+  assert(!('local_path' in row.drafts[draft.key]));
+  assert.equal(row.download_bytes[draft.key], 24);
+  assert.equal(row.drafts[draft.key].defaults.dflash, '@model/drafts/' + draft.key);
+  assert.equal(model.sources['draft-' + draft.key].revision, draft.revision);
+  pool.remove(draft);
+  assert.deepEqual(Object.keys(model.sources), ['main']);
+  assert.deepEqual(row.download_bytes, {auto: 20});
+});
+
+test('manual selection distinguishes local and remote variants with the same precision', async () => {
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const local = {id: 'local/x:a', model_id: 'local/x', precision: 'FP8', variant: 'local', local_path: '/a', spec: 'auto'};
+  const remote = {...local, variant: 'hf-1', id: 'local/x:b', repo: 'org/x', local_path: null};
+  const context = vm.createContext({recipes: [local, remote], t: text => text,
+    Option: class { constructor(text, value) { Object.assign(this, {text, value, dataset: {}}); } }});
+  const end = app.indexOf('\n}', app.indexOf('function methodOptions(')) + 2;
+  vm.runInContext(app.slice(app.indexOf('function precisionRows('), end), context);
+  const select = {replaceChildren() { this.options = []; }, append(option) { this.options.push(option); }};
+  context.precisionOptions(select, local, remote.variant, true);
+  assert.deepEqual(select.options.map(o => o.value), ['', 'local', 'hf-1']);
+  context.methodOptions(select, local, '', select.value, true);
+  assert.deepEqual(select.options.map(o => o.dataset.recipe), [remote.id]);
+});
+
+const presetModule = (await readFile(new URL('creator-presets.js', assets), 'utf8'))
+  .replace("import { t } from './i18n.js';", 'const t = key => key;')
+  .replace("import { weightLabel } from './creator-weights.js';", 'const weightLabel = (_, key) => key;');
+const {presetEditor, presetId} = await import('data:text/javascript;base64,' + Buffer.from(presetModule).toString('base64'));
+
+test('user names identify new presets while updates preserve the original ID', () => {
+  const presets = {'preset-1': {label: '日常使用'}, fast: {label: 'Fast'}};
+  assert.equal(presetId('长上下文', presets), 'preset-2');
+  assert.equal(presetId('Long context', presets), 'long-context');
+  assert.equal(presetId('New title', presets, 'fast'), 'fast');
+  assert.throws(() => presetId('', presets), /unique/);
+  assert.throws(() => presetId('日常使用', presets, 'fast'), /unique/);
+});
+
+test('composing a preset leaves resources unbound until the user confirms the combination', async () => {
+  const model = {presets: {}, variants: {q4: {source: 'main'}},
+    vision_heads: {main: {bf16: {file: 'mmproj-BF16.gguf', bytes: 5}}}};
+  const methods = {q4: {auto: {}, dspark: {defaults: {dflash: '@model/dspark.gguf'},
+    spec_label: 'dspark.gguf', parameters: {dspark_adaptive: {}}}}};
+  const fields = {}, buttons = {};
+  function element() { return {append() {}, replaceChildren() {}, querySelector: () => ({focus() {}})}; }
+  function field(parent, name, value, options = []) {
+    return fields[name] = {value, dataset: {}, options: options.map(value => ({value}))};
+  }
+  const editor = presetEditor({area: element(), model, methods, wizard: true, field, element, bytes: String,
+    settings: {render() {}, resetDraft() {}, remove() {}}, updatePrecisions() {}, showStep: () => editor.render(),
+    button: (text, run) => buttons[text] = {text, run}, read: async () => {
+      const result = structuredClone(model);
+      return {key: editor.collect(result), model: result};
+    }});
+  editor.render();
+  assert.deepEqual(fields, {});
+  assert.deepEqual(editor.actions(), []);
+  buttons['Add preset'].run();
+  assert(!fields.Preset && !fields.Description);
+  assert.deepEqual(editor.actions().map(item => item.text), ['Cancel', 'Add to recipe']);
+  await assert.rejects(buttons['Add to recipe'].run(), /unique/);
+  const change = (name, value) => {
+    fields[name].value = value;
+    (fields[name].onchange || fields[name].oninput)();
+  };
+  change('Preset name', 'Vision');
+  change('Vision head', 'bf16');
+  change('Speculative decoding method', 'dspark');
+  assert.deepEqual(model.presets, {});
+  assert.equal(model.recommended, undefined);
+  await buttons['Add to recipe'].run();
+  assert.deepEqual(model.presets, {vision: {label: 'Vision', variant: 'q4', vision_head: 'bf16',
+    draft: 'dspark', inference: {}, draft_params: {}}});
+  assert.deepEqual(model.recommended, {mode: 'fixed', preset: 'vision'});
+  assert.equal(editor.actions(), null);
+  buttons['Add preset'].run();
+  assert.equal(fields['Speculative decoding method'].value, 'auto');
+  change('Preset name', 'Text');
+  await editor.actions()[1].run();
+  assert.deepEqual(Object.keys(model.presets), ['vision', 'text']);
+  assert.equal(model.presets.text.vision_head, undefined);
+  assert.equal(model.presets.vision.vision_head, 'bf16');
+  assert.equal(model.recommended.preset, 'vision');
+});
+
+test('an invalid local input stays in its tab and does not become a Hugging Face preset option', async () => {
+  const model = {variants: {}, sources: {}, presets: {}}, methods = {};
+  const controls = {};
+  function element() {
+    return {dataset: {}, classList: {add() {}}, append(...children) {
+      for (const child of children) child.parent = this;
+    }, setAttribute() {}, replaceChildren() {}, focus() {}};
+  }
+  function field(parent, name, value = '') {
+    const input = {...element(), value};
+    parent.append(input);
+    return controls[name] = input;
+  }
+  function visible(node) {
+    return !node.hidden && (!node.parent || visible(node.parent));
+  }
+  const editor = createWeights({model, methods, starter: true, parent: element(), element, field,
+    button: (name, click) => controls[name] = {...element(), click}, allowEmpty: () => true,
+    post: async () => { throw new Error('Invalid path'); }, refresh() {}, updatePrecisions() {}});
+  const input = controls['Local path'];
+  input.value = 'org/model';
+  await input.onchange();
+  await assert.rejects(editor.validate(), /Invalid path/);
+  controls['Hugging Face'].click();
+  assert(!visible(input));
+  assert(!visible(controls['Precision label']));
+  assert.deepEqual(model.variants, {});
+  await assert.rejects(editor.validate(), /Add a set of weights/);
+  const main = addHubWeights(model, {repo: 'org/model', revision: 'main'},
+    {key: 'hf-1', files: ['main.gguf'], bytes: 10, precision: 'Q4'});
+  methods['hf-1'] = main.drafts;
+  await editor.validate();
+  const result = structuredClone(model);
+  editor.collect(result);
+  assert.deepEqual(Object.keys(result.variants), ['hf-1']);
+  controls['Local weights'].click();
+  assert(visible(input));
+  assert.equal(input.value, 'org/model');
 });

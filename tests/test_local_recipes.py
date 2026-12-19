@@ -149,6 +149,123 @@ class LocalRecipeTests(unittest.IsolatedAsyncioTestCase):
         for key in recipes.SETTABLE:
             self.assertEqual(getattr(direct, key), getattr(saved, key), key)
 
+    def test_selected_mtp_file_is_explicit_and_draft_overrides_clear_it(self):
+        head = self.model / 'mtp-Q8.gguf'
+        head.touch()
+        model = local_recipes.blank('example', str(self.file))
+        model['specs']['auto']['defaults'] = {'mtp_head': '@model/' + head.name}
+        self.store.save(model)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.prepare(['local/example'])[1].mtp_head, str(head))
+            self.assertIsNone(cli.prepare(['local/example', '--num-spec', '0'])[1].mtp_head)
+            self.assertIsNone(cli.prepare(['local/example', '--dflash', 'draft.gguf'])[1].mtp_head)
+        head.unlink()
+        row = self.store.book('local/example')[0]
+        self.assertIn(head.name, local_recipes.checkpoint_error(self.file, row))
+
+    def test_mixed_downloads_and_launch_paths(self):
+        from snowllm.hub.inventory import catalogue_rows
+
+        model = local_recipes.blank('mixed')
+        model['sources']['hub'] = dict(repo='org/main')
+        variant = model['variants']['local'] = dict(
+            source='hub', revision='main', dir='main', include=['model.gguf'], local_path=str(self.file),
+            precision='Q4', modalities=['text'], default_vision_head='none', download_bytes=dict(auto=10, dspark=13),
+            drafts=dict(auto={}, dspark=dict(include=['dspark/dspark.gguf'], defaults=dict(dflash='@model/dspark/dspark.gguf'))))
+        head = dict(file='mmproj-BF16.gguf', bytes=2)
+        model['vision_heads'] = {'hub': {'bf16': head}}
+        model['presets']['default'].update(draft='dspark', vision_head='bf16')
+        path = self.store.save(model)
+        row = recipes.find('local/mixed', self.store.book())
+        self.assertEqual(row.bytes, 5)
+        self.assertEqual([s.include for s in row.sources], [['dspark/dspark.gguf'], ['mmproj-BF16.gguf']])
+        self.assertIsNone(local_recipes.local_error(row))
+        self.assertIsNone(recipes.installed(row, self.root))
+        dest = row.path(self.root)
+        self.assertEqual(dest.parent, self.root)
+        self.assertNotEqual(dest, self.model)
+        with self.assertRaises(SnowLLMError):
+            recipes.pull(row, self.file)
+        draft = dest / 'dspark/dspark.gguf'
+        vision = dest / 'vision/mmproj-BF16.gguf'
+        for resource in (draft, vision):
+            resource.parent.mkdir(parents=True)
+            resource.touch()
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, args, main, _ = cli.prepare(['local/mixed'])
+        self.assertEqual((main, args.dflash, args.vision_head), (str(self.file), str(draft), str(vision)))
+        info = catalogue_rows([row], [self.root], '', bundle=False, local=True)[0]
+        self.assertTrue(info['loadable'])
+        self.assertEqual((info['repo'], info['bytes'], info['download_path']), ('org/main', 5, str(dest)))
+        self.assertEqual(info['vision_options'][0]['bytes'], 3)
+        vision.unlink()
+        self.assertIsNone(recipes.installed(row, self.root))
+        self.assertEqual(recipes.locate('local/mixed:default:vision=none')[0], self.file)
+
+        draft_copy = self.root / 'dspark.gguf'
+        draft_copy.touch()
+        variant['drafts']['dspark']['local_path'] = str(draft_copy)
+        head['local_path'] = str(vision)
+        self.store.save(model, self.store.read(path.stem)[1])
+        row = recipes.find('local/mixed', self.store.book())
+        self.assertEqual((row.repo, row.bytes), ('TBD', 0))
+        with self.assertRaisesRegex(SnowLLMError, 'missing auxiliary'):
+            recipes.locate('local/mixed')
+        vision.touch()
+        self.assertEqual(recipes.locate('local/mixed')[0], self.file)
+        del variant['local_path']
+        row = recipes.find('local/mixed', local_recipes.entries(model))
+        self.assertEqual([s.include for s in row.sources], [['model.gguf']])
+        self.assertEqual((row.bytes, row.defaults['dflash'], row.raw['vision_file']), (10, str(draft_copy), str(vision)))
+        row.path().mkdir()
+        (row.path() / 'model.gguf').touch()
+        self.assertEqual(recipes.installed(row, self.root), row.path())
+        draft_copy.unlink()
+        self.assertIsNone(recipes.installed(row, self.root))
+        self.assertTrue(catalogue_rows([row], [self.root], '', bundle=False, local=True)[0]['local_unavailable'])
+        self.assertEqual(list(self.model.iterdir()), [self.file])
+
+    def test_local_checkpoint_with_separate_mtp_and_vision_repositories(self):
+        model = local_recipes.blank('extra', str(self.file))
+        model['sources']['aux'] = dict(repo='org/draft', revision='main', include=['mtp-a.gguf'], subdir='drafts/a')
+        method = dict(sources=['aux'], defaults=dict(mtp_head='@model/drafts/a/mtp-a.gguf'))
+        model['variants']['local'].update(drafts=dict(auto={}, mtp=method), download_bytes=dict(auto=0, mtp=4),
+                                          default_vision_head='none')
+        model['vision_heads'] = {'local': {'a': dict(repo='org/vision', revision='pinned', file='mmproj-a.gguf', bytes=5)}}
+        model['presets']['default'].update(draft='mtp', vision_head='a')
+        self.store.save(model)
+        row = recipes.find('local/extra', self.store.book())
+        self.assertEqual([(s.repo, s.revision) for s in row.sources], [('org/draft', 'main'), ('org/vision', 'pinned')])
+        self.assertEqual(row.bytes, 9)
+        copy = self.root / 'mtp-copy.gguf'
+        copy.touch()
+        method['local_path'] = str(copy)
+        row = recipes.find('local/extra', local_recipes.entries(model))
+        self.assertEqual((row.repo, row.bytes, row.defaults['mtp_head']), ('org/vision', 5, str(copy)))
+        text = recipes.with_vision(row, 'none')
+        self.assertEqual((text.repo, text.bytes, text.path()), ('TBD', 0, self.file))
+        method['local_path'] = 'relative.gguf'
+        with self.assertRaisesRegex(SnowLLMError, 'absolute'):
+            local_recipes.entries(model)
+
+    def test_changing_vision_choice_drops_previous_download(self):
+        model = local_recipes.blank('vision')
+        model['sources']['hub'] = {'repo': 'org/model'}
+        model['variants']['local'] = dict(source='hub', revision='main', dir='vision', include=['main.gguf'],
+                                          precision='Q4', modalities=['text'], specs=['auto'],
+                                          default_vision_head='none', download_bytes={'auto': 10})
+        model['vision_heads'] = {'hub': {name: dict(file=f'mmproj-{name}.gguf', bytes=i)
+                                         for i, name in enumerate(['F16', 'BF16'], 1)}}
+        model['presets']['default']['vision_head'] = 'F16'
+        row, = local_recipes.entries(model)
+        self.assertEqual(row.bytes, 11)
+        disabled = recipes.with_vision(row, 'none')
+        self.assertEqual(len(disabled.sources), 1)
+        self.assertEqual(disabled.bytes, 10)
+        other = recipes.with_vision(row, 'BF16')
+        self.assertEqual([s.include for s in other.sources], [['main.gguf'], ['mmproj-BF16.gguf']])
+        self.assertEqual(other.bytes, 12)
+
     def test_only_inherited_conflicts_need_an_engine_default(self):
         model = local_recipes.blank('example', str(self.file))
         model['presets']['default']['inference'] = dict(max_gpu_mem_util=.9)
@@ -166,6 +283,44 @@ class LocalRecipeTests(unittest.IsolatedAsyncioTestCase):
         row = recipes.find('local/example:saved', local_recipes.entries(model))
         self.assertEqual(row.defaults, dict(mtp_adaptive=False, mtp_prompt_lookup=True))
 
+    async def test_creator_inspection_and_preset_settings_do_not_save(self):
+        manager = DaemonManager(self.config)
+        self.addAsyncCleanup(manager.client.aclose)
+        transport = httpx.ASGITransport(app=create_app(manager))
+        async with httpx.AsyncClient(transport=transport, base_url='http://testserver/daemon/local-recipes/') as client:
+            local = await client.post('inspect', json=dict(source='local', value=str(self.file)))
+            self.assertEqual(local.json()['format'], 'GGUF')
+            invalid = await client.post('inspect', json=dict(source='huggingface', value='https://example.org/a/b'))
+            self.assertEqual(invalid.status_code, 400)
+            fresh = (await client.post('draft', json={})).json()
+            self.assertEqual(fresh['model']['variants'], {})
+            self.assertEqual(fresh['method_details'], {})
+            self.assertEqual(fresh['model']['presets'], {})
+            draft = (await client.post('draft', json=dict(path=str(self.file)))).json()
+            model = draft['model']
+            self.assertEqual(draft['methods']['local'], ['auto'])
+            self.assertIn('auto', draft['method_details']['local'])
+            self.assertEqual(model['presets'], {})
+            self.assertNotIn('recommended', model)
+            empty = await client.post('http://testserver/daemon/local-recipes', json=dict(action='save', model=model))
+            self.assertEqual(empty.status_code, 400)
+            model['presets']['first'] = dict(variant='local', draft='auto', draft_params={}, inference={})
+            local_recipes.set_default(model, 'first')
+            model['presets']['second'] = dict(model['presets']['first'], inference={'max_host_mem_gib': 8})
+            data = dict(model=model, changes={
+                'first': dict(options=['--max-model-len', '32k', '--max-gpu-mem', '0.97',
+                                         '--max-host-mem', '10GiB', '--max-disk-offload', '128GiB']),
+                'second': dict(options=['--kv-cache-dtype', 'int8'], reset=['max_host_mem_gib'])})
+            response = await client.post('settings', json=data)
+            self.assertEqual(response.status_code, 200, response.text)
+            presets = response.json()['presets']
+            self.assertEqual(presets['first']['inference'], dict(max_model_len=32768, max_gpu_mem_util=0.97,
+                                                                   max_host_mem_gib=10, max_disk_mem_gib=128))
+            self.assertEqual(presets['second']['inference'], dict(kv_cache_dtype='int8'))
+            data['changes']['second']['options'] = ['--not-a-load-option']
+            self.assertEqual((await client.post('settings', json=data)).status_code, 400)
+            self.assertFalse(self.store.root.exists())
+
     async def test_management_copy_save_and_delete(self):
         manager = DaemonManager(self.config)
         self.addAsyncCleanup(manager.client.aclose)
@@ -182,6 +337,9 @@ class LocalRecipeTests(unittest.IsolatedAsyncioTestCase):
             local_recipes.set_default(model, 'custom')
             saved = await client.post('/daemon/local-recipes', json=dict(action='save', model=model))
             self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(draft['path_template'].replace('{id}', model['id']), saved.json()['path'])
+            self.assertEqual(Path(saved.json()['path']), self.store.path(model['id']))
+            self.assertTrue(Path(saved.json()['path']).is_file())
             again = await client.post('/daemon/local-recipes', json=dict(action='save', model=model))
             self.assertEqual(again.status_code, 400)
             catalog = (await client.get('/daemon/recipes?local=true')).json()

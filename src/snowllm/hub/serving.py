@@ -50,7 +50,9 @@ def _draft_overrides(defaults, options):
     replaced = set()
     disable_mtp = options.get('num_spec') == 0 or 'dflash' in options
     if disable_mtp:
-        replaced.add('mtp_head_shortlist')
+        replaced.update(('mtp_head', 'mtp_head_shortlist'))
+    if 'mtp_head' in options:
+        replaced.add('dflash')
     if defaults.get('mtp_adaptive') and (disable_mtp or options.get('mtp_adaptive') is False):
         replaced.update(('mtp_adaptive', 'mtp_prompt_lookup', 'mtp_tool_draft'))
     return replaced
@@ -150,12 +152,12 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
         if not all(recipes._matches_file(directory, entry) for entry in recipe.files):
             raise SnowLLMError(f"{directory} is an incomplete copy of {recipe.id}")
         return directory, recipe
-    if local and 'local_path' in recipe.raw:
-        from .local_recipes import checkpoint_error
-        path = recipe.path()
-        if error := checkpoint_error(path, recipe):
+    if local:
+        from .local_recipes import bind_resources, local_error
+        if error := local_error(recipe):
             raise SnowLLMError(error)
-        return path, recipe
+        if recipe.local_path and not recipe.sources:
+            return recipe.local_path, recipe
     roots = recipes.models_roots()
     root = roots[0]
     dest = recipes.installed(recipe, roots)
@@ -166,6 +168,8 @@ def locate(name: str, *, bundle: bool = False, memory_gib=None, preset=None,
             recipes.pull(recipe, dest)
         return dest, recipe
     if dest is not None:
+        if recipe.local_path:
+            return recipe.local_path, bind_resources(recipe, dest)
         if recipes.unfetched(recipe, dest):
             short = max(0, recipe.bytes - fetched_bytes(recipe, dest))
             size = f" and is {human(short)} short" if short else ""

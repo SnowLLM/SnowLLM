@@ -217,25 +217,32 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
             raise HTTPException(400, str(exc))
 
     @app.get("/daemon/directories")
-    async def directories(path: str | None = None, nearest: bool = False):
+    async def directories(path: str | None = None, nearest: bool = False, gguf: bool = False):
         def browse():
             current = Path(path or manager.models_dir).expanduser().resolve()
             # A not-yet-created model root opens at its closest existing parent.
             if path is None or nearest:
                 while not current.exists() and current.parent != current:
                     current = current.parent
+            if gguf and current.is_file():
+                current = current.parent
             if not current.is_dir():
                 raise ValueError("not a directory")
-            children = []
+            children, files = [], []
+            if gguf:
+                from ..checkpoint.gguf.files import is_gguf_file
             for child in current.iterdir():
                 try:
                     if child.is_dir():
                         children.append({"name": child.name, "path": str(child)})
+                    elif gguf and is_gguf_file(child) and child.is_file():
+                        files.append({"name": child.name, "path": str(child)})
                 except OSError:
                     continue
             usage = shutil.disk_usage(current)
             return {"path": str(current), "parent": str(current.parent),
                     "directories": sorted(children, key=lambda x: x["name"].casefold()),
+                    "files": sorted(files, key=lambda x: x["name"].casefold()),
                     "free_bytes": usage.free, "total_bytes": usage.total}
         try:
             return await asyncio.to_thread(browse)

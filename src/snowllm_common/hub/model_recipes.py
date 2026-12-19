@@ -123,7 +123,7 @@ def expand(model):
         requirements = [str(source['requires']) for source in (model, v, s, preset, alias) if 'requires' in source]
         if requirements:
             raw['requires'] = max(requirements, key=version)
-        heads = model.get('vision_heads', {}).get(v.get('source'))
+        heads = model.get('vision_heads', {}).get(v.get('source', variant))
         if heads:
             for key, head in heads.items():
                 if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', key) or key.casefold() == 'none'

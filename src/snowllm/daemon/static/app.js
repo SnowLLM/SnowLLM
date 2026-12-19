@@ -9,7 +9,7 @@ import { writeClipboard } from './clipboard.js';
 import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
 import { createTaskUI, renderDownloadProgress } from './tasks.js?v=3';
-import { recipeCreator } from './creator.js';
+import { recipeCreator } from './creator.js?v=6';
 import { renderMarkdown } from './markdown.js';
 
 const $ = (id) => document.getElementById(id);
@@ -147,10 +147,15 @@ function modelLoadRequest(card, saving = false) {
   const preset = card.source === 'recipe' && recipes.find(row => row.id === fields['load-recipe'].value);
   if (!saving && card.source === 'recipe' && fields['load-recipe'].value === manualPreset) options.push('--no-recipe-preset');
   else if (!saving && preset?.inference && preset.id !== model) options.push('--recipe-preset', preset.preset);
+  options.push(...inferenceArguments(fields, card.specInputs));
+  return {model, options, target: fields['load-target'].value, id: fields['load-id'].value.trim() || null};
+}
+function inferenceArguments(fields, specInputs) {
+  const options = [];
   for (const [id, flag] of Object.entries(inferenceOptions)) {
-    if (!fields[id].disabled && fields[id].value.trim()) options.push('--' + flag, fields[id].value.trim());
+    if (fields[id] && !fields[id].disabled && fields[id].value.trim()) options.push('--' + flag, fields[id].value.trim());
   }
-  for (const [key, input] of Object.entries(card.specInputs)) {
+  for (const [key, input] of Object.entries(specInputs)) {
     if (input.disabled) continue;
     if (input.type === 'number' && !input.validity.valid) throw new Error(t(specLabels[key]) + ' · ' + input.validationMessage);
     if (!input.value.trim()) continue;
@@ -158,8 +163,8 @@ function modelLoadRequest(card, saving = false) {
     if (key !== 'dflash' && (input.value === 'on' || input.value === 'off')) options.push((input.value === 'on' ? '--' : '--no-') + flag);
     else options.push('--' + flag, input.type === 'number' ? String(input.valueAsNumber) : input.value.trim());
   }
-  options.push(...parseOptions(fields['extra-options'].value));
-  return {model, options, target: fields['load-target'].value, id: fields['load-id'].value.trim() || null};
+  if (fields['extra-options']) options.push(...parseOptions(fields['extra-options'].value));
+  return options;
 }
 function renderLoadCards() {
   for (const [index, card] of loadCards.entries()) {
@@ -196,7 +201,7 @@ function addLoadCard(selection = null) {
   fields['load-recipe'].addEventListener('change', () => {
     const previous = recipes.find(row => row.id === loadKey(card));
     const manual = fields['load-recipe'].value === manualPreset;
-    renderPrecisionOptions(card, manual ? weightPrecision(previous) : '', manual ? fields['spec-method'].value : '', manual ? fields['vision-head'].value : '');
+    renderPrecisionOptions(card, manual ? weightKey(previous) : '', manual ? fields['spec-method'].value : '', manual ? fields['vision-head'].value : '');
     selectLoadModel(card);
   });
   function applyOverrides() {
@@ -359,6 +364,7 @@ async function submitLoad(body) {
     const recipe = recipes.find(row => row.id === item.model);
     if (!recipe || recipe.loadable !== false) continue;
     if (!recipe.servable) throw new Error(recipe.requires ? t('Requires {0}', recipe.requires) : t('Coming soon'));
+    if (recipe.local_unavailable) throw new Error(t('Check the local paths in this recipe.'));
     if (recipe.repo === 'TBD') throw new Error(t('Local weights only'));
     if (status?.download?.exit_code === null) throw new Error(t('Downloading {0}', status.download.recipe));
     if (window.confirm(t('Download the missing files for {0}? You can load the model when the download finishes.', recipe.id))) {
@@ -576,7 +582,7 @@ function renderLoadError(next) {
   $('adjust-load-settings').hidden = !next.last_load;
   const missing = next.error?.match(/Run `snowllm(?:-sandbox)? pull ((?:b\/)?[a-z0-9][a-z0-9.:=_-]*)` to download it\./i)?.[1];
   const download = $('download-missing-model');
-  download.hidden = !missing || recipes.some(row => row.id === missing && (row.loadable || row.repo === 'TBD' || !row.servable));
+  download.hidden = !missing || recipes.some(row => row.id === missing && (row.loadable || row.local_unavailable || row.repo === 'TBD' || !row.servable));
   if (missing) download.dataset.download = missing;
   else delete download.dataset.download;
   const stopped = next.models?.some(row => row.state === 'skipped' && row.blocked_by);
@@ -994,7 +1000,7 @@ function presetSelect(select, choices, selected, forLoad = false) {
   select.disabled = !choices.length;
 }
 function presetName(row) {
-  if (row.id?.startsWith('local/') && row.preset) return row.label ? row.label + ' · ' + row.preset : row.preset;
+  if (row.id?.startsWith('local/') && row.preset) return row.label || row.preset;
   if ((!row.preset && !row.compatibility_version) || !row.precision) return row.preset || row.id;
   const precision = {
     mix_q3gud_im: 'Mix Q3GUD IM',
@@ -1023,17 +1029,28 @@ function presetName(row) {
 function precisionRows(preset) {
   if (!preset?.variant) return preset ? [preset] : [];
   const rows = recipes.filter(row => row.model_id === preset.model_id && row.variant && !row.vision_base);
+  if (preset.id.startsWith('local/')) return [preset, ...rows.filter(row => row !== preset)];
   const named = rows.filter(row => row.preset);
   const variants = new Set(named.map(row => row.variant));
   const precisions = new Set(named.map(weightPrecision));
   return [preset, ...rows.filter(row => row !== preset && (variants.has(row.variant) || !precisions.has(weightPrecision(row))))];
+}
+function weightKey(row) {
+  return row?.id?.startsWith('local/') && row.variant ? row.variant : weightPrecision(row);
 }
 function weightRevision(row) {
   const match = row?.variant?.match(/-(pre-)?ud(\d+(?:\.\d+)+)$/i);
   return match ? (match[1] || '') + 'UD' + match[2] : '';
 }
 function weightPrecision(row) {
-  if (row?.local_path) return row.precision.toLowerCase() === row.variant.toLowerCase() ? row.precision : row.precision + ' · ' + row.variant;
+  if (row?.id?.startsWith('local/') && row.variant) {
+    const source = row.local_path ? t('Local weights') : row.repo || row.variant;
+    const duplicate = recipes.some(r => r.model_id === row.model_id && r.variant !== row.variant
+      && r.precision === row.precision && r.repo === row.repo);
+    const detail = row.local_path || [row.revision?.slice(0, 8), row.include?.[0]].filter(Boolean).join(' · ');
+    return [row.precision !== 'Local' && row.precision, source, duplicate && (detail || row.variant)]
+      .filter((part, i, all) => part && all.indexOf(part) === i).join(' · ');
+  }
   const version = weightRevision(row);
   return version ? version + ' · ' + row.precision : row?.precision;
 }
@@ -1049,26 +1066,27 @@ function precisionOptions(select, preset, selected = '', manual = false) {
   select.replaceChildren();
   if (!preset?.variant) return;
   const rows = precisionRows(preset);
-  const precisions = new Set(rows.map(weightPrecision));
+  const precisions = new Map(rows.map(row => [weightKey(row), weightPrecision(row)]));
   if (selected && !precisions.has(selected)) {
     // Older WebUI selections named only the precision and used the preset's weight revision.
-    selected = weightPrecision(rows.find(row => row.preset && row.precision === selected));
+    const previous = rows.find(row => row.preset && (row.precision === selected || weightPrecision(row) === selected));
+    selected = previous ? weightKey(previous) : '';
   }
   if (!manual) select.append(new Option(t('Default ({0})', precisionLabel(weightPrecision(preset))), ''));
   else if (precisions.size > 1) select.append(new Option(t('Choose a weight precision…'), ''));
-  for (const precision of precisions) {
-    select.append(new Option(precisionLabel(precision), precision));
+  for (const [precision, label] of precisions) {
+    select.append(new Option(precisionLabel(label), precision));
     if (selected === precision) select.value = selected;
   }
 }
 function methodOptions(select, preset, selected = '', precision = '', manual = false) {
   select.replaceChildren();
   if (!preset || (manual && !precision)) return;
-  const labels = {mtp: 'MTP', dflash: 'DFlash', dspark: 'DSpark', none: 'Off'};
+  const labels = {mtp: 'MTP', dflash: 'DFlash', dspark: 'DSpark', none: 'Off', auto: 'Automatic'};
   const legacyMethod = spec => ({'mtp-adaptive': 'mtp', dflash2: 'dflash'}[spec] || spec);
   const method = row => row.spec_label || legacyMethod(row.spec);
   const choices = new Map();
-  const rows = precisionRows(preset).filter(row => weightPrecision(row) === (precision || weightPrecision(preset)));
+  const rows = precisionRows(preset).filter(row => weightKey(row) === (precision || weightKey(preset)));
   for (const row of rows) {
     const key = method(row);
     const current = choices.get(key);
@@ -1102,7 +1120,7 @@ function visionOptions(select, method, selected = '') {
   const base = recipes.find(row => row.id === baseId);
   if (!base?.vision_heads) return;
   const choices = [base, ...recipes.filter(row => row.vision_base === baseId)];
-  const label = key => key === 'none' ? t('Off') : key;
+  const label = key => key === 'none' ? t('Off') : base.vision_heads[key]?.id || key;
   const inherited = new Option(t('Default ({0})', label(base.vision_head)), '');
   inherited.dataset.recipe = base.id;
   select.append(inherited);
@@ -1259,7 +1277,7 @@ function modelCard(model) {
   select.addEventListener('change', () => {
     libraryPresets.set(model.name, select.value);
     const previous = recipes.find(row => row.id === method.selectedOptions[0]?.dataset.recipe);
-    if (select.value === manualPreset) libraryOverrides.set(model.name, {precision: weightPrecision(previous), method: method.value, vision: vision.value});
+    if (select.value === manualPreset) libraryOverrides.set(model.name, {precision: weightKey(previous), method: method.value, vision: vision.value});
     else libraryOverrides.delete(model.name);
     render();
     controls();
@@ -1298,7 +1316,7 @@ function renderRecipeDetails(card, recipe, preset, method, precision, vision) {
   const partial = recipe.partial ?? recipe.exists;
   const availability = element('span', `availability-badge ${recipe.loadable ? 'local' : partial ? 'partial' : 'remote'}`);
   availability.append(element('span', 'availability-icon', recipe.loadable ? '✓' : partial ? '◐' : '↓'),
-    element('span', '', t(recipe.loadable ? 'Available locally' : partial ? 'Partial copy' : 'Not downloaded')));
+    element('span', '', t(recipe.local_unavailable ? 'Missing local weights' : recipe.loadable ? 'Available locally' : partial ? 'Partial copy' : 'Not downloaded')));
   top.append(element('span', 'pill', precisionLabel(weightPrecision(recipe)) || t('Model')), availability);
   card.append(top);
   if (recipe.model_id) {
@@ -1317,15 +1335,17 @@ function renderRecipeDetails(card, recipe, preset, method, precision, vision) {
   }
   if (!recipe.servable) card.append(element('span', 'pill', recipe.status === 'coming soon' ? t('Coming soon') : t('Requires {0}', recipe.requires)));
   const footer = element('div', 'recipe-footer');
-  footer.append(element('span', 'recipe-size', t("{0} on disk", bytes(recipe.bytes))));
+  if (recipe.bytes || !recipe.local_path) {
+    footer.append(element('span', 'recipe-size', t(recipe.local_path ? 'Auxiliary files · {0}' : '{0} on disk', bytes(recipe.bytes))));
+  }
   const buttons = element('div', 'download-actions');
   if (recipe.loadable && recipe.servable) {
     const use = element('button', 'button secondary', t("Configure & load")); use.dataset.use = recipe.id;
     use.addEventListener('click', () => configureModel('recipe', recipe.id, preset, method, precision, vision)); buttons.append(use);
   }
   renderCreatorActions(card, recipe, preset);
-  if (recipe.repo === 'TBD') {
-    footer.append(element('span', 'field-hint', t('Local weights only')), buttons);
+  if (recipe.local_unavailable || recipe.repo === 'TBD') {
+    footer.append(element('span', 'field-hint', t(recipe.local_unavailable ? 'Check the local paths in this recipe.' : 'Local weights only')), buttons);
     card.append(footer);
     return;
   }
@@ -1470,7 +1490,7 @@ function renderSpecFields(card, recipe, defaults, saved) {
         const button = element('button', 'button secondary', String(size));
         button.type = 'button';
         button.setAttribute('aria-label', t('Use draft block size {0}', size));
-        button.addEventListener('click', () => { input.value = String(size); input.focus(); });
+        button.addEventListener('click', () => { input.value = String(size); input.dispatchEvent(new Event('input')); input.focus(); });
         controls.append(button);
       }
       const help = element('p', 'field-hint', t('Enter a custom integer from {0} to {1}. Use 0 for the engine default (8).', rule.min, rule.max));
@@ -1487,7 +1507,7 @@ function renderLoadAvailability(card) {
   const recipe = card.source === 'recipe' && recipes.find(row => row.id === loadKey(card));
   const download = recipe && status?.download?.recipe === recipe.id ? status.download : null;
   const button = card.fields['download-recipe'];
-  button.hidden = !recipe || recipe.loadable || !recipe.servable || recipe.repo === 'TBD';
+  button.hidden = !recipe || recipe.loadable || !recipe.servable || recipe.local_unavailable || recipe.repo === 'TBD';
   if (!button.hidden) {
     button.dataset.download = recipe.id;
     button.disabled = !status || !$('connection-banner').hidden || Boolean(status.benchmark) || status.download?.exit_code === null;
@@ -1500,6 +1520,7 @@ function renderLoadAvailability(card) {
       if (progress?.total_bytes > 0) hint += ` · ${Math.min(100, 100 * progress.done_bytes / progress.total_bytes).toFixed(1)}%`;
     }
     else if (recipe.loadable) hint = t('Local copy available.');
+    else if (recipe.local_unavailable) hint = t('Check the local paths in this recipe.');
     else if (recipe.repo === 'TBD') hint = t(recipe.local_path ? 'Missing local weights' : 'Local weights only');
     else if (download?.exit_code) hint = t('Download stopped or failed (exit {0}). View output for details; a new download resumes partial files.', download.exit_code);
     else hint = t(recipe.partial ? 'Partial copy' : 'Not downloaded') + (recipe.bytes ? ' · ' + bytes(recipe.bytes) : '');
@@ -1525,7 +1546,7 @@ function renderLoadHints(card, saved) {
   const checkpoint = recipe && defaults.dflash;
   fields['draft-checkpoint'].hidden = !checkpoint;
   fields['draft-checkpoint'].textContent = checkpoint ? t('Draft checkpoint · {0}',
-    checkpoint.replace(/^@model(?=\/|$)/, () => recipe.path || '@model')) : '';
+    checkpoint.replace(/^@model(?=\/|$)/, () => recipe.draft_root || recipe.path || '@model')) : '';
   fields['load-recipe'].classList.toggle('local-selected', Boolean(recipe?.loadable));
   renderLoadAvailability(card);
   fields['context-length'].placeholder = defaults.max_model_len ?? '';
@@ -1557,6 +1578,9 @@ async function browseDirectory(path, nearest = false) {
   const query = new URLSearchParams();
   if (path) query.set('path', path);
   if (nearest) query.set('nearest', 'true');
+  const picker = $(directoryTarget)?.dataset.picker;
+  const gguf = picker === 'weights' || picker === 'gguf';
+  if (gguf) query.set('gguf', 'true');
   try {
     const data = await api('/daemon/directories?' + query);
     if (request !== directoryRequest) return;
@@ -1564,7 +1588,14 @@ async function browseDirectory(path, nearest = false) {
     $('directory-path').value = directoryData.path; $('directory-space').textContent = t("{0} free", bytes(directoryData.free_bytes));
     $('directory-up').disabled = directoryData.parent === directoryData.path;
     for (const folder of directoryData.directories) { const button = element('button', '', `▱  ${folder.name}`); button.addEventListener('click', () => browseDirectory(folder.path)); $('directory-list').append(button); }
-    if (!directoryData.directories.length) $('directory-list').append(element('p', 'empty-state', t("No subdirectories.")));
+    for (const file of directoryData.files || []) {
+      const button = element('button', '', file.name);
+      button.addEventListener('click', () => selectPath(file.path));
+      $('directory-list').append(button);
+    }
+    if (!$('directory-list').childElementCount) {
+      $('directory-list').append(element('p', 'empty-state', t(gguf ? 'No directories or GGUF files.' : 'No subdirectories.')));
+    }
     $('select-directory').disabled = false;
   } catch (error) {
     if (request !== directoryRequest) return;
@@ -1576,7 +1607,12 @@ function openDirectory(target) {
   directoryTarget = target;
   const field = $(target === 'models-dir-add' ? 'models-dir' : target);
   const value = target.startsWith('models-dir') ? storagePaths(field.value)[0] : field.value;
-  $('directory-dialog').showModal(); browseDirectory(value, target.startsWith('models-dir'));
+  const picker = field.dataset.picker;
+  const title = picker === 'gguf' ? 'Choose a GGUF file' : picker === 'weights' ? 'Choose a directory or GGUF file' : 'Choose a directory';
+  $('directory-dialog').querySelector('h2 span').textContent = t(title);
+  $('select-directory').hidden = picker === 'gguf';
+  $('directory-dialog').showModal();
+  browseDirectory(value, target.startsWith('models-dir') || Boolean(picker));
 }
 function storeChatDrafts() {
   try {
@@ -1869,7 +1905,7 @@ $('open-load-dialog').addEventListener('click', () => openModelLoader());
 $('open-load-from-chat').addEventListener('click', () => openModelLoader());
 $('close-load-dialog').addEventListener('click', () => $('load-dialog').close());
 $('load-dialog').addEventListener('cancel', event => { if (submittingLoad) event.preventDefault(); });
-function dismissOnBackdrop(dialog, cancelButton) {
+function dismissOnBackdrop(dialog, dismiss = () => dialog.close()) {
   function outside(event) {
     if (event.target !== dialog) return false;
     const box = dialog.getBoundingClientRect();
@@ -1878,12 +1914,13 @@ function dismissOnBackdrop(dialog, cancelButton) {
   let startedOutside = false;
   dialog.addEventListener('pointerdown', event => { startedOutside = event.button === 0 && outside(event); });
   dialog.addEventListener('click', event => {
-    if (startedOutside && outside(event)) cancelButton.click();
+    if (startedOutside && outside(event)) dismiss();
     startedOutside = false;
   });
 }
-dismissOnBackdrop($('load-dialog'), $('close-load-dialog'));
-dismissOnBackdrop($('delete-chat-dialog'), $('cancel-chat-delete'));
+dismissOnBackdrop($('load-dialog'), () => $('close-load-dialog').click());
+dismissOnBackdrop($('delete-chat-dialog'), () => $('cancel-chat-delete').click());
+dismissOnBackdrop($('recipe-creator'));
 $('add-load-model').addEventListener('click', () => { const card = addLoadCard(); card.fields['load-target'].focus(); });
 $('retry-load').addEventListener('click', () => action($('retry-load'), async () => {
   const {model, options, id, target, models} = status.last_load;
@@ -1894,7 +1931,8 @@ $('retry-load').addEventListener('click', () => action($('retry-load'), async ()
 $('dismiss-load-advice').addEventListener('click', () => { $('load-advice').hidden = true; });
 $('model-search').addEventListener('input', renderRecipes); $('installed-only').addEventListener('change', renderRecipes);
 $('refresh-state').addEventListener('click', () => action($('refresh-state'), refreshStatus));
-const creator = recipeCreator({post, element, openDirectory, saved: async (ref, key, card) => {
+const creator = recipeCreator({post, element, openDirectory, bytes, startDownload, loadRecipe: ref => configureModel('recipe', ref),
+  settings: {inferenceArguments, renderSpecFields, specCaption, diskOffloadHelp}, saved: async (ref, key, card) => {
   if (card && loadCards.some(other => other !== card && other.source === 'recipe' &&
       loadKey(other) && !loadKey(other).startsWith('local/'))) {
     toast(t('Recipe saved · {0}', ref));
@@ -1921,6 +1959,7 @@ const creator = recipeCreator({post, element, openDirectory, saved: async (ref, 
     }
   }
   toast(ref ? t('Recipe saved · {0}', ref) : t('Recipe deleted'));
+  return recipes;
 }});
 $('new-recipe').onclick = event => action(event.currentTarget, () => creator.open());
 $('import-recipe').onclick = () => $('recipe-file').click();
@@ -2022,19 +2061,20 @@ $('add-storage').addEventListener('click', () => openDirectory('models-dir-add')
 $('close-directory').addEventListener('click', () => $('directory-dialog').close());
 $('directory-form').addEventListener('submit', (event) => { event.preventDefault(); browseDirectory($('directory-path').value); });
 $('directory-up').addEventListener('click', () => browseDirectory(directoryData.parent));
-$('select-directory').addEventListener('click', () => {
+function selectPath(path) {
   const field = $(directoryTarget === 'models-dir-add' ? 'models-dir' : directoryTarget);
   $('directory-dialog').close();
   if (field) {
     if (directoryTarget.startsWith('models-dir')) {
       const paths = storagePaths(field.value);
-      if (directoryTarget === 'models-dir-add') { if (!paths.includes(directoryData.path)) paths.push(directoryData.path); }
-      else paths[0] = directoryData.path;
+      if (directoryTarget === 'models-dir-add') { if (!paths.includes(path)) paths.push(path); }
+      else paths[0] = path;
       field.value = paths.join('\n');
-    } else field.value = directoryData.path;
+    } else field.value = path;
     field.focus(); field.dispatchEvent(new Event('change'));
   }
-});
+}
+$('select-directory').addEventListener('click', () => selectPath(directoryData.path));
 $('chat-form').addEventListener('submit', (event) => { event.preventDefault(); sendMessage(); });
 $('chat-input').addEventListener('input', () => { saveChatDraft($('chat-input').value); syncChatControls(); });
 $('chat-input').addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!$('send-chat').disabled) $('chat-form').requestSubmit(); } });
@@ -2101,7 +2141,7 @@ document.querySelectorAll('[data-prompt]').forEach(button => button.addEventList
 if (sessions.some(item => item.id === sessionId)) selectSession(sessionId);
 else saveConversation();
 benchmarkUI = createBenchmarkUI({api, post, action, toast, getStatus: () => status, renderSettings: renderEffectiveSettings, refreshStatus});
-taskUI = createTaskUI({api, post, action, refreshStatus, onBenchmark: id => { benchmarkUI.select(id); location.hash = 'benchmark'; }});
+taskUI = createTaskUI({api, post, action, refreshStatus, tokenRate, onBenchmark: id => { benchmarkUI.select(id); location.hash = 'benchmark'; }});
 if (savedLoadSelection?.source === 'recipe' && savedLoadSelection.model.startsWith('local/')) {
   document.querySelectorAll('[data-catalog-source]').forEach(select => { select.value = 'local'; });
 } else if (savedLoadSelection?.source === 'recipe' && (savedLoadSelection.bundle || savedLoadSelection.model.startsWith('b/'))) {

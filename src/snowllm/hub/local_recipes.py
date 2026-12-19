@@ -24,12 +24,76 @@ def identifier(value, *, preset=False):
     return value
 
 
+def empty_model(name, path=None, title=''):
+    variants = {}
+    if path is not None:
+        variants['local'] = dict(precision='Local', dir=name, modalities=['text'],
+                                 local_files=['*'], local_path=path, specs=['auto'])
+    return dict(schema=3, id=name, model=title or name, sources={}, variants=variants,
+                specs={'auto': {}}, presets={})
+
+
 def blank(name, path='', title=''):
-    return dict(schema=3, id=name, model=title or name, sources={},
-                variants={'local': dict(precision='Local', dir=name, modalities=['text'],
-                                       local_files=['*'], local_path=path, specs=['auto'])},
-                specs={'auto': {}}, recommended=dict(mode='fixed', preset='default'),
-                presets={'default': dict(variant='local', draft='auto', draft_params={}, inference={})})
+    model = empty_model(name, path, title)
+    model['presets']['default'] = dict(variant='local', draft='auto', draft_params={}, inference={})
+    model['recommended'] = dict(mode='fixed', preset='default')
+    return model
+
+
+def _absolute(value):
+    if not isinstance(value, str) or '\x00' in value or not Path(value).expanduser().is_absolute():
+        raise ValueError('use an absolute checkpoint path')
+    return str(Path(value).expanduser())
+
+
+def _resources(raw, variant):
+    # Keep the pinned HF plan in the editable model and resolve overrides per preset.
+    method = variant.get('drafts', {}).get(raw['spec'], {})
+    sizes = variant.get('download_bytes', {})
+    base = sizes.get('auto', sizes.get('none', 0))
+    if 'local_path' in method:
+        option = 'mtp_head' if 'mtp_head' in method['defaults'] else 'dflash'
+        path = _absolute(method['local_path'])
+        raw['base_defaults'][option] = path
+        raw['defaults'][option] = path
+        raw['sources'] = raw['sources'][:len(variant.get('sources', []))]
+        raw['include'] = variant.get('include', [])
+        raw['bytes'] = base
+    if heads := raw.get('vision_heads'):
+        raw['vision_heads'] = {key: dict(head, repo=head.get('repo', raw['repo']),
+                                         revision=head.get('revision', raw.get('revision', 'main')))
+                               for key, head in heads.items()}
+        for head in raw['vision_heads'].values():
+            if 'local_path' in head:
+                head['local_path'] = _absolute(head['local_path'])
+    if 'local_path' not in variant:
+        return
+    if 'local_path' not in method:
+        if method.get('include') and 'draft_source' not in variant and 'local_files' not in variant:
+            raw['sources'].append(dict(repo=raw['repo'], revision=raw['revision'], include=method['include']))
+        if method.get('include') or method.get('sources'):
+            raw['managed_draft'] = True
+    # A managed download must never target the user's checkpoint directory.
+    key = hashlib.sha256(f"{raw['model_id']}:{raw['variant']}".encode()).hexdigest()[:16]
+    raw.update(local_path=_absolute(variant['local_path']), repo='TBD', include=[],
+               bytes=max(0, raw['bytes'] - base) if raw['sources'] else 0, dir='aux-' + key)
+
+
+def bind_resources(recipe, directory):
+    raw = recipe.raw
+    defaults = dict(recipe.defaults)
+    vision = raw.get('vision_file')
+    if raw.get('managed_draft'):
+        for key in ('dflash', 'mtp_head'):
+            if defaults.get(key, '').startswith('@model/'):
+                defaults[key] = str(directory / defaults[key].removeprefix('@model/'))
+    if vision and vision.startswith('vision/') and raw.get('vision_head') not in (None, 'none'):
+        vision = str(directory / vision)
+    return recipes.Recipe({**raw, 'defaults': defaults, 'vision_file': vision})
+
+
+def local_error(recipe):
+    return checkpoint_error(recipe.local_path, recipe)
 
 
 def checkpoint_error(path, recipe=None):
@@ -37,17 +101,29 @@ def checkpoint_error(path, recipe=None):
     from ..checkpoint.gguf import model_dir, split_parts
     from ..checkpoint.gguf.files import find_gguf
     try:
-        if not path.exists():
-            return f"missing checkpoint: {path}"
-        if not has_safetensors(path):
-            split_parts(find_gguf(path))
+        if path is not None:
+            if not path.exists():
+                return f"missing checkpoint: {path}"
+            if not has_safetensors(path):
+                split_parts(find_gguf(path))
         if recipe:
-            root = model_dir(path)
-            for value in (recipe.defaults.get('dflash'), recipe.raw.get('vision_file')):
-                if value and value != 'none':
-                    target = root / Path(value.removeprefix('@model/')).expanduser() if value != '@model' else root
-                    if not target.exists():
-                        return f"missing auxiliary weights: {target}"
+            for key in ('dflash', 'mtp_head', 'vision_file'):
+                value = (recipe.raw if key == 'vision_file' else recipe.defaults).get(key)
+                if not value or value == 'none':
+                    continue
+                target = Path(value.removeprefix('@model/')).expanduser()
+                if not target.is_absolute():
+                    managed = (recipe.raw.get('vision_head') not in (None, 'none') and value.startswith('vision/')
+                               if key == 'vision_file' else recipe.raw.get('managed_draft'))
+                    if path is None or managed:
+                        continue
+                    target = model_dir(path) if value == '@model' else model_dir(path) / target
+                if not target.exists():
+                    return f"missing auxiliary weights: {target}"
+                if target.is_file():
+                    split_parts(find_gguf(target))
+                elif key != 'dflash' or not has_safetensors(target):
+                    return f"invalid auxiliary weights: {target}"
     except (SnowLLMError, OSError, ValueError, RuntimeError) as exc:
         return str(exc)
 
@@ -56,7 +132,7 @@ def _validate_options(values):
     for key, value in values.items():
         if key not in recipes.SETTABLE:
             raise SnowLLMError(f"unknown load setting {key!r}")
-        if key in ('device_map', 'dflash', 'kv_cache_dtype', 'moe_cache_mode', 'vision_placement'):
+        if key in ('device_map', 'dflash', 'mtp_head', 'kv_cache_dtype', 'moe_cache_mode', 'vision_placement'):
             valid = isinstance(value, str)
         elif key in ('mtp_adaptive', 'mtp_head_shortlist', 'mtp_prompt_lookup', 'mtp_tool_draft',
                      'dflash_adaptive', 'dspark_adaptive', 'host_alloc', 'enforce_eager'):
@@ -81,6 +157,8 @@ def entries(model):
         name = identifier(model['id'])
         if model['schema'] != 3 or not isinstance(model['model'], str) or not model['model'].strip():
             raise ValueError('expected a v3 model with a display name')
+        if not model.get('presets'):
+            raise ValueError('create at least one preset before saving the recipe')
         if model.get('legacy_ids'):
             raise ValueError('local recipes do not provide legacy aliases')
         for key in ('family', 'type', 'serve_as'):
@@ -98,8 +176,6 @@ def entries(model):
             identifier(key)
             if PureWindowsPath(v['dir']).name != v['dir'] or ':' in v['dir']:
                 raise ValueError('invalid weight directory')
-            if 'local_path' in v and ('\x00' in v['local_path'] or not Path(v['local_path']).expanduser().is_absolute()):
-                raise ValueError('use an absolute checkpoint path')
             if not isinstance(v['precision'], str) or not isinstance(v['modalities'], list):
                 raise ValueError('expected a precision and a list of modalities')
             for draft in v.get('drafts', {}):
@@ -119,8 +195,7 @@ def entries(model):
             variant = model['variants'][raw['variant']]
             preset = model['presets'].get(raw.get('preset'), {})
             raw.update(id='local/' + raw['id'], model_id='local/' + name)
-            if 'local_path' in variant:
-                raw.update(local_path=variant['local_path'], repo='TBD', bytes=0)
+            _resources(raw, variant)
             tier = raw.get('min_system_gib', 0)
             limits = list(tier.values()) if isinstance(tier, dict) and 'default' in tier else [tier]
             if any(type(value) not in (int, float) or value < 0 or not math.isfinite(value) for value in limits):
@@ -362,5 +437,5 @@ def set_default(model, key):
 
 def check_paths(model):
     for row in entries(model):
-        if 'local_path' in row.raw and (error := checkpoint_error(row.path(), row)):
+        if error := local_error(row):
             raise SnowLLMError(error)
