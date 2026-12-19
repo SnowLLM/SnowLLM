@@ -1,6 +1,13 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.8.dev4 — 2026-12-19
+
+- Create a local recipe in the Web UI with files from your computer or Hugging Face. Add multiple presets to combine model weights, vision heads, speculative decoding and inference settings. You can review and save the recipe before downloading any weights.
+  在 Web UI 中选择本地文件或 Hugging Face 仓库中的资源，创建本地配方。同一配方可添加多个预设，分别组合模型权重、视觉头、投机解码方式和推理参数。解析和保存配方时无需下载权重。
+- Track downloads in Overview and Tasks. Each inference request in Tasks now shows its start time, duration, input and output token counts, and prefill and decode throughput.
+  在「概览」和「任务中心」查看下载进度。任务中心还会显示每次推理请求的开始时间、耗时、输入和输出 token 数，以及预填充和解码吞吐量。
+
 ## 0.4.8.dev3 — 2026-12-18
 
 - Try the optional SnowLLM Sandbox preview on Linux or Windows. Install `snowllm-sandbox==0.1.0.dev1` separately to run inference in an isolated process. The regular SnowLLM installation stays independent.
