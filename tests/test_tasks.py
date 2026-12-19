@@ -19,7 +19,9 @@ from snowllm.daemon.manager import DaemonManager
 from snowllm.daemon.tasks import TaskQueue
 from snowllm.benchmark.config import BenchmarkConfig
 from snowllm.daemon.worker import configure
+from snowllm.metrics import RequestTiming
 from snowllm.serve.registry import ModelRegistry
+from snowllm.serve.routing import ModelRouting, track_usage
 
 
 @dataclass
@@ -369,6 +371,54 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await asyncio.wait_for(request, 1)).status_code, 499)
         self.assertEqual(self.manager.active, 0)
         self.assertEqual(self.manager.jobs.records[row['id']]['state'], 'cancelled')
+
+    async def test_inference_usage_follows_task_id_across_concurrent_requests(self):
+        worker = FastAPI()
+        worker.add_middleware(ModelRouting)
+        snapshot = dict(models=[dict(id='main', target='gpu', state='ready')], default_model='main')
+        configure(worker, SimpleNamespace(snapshot=lambda: snapshot,
+                                          acquire=lambda name: SimpleNamespace(active=1, state=object())))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        @worker.post('/v1/chat/completions')
+        async def complete(body: dict):
+            count = body['count']
+            request = SimpleNamespace(out=[], timing=RequestTiming())
+            track_usage(count, request)
+            request.timing.add('prefill', count - 1, 0.5)
+            if count == 5:
+                entered.set()
+                await release.wait()
+            request.out.extend([12345] * count)
+            request.timing.add('decode', count - 1, 0.25)
+            return {'content': 'private reply'}
+
+        await self.manager.client.aclose()
+        self.manager.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=worker))
+        self.manager.state, self.manager.backend = 'ready', 'http://worker'
+        self.manager.shared_worker = True
+        self.manager.process = SimpleNamespace(pid=42, poll=lambda: None)
+        path = '/daemon/inference/chat/completions'
+        first = asyncio.create_task(self.api.post(path, json={'count': 5}))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task_id = self.manager.task_snapshot()[-1]['id']
+            second = await self.api.post(path, json={'count': 8}, headers={'X-SnowLLM-Task-ID': task_id})
+            self.assertEqual(second.json(), {'content': 'private reply'})
+            rows = (await self.api.get('/daemon/tasks')).json()['tasks']
+            self.assertEqual(rows[0]['metrics'], dict(prompt_tokens=5, completion_tokens=0,
+                                                      prefill_tok_s=8, decode_tok_s=None))
+            self.assertEqual(rows[1]['metrics'], dict(prompt_tokens=8, completion_tokens=8,
+                                                      prefill_tok_s=14, decode_tok_s=28))
+        finally:
+            release.set()
+            await first
+        tasks = (await self.api.get('/daemon/status')).json()['tasks']
+        self.assertEqual(tasks[0]['metrics']['decode_tok_s'], 16)
+        self.assertEqual(tasks[0]['metrics']['completion_tokens'], 5)
+        self.assertEqual(tasks[1]['metrics'], rows[1]['metrics'])
+        self.assertNotIn('private reply', json.dumps(tasks))
+        self.assertFalse(worker.state.request_usage.active)
 
     async def test_inference_task_tracks_stream_errors_and_preserves_events(self):
         class Stream(httpx.AsyncByteStream):

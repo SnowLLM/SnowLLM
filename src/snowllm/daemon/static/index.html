@@ -5,8 +5,8 @@
   <meta name="color-scheme" content="light"><meta name="theme-color" content="#101820">
   <title>SnowLLM</title>
   <link rel="icon" href="/ui/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/ui/style.css?v=9">
-  <script type="module" src="/ui/app.js?v=17"></script>
+  <link rel="stylesheet" href="/ui/style.css?v=14">
+  <script type="module" src="/ui/app.js?v=24"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -50,12 +50,13 @@
       <div class="workspace-grid">
         <article class="panel workspace-task-panel">
           <div class="panel-heading"><h2 data-i18n="Task activity">Task activity</h2><span id="overview-task-count" class="muted" hidden></span></div>
-          <p id="overview-tasks-empty" class="muted" data-i18n="No model operations or benchmarks">No model operations or benchmarks</p>
+          <p id="overview-tasks-empty" class="muted" data-i18n="No downloads, model operations or benchmarks">No downloads, model operations or benchmarks</p>
           <div id="overview-current-task" class="workspace-current-task" hidden>
             <div class="workspace-task-title"><a id="overview-current-link"></a><span id="overview-current-state" class="pill"></span></div>
             <p id="overview-current-detail" class="muted" hidden></p>
             <progress id="overview-task-progress" max="1" value="0" aria-label="Benchmark progress" data-i18n-aria-label="Benchmark progress" hidden></progress>
           </div>
+          <div id="overview-download" class="workspace-current-task" hidden></div>
           <div id="overview-queue" hidden><h3 data-i18n="Up next">Up next</h3><ol id="overview-queued-tasks"></ol></div>
           <div class="workspace-task-footer">
             <a class="text-link" href="#tasks" data-i18n="View all tasks →">View all tasks →</a>
@@ -90,8 +91,9 @@
       <div class="page-heading"><h1 data-i18n="Tasks">Tasks</h1></div>
       <p id="task-missing" class="banner" hidden data-i18n="This task is no longer in the task list.">This task is no longer in the task list.</p>
       <article id="tasks-panel" class="panel tasks-panel">
-        <div class="panel-heading"><h2 data-i18n="Model and benchmark tasks">Model and benchmark tasks</h2><span id="tasks-count" class="muted" hidden></span></div>
-        <p id="tasks-empty" class="muted" data-i18n="No model operations or benchmarks">No model operations or benchmarks</p>
+        <div class="panel-heading"><h2 data-i18n="Downloads, model operations and benchmarks">Downloads, model operations and benchmarks</h2><span id="tasks-count" class="muted" hidden></span></div>
+        <p id="tasks-empty" class="muted" data-i18n="No downloads, model operations or benchmarks">No downloads, model operations or benchmarks</p>
+        <div id="tasks-download" class="workspace-current-task" hidden></div>
         <div id="tasks-active"></div>
       </article>
       <details id="tasks-inference" class="panel task-group" hidden><summary><span data-i18n="Inference requests">Inference requests</span><span id="tasks-inference-summary" class="muted"></span></summary><div id="tasks-requests"></div></details>

@@ -19,6 +19,7 @@ from ..engine.mtp_lookup import tool_lookup_passages
 from ..models import multimodal
 from . import tool_parser
 from .protocol import ChatRequest, Common, CompletionRequest, ResponsesRequest, ToolRequest
+from .routing import track_usage
 from .state import Alias, serving
 from .tool_constraints import select_tools
 from .tool_stream import ToolFragment
@@ -265,6 +266,7 @@ async def _run(
 
     r = eng.submit(prompt, params(req, max_new(req, len(prompt))),
                    rope_factor=resolve_alias(req.model)[1].factor, **(mm or {}))
+    track_usage(len(prompt), r)
     stop_ids = eng.engine.stop_token_ids
     out: list[int] = []
     prefix = text = ""

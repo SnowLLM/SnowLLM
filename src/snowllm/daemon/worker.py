@@ -6,6 +6,8 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from ..targets import Target
 from ..loading import LoadBatch
+from ..serve.routing import RequestUsage
+from .tasks import HISTORY_LIMIT
 
 
 class LoadModel(BaseModel):
@@ -49,6 +51,7 @@ def model_sources(body):
 
 def configure(app, registry):
     app.state.registry = registry
+    usage = app.state.request_usage = RequestUsage(HISTORY_LIMIT)
     from ..benchmark.lease import BenchmarkLease
     lease = app.state.benchmark = BenchmarkLease(registry)
 
@@ -85,7 +88,7 @@ def configure(app, registry):
 
     @app.get('/worker/status')
     async def status():
-        return registry.snapshot()
+        return {**registry.snapshot(), 'request_usage': usage.snapshot()}
 
     @app.post('/worker/load')
     async def load(body: LoadModel):
@@ -103,7 +106,8 @@ def configure(app, registry):
     @app.post('/worker/unload')
     async def unload(body: SelectModel):
         try:
-            return await registry.unload(body.id, body.force)
+            result = await registry.unload(body.id, body.force)
+            return {**result, 'request_usage': usage.snapshot()}
         except (ValueError, RuntimeError, LookupError) as exc:
             raise HTTPException(409, str(exc)) from exc
 

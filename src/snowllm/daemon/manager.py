@@ -479,6 +479,10 @@ class DaemonManager:
         if order < self._applied_snapshot:
             return False
         self._applied_snapshot = order
+        for task_id, metrics in snapshot.get('request_usage', {}).items():
+            task = self.jobs.records.get(task_id)
+            if task and task['kind'] == 'inference':
+                task['metrics'] = metrics
         self.models = snapshot.get('models', [])
         self.process_config = snapshot.get('process_config')
         self.memory = snapshot.get('memory', {})

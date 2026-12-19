@@ -522,11 +522,13 @@ async def forward(manager: DaemonManager, path: str, request: Request, *, strip_
 
     watcher = asyncio.create_task(watch_disconnect()) if task else None
     try:
-        excluded = {"host", "connection", "content-length", "transfer-encoding"}
+        excluded = {"host", "connection", "content-length", "transfer-encoding", "x-snowllm-task-id"}
         if strip_credentials:
             excluded.update(("authorization", "x-api-key"))
         headers = {k: v for k, v in request.headers.items()
                    if k not in excluded}
+        if task:
+            headers['x-snowllm-task-id'] = task['id']
         upstream = manager.client.build_request(request.method, backend + "/" + path,
                     params=request.query_params, headers=headers, content=body)
         sending = manager.client.send(upstream, stream=True)

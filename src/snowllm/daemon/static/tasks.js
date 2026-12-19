@@ -6,7 +6,38 @@ const labels = {load: 'Load model', unload: 'Unload model', benchmark: 'Benchmar
 const states = {queued: 'Queued', waiting: 'Waiting', running: 'Running', cancelling: 'Cancelling',
   stopping: 'Stopping', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted'};
 
-export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) {
+export function renderDownloadProgress(meter, detail, progress) {
+  meter.hidden = detail.hidden = !progress;
+  if (!progress) return;
+  const percent = progress.total_bytes > 0 ? Math.max(0, Math.min(100, 100 * progress.done_bytes / progress.total_bytes)) : 0;
+  meter.value = percent;
+  const amount = number => Number.isFinite(number) ? `${(number / 2 ** 20).toFixed(1)} MiB` : '—';
+  const eta = Number.isFinite(progress.eta_seconds) ? `${Math.ceil(Math.max(0, progress.eta_seconds))} s` : '—';
+  const phase = t(progress.phase === 'checking' ? 'Checking files' : 'Downloading files');
+  const transfer = t('{0} / {1} · {2}/s · ETA {3}', amount(progress.done_bytes), amount(progress.total_bytes),
+    amount(progress.bytes_per_second), eta);
+  detail.textContent = `${phase} · ${percent.toFixed(1)}% · ${transfer}`;
+}
+
+const localTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23'});
+const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : '—';
+
+function inferenceStats(task, tokenRate) {
+  const started = Date.parse(task.started_at || task.created_at);
+  const finished = task.finished_at ? Date.parse(task.finished_at) : Date.now();
+  const seconds = (finished - started) / 1000;
+  const metrics = task.metrics || {};
+  return [
+    Number.isFinite(started) ? t('Started {0}', localTime.format(started)) : '',
+    Number.isFinite(seconds) ? t('Elapsed: {0} s', Math.max(0, seconds).toFixed(1)) : '',
+    t('{0} input tokens', tokenCount(metrics.prompt_tokens)),
+    t('{0} output tokens', tokenCount(metrics.completion_tokens)),
+    t('Prefill {0}', tokenRate(metrics.prefill_tok_s)),
+    t('Decode {0}', tokenRate(metrics.decode_tok_s)),
+  ];
+}
+
+export function createTaskUI({ api, post, action, refreshStatus, onBenchmark, tokenRate }) {
   const $ = id => document.getElementById(id);
   const nodes = new Map();
   let taskById = new Map();
@@ -40,6 +71,29 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) 
     const elapsed = Math.max(0, Math.floor((finished - started) / 1000));
     return Number.isFinite(elapsed) ? t(task.state === 'queued' ? 'Queued for {0} s' : 'Elapsed: {0} s', elapsed) : '';
   }
+  const downloadCards = ['overview-download', 'tasks-download'].map(id => {
+    const card = $(id);
+    const title = element('div', 'workspace-task-title');
+    const link = element('a', '');
+    link.href = '#models';
+    const state = element('span', 'pill running');
+    title.append(link, state);
+    const detail = element('p', 'muted');
+    const meter = element('progress', '');
+    meter.max = 100;
+    card.append(title, detail, meter);
+    return {card, link, state, detail, meter};
+  });
+  function renderDownload(download) {
+    for (const {card, link, state, detail, meter} of downloadCards) {
+      card.hidden = !download;
+      if (!download) continue;
+      link.textContent = `${t('Download')} · ${download.recipe}`;
+      state.textContent = t('Running');
+      meter.setAttribute('aria-label', t('Download progress'));
+      renderDownloadProgress(meter, detail, download.progress);
+    }
+  }
   const previewRows = Array.from({length: 3}, () => {
     const row = element('li', 'workspace-queued-task');
     const link = element('a', '');
@@ -67,7 +121,6 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) 
   function renderOverview(active, queued, online) {
     overviewTask = active[0] || null;
     overviewOnline = online;
-    $('overview-tasks-empty').hidden = Boolean(active.length || queued.length);
     $('overview-current-task').hidden = !overviewTask;
     $('overview-queue').hidden = !queued.length;
     if (overviewTask) {
@@ -137,8 +190,11 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) 
       });
       tools.append(link, cancel, toggle);
       line.append(position, kind, model, state, tools);
-      node.append(line, detail);
-      entry = {node, position, kind, state, model, detail, context, metadata, cancel, link, toggle};
+      const stats = task.kind === 'inference' ? element('div', 'task-stats') : null;
+      node.append(line);
+      if (stats) node.append(stats);
+      node.append(detail);
+      entry = {node, position, kind, state, model, stats, detail, context, metadata, cancel, link, toggle};
       nodes.set(task.id, entry);
     }
     const position = task.state === 'queued' ? task.position : null;
@@ -156,7 +212,13 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) 
     entry.context.textContent = task.error || reasonFor(task);
     entry.context.hidden = !entry.context.textContent;
     entry.context.classList.toggle('task-error', task.state === 'failed');
-    entry.metadata.textContent = [entry.model.textContent, elapsedFor(task), t('Task ID {0}', task.id)].filter(Boolean).join(' · ');
+    if (entry.stats) {
+      inferenceStats(task, tokenRate).forEach((text, i) => {
+        if (!entry.stats.children[i]) entry.stats.append(element('span', ''));
+        entry.stats.children[i].textContent = text;
+      });
+    }
+    entry.metadata.textContent = [entry.model.textContent, entry.stats ? '' : elapsedFor(task), t('Task ID {0}', task.id)].filter(Boolean).join(' · ');
     entry.node.classList.toggle('task-selected', task.id === selectedId);
     entry.cancel.textContent = t('Cancel task');
     entry.cancel.setAttribute('aria-label', t('Cancel {0}', `${kindLabel(task)} ${models}`));
@@ -191,13 +253,18 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) 
     const engines = (status?.models || []).map(model => model.engine).filter(Boolean);
     const running = engines.reduce((total, engine) => total + (engine.running || 0), 0);
     const waiting = engines.reduce((total, engine) => total + (engine.waiting || 0), 0);
-    const count = t('{0} active · {1} queued', active.length, queued.length);
-    $('nav-task-count').textContent = String(management.length);
-    $('nav-task-count').hidden = !management.length;
+    const download = status?.download?.exit_code === null ? status.download : null;
+    const activeCount = active.length + (download ? 1 : 0);
+    const total = activeCount + queued.length;
+    const count = t('{0} active · {1} queued', activeCount, queued.length);
+    $('nav-task-count').textContent = String(total);
+    $('nav-task-count').hidden = !total;
     $('overview-task-count').textContent = count;
-    $('overview-task-count').hidden = !management.length;
+    $('overview-task-count').hidden = !total;
+    $('overview-tasks-empty').hidden = total > 0;
     $('active-count').textContent = engines.length || status?.active_requests === 0
       ? t('{0} running · {1} waiting', running, waiting) : status?.active_requests ?? '—';
+    renderDownload(download);
     renderOverview(active, queued, online);
     if (page !== 'tasks') return;
 
@@ -207,8 +274,8 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark }) 
     if (selected && terminal.has(selected.state) && !recent.includes(selected)) recent.push(selected);
     $('task-missing').hidden = !online || !selectedId || Boolean(selected);
     $('tasks-count').textContent = count;
-    $('tasks-count').hidden = !management.length;
-    $('tasks-empty').hidden = management.length > 0;
+    $('tasks-count').hidden = !total;
+    $('tasks-empty').hidden = total > 0;
     $('tasks-inference').hidden = !inference.length;
     $('tasks-inference-summary').textContent = t('{0} active requests · {1} running · {2} queued', inference.length, running, waiting);
     const selectedHadFocus = nodes.get(selectedId)?.node.contains(document.activeElement);

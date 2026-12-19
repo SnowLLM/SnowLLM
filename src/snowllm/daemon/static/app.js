@@ -8,7 +8,7 @@ import { modelLoadCommand } from './commands.js';
 import { writeClipboard } from './clipboard.js';
 import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
-import { createTaskUI } from './tasks.js';
+import { createTaskUI, renderDownloadProgress } from './tasks.js?v=3';
 import { recipeCreator } from './creator.js';
 import { renderMarkdown } from './markdown.js';
 
@@ -800,16 +800,7 @@ function renderStatus(next) {
   $('download-card').hidden = !download;
   if (download) {
     $('download-name').textContent = download.recipe;
-    const progress = download.progress;
-    $('download-progress').hidden = !progress;
-    $('download-progress-detail').hidden = !progress;
-    if (progress) {
-      const percent = progress.total_bytes > 0 ? Math.max(0, Math.min(100, 100 * progress.done_bytes / progress.total_bytes)) : 0;
-      $('download-progress').value = percent;
-      const amount = number => Number.isFinite(number) ? `${(number / 2 ** 20).toFixed(1)} MiB` : '—';
-      const eta = Number.isFinite(progress.eta_seconds) ? `${Math.ceil(Math.max(0, progress.eta_seconds))} s` : '—';
-      $('download-progress-detail').textContent = `${t(progress.phase === 'checking' ? 'Checking files' : 'Downloading files')} · ${percent.toFixed(1)}% · ${t('{0} / {1} · {2}/s · ETA {3}', amount(progress.done_bytes), amount(progress.total_bytes), amount(progress.bytes_per_second), eta)}`;
-    }
+    renderDownloadProgress($('download-progress'), $('download-progress-detail'), download.progress);
     $('download-state').textContent = download.exit_code === null ? t("Downloading \u00b7 view output for transfer progress") : download.exit_code === 0 ? t("Download complete \u00b7 verified and ready") : t("Download stopped or failed (exit {0}). View output for details; a new download resumes partial files.", download.exit_code);
     $('cancel-download').hidden = download.exit_code !== null;
     if (download.exit_code !== null && finishedDownloadPid !== download.pid) {

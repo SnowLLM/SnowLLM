@@ -6,6 +6,7 @@ import uuid
 
 
 TERMINAL = {'completed', 'failed', 'cancelled', 'interrupted'}
+HISTORY_LIMIT = 100
 
 
 def now():
@@ -13,7 +14,7 @@ def now():
 
 
 class TaskQueue:
-    def __init__(self, *, history_limit=100, pending_limit=64, wait_timeout=3600):
+    def __init__(self, *, history_limit=HISTORY_LIMIT, pending_limit=64, wait_timeout=3600):
         self.records = OrderedDict()
         self.work = {}
         self.runner = None

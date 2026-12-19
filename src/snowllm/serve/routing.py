@@ -1,10 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+from collections import OrderedDict
+from contextvars import ContextVar
 
 from starlette.responses import JSONResponse
 from starlette.datastructures import QueryParams
 
 from .state import _REQUEST_STATE
+
+
+_TASK = ContextVar('snowllm_inference_task', default=None)
+
+
+def track_usage(prompt_tokens, request):
+    if (task := _TASK.get()) is not None:
+        usage, task_id = task
+        usage.active[task_id] = (prompt_tokens, request.out, request.timing)
+
+
+class RequestUsage:
+    def __init__(self, limit):
+        self.limit = limit
+        self.active = {}
+        self.recent = OrderedDict()
+
+    @staticmethod
+    def metrics(prompt_tokens, output, timing):
+        rates = timing.snapshot()
+        return dict(prompt_tokens=prompt_tokens, completion_tokens=len(output),
+                    prefill_tok_s=rates['prefill_tok_s'], decode_tok_s=rates['decode_tok_s'])
+
+    def finish(self, task_id):
+        # Keep only counters after the request, never prompts or generated token IDs.
+        if (values := self.active.pop(task_id, None)) is not None:
+            self.recent[task_id] = self.metrics(*values)
+            if len(self.recent) > self.limit:
+                self.recent.popitem(last=False)
+
+    def snapshot(self):
+        return {**self.recent, **{key: self.metrics(*values) for key, values in self.active.items()}}
 
 
 class ModelRouting:
@@ -66,9 +100,15 @@ class ModelRouting:
         async def replay():
             return chunks.pop(0) if chunks else await receive()
 
+        usage = getattr(scope['app'].state, 'request_usage', None)
+        task_id = dict(scope.get('headers', [])).get(b'x-snowllm-task-id', b'').decode('latin1')
+        task_token = _TASK.set((usage, task_id) if usage and task_id else None)
         token = _REQUEST_STATE.set(record.state)
         try:
             await self.app(scope, replay, send)
         finally:
             _REQUEST_STATE.reset(token)
+            _TASK.reset(task_token)
             record.active -= 1
+            if usage and task_id:
+                usage.finish(task_id)

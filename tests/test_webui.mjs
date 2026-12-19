@@ -85,6 +85,74 @@ test('saved chat IDs and aliases take precedence over legacy model sources', asy
   assert.equal(resolve('Small', [legacy, {id: 'Small', source: 'other', state: 'draining'}]), 'Small');
 });
 
+test('a download appears in task activity even when the engine queue is empty', async () => {
+  const source = await readFile(new URL('tasks.js', assets), 'utf8');
+  const nodes = new Map();
+  const createElement = () => ({
+    children: [], setAttribute() {},
+    append(...children) { this.children.push(...children); },
+  });
+  const getElementById = id => {
+    if (!nodes.has(id)) nodes.set(id, createElement());
+    return nodes.get(id);
+  };
+  const context = vm.createContext({document: {getElementById, createElement},
+    t: (key, ...values) => key.replace(/\{(\d+)\}/g, (_, index) => values[index])});
+  vm.runInContext(source.replace(/^import .*;$/gm, '').replace(/^export /gm, ''), context);
+  const ui = context.createTaskUI({});
+  const download = {recipe: 'local/example:q4', exit_code: null};
+  const update = () => ui.update({download, tasks: []}, true, 'tasks');
+  update();
+  assert.equal(nodes.get('nav-task-count').textContent, '1');
+  assert.equal(nodes.get('overview-task-count').textContent, '1 active · 0 queued');
+  assert.equal(nodes.get('overview-tasks-empty').hidden, true);
+  assert.equal(nodes.get('tasks-empty').hidden, true);
+  assert.equal(nodes.get('overview-current-task').hidden, true);
+  assert.equal(nodes.get('overview-download').children[2].hidden, true);
+  download.progress = {done_bytes: 2 ** 20, total_bytes: 4 * 2 ** 20, bytes_per_second: 2 ** 20, eta_seconds: 3};
+  update();
+  for (const id of ['overview-download', 'tasks-download']) {
+    const card = nodes.get(id);
+    assert.equal(card.hidden, false);
+    const [title, detail, meter] = card.children;
+    assert.equal(title.children[0].href, '#models');
+    assert.equal(title.children[0].textContent, 'Download · local/example:q4');
+    assert.equal(meter.value, 25);
+    assert.equal(detail.textContent, 'Downloading files · 25.0% · 1.0 MiB / 4.0 MiB · 1.0 MiB/s · ETA 3 s');
+  }
+  for (const code of [0, 1, -15]) {
+    download.exit_code = code;
+    update();
+    assert.equal(nodes.get('nav-task-count').hidden, true);
+    assert.equal(nodes.get('overview-download').hidden, true);
+    assert.equal(nodes.get('tasks-download').hidden, true);
+    assert.equal(nodes.get('overview-tasks-empty').hidden, false);
+    assert.equal(nodes.get('tasks-empty').hidden, false);
+  }
+});
+
+test('inference task rows show time, token counts and measured rates, including zero and missing values', async () => {
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const tasks = await readFile(new URL('tasks.js', assets), 'utf8');
+  const task = {started_at: '2026-12-18T19:30:00Z', finished_at: '2026-12-18T19:30:02.350Z',
+    metrics: {prompt_tokens: 512, completion_tokens: 0, prefill_tok_s: 256.25, decode_tok_s: null}};
+  for (const [locale, expected] of [
+    ['zh_CN', ['已用时：2.4 秒', '输入 512 token', '输出 0 token', '预填充 256.3 tok/s', '解码 —']],
+    ['en', ['Elapsed: 2.4 s', '512 input tokens', '0 output tokens', 'Prefill 256.3 tok/s', 'Decode —']],
+  ]) {
+    const pack = JSON.parse(await readFile(new URL(`locales/${locale}.json`, assets), 'utf8'));
+    const context = vm.createContext({t: (key, value) => pack[key].replace('{0}', value)});
+    vm.runInContext(app.slice(app.indexOf('function tokenRate('), app.indexOf('function renderChatStats(')), context);
+    vm.runInContext(tasks.slice(tasks.indexOf('const localTime'), tasks.indexOf('export function createTaskUI')), context);
+    const [started, ...stats] = context.inferenceStats(task, context.tokenRate);
+    assert.match(started, /\d+:\d+:\d+/);
+    assert.deepEqual(stats, expected);
+    const partial = context.inferenceStats({...task, metrics: {decode_tok_s: 24.12}}, context.tokenRate);
+    assert.match(partial[2], /—/);
+    assert.match(partial[5], /24\.1 tok\/s/);
+  }
+});
+
 test('chat summaries label total elapsed time for new and saved replies', async () => {
   const app = await readFile(new URL('app.js', assets), 'utf8');
   const metrics = {completion_tokens: 22164, prefill_tok_s: 345.4, decode_tok_s: 72.8};
