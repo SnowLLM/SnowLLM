@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import uuid
 
 kernel = c.WinDLL('kernel32', use_last_error=True)
@@ -26,6 +27,10 @@ CREATE_SUSPENDED = 0x4
 class SecurityCapabilities(c.Structure):
     _fields_ = [('sid', w.LPVOID), ('capabilities', w.LPVOID),
                 ('count', w.DWORD), ('reserved', w.DWORD)]
+
+
+class SidAndAttributes(c.Structure):
+    _fields_ = [('sid', w.LPVOID), ('attributes', w.DWORD)]
 
 
 class StartupInfoEx(c.Structure):
@@ -101,15 +106,25 @@ class Process:
         check(kernel.TerminateJobObject(self.job, 1))
 
 
-def grant_access(cleanup, system, principal, root, models, catalogue, install, check_access):
+def grant_access(cleanup, system, principal, root, models, catalogue, install, check_access, env):
     def icacls(path, *arguments):
         subprocess.run([str(system / 'icacls.exe'), str(path), *arguments], check=True, stdout=subprocess.DEVNULL)
 
-    grants = {root: 'M' if install else 'RX', **{path: 'RX' for path in models}}
+    grants = {root: 'RX', **{path: 'RX' for path in models}}
     if install:
-        grants[install] = 'RX'
+        grants.update({path: 'RX' for path in install.read})
+        grants.update({path: 'M' for path in install.write})
+        if install.online and install.config:
+            check_access(install.config)
+            folder = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            config = folder / 'pip.ini'
+            config.write_bytes(install.config.read_bytes())
+            grants[folder] = 'RX'
+            env['PIP_CONFIG_FILE'] = str(config)
     if catalogue:
         grants[catalogue.parent] = 'RX'
+    if 'SNOWLLM_CONFIG' in env:
+        grants[Path(env['SNOWLLM_CONFIG']).parent] = 'M'
     base = Path(sys.base_prefix)
     if not base.is_relative_to(Path(os.environ['ProgramFiles'])):
         grants[base] = 'RX'
@@ -118,13 +133,12 @@ def grant_access(cleanup, system, principal, root, models, catalogue, install, c
     for path, rights in grants.items():
         icacls(path, '/grant', f'{principal}:(OI)(CI)({rights})')
         cleanup.callback(icacls, path, '/remove:g', principal)
-    if install:
-        # Only the new private venv needs low-integrity writes during pip install.
-        icacls(root, '/setintegritylevel', '(OI)(CI)L')
-        cleanup.callback(icacls, root, '/setintegritylevel', '(OI)(CI)M')
+        if rights == 'M':
+            icacls(path, '/setintegritylevel', '(OI)(CI)L')
+            cleanup.callback(icacls, path, '/setintegritylevel', '(OI)(CI)M')
 
 
-def standard_handles(startup, process, pipes):
+def standard_handles(startup, process, pipes, probe):
     def inherit(fd):
         handle = os.dup(fd)
         startup.callback(os.close, handle)
@@ -142,18 +156,20 @@ def standard_handles(startup, process, pipes):
         process.stdin, info.stdin = pipe(False)
     else:
         info.stdin = inherit(startup.enter_context(open(os.devnull, 'rb')).fileno())
-    if pipes or sys.stdout.isatty():
+    if pipes or probe or sys.stdout.isatty():
         process.stdout, info.stdout = pipe(True)
     else:
         info.stdout = inherit(sys.stdout.fileno())
-    if sys.stderr.isatty():
+    if probe:
+        info.stderr = inherit(startup.enter_context(open(os.devnull, 'wb')).fileno())
+    elif sys.stderr.isatty():
         process.stderr, info.stderr = pipe(True)
     else:
         info.stderr = inherit(sys.stderr.fileno())
     return info
 
 
-def spawn(root, command, env, models, catalogue, install, pipes, memory, check_access):
+def spawn(root, command, env, models, catalogue, install, pipes, memory, check_access, probe=False):
     if sizeof(w.HANDLE) != 8:
         raise RuntimeError('64-bit Windows is required')
     process = Process()
@@ -167,6 +183,14 @@ def spawn(root, command, env, models, catalogue, install, pipes, memory, check_a
         cleanup.callback(userenv.DeleteAppContainerProfile, name)
         startup.callback(advapi.FreeSid, sid)
         caps.sid = sid.value
+        if install and install.online:
+            # internetClient is granted only to the package downloader.
+            internet = w.LPVOID()
+            check(advapi.ConvertStringSidToSidW('S-1-15-3-1', byref(internet)))
+            startup.callback(kernel.LocalFree, internet)
+            capability = SidAndAttributes(internet, 4)
+            caps.capabilities = c.addressof(capability)
+            caps.count = 1
         text = w.LPWSTR()
         check(advapi.ConvertSidToStringSidW(sid, byref(text)))
         startup.callback(kernel.LocalFree, text)
@@ -177,8 +201,8 @@ def spawn(root, command, env, models, catalogue, install, pipes, memory, check_a
         env.update(SystemRoot=os.environ['SystemRoot'], PATH=f'{root}/Scripts;{system}',
                    USERPROFILE=str(work), TEMP=str(work), TMP=str(work), APPDATA=str(work),
                    LOCALAPPDATA=os.environ['LOCALAPPDATA'])
-        grant_access(cleanup, system, principal, root, models, catalogue, install, check_access)
-        info = standard_handles(startup, process, pipes)
+        grant_access(cleanup, system, principal, root, models, catalogue, install, check_access, env)
+        info = standard_handles(startup, process, pipes, probe)
         ui = private_desktop(name, startup)
         env['SNOWLLM_DESKTOP_HANDLES'] = ','.join(str(h.value) for h in ui)
         handles = (w.HANDLE * 5)(info.stdin, info.stdout, info.stderr, *ui)

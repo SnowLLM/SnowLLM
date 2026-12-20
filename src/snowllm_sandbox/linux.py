@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 
-def spawn(root, command, env, models, catalogue, install, pipes, memory, check_access):
+def spawn(root, command, env, models, catalogue, install, pipes, memory, check_access, probe=False):
     bwrap = shutil.which('bwrap')
     if not bwrap:
         raise RuntimeError('Bubblewrap (bwrap) is required. Refusing to run without isolation.')
@@ -35,11 +35,29 @@ def spawn(root, command, env, models, catalogue, install, pipes, memory, check_a
             alias = executable.with_name(name)
             if alias != executable and alias.is_symlink() and alias.resolve() == executable.resolve():
                 args += ['--symlink', str(executable), str(alias)]
-    mount(root, '--bind' if install else '--ro-bind')
+    if not install or root not in install.write:
+        mount(root)
     if install:
-        mount(install)
+        for directory in install.read:
+            mount(directory)
+        for directory in install.write:
+            mount(directory, '--bind')
+        if install.bootstrap and Path('/usr/share/python-wheels').is_dir():
+            mount('/usr/share/python-wheels')
+        if install.online:
+            args.append('--share-net')
+            mount('/etc/resolv.conf')
+            if Path('/etc/ssl/certs/ca-certificates.crt').is_file():
+                args.extend(['--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt'])
+            args.extend(['--setenv', 'TMPDIR', str(install.write[0])])
+            if install.config:
+                check_access(install.config)
+                args.extend(['--ro-bind', str(install.config), '/tmp/pip.conf',
+                             '--setenv', 'PIP_CONFIG_FILE', '/tmp/pip.conf'])
     if catalogue:
         mount(catalogue.parent)
+    if 'SNOWLLM_CONFIG' in env:
+        mount(Path(env['SNOWLLM_CONFIG']).parent, '--bind')
     for model in models:
         mount(model)
     if models and os.environ.get('SNOWLLM_SANDBOX_CPU') != '1':
@@ -64,8 +82,8 @@ def spawn(root, command, env, models, catalogue, install, pipes, memory, check_a
                 '--', sys.executable, '-I', '-S', str(Path(__file__).resolve()), str(memory), *args]
     return subprocess.Popen([*args, '--', *command], env=host_env, close_fds=True,
                             stdin=subprocess.PIPE if pipes else subprocess.DEVNULL,
-                            stdout=subprocess.PIPE if pipes or sys.stdout.isatty() else None,
-                            stderr=subprocess.PIPE if sys.stderr.isatty() else None)
+                            stdout=subprocess.PIPE if pipes or probe or sys.stdout.isatty() else None,
+                            stderr=subprocess.DEVNULL if probe else subprocess.PIPE if sys.stderr.isatty() else None)
 
 
 def check_memory_limit(memory):

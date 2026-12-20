@@ -110,7 +110,7 @@ def request(bridge, method, target, body=None, *, api=False, timeout=60, key=Non
         conn.close()
 
 
-def report(bridge, stop, api_key):
+def report(bridge, stop, api_key, version=__version__):
     session = str(uuid4())
     started = time.monotonic()
     count, loaded = 0, False
@@ -124,7 +124,7 @@ def report(bridge, stop, api_key):
             arch = data.get('gpu_arch')
             count += bool(name) and not loaded
             loaded = bool(name)
-            payload = dict(session_uuid=session, snowllm_version=__version__, os=usage.operating_system(),
+            payload = dict(session_uuid=session, snowllm_version=version, os=usage.operating_system(),
                            uptime_s=int(time.monotonic() - started), load_count=count,
                            model_class=name,
                            gpu_arch=arch if isinstance(arch, str) and re.fullmatch(r'gfx[0-9a-f]{3,5}', arch) else None)

@@ -93,9 +93,10 @@ def listener(stack, server, handler, host, port, key):
 
 
 def parse_launch(argv):
+    from . import runtime
     webui = argv[0] == 'webui'
     parser = argparse.ArgumentParser(prog='snowllm-sandbox webui' if webui else 'snowllm-sandbox',
-                                     allow_abbrev=False, add_help=webui)
+                                     allow_abbrev=False, add_help=webui, parents=[runtime.options()] if webui else [])
     parser.add_argument('--host', help='host address for the inference API (default 127.0.0.1)')
     parser.add_argument('--port', type=int, default=8000, help='inference API port (default 8000)')
     parser.add_argument('--api-key-file', type=Path)
@@ -189,6 +190,12 @@ def serve(argv):
     from .router import Admin, Inference
     from .settings import default_config_path, models_directories, read_config, recipes_source
 
+    if argv[0] != 'webui':
+        selection, argv = runtime.options().parse_known_args(argv)
+        if not argv:
+            raise ValueError('specify webui, a model, or -- followed by a Runtime command')
+    else:
+        selection = None
     raw, webui = argv[0] == '--', argv[0] == 'webui'
     parser, opts, forwarded = parse_launch(argv)
     if webui and opts.action:
@@ -199,7 +206,14 @@ def serve(argv):
     config = read_config()
     source, source_type = recipes_source(values=config, override=opts.catalogue)
     check_access = runtime.access_check(config, opts.admin_api_key_file if webui else None, source)
-    root = runtime.ensure(check_access)
+    selection = selection or opts
+    root = runtime.ensure(check_access, selection)
+    if webui:
+        print(f'SnowLLM Sandbox {__version__} | SnowLLM Runtime {selection.runtime_version}')
+        print('Runtime directory:', root, flush=True)
+    if argv == ['--version']:
+        print('snowllm', selection.runtime_version)
+        return 0
     if not webui and (not argv or argv[0] == '--version' or '--help' in argv or '-h' in argv):
         return runtime.run(root, ['-m', 'snowllm.cli', *argv], check_access=check_access)
 
@@ -266,7 +280,7 @@ def serve(argv):
         if usage.enabled():
             stop = threading.Event()
             stack.callback(stop.set)
-            background(report, bridge, stop, api_key)
+            background(report, bridge, stop, api_key, selection.runtime_version)
         while process.poll() is None:
             if bridge.timed_out:
                 raise TimeoutError('IPC bridge write timed out')
@@ -292,7 +306,10 @@ def main():
             print('snowllm-sandbox', __version__)
             return 0
         if not args or args in (['-h'], ['--help']):
+            from . import runtime
             print('snowllm-sandbox install | upgrade | recipes | pull | webui | status | load | unload | default')
+            print('Install or launch with --runtime-version VERSION and --runtime-dir DIR.')
+            print(f'Default SnowLLM Runtime: {runtime.__version__}')
             print('Other commands run as snowllm inside the offline sandbox.')
             print('Use -- for raw CLI passthrough without port forwarding.')
             return 0

@@ -2,6 +2,7 @@
 import codecs
 import itertools
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -20,14 +21,39 @@ def background(function, *args):
     return thread
 
 
-def output(stream):
+_CSI = re.compile(r'\x1b(?:\[([0-?]{0,64})([@-~]|\Z))?')
+_STYLE = re.compile(r'[0-4]|2[2-4]|3[0-7]|39|9[0-7]')
+
+
+def output(stream, *, progress=False):
     if not stream.isatty():
         return stream.buffer.write
     decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
     controls = dict.fromkeys((*range(9), 11, 12, *range(14, 32), *range(127, 160)))
+    if progress:
+        del controls[ord('\x1b')]
+    color = not os.getenv('NO_COLOR')
+    pending = ''
+
+    def filter_escape(match):
+        nonlocal pending
+        params, command = match.groups()
+        # A pipe read can end anywhere in a terminal sequence.
+        if not command and match.end() == len(match.string):
+            pending = match[0]
+        elif command == 'K' and params == '2':
+            return match[0]
+        elif command == 'm' and color and (not params or all(map(_STYLE.fullmatch, params.split(';')))):
+            return match[0]
+        return ''
 
     def write(data):
-        stream.write(decoder.decode(data).translate(controls))
+        nonlocal pending
+        text = decoder.decode(data).translate(controls)
+        if progress:
+            text, pending = pending + text, ''
+            text = _CSI.sub(filter_escape, text)
+        stream.write(text)
     return write
 
 
