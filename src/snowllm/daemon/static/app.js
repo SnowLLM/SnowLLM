@@ -734,15 +734,6 @@ function renderStatus(next) {
   const oldModel = status?.model;
   const oldState = status?.state;
   status = next;
-  if (next.sandbox) {
-    $('bench-copy').hidden = true;
-    document.body.classList.add('sandbox');
-    document.querySelectorAll('[data-catalog-source] option[value="local"]').forEach(option => option.remove());
-    for (const id of ['storage-form', 'recipes-settings-form', 'library-settings-form',
-                      'offload-dir-form', 'moe-cache-settings-form', 'profiling-settings-form']) {
-      for (const input of $(id).elements) input.disabled = true;
-    }
-  }
   benchmarkUI?.update(next);
   renderUpdate(next.update);
   renderLoadAdvice(next.load_advice);
@@ -1367,7 +1358,7 @@ function renderLocal() {
     const buttons = element('div', 'local-actions'); buttons.append(use);
     const create = element('button', 'button secondary', t('Create recipe'));
     create.onclick = () => action(create, () => creator.open({path: model.path}));
-    if (!status?.sandbox) buttons.append(create);
+    buttons.append(create);
     if (model.deletable !== false) {
       const remove = element('button', 'button secondary danger', t('Delete model'));
       remove.addEventListener('click', () => { if (confirm(t('Delete {0}? This permanently removes its files.', model.name))) action(remove, async () => { await post('/daemon/models/delete', {path: model.path}); await refreshCatalog(false); storageSpace(); toast(t('Model deleted')); }); });

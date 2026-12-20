@@ -19,10 +19,6 @@ _TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
 _ASSETS = {'/ui/' + path.relative_to(_STATIC).as_posix(): path for path in _STATIC.rglob('*')
            if path.suffix in _TYPES and path.is_file() and path.resolve().is_relative_to(_STATIC.resolve())}
 _ASSETS['/'] = _ASSETS['/ui/index.html']
-_GET = re.compile(r'/daemon/(status|logs|metrics|host-metrics|resource-history|tasks|local-models|'
-                  r'inference/models|benchmarks(?:/[a-zA-Z0-9_-]+(?:/export)?)?)')
-_POST = re.compile(r'/daemon/(models/(load|unload|default)|load|unload|load/cancel|tasks/[\w-]+/cancel|'
-                   r'inference/chat/completions|profile/(start|stop)|benchmarks(?:/[\w-]+/cancel)?)')
 
 
 class Inference(socketserver.BaseRequestHandler):
@@ -112,18 +108,11 @@ class Admin(BaseHTTPRequestHandler):
             with asset.open('rb') as stream:
                 shutil.copyfileobj(stream, self.wfile)
             return
-        if get and path == '/daemon/recipes':
-            if params.get('local') == ['true']:
-                return self.reply({'detail': 'Local recipes require the regular SnowLLM Web UI.'}, 403)
+        if get and path == '/daemon/recipes' and params.get('local') != ['true']:
             rows = manager.inventory(params.get('bundle') == ['true'], params.get('refresh') == ['true'])
             rows['load_defaults'] = self.server.defaults
             return self.reply(rows)
-        if get and path == '/daemon/directories':
-            root = manager.roots[0]
-            usage = shutil.disk_usage(root)
-            return self.reply(dict(path=str(root), parent=str(root), directories=[],
-                                   free_bytes=usage.free, total_bytes=usage.total))
-        if get and path == '/daemon/logs' and params.get('download') == ['true']:
+        if get and path == '/daemon/logs' and params.get('download') == ['true'] and manager.process:
             text = ''
             if manager.log.exists():
                 with manager.log.open('rb') as stream:
@@ -137,13 +126,16 @@ class Admin(BaseHTTPRequestHandler):
                 data = json.loads(body)
                 if not isinstance(data, dict) or set(data) != {'recipe'}:
                     raise ValueError('expected recipe ID only')
-                manager.start(data['recipe'])
+                if not manager.start(data['recipe']):
+                    return self.forward(self.command, path, url.query, body)
+            elif not manager.process:
+                return self.forward(self.command, path, url.query, body)
             else:
                 manager.cancel()
             return self.forward('GET', '/daemon/status', '', None)
-        if (get and _GET.fullmatch(path)) or (self.command == 'POST' and _POST.fullmatch(path)):
+        if path.startswith('/daemon/'):
             return self.forward(self.command, path, url.query, body)
-        self.reply({'detail': 'Not available in sandbox mode. Set paths at launch.'}, 403)
+        self.reply({'detail': 'Unknown route'}, 403)
 
     def forward(self, method, path, query, body):
         manager = self.server.manager
@@ -155,18 +147,14 @@ class Admin(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                 return
             data = response.read(16 << 20)
-            if path == '/daemon/metrics' and response.getheader('Content-Type', '').startswith('text/plain'):
+            if response.getheader('Content-Type', '').startswith('text/plain'):
                 self.headers_for(response.status, 'text/plain', len(data))
                 self.wfile.write(data)
                 return
             result = json.loads(data)
             if isinstance(result, dict) and 'inference_url' in result:
-                result.update(download=manager.status(), inference_url=self.server.api_url,
-                              models_dirs=list(map(str, manager.roots)), models_dir=str(manager.roots[0]),
-                              recipes_url='configured' if manager.source else 'bundled', sandbox=True,
-                              models_dir_source='command-line', recipes_url_source='environment',
-                              library_path_source='environment', load_advice=None, update=None)
-            if path == '/daemon/local-models' and response.status == 200:
-                for row in result['models']:
-                    row['deletable'] = False
+                result.update(inference_url=self.server.api_url, sandbox=True,
+                              recipes_url='configured' if manager.source else 'bundled')
+                if download := manager.status():
+                    result['download'] = download
             self.reply(result, response.status)

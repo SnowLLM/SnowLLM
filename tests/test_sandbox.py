@@ -74,6 +74,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             os._exit(0)
         elif self.path == '/daemon/status':
             value = {'inference_url': 'internal'}
+        elif self.path == '/daemon/config' and self.command == 'PUT':
+            value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            Path(os.environ['SNOWLLM_CONFIG']).write_text(json.dumps(value))
+        elif self.path == '/daemon/resource-history':
+            value = {'enabled': json.loads(Path(os.environ['SNOWLLM_CONFIG']).read_text())['record_resource_history']}
+        elif self.path == '/daemon/local-models':
+            value = {'models': [{'deletable': True}]}
+        elif self.path in ('/daemon/install', '/daemon/config'):
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b'{"detail":"unknown Runtime route"}')
+            return
         elif self.path == '/daemon/models/load':
             value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         else:
@@ -81,7 +93,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(value).encode())
-    do_POST = do_GET
+    do_POST = do_PUT = do_GET
 def serve(key):
     http.server.ThreadingHTTPServer(('127.0.0.1', int(args[args.index(key)+1])), Handler).serve_forever()
 if args[0] == 'direct':
@@ -633,6 +645,25 @@ else:
                 with self.assertRaisesRegex(ValueError, 'Hugging Face'):
                     cli.serve(['--', 'future-command'])
 
+    def test_runtime_state_separation(self):
+        from snowllm_sandbox import runtime
+        base = self.base / 'persistent'
+        state, root = base / 'webui', base / 'venv'
+        check = runtime.access_check({})
+        with self.assertRaisesRegex(ValueError, 'management key'):
+            runtime.state_directory(base, root, [], runtime.access_check({}, state / 'admin.key'))
+        for path in (base, state, state / 'models'):
+            with self.assertRaisesRegex(ValueError, 'separate'):
+                runtime.state_directory(base, root, [path], check)
+        self.assertFalse(state.exists())
+        self.assertEqual(runtime.state_directory(base, root, [], check), state)
+        if os.name != 'nt':
+            linked = base / 'linked'
+            linked.mkdir()
+            (linked / 'webui').symlink_to(state, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'link'):
+                runtime.state_directory(linked, root, [], check)
+
     @unittest.skipUnless(sys.platform == 'linux' or os.name == 'nt', 'requires sandbox backend')
     def test_pipe_write_timeout(self):
         from unittest.mock import patch
@@ -840,10 +871,10 @@ else:
                     process.wait()
         self.addCleanup(shutdown)
 
-        def request(path, payload=None, code=200, target=admin, **headers):
+        def request(path, payload=None, code=200, target=admin, method=None, **headers):
             conn = http.client.HTTPConnection(api_host if target == api else admin_host, target, timeout=5)
             try:
-                conn.request('GET' if payload is None else 'POST', path,
+                conn.request(method or ('GET' if payload is None else 'POST'), path,
                              None if payload is None else json.dumps(payload),
                              {'Content-Type': 'application/json', 'Authorization': 'Bearer admin', **headers})
                 with conn.getresponse() as response:
@@ -892,8 +923,21 @@ else:
         request('/daemon/status', code=403, Host=f'wrong.example:{admin}')
         request('/daemon/status', code=401, Authorization='Bearer wrong')
         request('/daemon/status', code=403, Origin='http://example.com')
-        request('/daemon/config', {}, 403)
-        request('/daemon/install', {}, 403)
+        request('/daemon/config', {}, 404)
+        request('/daemon/install', {}, 404)
+        for route in ('directories', 'directories?path=%2Fmnt&nearest=true&gguf=true', 'recipes?local=true'):
+            path = '/daemon/' + route
+            self.assertEqual(request(path)['path'], path)
+        for route in ('local-recipes/draft', 'local-recipes/inspect', 'models/delete', 'pull'):
+            path = '/daemon/' + route
+            self.assertEqual(request(path, {'recipe': 'local/example'})['path'], path)
+        self.assertTrue(request('/daemon/local-models')['models'][0]['deletable'])
+        for enabled in (True, False):
+            settings = {'record_resource_history': enabled}
+            self.assertEqual(request('/daemon/config', settings, method='PUT'), settings)
+            self.assertEqual(request('/daemon/resource-history')['enabled'], enabled)
+            self.assertEqual(json.loads((base / 'state/webui/config.json').read_text()), settings)
+        self.assertFalse((base / 'config.json').exists())
         request('/daemon/pull', {'recipe': 'tiny', 'dir': '/tmp'}, 400)
         request('/daemon/pull', {'recipe': '../hidden'}, 400)
         inventory = request('/daemon/recipes')

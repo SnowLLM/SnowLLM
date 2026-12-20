@@ -57,6 +57,10 @@ class Management:
         with self.lock:
             if self.process and self.process.poll() is None:
                 raise ValueError('download already running')
+            if isinstance(name, str) and name.startswith('local/'):
+                # Only the Runtime owns local recipes and their paths.
+                self.process = None
+                return False
             if not isinstance(name, str) or not re.fullmatch(r'(?:b/)?[a-zA-Z0-9][\w.:=@-]{0,255}', name):
                 raise ValueError('invalid recipe')
             book = self.bundled if name.startswith('b/') else self.book
@@ -78,6 +82,7 @@ class Management:
                     [sys.executable, '-I', '-S', str(Path(__file__).with_name('bootstrap.py')),
                      'pull', recipe.id, '--catalogue', str(selection), '--models-dir', str(root)],
                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, env=env)
+            return True
 
     def status(self):
         with self.lock:

@@ -233,6 +233,7 @@ def serve(argv):
         check_access(directory)
         directory.mkdir(parents=True, exist_ok=True)
 
+    state = runtime.state_directory(selection.runtime_dir, root, roots, check_access)
     with ExitStack() as stack:
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         catalogue = folder / 'catalogue/recipes.json'
@@ -242,7 +243,7 @@ def serve(argv):
         stack.callback(manager.cancel)
         if raw or argv[0] in ('bench', '--managed-worker'):
             return runtime.run(root, ['-m', 'snowllm.cli', *argv], check_access=check_access,
-                               models=roots, catalogue=catalogue)
+                               models=roots, catalogue=catalogue, state=state)
         host = opts.host or '127.0.0.1'
         api_key = key(opts.api_key_file, opts.enable_api_auth)
         key_file = None
@@ -263,7 +264,7 @@ def serve(argv):
         script = Path(__file__).with_name('bridge.py').read_text(encoding='utf-8')
         process = stack.enter_context(runtime.launch(root, ['-S', '-c', script, *map(str, ports), *args],
                                                       check_access=check_access, models=roots,
-                                                      catalogue=catalogue, pipes=True))
+                                                      catalogue=catalogue, state=state, pipes=True))
         bridge = Bridge(process.stdout, process.stdin)
         stack.callback(bridge.shutdown)
         reader = background(bridge.read)

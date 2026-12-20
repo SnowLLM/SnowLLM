@@ -848,5 +848,3 @@ body:has(#page-chat:not([hidden])) :is(#load-advice, #bench-exclusive) { display
   #recipe-creator > .dialog-heading { top: -16px; }
   #recipe-creator > .creator-actions { bottom: -16px; }
 }
-
-.sandbox .creator-actions, .sandbox [data-field="save-preset"] { display: none; }
