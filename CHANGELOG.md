@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.8.dev5 — 2026-12-20
+
+- Install `snowllm-sandbox==0.1.0.dev2` to use the new Sandbox launcher. It checks the Runtime version in isolation, offers to install it when needed and shows the active version and directory at startup. Use `--runtime-version` and `--runtime-dir` to select a different version or location.
+  单独安装 `snowllm-sandbox==0.1.0.dev2` 即可使用新版启动器。启动器在沙箱内检查 Runtime 版本，缺失或版本不匹配时提示安装，启动时显示实际版本和目录。可用 `--runtime-version` 和 `--runtime-dir` 指定版本和位置。
+- Browse mounted model directories, create local recipes and record resource trends in the Sandbox Web UI. Settings and history persist across restarts. Model mounts remain read-only.
+  Sandbox Web UI 支持浏览挂载的模型目录、创建本地配方和记录资源趋势。设置和历史记录可在重启后保留。模型目录仍以只读方式挂载。
+- The Sandbox Web UI now warns and continues when you bind management to a non-loopback address without authentication. Anyone who can reach that port can manage models. Use `--enable-webui-auth` to require a management key or `--enable-auth` to protect both ports.
+  Sandbox 管理端口监听非回环地址且未启用认证时，会显示警告并继续启动。能访问该端口的用户都可以管理模型。加 `--enable-webui-auth` 启用管理认证，或加 `--enable-auth` 同时保护推理和管理端口。
+
 ## 0.4.8.dev4 — 2026-12-19
 
 - Create a local recipe in the Web UI with files from your computer or Hugging Face. Add multiple presets to combine model weights, vision heads, speculative decoding and inference settings. You can review and save the recipe before downloading any weights.
