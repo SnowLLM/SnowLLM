@@ -465,6 +465,21 @@ class Sandbox(unittest.TestCase):
         for invalid in ('../other', '0.4.7.*', '0.4.7;extra', 'latest', '0.4.8.dev1\n'):
             self.cli('install', '--runtime-version', invalid, code=2)
 
+    def test_windows_offline_bootstrap(self):
+        from unittest.mock import patch
+        from snowllm_sandbox import runtime
+        root = self.base / 'new runtime'
+        check = runtime.access_check({})
+        with patch.object(sys, 'platform', 'win32'), patch.object(runtime, 'run', return_value=0) as run:
+            runtime.create_environment(root, check)
+        create, install = run.call_args_list
+        self.assertIn('--without-pip', create.args[1])
+        self.assertIn('--no-index', install.args[1][-1])
+        for call, bootstrap in [(create, True), (install, False)]:
+            self.assertEqual(call.args[0], root)
+            self.assertIs(call.kwargs['check_access'], check)
+            self.assertEqual(call.kwargs['install'], runtime.Install(write=(root,), bootstrap=bootstrap))
+
     def test_install_stages(self):
         from unittest.mock import patch
         from snowllm_sandbox import runtime

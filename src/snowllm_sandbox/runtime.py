@@ -292,6 +292,26 @@ def stage(root, args, permissions, check_access, label):
         raise RuntimeError(f'{label} failed in the installation sandbox')
 
 
+# Avoid the nested ensurepip process tree on the AppContainer's private desktop.
+_INSTALL_BUNDLED_PIP = """
+import ensurepip, pathlib, runpy, sys
+wheel, = pathlib.Path(ensurepip.__file__).with_name('_bundled').glob('pip-*.whl')
+sys.path.insert(0, str(wheel))
+sys.argv[1:] = ['--isolated', '--disable-pip-version-check', 'install', '--ignore-installed',
+                '--no-index', '--no-deps', '--no-cache-dir', str(wheel)]
+runpy.run_module('pip', run_name='__main__', alter_sys=True)
+"""
+
+
+def create_environment(root, check_access):
+    args = ['-S', '-m', 'venv']
+    if sys.platform == 'win32':
+        args.append('--without-pip')
+    stage(root, [*args, str(root)], Install(write=(root,), bootstrap=True), check_access, 'Runtime creation')
+    if sys.platform == 'win32':
+        stage(root, ['-c', _INSTALL_BUNDLED_PIP], Install(write=(root,)), check_access, 'Offline pip installation')
+
+
 # Fetching the archive directly avoids running its metadata hook in a networked process.
 _FETCH_ROCM = """
 import hashlib, pathlib, sys, urllib.request
@@ -371,8 +391,7 @@ def provision(base, version, target, check_access, wheelhouse=None, sha256=None)
         root = base / f'{version}-{uuid.uuid4().hex}'
         root.mkdir(mode=0o700)
         try:
-            stage(root, ['-S', '-m', 'venv', str(root)], Install(write=(root,), bootstrap=True),
-                  check_access, 'Runtime creation')
+            create_environment(root, check_access)
             if wheelhouse:
                 for src in wheel_files(wheelhouse):
                     shutil.copyfile(src, wheels / src.name)
