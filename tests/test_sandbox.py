@@ -571,11 +571,19 @@ else:
             self.assertEqual(scan.call_count, 2)
 
     def test_remote_admin_auth(self):
-        from contextlib import ExitStack
+        from contextlib import ExitStack, redirect_stderr
+        from io import StringIO
         from snowllm_sandbox.cli import listener
         from snowllm_sandbox.router import Admin
-        with ExitStack() as stack, self.assertRaisesRegex(ValueError, 'management key'):
-            listener(stack, ThreadingHTTPServer, Admin, '0.0.0.0', 0, None)
+        for host, key in [('0.0.0.0', None), ('0.0.0.0', 'admin'), ('127.0.0.1', None)]:
+            with self.subTest(host=host, key=key), ExitStack() as stack, redirect_stderr(StringIO()) as log:
+                server = listener(stack, ThreadingHTTPServer, Admin, host, 0, key)
+                self.assertEqual(server.server_address[0], host)
+                if host == '0.0.0.0' and not key:
+                    self.assertIn('without authentication', log.getvalue())
+                    self.assertIn('--enable-webui-auth', log.getvalue())
+                else:
+                    self.assertEqual(log.getvalue(), '')
 
     def test_private_paths(self):
         from snowllm_sandbox import runtime

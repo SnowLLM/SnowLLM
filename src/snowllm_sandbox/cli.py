@@ -86,9 +86,10 @@ def listener(stack, server, handler, host, port, key):
     instance.server_bind()
     instance.host = host
     if not key and not is_loopback(instance.server_address[0]):
-        if server is ThreadingHTTPServer:
-            raise ValueError('Remote management requires --enable-webui-auth or a management key')
-        print(f'Warning: {handler.__name__} listening on {host}:{port} without authentication.', file=sys.stderr)
+        name, option = (('Web UI and management API', '--enable-webui-auth') if server is ThreadingHTTPServer
+                        else ('Inference API', '--enable-api-auth'))
+        print(f'Warning: {name} listening on {host}:{port} without authentication. '
+              f'Use {option} to require a key.', file=sys.stderr)
     return instance
 
 
