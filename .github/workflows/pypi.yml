@@ -75,16 +75,6 @@ jobs:
 
       - uses: pypa/gh-action-pypi-publish@release/v1
 
-  runtime-index:
-    needs: publish
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/pages.yml
-    with:
-      release: ${{ needs.publish.outputs.version }}
-
   container:
     needs: publish
     permissions:

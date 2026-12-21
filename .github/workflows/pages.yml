@@ -37,11 +37,10 @@ on:
   pull_request:
     paths: *site
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      release:
-        required: true
-        type: string
+  # Pages deploys from the default branch, while Release runs on a tag.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
 
 permissions:
   contents: read
@@ -50,12 +49,12 @@ permissions:
 
 jobs:
   check:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-          ref: ${{ inputs.release && 'main' || github.sha }}
 
       - uses: actions/setup-python@v6
         with:
@@ -97,10 +96,10 @@ jobs:
 
       - name: Index published Runtimes by Sandbox ABI
         env:
-          RELEASE: ${{ inputs.release }}
+          RELEASE: ${{ github.event.workflow_run.head_branch }}
         run: |
           python -m unittest discover -s tests -p test_runtime_index.py
-          python scripts/build-runtime-index.py --require "$RELEASE"
+          python scripts/build-runtime-index.py --require "${RELEASE#v}"
 
       - uses: actions/configure-pages@v6
         if: github.event_name != 'pull_request'
