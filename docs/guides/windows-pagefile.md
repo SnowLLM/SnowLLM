@@ -45,6 +45,24 @@ Ryzen AI Max+ 395 and Ryzen AI Max+ PRO 495 support a higher UMA proportion. If 
 
 Our **7940HS / Radeon 780M with 32 GiB RAM** used its maximum **16 GiB UMA** setting. Half the remaining 16 GiB gives about **8 GiB shared memory**, for **16 + 8 = 24 GiB** combined. Plan for approximately **24 GiB of inference memory for the tested MiniCPM-V 4.7 35B-A3B Q3 (`mix_q3gud_im`)**; actual usage varies with context and other settings. Check Task Manager and the engine's report for the available budget.
 
+## Enable Windows long paths {#long-paths}
+
+Some ROCm files have long paths. When installing SnowLLM or a [Sandbox](./sandbox) Runtime, a full path that exceeds the traditional Windows limit of 260 characters can cause `[WinError 206]` or a “filename too long” error.
+
+Check the current setting in PowerShell.
+
+```powershell
+Get-ItemPropertyValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled
+```
+
+A value of `1` means long paths are enabled. If the value is `0` or the property is missing, **open PowerShell as administrator** and run the following command.
+
+```powershell
+New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -PropertyType DWord -Value 1 -Force
+```
+
+Open a new terminal, run the first command again to confirm it returns `1`, then retry installation. Some processes cache the previous setting, so you may need to restart Windows. This setting applies only to applications that support long paths. See [Microsoft’s documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
+
 ## GPU access in WSL2 {#wsl2}
 
 WSL2 uses the Windows graphics driver to access the GPU. These steps cover Ubuntu 24.04 x86_64 and ROCm 7.14.0.

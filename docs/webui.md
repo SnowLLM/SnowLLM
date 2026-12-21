@@ -52,7 +52,7 @@ Deletion requires confirmation. Loaded models, their drafters and symlinks are p
 
 ### Local recipes {#local-recipes}
 
-In **Models**, select **Create recipe** to start with a checkpoint directory or a GGUF file on the server. You can also choose **Copy recipe** on a model card or **Import JSON**. Switch the source to **Local recipes** to edit, export or delete a copy. A copy stays independent of catalogue updates and shares the existing weights.
+In **Models**, select **Create recipe** to add weights from the server or Hugging Face. See [Custom models](./guides/custom-models) for both examples. You can also choose **Copy recipe** on a model card or **Import JSON**. Switch the source to **Local recipes** to edit, export or delete a copy. A copy stays independent of catalogue updates and shares the existing weights.
 
 In **Load model**, adjust the settings and select **Save as preset**. For a read-only recipe, choose a local recipe ID and a preset ID in one step. For a local recipe, enter a new preset ID or choose **Update selected preset**. The optional display name can contain spaces. **Save in browser** only remembers the load form in this browser. [Manage the same recipes from the CLI](./reference/cli#local-recipes).
 
@@ -193,10 +193,9 @@ Open `http://SERVER_IP:8001`. If you configured a management key, enter username
 `snowllm bench run` and `snowllm bench list`, accept `--admin-api-key-file` or
 `SNOWLLM_ADMIN_API_KEY`. The Web UI uses the management login for chat.
 
-For HTTPS, put SnowLLM behind a TLS-terminating reverse proxy. Keep the back-end
-management listener on loopback, pass `--admin-url https://snowllm.example.com`
-to SnowLLM, and have the proxy preserve the public `Host` and `Authorization`
-headers. CLI clients can use the same `--admin-url` to connect over HTTPS.
+`--admin-host` selects the listening address. The management server does not
+filter requests by hostname or browser origin. Use `--admin-url` to set the
+Web UI link or the address used by management commands.
 
 Starting a second daemon on the same management port reports the existing instance.
 Both ports must be available before either listener starts serving. Ctrl+C
@@ -204,8 +203,7 @@ stops the service and its owned inference/download process trees; partial downlo
 can be resumed with another pull. The browser opens after both listeners are
 ready, or when connecting to an existing daemon, unless `--no-browser` is given.
 When the management listener binds to `0.0.0.0` or `::`, the Web UI link uses the local IP selected by the OS routing table, falling back to loopback if no route is available. An explicit `--admin-url` takes precedence.
-If opening the browser fails, the service continues and prints the URL. The
-management listener rejects cross-origin requests.
+If opening the browser fails, the service continues and prints the URL.
 
 ## Benchmark {#benchmark}
 

@@ -25,10 +25,12 @@
 
 [PyPI（pip）安装](#linux-wsl2-manual-installation)适用于 Linux、WSL2 和原生 Windows 11。Linux 和 WSL2 也可使用[安装脚本](#linux-wsl2-install-script)。在 Linux 和 Windows 11 上，还可以通过 [Docker](#container) 启动 Web UI。
 
+要在独立环境中安装和运行模型，请参阅[沙箱隔离](../guides/sandbox)。启动器会自动检测 GPU，并为每个 Runtime 版本创建独立环境。
+
 ## PyPI（pip）安装 {#linux-wsl2-manual-installation}
 
 ::: tip 原生 Windows 用户
-请参阅 [Windows 额外设置](../guides/windows-pagefile)，包括 BIOS UMA 划分和分页文件。普通 APU 可以通过增大 UMA，提高推理引擎可用的内存容量。
+请参阅 [Windows 额外设置](../guides/windows-pagefile)，包括[长路径支持](../guides/windows-pagefile#long-paths)、BIOS UMA 划分和分页文件。普通 APU 可以通过增大 UMA，提高推理引擎可用的内存容量。
 :::
 
 将命令中的 `device-gfx1151` 替换为你的 APU target，例如 `device-gfx1150`。

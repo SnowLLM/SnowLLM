@@ -13,11 +13,11 @@ Windows keeps an existing `~/.config/snowllm/config.json` until the new-location
 
 ```json
 {
-  "models_dir": "D:/Models",
-  "recipes_url": "https://snowllm.dev/recipe-v3.json",
-  "library_path": null
+  "models_dir": "D:/Models"
 }
 ```
+
+The native and Sandbox Web UIs share this file and the same model directories by default. Restart Sandbox after changing model directories. Leave `recipes_url` unset to follow the official catalogue for the installed version. Set it to a URL or a local JSON file to keep a specific source.
 
 Relative paths resolve against the configuration directory. UTF-8 paths and a UTF-8 BOM are supported.
 
@@ -94,11 +94,18 @@ Highest priority first:
 | --- | --- |
 | Model roots | `--models-dir` / `--models-dirs` → `SNOWLLM_MODEL_DIRS` → `SNOWLLM_MODELS` → JSON `models_dirs` → JSON `models_dir` → `~/models` |
 | Catalogue | `--catalogue` → `SNOWLLM_RECIPES_URL` → JSON `recipes_url` → built-in URL |
+| Hugging Face | `HF_ENDPOINT` → JSON `hf_endpoint` → `https://huggingface.co` |
 | Kernel library | `SNOWLLM_LIB` → JSON `library_path` → installed `snowllm-kernels` |
 
 `--models-dir` and `--models-dirs` are available on `webui`, `pull` and `recipes` and are mutually exclusive. Put the recipe ID before `--models-dirs` when using `pull`. `--catalogue` is available on standalone `pull`, `recipes` and `pi`. Direct serving reads environment and JSON settings.
 
 ## Save settings
+
+In **Settings → Developer settings**, set a Hugging Face mirror for subsequent repository lookups and downloads. Clear the field to restore the default. A token entered here is stored separately beside the configuration file in `config.json.hf-token`. The Web UI shows only whether a token is saved. Leave the field blank to keep it or select **Remove saved token**.
+
+Web UI mirrors receive no token by default. To authorize a trusted mirror, enter its URL and your token, enable **Allow this mirror to receive my HF token** and save. Changing the address requires new authorization. The switch shares only the token entered here. Environment and cached credentials still follow the existing `HF_ENDPOINT` environment setting.
+
+Add one or more HTTP(S) URLs or JSON paths on the machine running SnowLLM. Each source can be a recipe catalogue or a single v3 model definition. The list is saved in `recipe_sources`. Give a source an optional display name or leave the name blank to show its URL or file path in the menus. Renaming a source keeps its address unchanged. Choosing an official or custom source in Models or the load dialog updates the service's `recipes_url`. Removing the active custom source restores the official catalogue. The official catalogue, bundled recipes (`b/`) and local recipes (`local/`) are always available in the list.
 
 Use Web UI Settings or, with the daemon running:
 
@@ -134,4 +141,7 @@ Changes apply to future loads and downloads. Files are not moved; a library chan
 
 ## Update checks
 
-Services check for a newer stable version once at startup, in the background. When one is available, the terminal and Web UI show a one-line release summary. Both version lookup and release-note retrieval use the current Python environment's pip CLI and follow its index, mirror, proxy, and authentication settings. Set `SNOWLLM_NO_UPDATE_CHECK=1` to disable both requests.
+Services check for updates once in the background after startup. Set `SNOWLLM_NO_UPDATE_CHECK=1` to disable startup checks.
+
+- Native installations use pip in the current Python environment for version checks and release notes, following its index, mirror, proxy and authentication settings.
+- The [Sandbox launcher](../guides/sandbox) checks PyPI for launcher updates and the SnowLLM version index for compatible Runtimes. The terminal and Web UI show available versions and upgrade commands. Nothing is installed automatically. You maintain external environments selected with `SNOWLLM_RUNTIME` yourself.

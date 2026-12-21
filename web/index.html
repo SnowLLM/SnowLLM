@@ -48,7 +48,7 @@
 }
 </script>
 
-<link rel="stylesheet" href="/site.css?v=home-destinations-1">
+<link rel="stylesheet" href="/site.css?v=sandbox-preview-1">
 <link rel="stylesheet" href="/site-header.css?v=github-issues-1">
 <script>
 (function () {
@@ -76,19 +76,6 @@
   <div class="install" id="install">
     <div class="selector" id="panel-install">
       <div class="axis">
-        <span class="axis-label" data-i18n="install.build">Build</span>
-        <div class="opts" data-axis="channel">
-          <button class="opt build-opt" type="button" data-value="stable" aria-pressed="true">Stable</button>
-          <button class="opt build-opt" type="button" data-value="dev" aria-pressed="false" hidden><span>Dev</span><span class="build-version" id="dev-version" data-i18n="common.loading">Loading…</span></button>
-        </div>
-      </div>
-      <div class="axis" id="stable-version-row">
-        <label class="axis-label" for="stable-version" data-i18n="install.version">Version</label>
-        <div class="target-picker">
-          <select id="stable-version" disabled><option data-i18n="common.loading">Loading…</option></select>
-        </div>
-      </div>
-      <div class="axis">
         <span class="axis-label" data-i18n="home.os">OS</span>
         <div class="opts" data-axis="os">
           <button class="opt" type="button" data-value="linux" aria-pressed="true">Linux</button>
@@ -101,9 +88,23 @@
         <div class="opts" data-axis="how">
           <button class="opt" type="button" data-value="script" aria-pressed="true" data-i18n="home.installer">installer</button>
           <button class="opt" type="button" data-value="pip" aria-pressed="false">pip</button>
+          <button class="opt" type="button" data-value="sandbox" aria-pressed="false">Sandbox (Preview)</button>
         </div>
       </div>
-      <div class="axis">
+      <div class="axis" id="build-row">
+        <span class="axis-label" data-i18n="install.build">Build</span>
+        <div class="opts" data-axis="channel">
+          <button class="opt build-opt" type="button" data-value="stable" aria-pressed="true">Stable</button>
+          <button class="opt build-opt" type="button" data-value="dev" aria-pressed="false" hidden><span>Dev</span><span class="build-version" id="dev-version" data-i18n="common.loading">Loading…</span></button>
+        </div>
+      </div>
+      <div class="axis" id="stable-version-row">
+        <label class="axis-label" for="stable-version" data-i18n="install.version">Version</label>
+        <div class="target-picker">
+          <select id="stable-version" disabled><option data-i18n="common.loading">Loading…</option></select>
+        </div>
+      </div>
+      <div class="axis" id="target-row">
         <label class="axis-label" for="install-target" data-i18n="home.target">Target</label>
         <div class="target-picker">
           <select id="install-target" aria-describedby="target-note">
@@ -156,7 +157,8 @@
     <p class="note" id="target-note" data-i18n-html="install.targets">Official testing covers Ryzen AI Max+ 395 / Ryzen 9 7940HS only. If you run into problems, please <a href="https://github.com/SnowLLM/SnowLLM/issues">open an issue ↗</a>.</p>
     <p class="note" id="install-guides">
       <span id="guides-label">Useful link:</span>
-      <a href="/docs/getting-started/installation#container" data-i18n="install.dockerGuide">Docker deployment guide ↗</a>
+      <a id="docker-guide" href="/docs/getting-started/installation#container" data-i18n="install.dockerGuide">Docker deployment guide ↗</a>
+      <a id="sandbox-guide" href="/docs/guides/sandbox" data-i18n="install.sandboxGuide" hidden>Sandbox guide ↗</a>
       <span id="windows-guide" hidden>· <a href="/docs/guides/windows-pagefile" data-i18n="install.windowsGuide">Additional Windows settings ↗</a></span>
       <span id="wsl-guide" hidden>· <a href="/docs/guides/windows-pagefile#wsl2" data-i18n="install.wslGuide">Windows and WSL2 settings ↗</a></span>
     </p>
@@ -341,6 +343,6 @@
 </div>
 
 
-<script type="module" src="/site-shell.js?v=install-links-2"></script>
+<script type="module" src="/site-shell.js?v=sandbox-preview-1"></script>
 </body>
 </html>

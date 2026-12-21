@@ -1,0 +1,85 @@
+{
+  "schema": 3,
+  "id": "medgemma-2-26b",
+  "model": "MedGemma 2 26B-A4B IT",
+  "sources": {},
+  "variants": {
+    "local": {
+      "dir": "medgemma-2-26b",
+      "local_path": "/models/medgemma-2-26B-A4B-it-Q4_K_M.gguf",
+      "precision": "Q4_K_M",
+      "modalities": [
+        "text"
+      ],
+      "local_files": [
+        "*"
+      ],
+      "drafts": {
+        "auto": {},
+        "local-4eb4ff86c31f": {
+          "spec_label": "/models/mtp-google_gemma-4-26B-A4B-it-Q8_0.gguf",
+          "parameters": {
+            "mtp_adaptive": {
+              "values": [
+                false,
+                true
+              ]
+            },
+            "mtp_tool_draft": {
+              "values": [
+                false,
+                true
+              ]
+            },
+            "mtp_prompt_lookup": {
+              "values": [
+                false,
+                true
+              ]
+            }
+          },
+          "defaults": {
+            "mtp_head": "/models/mtp-google_gemma-4-26B-A4B-it-Q8_0.gguf"
+          }
+        }
+      },
+      "local_format": "GGUF",
+      "download_bytes": {
+        "auto": 0,
+        "local-4eb4ff86c31f": 0
+      }
+    }
+  },
+  "specs": {
+    "auto": {}
+  },
+  "presets": {
+    "q4-k-m-mtp": {
+      "draft_params": {
+        "mtp_adaptive": true,
+        "mtp_prompt_lookup": true,
+        "mtp_tool_draft": true
+      },
+      "inference": {
+        "num_spec": 15
+      },
+      "variant": "local",
+      "draft": "local-4eb4ff86c31f",
+      "label": "Q4_K_M · MTP"
+    },
+    "q4-k-m": {
+      "draft_params": {},
+      "inference": {
+        "num_spec": 0
+      },
+      "variant": "local",
+      "draft": "auto",
+      "label": "Q4_K_M"
+    }
+  },
+  "recommended": {
+    "mode": "fixed",
+    "preset": "q4-k-m-mtp"
+  },
+  "serve_as": "medgemma-2-26b"
+}

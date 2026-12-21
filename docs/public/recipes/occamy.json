@@ -1,0 +1,95 @@
+{
+  "schema": 3,
+  "id": "occamy",
+  "model": "Occamy-1.0",
+  "sources": {
+    "hf-71eaabb21642": {
+      "repo": "Accio-Lab/occamy-1.0-GGUF"
+    },
+    "draft-hf-769b6a0b0227": {
+      "repo": "z-lab/Qwen3.6-35B-A3B-DFlash",
+      "revision": "f181eece646affea2c38b2765f1aaa01a9734ccd",
+      "include": [
+        "config.json",
+        "model.safetensors"
+      ],
+      "subdir": "drafts/hf-769b6a0b0227"
+    }
+  },
+  "variants": {
+    "hf-71eaabb21642": {
+      "source": "hf-71eaabb21642",
+      "revision": "15027de49a5f8bbb5a131ed3fcfc1b54a543089d",
+      "dir": "hf-71eaabb21642",
+      "include": [
+        "occamy-1.0-Q4_K_M.gguf"
+      ],
+      "modalities": [
+        "text"
+      ],
+      "precision": "Q4_K_M",
+      "drafts": {
+        "auto": {},
+        "hf-769b6a0b0227": {
+          "spec_label": "z-lab/Qwen3.6-35B-A3B-DFlash",
+          "parameters": {
+            "dflash_adaptive": {
+              "values": [
+                false,
+                true
+              ]
+            },
+            "mtp_tool_draft": {
+              "values": [
+                false,
+                true
+              ]
+            },
+            "mtp_prompt_lookup": {
+              "values": [
+                false,
+                true
+              ]
+            }
+          },
+          "sources": [
+            "draft-hf-769b6a0b0227"
+          ],
+          "defaults": {
+            "dflash": "@model/drafts/hf-769b6a0b0227"
+          }
+        }
+      },
+      "download_bytes": {
+        "auto": 21166757696,
+        "hf-769b6a0b0227": 21938578592
+      }
+    }
+  },
+  "specs": {
+    "auto": {}
+  },
+  "presets": {
+    "q4-k-m-dflash": {
+      "draft_params": {},
+      "inference": {},
+      "variant": "hf-71eaabb21642",
+      "draft": "hf-769b6a0b0227",
+      "label": "Q4_K_M · DFlash"
+    },
+    "q4-k-m": {
+      "draft_params": {},
+      "inference": {
+        "num_spec": 0
+      },
+      "variant": "hf-71eaabb21642",
+      "draft": "auto",
+      "label": "Q4_K_M"
+    }
+  },
+  "recommended": {
+    "mode": "fixed",
+    "preset": "q4-k-m-dflash"
+  },
+  "serve_as": "occamy"
+}

@@ -17,7 +17,7 @@ snowllm pull b/qwen4-35b-a3b
 - 单次下载可用 `snowllm pull RECIPE --dir PATH` 指定目录，再用 `snowllm RECIPE --dir PATH` 启动。
 - 服务器不支持断点分块时可用 `--jobs 1` 顺序下载。使用 `--force` 重下时，磁盘要同时容纳新旧文件。
 
-已有兼容权重时，可用 `snowllm /path/to/model` 启动本地模型。自定义微调模型见[常见问题](../faq#_1-how-do-i-run-a-custom-fine-tuned-model)。
+已有兼容权重时，可用 `snowllm /path/to/model` 启动本地模型。要在 Web UI 中为本地或 Hugging Face 上的微调权重创建配方，见[自定义模型](./custom-models)。
 
 ## MinerU
 

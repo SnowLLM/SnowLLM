@@ -2,7 +2,7 @@
 
 ## 1. 如何运行自定义微调模型？ {#_1-how-do-i-run-a-custom-fine-tuned-model}
 
-自定义微调模型需保留受支持的架构和大小，并使用兼容权重格式。
+先确认 SnowLLM 支持微调所用的原模型和所选权重格式。可在 [Web UI 中创建自定义模型配方](./guides/custom-models)，也可直接用命令行启动。
 
 以基于 Qwen3.6-35B-A3B 的 [Occamy-1.0](https://huggingface.co/Accio-Lab/occamy-1.0) 为例，Q4_K_M GGUF 已验证可以生成文本：
 

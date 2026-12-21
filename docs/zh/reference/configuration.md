@@ -13,11 +13,11 @@ Windows 在新位置的文件创建前，继续使用已有的 `~/.config/snowll
 
 ```json
 {
-  "models_dir": "D:/Models",
-  "recipes_url": "https://snowllm.dev/recipe-v3.json",
-  "library_path": null
+  "models_dir": "D:/Models"
 }
 ```
+
+原版和 Sandbox 的 WebUI 默认共用这份配置文件和模型目录。更改模型目录后，请重启 Sandbox。省略 `recipes_url` 时，配方来源会随版本更新。要固定来源，请填写 URL 或本地 JSON 文件路径。
 
 相对路径基于配置文件所在目录解析。支持 UTF-8 路径和 UTF-8 BOM。
 
@@ -81,11 +81,18 @@ Windows 在新位置的文件创建前，继续使用已有的 `~/.config/snowll
 | --- | --- |
 | 模型根目录 | `--models-dir` / `--models-dirs` → `SNOWLLM_MODEL_DIRS` → `SNOWLLM_MODELS` → JSON `models_dirs` → JSON `models_dir` → `~/models` |
 | 方案目录 | `--catalogue` → `SNOWLLM_RECIPES_URL` → JSON `recipes_url` → 内置 URL |
+| Hugging Face | `HF_ENDPOINT` → JSON `hf_endpoint` → `https://huggingface.co` |
 | 内核库 | `SNOWLLM_LIB` → JSON `library_path` → 已安装的 `snowllm-kernels` |
 
 `webui`、`pull` 和 `recipes` 支持互斥的 `--models-dir` 与 `--models-dirs`；使用 `pull` 时将配方 ID 放在 `--models-dirs` 之前。独立运行的 `pull`、`recipes` 和 `pi` 支持 `--catalogue`。直接推理服务读取环境变量和 JSON 设置。
 
 ## 保存设置 {#save-settings}
+
+在 **设置 → 开发者设置** 中填写 Hugging Face 镜像地址，后续仓库解析和下载会使用该地址。留空恢复默认值。在这里保存的 HF Token 单独存放在配置文件旁的 `config.json.hf-token` 中，页面只显示是否已保存。留空保留原 Token，也可以单独删除。
+
+默认不向网页配置的第三方镜像发送 Token。要授权可信镜像，请填写镜像地址和 HF Token，打开 **允许此镜像接收我的 HF Token** 并保存。更换地址后需要重新授权。网页授权仅使用在这里填写的 Token，不会把环境变量或 Hugging Face 缓存中的凭据交给新镜像。通过环境变量 `HF_ENDPOINT` 指定地址时，原有环境变量和缓存认证规则仍然生效。
+
+配方来源支持添加多个 HTTP(S) 地址或运行 SnowLLM 的机器上的 JSON 文件路径。每个来源可以是配方目录或单个 v3 模型配方，列表保存在 `recipe_sources` 中。名称选填，留空时下拉菜单显示 URL 或文件路径。修改名称不会改变配方地址。在模型页或加载弹窗选择官网或自定义来源时，会更新服务的 `recipes_url`。移除当前使用的自定义来源后恢复官网默认值。官网、内置配方（`b/`）和本地配方（`local/`）始终保留在列表中。
 
 使用 Web UI 设置页面，或在守护进程运行时执行：
 
@@ -121,4 +128,7 @@ snowllm webui config --library-path ""
 
 ## 更新检查 {#update-checks}
 
-服务每次启动时在后台检查一次较新的稳定版本，发现新版本后，终端和 Web UI 显示一行更新摘要。查询版本和获取更新说明都调用当前 Python 环境的 pip CLI，沿用其源、镜像、代理和认证配置。设置 `SNOWLLM_NO_UPDATE_CHECK=1` 可同时关闭两项请求。
+服务启动后会在后台检查一次更新。设置 `SNOWLLM_NO_UPDATE_CHECK=1` 可关闭启动时的检查。
+
+- 常规安装通过当前 Python 环境的 pip 查询版本和更新说明，沿用其源、镜像、代理和认证配置。
+- [沙箱启动器](../guides/sandbox)从 PyPI 检查自身版本，从 SnowLLM 版本索引检查兼容的 Runtime。终端和 Web UI 仅提示新版本和升级命令，不会自动安装。由 `SNOWLLM_RUNTIME` 指定的外部环境需自行维护。

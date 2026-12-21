@@ -53,4 +53,4 @@ See [MinerU](../integrations/mineru) for startup commands and configuration.
 
 [See supported models and resident weight sizes](../reference/models). Leave room for workspaces and caches beyond the listed weight memory.
 
-For custom fine-tuned checkpoints, see the [FAQ](../faq#_1-how-do-i-run-a-custom-fine-tuned-model).
+To create a recipe for a local fine-tune or one on Hugging Face, see [Custom models](./custom-models).

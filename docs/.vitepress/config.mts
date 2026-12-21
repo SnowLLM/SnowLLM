@@ -12,7 +12,7 @@ function docsTheme(messages: Record<string, string>, prefix = ''): DefaultTheme.
     sidebar: [
       { text: text('gettingStarted'), items: [item('overview', '/'), item('installation', '/getting-started/installation'), item('quickStart', '/getting-started/quick-start')] },
       { text: text('guides'), items: [
-        item('models', '/guides/models'), item('webui', '/webui'),
+        item('models', '/guides/models'), item('customModels', '/guides/custom-models'), item('webui', '/webui'), item('sandbox', '/guides/sandbox'),
         item('memoryManagement', '/guides/memory-management'), item('diskOffload', '/disk-offload'),
         item('performance', '/guides/performance'), item('windowsPagefile', '/guides/windows-pagefile'), item('faq', '/faq'),
       ] },
@@ -23,7 +23,8 @@ function docsTheme(messages: Record<string, string>, prefix = ''): DefaultTheme.
       ] },
       { text: text('reference'), items: [item('cli', '/reference/cli'), item('configuration', '/reference/configuration'), item('supportedModels', '/reference/models'), item('telemetry', '/reference/telemetry')] },
       { text: text('development'), items: [
-        item('benchmarks', '/development/benchmarks'), item('changelog', '/development/changelog'),
+        item('benchmarks', '/development/benchmarks'), item('sandboxArchitecture', '/development/sandbox'),
+        item('changelog', '/development/changelog'),
       ] },
     ],
     editLink: { pattern: 'https://github.com/SnowLLM/SnowLLM/edit/main/docs/:path', text: text('edit') },

@@ -19,7 +19,7 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
   var stableEl = document.getElementById("stable-version");
   choice.version = params.get("version");
   var apus = Array.from(targetEl.options);
-  var axes = { channel: ["stable", "dev"], os: ["linux", "windows", "wsl2"], how: ["script", "pip"],
+  var axes = { channel: ["stable", "dev"], os: ["linux", "windows", "wsl2"], how: ["script", "pip", "sandbox"],
     gpu: apus.map(function (option) { return option.dataset.target; }) };
   Object.keys(axes).forEach(function (axis) {
     var value = params.get(axis === "gpu" ? "target" : axis);
@@ -33,13 +33,17 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
 
   function saveChoice() {
     var url = new URL(location.href);
-    url.searchParams.set("channel", choice.channel);
     url.searchParams.set("os", choice.os);
     url.searchParams.set("how", choice.how);
-    url.searchParams.set("target", choice.gpu);
-    url.searchParams.set("apu", choice.apu);
-    if (choice.channel === "stable" && choice.version) url.searchParams.set("version", choice.version);
-    else url.searchParams.delete("version");
+    if (choice.how === "sandbox") {
+      for (const key of ["channel", "target", "apu", "version"]) url.searchParams.delete(key);
+    } else {
+      url.searchParams.set("channel", choice.channel);
+      url.searchParams.set("target", choice.gpu);
+      url.searchParams.set("apu", choice.apu);
+      if (choice.channel === "stable" && choice.version) url.searchParams.set("version", choice.version);
+      else url.searchParams.delete("version");
+    }
     history.replaceState(null, "", url);
   }
 
@@ -71,12 +75,15 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     var scriptBtn = document.querySelector('.opts[data-axis="how"] .opt[data-value="script"]');
     var windows = choice.os === "windows";
     var dev = choice.channel === "dev";
+    var sandbox = choice.how === "sandbox";
     scriptBtn.disabled = windows || blocked;
     if (windows && choice.how === "script") choice.how = "pip";
 
     var versionStatus = t(releaseState === "loading" ? "common.loading"
       : releaseState === "error" ? "install.versionUnavailable" : "install.noRelease");
-    document.getElementById("stable-version-row").hidden = dev;
+    document.getElementById("build-row").hidden = sandbox;
+    document.getElementById("stable-version-row").hidden = sandbox || dev;
+    document.getElementById("target-row").hidden = sandbox;
     stableEl.disabled = !stable || blocked;
     if (!releases.stable.length) stableEl.options[0].textContent = versionStatus;
     var devEl = document.getElementById("dev-version");
@@ -99,13 +106,19 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     var packageSpec = dev ? "--pre snowllm"
       : stable ? '"snowllm==' + stable + '"' : "snowllm";
     var missing = releaseState === "ready" && !channelVersions[choice.channel];
-    var install = missing || blocked || pendingPin ? "" : choice.how === "script" ? curl
-      : TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + SNOWLLM_LINE + packageSpec;
+    var install = "";
+    if (sandbox) install = "python -m pip install snowllm-sandbox";
+    else if (!missing && !blocked && !pendingPin) {
+      install = choice.how === "script" ? curl
+        : TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + SNOWLLM_LINE + packageSpec;
+    }
     cmdEl.textContent = install.replace(/^(?=.)/gm, "$ ");
     copyBtn.disabled = !install;
-    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : "$ snowllm webui";
+    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : sandbox ? "$ snowllm-sandbox webui" : "$ snowllm webui";
     document.getElementById("copy-start").disabled = copyBtn.disabled;
     document.getElementById("guides-label").textContent = t(choice.os === "linux" ? "install.usefulLink" : "install.usefulLinks");
+    document.getElementById("docker-guide").hidden = sandbox;
+    document.getElementById("sandbox-guide").hidden = !sandbox;
     document.getElementById("windows-guide").hidden = !windows;
     document.getElementById("wsl-guide").hidden = choice.os !== "wsl2";
   }

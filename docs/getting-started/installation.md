@@ -29,6 +29,8 @@ Check the exact target for your processor in [AMD's APU selector](https://rocm.d
 | WSL2 | [PyPI (pip)](#linux-wsl2-manual-installation) or install script |
 | Windows 11 | [PyPI (pip)](#windows-manual-installation) or [Docker](#container) |
 
+To install and run models in isolation, use [SnowLLM Sandbox](../guides/sandbox). The launcher detects the GPU and creates a separate environment for each Runtime version.
+
 ## Linux / WSL2: PyPI (pip) {#linux-wsl2-manual-installation}
 
 Alternatively, install manually. Replace `device-gfx1151` with your target's extra
@@ -51,7 +53,7 @@ python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "tor
 python -m pip install --upgrade snowllm
 ```
 
-Native Windows users should note the [Windows additional settings](../guides/windows-pagefile), including BIOS UMA allocation and the page file. On ordinary APUs, increasing UMA can make more memory available to inference.
+Native Windows users should note the [Windows additional settings](../guides/windows-pagefile), including [long path support](../guides/windows-pagefile#long-paths), BIOS UMA allocation and the page file. On ordinary APUs, increasing UMA can make more memory available to inference.
 
 If you are using WSL2 on a Windows machine, follow the Linux / WSL2 instructions above inside WSL2 instead.
 

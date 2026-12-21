@@ -103,7 +103,8 @@ test('the install selector hides superseded dev and switches its commands to sta
     const versionsById = Object.fromEntries(['stable', 'dev'].map(channel => [
       channel + '-version', { removeAttribute() {} },
     ]))
-    for (const id of ['stable-version-row', 'start-cmd', 'copy-start', 'guides-label', 'windows-guide', 'wsl-guide']) versionsById[id] = {}
+    for (const id of ['build-row', 'stable-version-row', 'target-row', 'start-cmd', 'copy-start',
+      'guides-label', 'docker-guide', 'sandbox-guide', 'windows-guide', 'wsl-guide']) versionsById[id] = {}
     const context = vm.createContext({
       releases: installReleases(report(versions)), releaseState: 'ready', supportsTarget,
       choice: { channel: 'dev', os: 'linux', how: 'pip', gpu: target, apu: 'ryzen-ai-max' },
@@ -150,11 +151,20 @@ test('the install selector hides superseded dev and switches its commands to sta
       assert.equal(channels[1]['aria-pressed'], 'true')
       assert.match(context.cmdEl.textContent, /--pre snowllm/)
     }
+    context.choice.how = 'sandbox'
+    vm.runInContext('renderInstall()', context)
+    for (const id of ['build-row', 'stable-version-row', 'target-row', 'docker-guide']) assert.equal(versionsById[id].hidden, true)
+    assert.equal(versionsById['sandbox-guide'].hidden, false)
+    assert.equal(context.cmdEl.textContent, '$ python -m pip install snowllm-sandbox')
+    assert.equal(versionsById['start-cmd'].textContent, '$ snowllm-sandbox webui')
+    assert.equal(context.copyBtn.disabled, false)
     for (const os of ['windows', 'wsl2']) {
       context.choice.os = os
       context.choice.how = 'script'
       vm.runInContext('renderInstall()', context)
       assert.equal(context.choice.how, os === 'windows' ? 'pip' : 'script')
+      for (const id of ['build-row', 'target-row', 'docker-guide']) assert.equal(versionsById[id].hidden, false)
+      assert.equal(versionsById['sandbox-guide'].hidden, true)
       assert.equal(versionsById['guides-label'].textContent, 'install.usefulLinks')
       assert.equal(versionsById['windows-guide'].hidden, os !== 'windows')
       assert.equal(versionsById['wsl-guide'].hidden, os !== 'wsl2')
@@ -172,6 +182,8 @@ test('Installation guides appear below the testing note outside the install sele
   assert.match(links[1], /id="windows-guide" hidden/)
   assert.ok(links[1].includes('id="wsl-guide" hidden>· <a href="/docs/guides/windows-pagefile#wsl2"'))
   assert.ok(links[1].includes('href="/docs/getting-started/installation#container"'))
+  assert.match(html, /data-value="sandbox"[^>]*>Sandbox \(Preview\)<\/button>/)
+  assert.match(links[1], /id="sandbox-guide" href="\/docs\/guides\/sandbox"[^>]* hidden/)
 })
 
 function dockerScript(overrides) {

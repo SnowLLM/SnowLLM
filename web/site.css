@@ -380,9 +380,10 @@
 
   @media (max-width: 640px) {
     .selector { grid-template-columns: 4.5rem minmax(0, 1fr); }
+    .selector .axis-label { padding-inline: 0.4rem; }
     .selector .opt { padding-inline: 0.4rem; }
-    .selector [data-axis="os"] { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .selector [data-axis="os"] .opt:last-child { grid-column: 1 / -1; }
+    .selector :is([data-axis="os"], [data-axis="how"]) { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .selector :is([data-axis="os"], [data-axis="how"]) .opt:last-child { grid-column: 1 / -1; }
     .selector .cmd { flex-direction: column-reverse; align-items: stretch; }
     .selector .copy { align-self: flex-end; }
   }

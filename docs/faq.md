@@ -2,7 +2,7 @@
 
 ## 1. How do I run a custom fine-tuned model?
 
-SnowLLM has only been validated with the models and quantization configurations listed in its recipes. A custom fine-tuned model must retain the architecture and size of a supported model and use a compatible weight format. Unsupported architectures require code changes.
+Check that SnowLLM supports the original model used for fine-tuning and the selected weight format. You can [create a custom model recipe in the Web UI](./guides/custom-models) or run the checkpoint directly from the command line.
 
 For example, [Occamy-1.0](https://huggingface.co/Accio-Lab/occamy-1.0) is based on Qwen3.6-35B-A3B and fine-tuned for office collaboration, multi-step tool use, and coding tasks. SnowLLM can load the author's Q4_K_M GGUF directly, and text generation has been verified with this file. To download and run it:
 

@@ -34,6 +34,24 @@ BIOS 会按 UMA 设置从物理内存中静态预留一部分作为 GPU 专用�
 
 例如，32&nbsp;GB 的 Ryzen 9 7940HS（Radeon 780M）设为 16&nbsp;GB UMA 后，约有 8&nbsp;GB 共享 GPU 内存，两者合计约 24&nbsp;GB。MiniCPM-V 4.7 35B-A3B Q3 实测需要准备约 24&nbsp;GB 推理显存，具体取决于上下文等配置。
 
+## 启用 Windows 长路径 {#long-paths}
+
+部分 ROCm 文件的路径较长。安装 SnowLLM 或[沙箱](./sandbox)中的 Runtime 时，如果完整路径超过 Windows 传统的 260 个字符限制，可能出现 `[WinError 206]` 或文件名过长的提示。
+
+在 PowerShell 中检查当前设置。
+
+```powershell
+Get-ItemPropertyValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled
+```
+
+返回 `1` 表示已启用。若返回 `0` 或提示该属性不存在，请**以管理员身份打开 PowerShell**，运行以下命令。
+
+```powershell
+New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -PropertyType DWord -Value 1 -Force
+```
+
+重新打开终端，运行第一条命令确认结果为 `1`，再重试安装。部分进程会缓存旧设置，必要时重启 Windows。此设置仅对支持长路径的应用生效，详见[微软说明](https://learn.microsoft.com/zh-cn/windows/win32/fileio/maximum-file-path-limitation)。
+
 ## WSL2 的 GPU 访问 {#wsl2}
 
 WSL2 通过 Windows 显卡驱动访问 GPU。以下以 Ubuntu 24.04 x86_64 和 ROCm 7.14.0 为例。
