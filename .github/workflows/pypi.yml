@@ -52,6 +52,7 @@ jobs:
           python -m pip install --upgrade pip setuptools packaging fastapi uvicorn httpx 'pydantic>=2' transformers 'jinja2>=3.1.0' pillow
           python -m unittest discover -s tests -p test_build_wheel.py
           python -m unittest discover -s tests -p test_release_dependencies.py
+          python -m unittest discover -s tests -p test_runtime_index.py
           python -m unittest discover -s tests -p test_benchmark.py
           python -m unittest discover -s tests -p test_tasks.py
           node --test tests/test_webui.mjs
@@ -73,6 +74,16 @@ jobs:
           }
 
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  runtime-index:
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      release: ${{ needs.publish.outputs.version }}
 
   container:
     needs: publish
