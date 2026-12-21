@@ -37,6 +37,10 @@ def read_config(path: Path | None = None) -> dict:
     url = values.get('recipes_url')
     if url is not None and (not isinstance(url, str) or not url.strip()):
         raise ValueError(f"recipes_url in {path} must be a non-empty string or null")
+    if values.get('hf_endpoint') is not None:
+        values['hf_endpoint'] = normalize_hf_endpoint(values['hf_endpoint'])
+    if 'recipe_sources' in values:
+        values['recipe_sources'] = recipe_sources(path, values['recipe_sources'])
     return values
 
 
@@ -88,8 +92,10 @@ def models_directories(path: Path | None = None, values: dict | None = None,
     return normalize_model_directories(raw, path.parent if source == 'config' else None), source
 
 
-def atomic_write(path: Path, text: str, *, sync=False):
-    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+def atomic_write(path: Path, text: str | bytes, *, sync=False):
+    binary = isinstance(text, bytes)
+    stream = tempfile.NamedTemporaryFile(mode="wb" if binary else "w", encoding=None if binary else "utf-8",
+                                         dir=path.parent, delete=False)
     temp = Path(stream.name)
     try:
         with stream:
@@ -109,6 +115,77 @@ def write_config(path: Path, values: dict) -> None:
 
 
 DEFAULT_RECIPES_URL = "https://snowllm.dev/recipe-v3.json"
+DEFAULT_HF_ENDPOINT = "https://huggingface.co"
+
+
+def normalize_hf_endpoint(value):
+    from .hub.download import DownloadError, origin
+    url = value.strip() if isinstance(value, str) else ''
+    try:
+        origin(url)
+        if any(ch in url for ch in '?#\\'):
+            raise ValueError
+    except (ValueError, DownloadError):
+        raise ValueError('Enter an HTTP or HTTPS endpoint without credentials, query or fragment.') from None
+    return url.rstrip('/')
+
+
+def hf_endpoint(values=None):
+    if url := os.environ.get('HF_ENDPOINT'):
+        return normalize_hf_endpoint(url), 'environment'
+    if url := (read_config() if values is None else values).get('hf_endpoint'):
+        return url, 'config'
+    return DEFAULT_HF_ENDPOINT, 'default'
+
+
+def hf_token_path(path):
+    return path.with_name(path.name + '.hf-token')
+
+
+def hf_credentials(path):
+    try:
+        return json.loads(hf_token_path(path).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+
+
+def _hf_change(path, config, changes):
+    if not {'hf_endpoint', 'hf_token', 'hf_send_token'}.intersection(changes):
+        return None
+    if 'hf_endpoint' in changes:
+        url = changes.pop('hf_endpoint')
+        if url in (None, ''):
+            config.pop('hf_endpoint', None)
+        else:
+            config['hf_endpoint'] = normalize_hf_endpoint(url)
+    endpoint = hf_endpoint(config)[0]
+    old = hf_credentials(path)
+    approved = old.get('mirror') == endpoint
+    allow = changes.pop('hf_send_token', approved)
+    if not isinstance(allow, bool):
+        raise ValueError('hf_send_token must be a boolean')
+    # A management client may authorize a new mirror only with a token it supplies.
+    if allow and not approved and not changes.get('hf_token'):
+        raise ValueError('Enter the HF token to authorize this mirror.')
+    token = changes.pop('hf_token', old.get('token'))
+    if token is not None and (not isinstance(token, str) or not token.isascii() or
+                              not token.isprintable() or any(c.isspace() for c in token)):
+        raise ValueError('Enter an HF token without spaces or line breaks.')
+    if not token:
+        return {}
+    data = {'token': token}
+    if allow and endpoint != DEFAULT_HF_ENDPOINT:
+        data['mirror'] = endpoint
+    return data
+
+
+def save_settings(path, config, credentials):
+    if credentials is not None:
+        if credentials:
+            write_config(hf_token_path(path), credentials)
+        else:
+            hf_token_path(path).unlink(missing_ok=True)
+    write_config(path, config)
 
 
 def configured_value(key: str, environment: str, default=None, path: Path | None = None,
@@ -132,9 +209,149 @@ def configured_value(key: str, environment: str, default=None, path: Path | None
     return raw, source
 
 
+_FORMER_DEFAULTS = ("https://snowllm.dev/recipe.json", "https://snowllm.dev/recipe-v2.json",
+                    "https://snowllm.dev/recipe-v3.json")
+
+
+def initialize_config(path, values):
+    if _implicit_catalogue(values):
+        values.pop('recipes_url')
+        values.pop('library_path')
+    elif path.exists():
+        return
+    write_config(path, values)
+
+
+def _implicit_catalogue(values):
+    # Previous versions wrote all three defaults together on first launch.
+    return ('models_dir' in values and 'library_path' in values and values['library_path'] is None
+            and values.get('recipes_url') in _FORMER_DEFAULTS)
+
+
 def recipes_source(path=None, values=None, override=None):
-    url, source = configured_value("recipes_url", "SNOWLLM_RECIPES_URL", DEFAULT_RECIPES_URL,
-                                   path, values, override)
-    if source == "config" and url in ("https://snowllm.dev/recipe.json", "https://snowllm.dev/recipe-v2.json"):
-        url = DEFAULT_RECIPES_URL
-    return url, source
+    values = read_config(path) if values is None else values
+    return configured_value("recipes_url", "SNOWLLM_RECIPES_URL", DEFAULT_RECIPES_URL,
+                            path, {} if _implicit_catalogue(values) else values, override)
+
+
+def source_url(entry):
+    return entry['url'] if isinstance(entry, dict) else entry
+
+
+def recipe_sources(path, entries):
+    if not isinstance(entries, list):
+        raise ValueError('recipe_sources must be a list of URLs or JSON file paths')
+    result, seen = [], {DEFAULT_RECIPES_URL}
+    for entry in entries:
+        name = ''
+        if isinstance(entry, dict):
+            name = entry.get('name', '')
+            if not isinstance(name, str) or entry.keys() - {'url', 'name'}:
+                raise ValueError('Expected a recipe URL or path and an optional name.')
+            name = name.strip()
+            entry = entry.get('url')
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError('Enter a URL or JSON file path.')
+        value = entry.strip()
+        if value.startswith(('http://', 'https://')):
+            from .hub.download import DownloadError, origin
+            try:
+                origin(value)
+            except (DownloadError, ValueError):
+                raise ValueError('Enter an HTTP or HTTPS URL without embedded credentials.') from None
+        else:
+            value = str((path.parent / Path(value).expanduser()).resolve())
+        if value in seen:
+            raise ValueError('This recipe source already exists.')
+        seen.add(value)
+        result.append(dict(url=value, name=name) if name else value)
+    return result
+
+
+def storage_status(path, config, models=None, catalogue=None, *, credentials=None):
+    from .hub.recipes import bundle_directory
+    roots, source = models_directories(path, config, models)
+    url, origin = recipes_source(path, config, catalogue)
+    endpoint, endpoint_source = hf_endpoint(config)
+    if credentials is None:
+        credentials = hf_credentials(path)
+    sources = list(config.get('recipe_sources', []))
+    saved = config.get('recipes_url')
+    if saved:
+        if not saved.startswith(('http://', 'https://')):
+            saved = str((path.parent / Path(saved).expanduser()).resolve())
+        if saved != DEFAULT_RECIPES_URL and saved not in map(source_url, sources):
+            sources.append(saved)
+    return dict(config_file=str(path), models_dir=str(roots[0]), models_dirs=list(map(str, roots)),
+                recipe_sources=sources, bundled_recipes_dir=str(bundle_directory()),
+                hf_endpoint=endpoint, hf_endpoint_source=endpoint_source,
+                hf_token_saved=bool(credentials.get('token')), hf_send_token=credentials.get('mirror') == endpoint,
+                saved_hf_endpoint=config.get('hf_endpoint'), default_hf_endpoint=DEFAULT_HF_ENDPOINT,
+                models_dir_source=source, saved_models_dir=config.get('models_dir'),
+                saved_models_dirs=config.get('models_dirs'), recipes_url=url, recipes_url_source=origin,
+                saved_recipes_url=saved, default_recipes_url=DEFAULT_RECIPES_URL)
+
+
+class ModelDirectoryConflict(ValueError):
+    def __init__(self, template, *paths):
+        self.template = template
+        self.paths = list(map(str, paths))
+        super().__init__(template.format(*self.paths))
+
+
+def configure_storage(updated, config_path, directory, settings, check_directory=None):
+    directories = settings.pop('models_dirs', None)
+    if directories is not None or directory is not None:
+        if directory is not None and not isinstance(directory, str):
+            raise ValueError("models_dir must be a path")
+        if directories is not None and not isinstance(directories, list):
+            raise ValueError('models_dirs must be a list of paths')
+        paths = normalize_model_directories(directories if directories is not None else directory,
+                                            config_path.parent)
+        if directories is not None and directory is not None and normalize_model_directories(
+                directory, config_path.parent)[0] != paths[0]:
+            raise ValueError('models_dir must match the first models_dirs entry')
+        roots = set(paths)
+        for path in paths:
+            if check_directory:
+                check_directory(path)
+            for parent in path.parents:
+                if parent in roots:
+                    raise ModelDirectoryConflict(
+                        'Cannot save. Model directory "{0}" is inside "{1}". Choose separate directories.',
+                        path, parent)
+            if path.exists() and not path.is_dir():
+                raise ValueError(f'model directory is not a directory: {path}')
+        path = paths[0]
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=path):
+            pass
+        updated["models_dir"] = str(path)
+        if directories is None:
+            updated.pop('models_dirs', None)
+        else:
+            updated['models_dirs'] = list(map(str, paths))
+    credentials = _hf_change(config_path, updated, settings)
+    if 'recipe_sources' in settings:
+        sources = recipe_sources(config_path, settings.pop('recipe_sources'))
+        if sources:
+            updated['recipe_sources'] = sources
+        else:
+            updated.pop('recipe_sources', None)
+    if 'recipes_url' in settings:
+        value = settings.pop('recipes_url')
+        if updated.get('library_path') is None:
+            updated.pop('library_path', None)
+        if value is None or value == '':
+            updated.pop('recipes_url', None)
+            return credentials
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("recipes_url must be a non-empty string")
+        value = value.strip()
+        if not value.startswith(('http://', 'https://')):
+            path = (config_path.parent / Path(value).expanduser()).resolve()
+            if not path.is_file():
+                raise ValueError(f"recipes_url file does not exist: {path}")
+            value = str(path)
+        updated['recipes_url'] = value
+    return credentials

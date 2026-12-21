@@ -21,10 +21,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from ..common import SnowLLMError
+from ..common import LAUNCHER, SnowLLMError
 from ..model_files import linked, read_json
 from ..settings import atomic_write
-from .._version import __version__
+if LAUNCHER:
+    from .. import __version__
+else:
+    from .._version import __version__
 
 CHUNK_BYTES = 32 << 20
 BLOCK_BYTES = 1 << 20
@@ -34,7 +37,7 @@ TIMEOUT = 30.0
 BACKOFF = 1.5
 HASH_JOBS = 4
 PART_SUFFIX = ".snowllm-part"
-USER_AGENT = f"snowllm/{__version__}"
+USER_AGENT = f"snowllm-sandbox/{__version__}" if LAUNCHER else f"snowllm/{__version__}"
 
 
 class DownloadError(SnowLLMError):
@@ -91,7 +94,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def open_http(url, headers, *, head=False, auth_origin=None):
+def open_http(url, headers, *, head=False, auth_origin=None, redirect_paths=None):
     opener = urllib.request.build_opener(_NoRedirect)
     destination = origin(url)
     # A cached HEAD redirect can put the very first GET on a different origin.
@@ -112,6 +115,9 @@ def open_http(url, headers, *, head=False, auth_origin=None):
                 raise
             url = urllib.parse.urljoin(url, location)
             destination = origin(url)
+            if redirect_paths is not None and (destination != auth_origin or
+                                               urllib.parse.urlsplit(url).path not in redirect_paths):
+                raise DownloadError("Unexpected metadata redirect")
             if not head:
                 continue
         else:

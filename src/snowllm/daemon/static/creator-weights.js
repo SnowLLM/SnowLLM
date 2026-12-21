@@ -35,12 +35,12 @@ export function weightEditor({parent, recipeId, model, methods, starter, saving,
   const hub = element('div', 'creator-source');
   const list = element('div', 'creator-added');
   const addLocalButton = button('Add local weights', addLocal);
-  parent.append(tools, local, hub, list, selected);
+  parent.append(tools, hub, local, list, selected);
   const picked = element('strong', '', t('Main weights'));
   list.append(picked);
-  const localTab = button('Local weights', () => switchSource(false));
   const hubTab = button('Hugging Face', () => switchSource(true));
-  tools.append(localTab, hubTab);
+  const localTab = button('Local weights', () => switchSource(false));
+  tools.append(hubTab, localTab);
   tools.hidden = saving;
   function updateList() {
     const locals = [...rows.values()].filter(row => row.local);
@@ -67,7 +67,7 @@ export function weightEditor({parent, recipeId, model, methods, starter, saving,
     localTab.setAttribute('aria-pressed', String(!remote));
     hubTab.setAttribute('aria-pressed', String(remote));
   }
-  switchSource(false);
+  switchSource(!saving && !Object.values(model.variants).some(weight => weight.local_files));
 
   local.append(element('p', 'creator-hint', t('Use an absolute directory or the first GGUF shard.')),
     localList, addLocalButton, localExtras);

@@ -16,14 +16,18 @@ import urllib.parse
 from collections.abc import Callable
 
 from .. import term
-from .._version import __version__
 from ..common import COMMAND, DEFAULT_CONTEXT_TARGET, DEFAULT_MAX_NUM_SEQS, LAUNCHER, SnowLLMError
-from ..model_files import linked, model_file, read_json, read_json_stream, relative_parts, under, visible
-from ..settings import DEFAULT_RECIPES_URL, atomic_write, models_directories, recipes_source
+from ..model_files import linked, model_file, read_json, read_json_stream, read_metadata, relative_parts, under, visible
+from ..settings import (DEFAULT_HF_ENDPOINT, DEFAULT_RECIPES_URL, atomic_write, default_config_path,
+                        hf_credentials, hf_endpoint, models_directories, read_config, recipe_sources, recipes_source,
+                        source_url)
 from .download import DEFAULT_JOBS, PART_SUFFIX, USER_AGENT, Blob, fetch, held, human, open_http, origin
 from .model_recipes import expand, recommended, version
 
-if not LAUNCHER:
+if LAUNCHER:
+    __version__ = ''
+else:
+    from .._version import __version__
     from .serving import checkpoint, fetched_bytes, locate, shortfall, validate_placement
 
 CATALOGUE_URL = DEFAULT_RECIPES_URL
@@ -61,8 +65,35 @@ RECOMMENDED = (("simple tasks", ("qwen3.6-35b-a3b-fp8-dflash",
                ("complex tasks", ("qwen3.8-flash-next-iq4-xs",)))
 
 
+def hub_repository(value, revision, base):
+    if not isinstance(value, str) or not 1 <= len(value) <= 4096 or not isinstance(revision, str) or len(revision) > 256:
+        raise ValueError('Invalid repository ID or revision.')
+    value = value.strip().rstrip('/')
+    if '://' in value:
+        url = urllib.parse.urlsplit(value)
+        if value.startswith(base + '/'):
+            path = url.path[len(urllib.parse.urlsplit(base).path):]
+        elif url.scheme == 'https' and url.netloc.lower() in ('huggingface.co', 'www.huggingface.co', 'hf.co'):
+            path = url.path
+        else:
+            raise ValueError('Enter a Hugging Face model URL or owner/repo.')
+        parts = path.strip('/').split('/')
+        if len(parts) > 2:
+            if len(parts) < 4 or parts[2] not in ('tree', 'blob', 'resolve'):
+                raise ValueError('Invalid Hugging Face model URL.')
+            revision = revision or urllib.parse.unquote(parts[3])
+        value = '/'.join(parts[:2])
+    revision = revision.strip() or 'main'
+    if not re.fullmatch(r'[\w-][\w.-]*/[\w-][\w.-]*', value, re.ASCII) or '..' in value:
+        raise ValueError('Enter a Hugging Face model ID such as owner/repo.')
+    if not re.fullmatch(r'[\w.-]+(?:/[\w.-]+)*', revision, re.ASCII) or any(
+            p in ('.', '..') for p in revision.split('/')):
+        raise ValueError('Invalid model revision.')
+    return value, revision
+
+
 def endpoint() -> str:
-    return os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    return hf_endpoint()[0]
 
 
 def models_root() -> pathlib.Path:
@@ -89,19 +120,32 @@ def token_path() -> pathlib.Path:
     return pathlib.Path(home).expanduser() / "token"
 
 
-def token() -> str | None:
-    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        if v := os.environ.get(name):
-            return v.strip()
+def token(url=DEFAULT_HF_ENDPOINT, config_path=None) -> str | None:
+    destination = origin(url)
+    trusted = destination == origin(os.environ.get('HF_ENDPOINT') or DEFAULT_HF_ENDPOINT)
+    if trusted:
+        for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            if v := os.environ.get(name):
+                return v.strip()
+    path = config_path or default_config_path()
+    credentials = hf_credentials(path)
+    mirror = credentials.get('mirror')
+    if credentials.get('token') and (
+            destination == origin(DEFAULT_HF_ENDPOINT) or
+            (mirror and destination == origin(mirror) and url.startswith(mirror + '/')
+             and hf_endpoint(read_config(path))[0] == mirror)):
+        return credentials['token']
+    if not trusted:
+        return None
     try:
         return token_path().read_text().strip() or None
     except OSError:
         return None
 
 
-def headers(url: str) -> dict[str, str]:
+def headers(url: str, config_path=None) -> dict[str, str]:
     h = {"User-Agent": USER_AGENT}
-    if origin(url) == origin(endpoint()) and (t := token()):
+    if t := token(url, config_path):
         h["Authorization"] = f"Bearer {t}"
     return h
 
@@ -192,7 +236,7 @@ class Recipe:
 
     @property
     def stale(self) -> bool:
-        return bool(self.requires) and version(__version__) < version(self.requires)
+        return bool(self.requires and __version__) and version(__version__) < version(self.requires)
 
     @property
     def state(self) -> str:
@@ -223,14 +267,18 @@ class Recipe:
 
 def recipe_rank(raw: dict, client: str) -> tuple:
     unavailable = (raw.get("status", SUPPORTED) != SUPPORTED
-                   or version(str(raw.get("requires") or "0")) > version(client))
+                   or (bool(client) and version(str(raw.get("requires") or "0")) > version(client)))
     return (-int(raw.get("priority", 0)), unavailable, int(raw.get("bytes", 0)), raw["id"])
 
 
-def _fetch_json(url: str) -> tuple[dict, http.client.HTTPResponse]:
+def _fetch_json(url: str, *, config_path=None) -> tuple[dict, http.client.HTTPResponse]:
+    return fetch_metadata(url, config_path, read_json_stream)
+
+
+def fetch_metadata(url, config_path, read, *, redirect_paths=None):
     try:
-        with open_http(url, headers(url)) as r:
-            return read_json_stream(r), r
+        with open_http(url, headers(url, config_path), redirect_paths=redirect_paths) as r:
+            return read(r), r
     except urllib.error.HTTPError as e:
         detail = {401: " (needs a token: set HF_TOKEN)",
                   403: " (this repository is gated; accept its terms, then set HF_TOKEN)",
@@ -274,10 +322,15 @@ def on_disk(root=None) -> list[Recipe]:
     return list(profiles.values())
 
 
-def bundled_models() -> list[dict]:
+def bundle_directory() -> pathlib.Path:
     directory = pathlib.Path(__file__).with_name("bundle")
     if not directory.is_dir():
         directory = pathlib.Path(__file__).resolve().parents[3] / "recipes-v3"
+    return directory
+
+
+def bundled_models() -> list[dict]:
+    directory = bundle_directory()
     try:
         entries = [json.loads(path.read_text(encoding="utf-8"))
                    for path in sorted(directory.glob("*.json"))]
@@ -307,8 +360,8 @@ def catalogue_for_display(book, url, *, bundle, packaged=None):
 
 
 def catalogue(url: str | None = None, refresh: bool = False, *, bundle: bool = False,
-              roots: list[pathlib.Path] | None = None) -> list[Recipe]:
-    if os.getenv("SNOWLLM_SANDBOX_CHILD") != "1":
+              roots: list[pathlib.Path] | None = None, quiet: bool = False) -> list[Recipe]:
+    if not quiet and os.getenv("SNOWLLM_SANDBOX_CHILD") != "1":
         print(f"{term.stamp()} {BUNDLE_HELP}", file=sys.stderr, flush=True)
     if bundle:
         book = _catalogue({"recipes": _bundled_entries()}, "bundled recipes", bundle=True)
@@ -320,8 +373,21 @@ def catalogue(url: str | None = None, refresh: bool = False, *, bundle: bool = F
     return _load_catalogue(url, refresh, roots, raw_only=False)
 
 
+def check_sources(path, previous, entries, selected=None):
+    known = set(map(source_url, previous))
+    for url in map(source_url, recipe_sources(path, entries)):
+        if url not in known or url == selected:
+            catalogue(url, roots=[], quiet=True)
+
+
 def catalogue_data(url, refresh=False, roots=None):
     return _load_catalogue(url, refresh, roots, raw_only=True)
+
+
+def _as_catalogue(raw):
+    if isinstance(raw, dict) and raw.get('schema') == 3 and 'id' in raw and 'presets' in raw:
+        return {'schema': 3, 'models': [raw]}
+    return raw
 
 
 def _load_catalogue(url, refresh, roots, *, raw_only):
@@ -335,7 +401,10 @@ def _load_catalogue(url, refresh, roots, *, raw_only):
     except OSError:
         pass
     try:
-        raw, _ = _fetch_json(url)
+        if LAUNCHER:
+            raw, _ = fetch_metadata(url, None, read_metadata)
+        else:
+            raw, _ = _fetch_json(url)
     except SnowLLMError:
         if LAUNCHER and refresh:
             raise
@@ -344,22 +413,35 @@ def _load_catalogue(url, refresh, roots, *, raw_only):
             print(f"{warning}; using the catalogue cached at {cached}", file=sys.stderr)
             return _read_catalogue(cached, url, raw_only)
         if not (installed := on_disk(roots)):
+            if url == CATALOGUE_URL and not refresh and not raw_only:
+                print(f"{warning}; using bundled recipes", file=sys.stderr)
+                return [Recipe(raw) for raw in _bundled_entries()]
             raise
         print(f"{warning} and nothing is cached; going by the "
               f"{len(installed)} locally installed recipe(s)", file=sys.stderr)
         return installed
-    book = _catalogue(raw, url)
+    result = _parse_catalogue(raw, url, raw_only)
     cached.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(cached, json.dumps(raw))
-    return raw if raw_only else book
+    atomic_write(cached, raw if LAUNCHER else json.dumps(_as_catalogue(raw)))
+    return result
 
 
 def _read_catalogue(path, url, raw_only):
     try:
         with path.open("rb") as stream:
-            raw = read_json_stream(stream)
+            raw = read_metadata(stream) if LAUNCHER else read_json_stream(stream)
     except (OSError, ValueError, RecursionError) as exc:
         raise SnowLLMError(f"{url}: {exc}") from exc
+    return _parse_catalogue(raw, url, raw_only)
+
+
+def _parse_catalogue(raw, url, raw_only):
+    if LAUNCHER:
+        from .. import metadata
+        # Revalidate the normalized entries at the host's filesystem boundary.
+        raw = {'schema': SCHEMA, 'recipes': metadata.catalogue(raw, url == CATALOGUE_URL)}
+    else:
+        raw = _as_catalogue(raw)
     book = _catalogue(raw, url)
     return raw if raw_only else book
 
@@ -500,23 +582,46 @@ def _keep(path: str, include: list[str], exclude: list[str]) -> bool:
     return not any(fnmatch.fnmatchcase(path, p) for p in exclude)
 
 
-def tree(repo: str, revision: str) -> list[dict]:
-    url = (f"{endpoint()}/api/models/{urllib.parse.quote(repo)}/tree/"
+def tree(repo: str, revision: str, *, base=None, config_path=None) -> list[dict]:
+    def fetch(url):
+        return _fetch_json(url, config_path=config_path)
+    return collect_tree(tree_pages(repo, revision, base or endpoint(), fetch))
+
+
+def tree_pages(repo, revision, base, fetch, *, same_path=False):
+    url = (f"{base}/api/models/{urllib.parse.quote(repo)}/tree/"
            f"{urllib.parse.quote(revision)}?recursive=1")
-    out: list[dict] = []
+    path = urllib.parse.urlsplit(url)[:3]
     seen = set()
     while url:
+        if same_path and urllib.parse.urlsplit(url)[:3] != path:
+            raise SnowLLMError("Unexpected repository pagination URL")
         if url in seen or len(seen) >= 100:
             raise SnowLLMError("Too many or repeated repository pages")
         seen.add(url)
-        page, resp = _fetch_json(url)
-        if not isinstance(page, list) or len(out) + len(page) > 100_000:
-            raise SnowLLMError("Invalid or oversized repository listing")
-        out.extend(page)
+        page, resp = fetch(url)
+        yield page
         link = resp.headers.get("link", "")
         m = re.search(r'<([^>]+)>;\s*rel="next"', link)
         url = urllib.parse.urljoin(resp.geturl(), m.group(1)) if m else ""
+
+
+def collect_tree(pages):
+    out = []
+    for page in pages:
+        if not isinstance(page, list) or len(out) + len(page) > 100_000:
+            raise SnowLLMError("Invalid or oversized repository listing")
+        out.extend(page)
     return out
+
+
+def selected_files(rows, source):
+    result = []
+    for entry in rows:
+        if entry.get('type') == 'file' and _keep(entry['path'], source.include, source.exclude):
+            lfs = entry.get('lfs') or {}
+            result.append((entry['path'], int(lfs.get('size', entry['size'])), lfs.get('oid')))
+    return result
 
 
 def resolve(recipe: Recipe, dest: pathlib.Path) -> list[Blob]:
@@ -525,20 +630,27 @@ def resolve(recipe: Recipe, dest: pathlib.Path) -> list[Blob]:
                       sha256=f.get("sha256"), receipt_source_id=f.get("source_id")) for f in recipe.files]
     else:
         blobs = []
+        hub = endpoint()
         for s in recipe.sources:
             if s.repo == "TBD":
                 raise SnowLLMError(f"recipe {recipe.id!r}: download location is TBD; "
                                    "use local weights until a download source is available")
-            base = f"{endpoint()}/{s.repo}/resolve/{urllib.parse.quote(s.revision)}"
-            for e in tree(s.repo, s.revision):
-                if e.get("type") != "file" or not _keep(e["path"], s.include, s.exclude):
-                    continue
-                lfs = e.get("lfs") or {}
-                blobs.append(Blob(url=f"{base}/{urllib.parse.quote(e['path'])}",
-                                  dest=under(dest, f"{s.subdir}/{e['path']}" if s.subdir
-                                             else e["path"]),
-                                  size=int(lfs.get("size", e["size"])),
-                                  sha256=lfs.get("oid")))
+            if LAUNCHER:
+                from .. import metadata
+                if hub_repository(s.repo, s.revision, hub) != (s.repo, s.revision):
+                    raise SnowLLMError('Invalid repository source.')
+                files = metadata.files(s, hub)
+            else:
+                files = selected_files(tree(s.repo, s.revision, base=hub), s)
+            base = f"{hub}/{s.repo}/resolve/{urllib.parse.quote(s.revision)}"
+            for path, size, sha in files:
+                relative_parts(path)
+                if type(size) is not int or not 0 <= size < 2**63 or (
+                        sha is not None and (not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha))):
+                    raise SnowLLMError('Invalid repository file metadata.')
+                blobs.append(Blob(url=f"{base}/{urllib.parse.quote(path)}",
+                                  dest=under(dest, f"{s.subdir}/{path}" if s.subdir else path),
+                                  size=size, sha256=sha))
     if not blobs:
         raise SnowLLMError(f"recipe {recipe.id!r} matches no file in {recipe.source()}")
     by_path = {}
@@ -687,6 +799,8 @@ def pull(recipe: Recipe, dest: pathlib.Path, jobs: int = DEFAULT_JOBS, verify: b
 def why(recipe: Recipe) -> str:
     if recipe.status == COMING_SOON:
         return f"{recipe.id}: coming soon; this model is not supported for serving yet"
+    if LAUNCHER:
+        return f"{recipe.id} needs SnowLLM {recipe.requires} or newer. Run snowllm-sandbox upgrade."
     return (f"{recipe.id} wants snowllm {recipe.requires} or newer and this is "
             f"{__version__}: pip install --upgrade snowllm snowllm-kernels")
 

@@ -23,17 +23,11 @@ from ..errors import NPU_UNAVAILABLE, is_capacity_error
 from ..defaults import DEFAULT_PROFILER_DIR
 from ..telemetry import Telemetry, enabled as telemetry_enabled, announce_opt_out
 from ..config import (models_directory, models_directories, normalize_model_directories,
-                      read_config, write_config, recipes_source, disk_offload_directory, normalize_expert_cache_dirs,
-                      library_path, bundled_library_path, DEFAULT_RECIPES_URL)
+                      read_config, recipes_source, disk_offload_directory, normalize_expert_cache_dirs,
+                      library_path, bundled_library_path)
+from ..settings import ModelDirectoryConflict, configure_storage, initialize_config, save_settings, storage_status
 from .host_metrics import ResourceHistory
 from .tasks import TaskQueue
-
-
-class ModelDirectoryConflict(ValueError):
-    def __init__(self, template, *paths):
-        self.template = template
-        self.paths = list(map(str, paths))
-        super().__init__(template.format(*self.paths))
 
 
 class DaemonManager:
@@ -41,11 +35,7 @@ class DaemonManager:
                  models_dir: str | list[str] | None = None):
         self.config_path = config.expanduser().resolve()
         self.config = read_config(self.config_path)
-        if not self.config_path.exists():
-            # Persist the built-in default, not a temporary environment/CLI override.
-            self.config = {"models_dir": str(Path("~/models").expanduser().resolve()),
-                           "recipes_url": DEFAULT_RECIPES_URL, "library_path": None}
-            write_config(self.config_path, self.config)
+        initialize_config(self.config_path, self.config)
         self.load_timeout = load_timeout
         self.inference_url = "http://127.0.0.1:8000"
         self.inference_auth_enabled = False
@@ -144,11 +134,10 @@ class DaemonManager:
         return self.state
 
     def status(self):
+        from ..hub.local_recipes import Store
         self.worker_state()
-        directories, source = models_directories(self.config_path, self.config, self.models_override)
-        directory = directories[0]
+        storage = storage_status(self.config_path, self.config, self.models_override)
         offload = disk_offload_directory(self.config_path, self.config)
-        recipe_url, recipe_source = recipes_source(self.config_path, self.config)
         library, lib_source = library_path(self.config_path, self.config)
         progress = None
         if self.download:
@@ -160,17 +149,10 @@ class DaemonManager:
                                if self.benchmarks.busy else None), load_advice=self.load_advice, process_config=self.process_config, memory=self.memory, queues=self.queues, target_errors=self.target_errors, cancel_requested=self.cancel_requested, models=self.models, default_model=self.default_model, operation=self.operation, last_load=self.last_load, runtime_config=self.runtime_config, update=asdict(self.update), state=self.state, model=self.model, error=self.error,
                     error_kind="capacity" if self.error and is_capacity_error(self.error) else None,
                     inference_url=self.inference_url, inference_auth_enabled=self.inference_auth_enabled,
-                    active_requests=self.active, models_dir=str(directory),
-                    models_dirs=list(map(str, directories)),
+                    active_requests=self.active, local_recipes_dir=str(Store(self.config_path).root), **storage,
                     disk_offload_dir=str(offload) if offload else None,
                     moe_cache_dirs=self.config.get("moe_cache_dirs"),
                     moe_cache_dirs_override=os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or None,
-                    config_file=str(self.config_path),
-                    saved_models_dir=self.config.get("models_dir"),
-                    saved_models_dirs=self.config.get('models_dirs'),
-                    models_dir_source=source,
-                    recipes_url=recipe_url, recipes_url_source=recipe_source,
-                    saved_recipes_url=self.config.get("recipes_url"),
                     library_path=library or bundled_library_path(), library_path_source=lib_source,
                     saved_library_path=self.config.get("library_path"),
                     enable_profiler=self.config.get("enable_profiler", False),
@@ -182,36 +164,10 @@ class DaemonManager:
 
     def configure(self, directory=None, **settings):
         self.ensure_no_benchmark()
-        updated = dict(self.config)
-        directories = settings.pop('models_dirs', None)
-        if directories is not None or directory is not None:
-            if self.storage_busy:
-                raise ValueError("wait for model deletion to finish before changing model directories")
-            if directories is not None and not isinstance(directories, list):
-                raise ValueError('models_dirs must be a list of paths')
-            paths = normalize_model_directories(directories if directories is not None else directory,
-                                                self.config_path.parent)
-            if directories is not None and directory is not None and normalize_model_directories(
-                    directory, self.config_path.parent)[0] != paths[0]:
-                raise ValueError('models_dir must match the first models_dirs entry')
-            roots = set(paths)
-            for path in paths:
-                for parent in path.parents:
-                    if parent in roots:
-                        raise ModelDirectoryConflict(
-                            'Cannot save. Model directory "{0}" is inside "{1}". Choose separate directories.',
-                            path, parent)
-                if path.exists() and not path.is_dir():
-                    raise ValueError(f'model directory is not a directory: {path}')
-            path = paths[0]
-            path.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryFile(dir=path):
-                pass
-            updated["models_dir"] = str(path)
-            if directories is None:
-                updated.pop('models_dirs', None)
-            else:
-                updated['models_dirs'] = list(map(str, paths))
+        updated = read_config(self.config_path)
+        if self.storage_busy and (directory is not None or settings.get('models_dirs') is not None):
+            raise ValueError("wait for model deletion to finish before changing model directories")
+        credentials = configure_storage(updated, self.config_path, directory, settings)
         for key, value in settings.items():
             if key in ("enable_profiler", "record_resource_history"):
                 if not isinstance(value, bool):
@@ -220,7 +176,7 @@ class DaemonManager:
                 continue
             if key == "library_path" and (self.backend or self.jobs.busy) and value != self.config.get(key):
                 raise ValueError("unload all models before changing the kernel library")
-            if key not in ("recipes_url", "library_path", "disk_offload_dir", "moe_cache_dirs"):
+            if key not in ("library_path", "disk_offload_dir", "moe_cache_dirs"):
                 raise ValueError(f"unknown setting: {key}")
             if value is None or value == "":
                 updated.pop(key, None)
@@ -235,7 +191,7 @@ class DaemonManager:
                     Path(directory).mkdir(parents=True, exist_ok=True)
                     with tempfile.TemporaryFile(dir=directory):
                         pass
-            elif key != "recipes_url" or not value.startswith(("http://", "https://")):
+            else:
                 path = Path(value).expanduser()
                 if not path.is_absolute():
                     path = self.config_path.parent / path
@@ -248,7 +204,7 @@ class DaemonManager:
                     raise ValueError(f"{key} file does not exist: {path}")
                 value = str(path)
             updated[key] = value
-        write_config(self.config_path, updated)
+        save_settings(self.config_path, updated, credentials)
         self.config = updated
         self.resource_history.set_enabled(updated.get("record_resource_history", False))
         return self.status()

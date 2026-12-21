@@ -2,36 +2,15 @@
 import hashlib
 import re
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 
 from ..checkpoint.gguf.files import (find_gguf, is_gguf_file, part_paths, split_parts,
                                      unsharded_name)
 from ..errors import SnowLLMError
-from ..model_files import read_json_stream, relative_parts
+from ..model_files import read_json, read_json_stream, relative_parts
 from ..models import supported
 from ..safetensors_files import has_safetensors
 from . import recipes
-
-
-def _repo(value, revision):
-    value = value.strip().rstrip('/')
-    if '://' in value:
-        url = urlsplit(value)
-        if url.scheme != 'https' or url.netloc.lower() not in ('huggingface.co', 'www.huggingface.co', 'hf.co'):
-            raise ValueError('Enter a Hugging Face model URL or owner/repo.')
-        parts = url.path.strip('/').split('/')
-        if len(parts) > 2:
-            if len(parts) < 4 or parts[2] not in ('tree', 'blob', 'resolve'):
-                raise ValueError('Invalid Hugging Face model URL.')
-            revision = revision or unquote(parts[3])
-        value = '/'.join(parts[:2])
-    revision = revision.strip() or 'main'
-    if not re.fullmatch(r'[\w-][\w.-]*/[\w-][\w.-]*', value, re.ASCII) or '..' in value:
-        raise ValueError('Enter a Hugging Face model ID such as owner/repo.')
-    if not re.fullmatch(r'[\w.-]+(?:/[\w.-]+)*', revision, re.ASCII) or any(
-            p in ('.', '..') for p in revision.split('/')):
-        raise ValueError('Invalid model revision.')
-    return value, revision
 
 
 def _precision(name):
@@ -45,8 +24,7 @@ def _architecture(config):
         return {}
     if not isinstance(architectures, list) or not all(isinstance(a, str) for a in architectures):
         raise ValueError('Invalid model architectures.')
-    known = set(supported())
-    return dict(architectures=architectures, supported=bool(known.intersection(architectures)))
+    return dict(architectures=architectures, supported=not set(architectures).isdisjoint(supported()))
 
 
 def _dtype(config):
@@ -130,19 +108,39 @@ def _safetensors(names, read):
     return sorted(shards | metadata)
 
 
-def inspect_hub(value, revision=''):
-    repo, ref = _repo(value, revision)
-    base = recipes.endpoint()
-    info, _ = recipes._fetch_json(f'{base}/api/models/{repo}/revision/{quote(ref, safe="")}')
+def _revision(info):
     sha = info['sha']
     if not re.fullmatch('[a-f0-9]{40}', sha):
         raise ValueError('Unable to pin the repository revision.')
-    files = {row['path']: int((row.get('lfs') or {}).get('size', row['size']))
-             for row in recipes.tree(repo, sha) if row.get('type') == 'file'}
-    result = dict(repo=repo, revision=sha, weights=[], vision={}, drafts=[], warnings=[])
+    return sha
+
+
+def inspect_hub(value, revision='', *, base=None, config_path=None):
+    base = base or recipes.endpoint()
+    repo, ref = recipes.hub_repository(value, revision, base)
+    info, _ = recipes._fetch_json(f'{base}/api/models/{repo}/revision/{quote(ref, safe="")}', config_path=config_path)
+    sha = _revision(info)
+    rows = recipes.tree(repo, sha, base=base, config_path=config_path)
 
     def read(name):
-        return recipes._fetch_json(f'{base}/{repo}/resolve/{sha}/{name}')[0]
+        return recipes._fetch_json(f'{base}/{repo}/resolve/{sha}/{name}', config_path=config_path)[0]
+
+    return _inspect(repo, sha, rows, read)
+
+
+def inspect_snapshot(repo, folder):
+    sha = _revision(read_json(folder / 'revision'))
+    if not (folder / 'page-0').exists():
+        return sha
+    pages = (read_json(path) for path in folder.glob('page-*'))
+    rows = recipes.collect_tree(pages)
+    return _inspect(repo, sha, rows, lambda name: read_json(folder / name), folder=folder)
+
+
+def _inspect(repo, sha, rows, read, *, folder=None):
+    files = {row['path']: int((row.get('lfs') or {}).get('size', row['size']))
+             for row in rows if row.get('type') == 'file'}
+    result = dict(repo=repo, revision=sha, weights=[], vision={}, drafts=[], warnings=[])
 
     def item(name, paths):
         for path in paths:
@@ -153,6 +151,8 @@ def inspect_hub(value, revision=''):
         return dict(key='hf-' + digest, name=name, files=paths, bytes=sum(files[p] for p in paths))
 
     if 'config.json' in files and any(p.endswith('.safetensors') for p in files):
+        if folder and not (folder / 'config.json').exists():
+            return 'index' if 'model.safetensors.index.json' in files else 'config'
         try:
             config = read('config.json')
             paths = _safetensors(files, read)

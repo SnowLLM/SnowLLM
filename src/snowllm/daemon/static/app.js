@@ -9,13 +9,13 @@ import { writeClipboard } from './clipboard.js';
 import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
 import { createTaskUI, renderDownloadProgress } from './tasks.js?v=3';
-import { recipeCreator } from './creator.js?v=6';
+import { recipeCreator } from './creator.js?v=7';
 import { renderMarkdown } from './markdown.js';
 
 const $ = (id) => document.getElementById(id);
 const samplingFields = document.querySelectorAll('.chat-sampling-fields input[name]');
 const stateLabels = () => ({ queued: t("Queued"), skipped: t("Not attempted"), unloading: t("Unloading"), idle: t("Idle"), draining: t("Finishing requests"), loading: t("Loading"), ready: t("Ready"), failed: t("Failed") });
-let savedRecipesUrl, savedLibraryPath, savedProfilerEnabled;
+let recipeSourceKey, savedHfEndpoint, savedHfGrant, savedLibraryPath, savedProfilerEnabled;
 let benchmarkUI = null;
 let taskUI = null;
 let status = null, recipes = [], recipeTypes = {}, localModels = [], page = 'workspace';
@@ -602,7 +602,7 @@ function renderUpdate(update) {
       command: `python -m pip install --upgrade "snowllm==${update.latest}"` }] : [];
   $('update-notice').hidden = !releases.length;
   if (!releases.length) return;
-  $('update-title').textContent = releases.length === 1
+  $('update-title').textContent = releases[0].component ? t('Updates available') : releases.length === 1
     ? t('SnowLLM {0} is available (installed: {1}).', releases[0].version, update.current)
     : t('SnowLLM updates are available (installed: {0}).', update.current);
   const key = JSON.stringify([releases, update.checking, t('Stable'), t('Dev')]);
@@ -611,6 +611,11 @@ function renderUpdate(update) {
   list.dataset.update = key;
   list.replaceChildren(...releases.map(release => {
     const row = element('section', 'update-release');
+    if (release.component) {
+      row.append(element('strong', '', `SnowLLM ${release.component} ${release.current} → ${release.version}`),
+        element('pre', 'update-command', release.command));
+      return row;
+    }
     const label = release.channel ? `${t(release.channel === 'dev' ? 'Dev' : 'Stable')} (${release.version})` : release.version;
     row.append(element('strong', '', label), element('pre', 'update-changelog', release.changelog
       || t(update.checking ? 'Loading release notes…' : 'Release notes are not available for this version.')),
@@ -731,6 +736,7 @@ function renderResidentModels(next) {
   }
 }
 function renderStatus(next) {
+  const oldCatalogue = status?.recipes_url;
   const oldModel = status?.model;
   const oldState = status?.state;
   status = next;
@@ -757,7 +763,7 @@ function renderStatus(next) {
   renderLoadError(next);
   $('config-file').textContent = next.config_file || '';
   const modelOverride = ['command-line', 'environment'].includes(next.models_dir_source);
-  const recipeOverride = next.recipes_url_source === 'environment';
+  const recipeOverride = ['command-line', 'environment'].includes(next.recipes_url_source);
   const libraryOverride = next.library_path_source === 'environment';
   const saved = Array.isArray(next.saved_models_dirs) ? next.saved_models_dirs.join('\n') :
     next.saved_models_dir ?? (modelOverride ? '' : next.models_dir);
@@ -773,25 +779,41 @@ function renderStatus(next) {
   $('offload-override').hidden = !effectiveCacheDirs;
   $('offload-override').textContent = effectiveCacheDirs
     ? t('SNOWLLM_MOE_CACHE_DIRS sets the expert cache location to {0}', effectiveCacheDirs) : '';
-  const savedUrl = next.saved_recipes_url ?? (recipeOverride ? $('recipes-url').placeholder : next.recipes_url || '');
+  renderRecipeSources(next, recipeOverride);
+  $('hf-endpoint').placeholder = next.default_hf_endpoint || '';
+  const savedEndpoint = next.saved_hf_endpoint ?? '';
+  const grant = next.hf_send_token ? next.hf_endpoint : '';
+  if (savedHfEndpoint !== savedEndpoint || savedHfGrant !== grant) {
+    $('hf-endpoint').value = savedEndpoint;
+    $('hf-send-token').checked = Boolean(grant);
+  }
+  savedHfEndpoint = savedEndpoint;
+  savedHfGrant = grant;
+  $('hf-token').placeholder = next.hf_token_saved ? t('Saved. Leave blank to keep the token.') : t('Optional');
+  $('hf-token-clear').hidden = !next.hf_token_saved;
+  updateHfMirror();
   const savedLib = next.saved_library_path || '';
   const profilerEnabled = Boolean(next.enable_profiler);
-  if (document.activeElement !== $('recipes-url') && savedRecipesUrl !== savedUrl) $('recipes-url').value = savedUrl;
   if (document.activeElement !== $('library-path') && savedLibraryPath !== savedLib) $('library-path').value = savedLib;
   if (savedProfilerEnabled !== profilerEnabled) $('enable-profiler').checked = profilerEnabled;
   $('library-path').placeholder = !libraryOverride && next.library_path_source === 'default' && next.library_path
     ? t("Bundled: {0}", next.library_path) : t("Bundled kernels (default)");
-  savedRecipesUrl = savedUrl; savedLibraryPath = savedLib;
+  savedLibraryPath = savedLib;
   savedProfilerEnabled = profilerEnabled;
   for (const [id, overridden, source, effective] of [
     ['storage-override', modelOverride, next.models_dir_source === 'environment' ? 'SNOWLLM_MODELS / SNOWLLM_MODEL_DIRS' : '--models-dir / --models-dirs', (next.models_dirs || [next.models_dir]).join('; ')],
-    ['recipes-override', recipeOverride, 'SNOWLLM_RECIPES_URL', next.recipes_url],
+    ['recipes-override', recipeOverride, next.recipes_url_source === 'command-line' ? '--catalogue' : 'SNOWLLM_RECIPES_URL', next.recipes_url],
+    ['hf-override', next.hf_endpoint_source === 'environment', 'HF_ENDPOINT', next.hf_endpoint],
     ['library-override', libraryOverride, 'SNOWLLM_LIB', next.library_path],
     ['moe-cache-override', Boolean(next.moe_cache_dirs_override), 'SNOWLLM_MOE_CACHE_DIRS', next.moe_cache_dirs_override],
     ['profiling-override', Boolean(next.profiler_dir_override), 'SNOWLLM_TORCH_PROFILER_DIR', next.profiler_dir_override],
   ]) {
     $(id).hidden = !overridden;
     $(id).textContent = overridden ? t("{0} overrides this setting. Effective value: {1}", source, effective) : '';
+  }
+  if (next.models_restart_required) {
+    $('storage-override').hidden = false;
+    $('storage-override').textContent = t("Restart Sandbox to use the saved directories. Currently using {0}", next.models_dirs.join('; '));
   }
   const download = next.download;
   $('download-card').hidden = !download;
@@ -808,6 +830,7 @@ function renderStatus(next) {
   loadCards.forEach(renderLoadAvailability);
   const storageKey = JSON.stringify(next.models_dirs || [next.models_dir]);
   if (modelRoot !== storageKey) { modelRoot = storageKey; refreshCatalog(false); storageSpace(); }
+  if (oldCatalogue && oldCatalogue !== next.recipes_url && !bundleCatalog && $('catalog-source').value !== 'local') reloadRecipeSource();
   const signature = JSON.stringify((next.models || []).map(row => [row.id, row.instance, row.state]));
   const refresh = next.state === 'ready' && (signature !== modelSignature || !aliases.length);
   modelSignature = signature;
@@ -1962,11 +1985,97 @@ $('recipe-file').onchange = () => action($('import-recipe'), async () => {
   await creator.open({imported});
 });
 $('refresh-recipes').addEventListener('click', () => refreshCatalog(true));
-document.querySelectorAll('[data-catalog-source]').forEach(select => select.addEventListener('change', () => {
-  bundleCatalog = select.value === 'bundle';
-  document.querySelectorAll('[data-catalog-source]').forEach(control => { control.value = select.value; });
+const sourceMenus = document.querySelectorAll('[data-catalog-source]');
+const sourceUrl = source => typeof source === 'string' ? source : source.url;
+const recipeSource = (url, name) => name.trim() ? {url, name: name.trim()} : url;
+function renderRecipeSources(next, override) {
+  const sources = next.recipe_sources || [];
+  const key = JSON.stringify([document.documentElement.lang, sources, next.recipes_url, override,
+    next.default_recipes_url, next.bundled_recipes_dir, next.local_recipes_dir]);
+  if (key === recipeSourceKey) return;
+  recipeSourceKey = key;
+  const active = next.recipes_url && next.recipes_url !== next.default_recipes_url ? next.recipes_url : 'server';
+  const items = [
+    ['server', 'snowllm.dev', next.default_recipes_url],
+    ['bundle', t('Bundled') + ' (b/)', next.bundled_recipes_dir],
+    ['local', t('Local recipes') + ' (local/)', next.local_recipes_dir],
+  ];
+  const names = new Map(sources.map(source => [sourceUrl(source), source.name || '']));
+  for (const [url, name] of names) items.push([url, name || url, url]);
+  if (override && active !== 'server' && !names.has(active)) items.push([active, active, active]);
+  const list = $('recipe-sources');
+  list.replaceChildren();
+  for (const [id, label, address] of items) {
+    const row = element('li', 'recipe-source-row');
+    const location = element('code', '', address || '—');
+    if (names.has(id)) {
+      const input = element('input');
+      input.value = names.get(id);
+      input.placeholder = t(/^https?:\/\//i.test(id) ? 'Remote JSON' : 'Local JSON');
+      input.setAttribute('aria-label', t('Name for {0} (optional)', id));
+      const button = element('button', 'button secondary', t('Remove'));
+      button.type = 'button';
+      const changed = () => input.value.trim() !== names.get(id);
+      input.oninput = () => { button.textContent = t(changed() ? 'Save' : 'Remove'); };
+      input.onkeydown = event => {
+        if (event.isComposing) return;
+        if (event.key === 'Enter' && changed()) button.click();
+        if (event.key === 'Escape') { input.value = names.get(id); input.oninput(); }
+      };
+      button.addEventListener('click', () => action(button, async () => {
+        if (changed()) {
+          await saveSources({recipe_sources: sources.map(s => sourceUrl(s) === id ? recipeSource(id, input.value) : s)});
+          toast(t('Recipe source name saved'));
+        } else {
+          const changes = {recipe_sources: sources.filter(s => sourceUrl(s) !== id)};
+          if (id === next.saved_recipes_url) changes.recipes_url = null;
+          await saveSources(changes);
+        }
+      }));
+      row.append(input, location, button);
+    } else row.append(element('span', '', id === address ? t('Startup override') : label), location);
+    list.append(row);
+  }
+  const selected = bundleCatalog ? 'bundle' : $('catalog-source').value === 'local' ? 'local' : active;
+  for (const menu of sourceMenus) {
+    menu.replaceChildren(...items.map(([id, label, address]) => {
+      const duplicate = names.has(id) && items.some(([other, text]) => other !== id && text === label);
+      const option = new Option(duplicate ? label + ' · ' + address : label, id);
+      option.title = address || label;
+      option.disabled = override && !['bundle', 'local', active].includes(id);
+      return option;
+    }));
+    menu.value = selected;
+  }
+}
+async function saveSources(changes) {
+  renderStatus(await api('/daemon/config', {method: 'PUT', body: JSON.stringify(changes)}));
+}
+function reloadRecipeSource() {
+  libraryOverrides.clear();
+  libraryPresets.clear();
   recipes = []; renderRecipeOptions(); renderRecipes(); loadCards.forEach(card => renderLoadHints(card));
   refreshCatalog(false, true);
+}
+sourceMenus.forEach(select => select.addEventListener('change', async () => {
+  const value = select.value;
+  const url = value === 'server' ? status.default_recipes_url : value;
+  if (!['bundle', 'local'].includes(value) && url !== status.recipes_url) {
+    for (const menu of sourceMenus) menu.disabled = true;
+    try {
+      await saveSources({recipes_url: value === 'server' ? null : value, recipe_sources: status.recipe_sources});
+    } catch (error) {
+      select.value = [...sourceMenus].find(menu => menu !== select).value;
+      toast(t(error.message));
+      return;
+    } finally {
+      for (const menu of sourceMenus) menu.disabled = false;
+    }
+    if (!bundleCatalog && $('catalog-source').value === value) return;
+  }
+  bundleCatalog = value === 'bundle';
+  for (const menu of sourceMenus) menu.value = value;
+  reloadRecipeSource();
 }));
 $('refresh-logs').addEventListener('click', () => action($('refresh-logs'), refreshLogs)); $('log-kind').addEventListener('change', () => refreshLogs().catch(error => toast(error.message)));
 $('expand-logs').addEventListener('click', () => resizeLogs(true));
@@ -2015,8 +2124,61 @@ $('load-form').addEventListener('submit', async event => {
 });
 $('cancel-download').addEventListener('click', () => action($('cancel-download'), async () => { renderStatus(await post('/daemon/download/cancel')); toast(t("Download stopped. Partial files are kept for resuming.")); }));
 $('download-logs-button').addEventListener('click', () => action($('download-logs-button'), () => showLogs('download')));
-$('storage-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { const paths = storagePaths($('models-dir').value); const settings = paths.length > 1 ? { models_dirs: paths } : { models_dir: paths[0] || '' }; renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) })); await refreshCatalog(false); toast(['command-line', 'environment'].includes(status.models_dir_source) ? t("Directory saved to JSON. The startup override is still active.") : t("Model directory saved")); }); });
-$('recipes-settings-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ recipes_url: $('recipes-url').value.trim() || null }) })); await refreshCatalog(true); toast(status.recipes_url_source === 'environment' ? t("Catalogue saved. SNOWLLM_RECIPES_URL still overrides it.") : t("Catalogue saved")); }); });
+$('storage-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  action(event.submitter, async () => {
+    const paths = storagePaths($('models-dir').value);
+    const settings = paths.length > 1 ? { models_dirs: paths } : { models_dir: paths[0] || '' };
+    renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) }));
+    if (!status.models_restart_required) await refreshCatalog(false);
+    toast(['command-line', 'environment'].includes(status.models_dir_source)
+      ? t("Directory saved to JSON. The startup override is still active.") : t("Model directory saved"));
+  });
+});
+function updateHfMirror() {
+  const endpoint = status?.hf_endpoint_source === 'environment' ? status.hf_endpoint : $('hf-endpoint').value.trim().replace(/\/+$/, '');
+  const toggle = $('hf-send-token');
+  toggle.disabled = !endpoint || endpoint === status?.default_hf_endpoint;
+  if (toggle.disabled) toggle.checked = false;
+  $('hf-mirror-hint').textContent = toggle.disabled
+    ? t('Enter a mirror address to enable token sharing.')
+    : toggle.checked ? t('Only authorize a mirror you trust. It will receive your token at {0}.', endpoint)
+      : t('To authorize a mirror, enter the token here and turn on sharing.');
+}
+$('hf-endpoint').addEventListener('input', () => {
+  $('hf-send-token').checked = false;
+  updateHfMirror();
+});
+$('hf-send-token').addEventListener('change', updateHfMirror);
+$('hf-token-clear').addEventListener('click', event => action(event.currentTarget, async () => {
+  renderStatus(await api('/daemon/config', {method: 'PUT', body: JSON.stringify({hf_token: null, hf_send_token: false})}));
+  $('hf-token').value = '';
+  toast(t('Saved HF token removed'));
+}));
+$('hf-settings-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  action(event.submitter, async () => {
+    const hf_endpoint = $('hf-endpoint').value.trim() || null;
+    const settings = {hf_endpoint, hf_send_token: $('hf-send-token').checked};
+    const input = $('hf-token');
+    if (input.value.trim()) settings.hf_token = input.value.trim();
+    renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) }));
+    input.value = '';
+    toast(status.hf_endpoint_source === 'environment'
+      ? t("Endpoint saved. HF_ENDPOINT still overrides it.") : t("Hugging Face settings saved"));
+  });
+});
+$('recipes-settings-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  action(event.submitter, async () => {
+    const input = $('recipes-url');
+    const name = $('recipe-source-name');
+    await saveSources({recipe_sources: [...status.recipe_sources, recipeSource(input.value.trim(), name.value)]});
+    name.value = '';
+    input.value = '';
+    toast(t("Recipe source added"));
+  });
+});
 $('library-settings-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ library_path: $('library-path').value.trim() || null }) })); toast(status.library_path_source === 'environment' ? t("Library saved. SNOWLLM_LIB still overrides it.") : t("Library saved for the next model load")); }); });
 bindHelpTip($('profiling-caption'), $('profiling-help'), $('profiling-tooltip'));
 $('profiling-settings-form').addEventListener('submit', (event) => {

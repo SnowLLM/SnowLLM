@@ -34,6 +34,33 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 '''
 
 
+class ListenerTests(unittest.TestCase):
+    def test_take_over_bound_sockets_without_rebinding(self):
+        from types import SimpleNamespace
+        from snowllm.daemon.listeners import bind_listeners
+
+        sockets, handles, servers = [], [], []
+        for _ in range(2):
+            sock = socket.socket()
+            self.addCleanup(sock.close)
+            sock.bind(('127.0.0.1', 0))
+            sock.set_inheritable(True)
+            servers.append(SimpleNamespace(config=SimpleNamespace(host='127.0.0.1', port=sock.getsockname()[1])))
+            handles.append(str(sock.detach()))
+        with patch('snowllm.daemon.listeners.os.name', 'nt'), patch.dict(
+                os.environ, SNOWLLM_SANDBOX_CHILD='1', SNOWLLM_LISTENER_HANDLES=','.join(handles)):
+            try:
+                bind_listeners(servers, sockets)
+                self.assertNotIn('SNOWLLM_LISTENER_HANDLES', os.environ)
+                self.assertEqual([str(sock.fileno()) for sock in sockets], handles)
+                for sock in sockets:
+                    self.assertFalse(sock.get_inheritable())
+                    sock.listen()
+            finally:
+                for sock in sockets:
+                    sock.close()
+
+
 class AccessLogTests(unittest.TestCase):
     def test_polling_successes_are_quiet_and_failures_stay_visible(self):
         access_filter = PollingAccessFilter()
@@ -170,6 +197,183 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 400)
         self.assertFalse(missing.parent.exists())
 
+    async def test_catalogue_default_tracks_the_version_and_explicit_pins_survive(self):
+        from snowllm import settings
+        path = self.manager.config_path
+        self.assertEqual(json.loads(path.read_text()), {})
+        with patch.dict(os.environ, SNOWLLM_RECIPES_URL='', SNOWLLM_MODELS='', SNOWLLM_MODEL_DIRS=''):
+            for url in ('https://snowllm.dev/recipe-v2.json', settings.DEFAULT_RECIPES_URL):
+                old = dict(models_dir=str(path.parent), library_path=None, recipes_url=url, port=8123)
+                settings.write_config(path, old)
+                migrated = DaemonManager(path)
+                try:
+                    state = migrated.status()
+                    self.assertEqual(state['recipes_url_source'], 'default')
+                    self.assertEqual(state['recipes_url'], settings.DEFAULT_RECIPES_URL)
+                    self.assertIsNone(state['saved_recipes_url'])
+                    self.assertEqual(json.loads(path.read_text()), dict(models_dir=str(path.parent), port=8123))
+                    migrated.configure(recipes_url=url)
+                    with patch.object(settings, 'DEFAULT_RECIPES_URL', 'https://example.org/new.json'):
+                        self.assertEqual(settings.recipes_source(path), (url, 'config'))
+                        self.assertEqual(migrated.configure(recipes_url=None)['recipes_url'], settings.DEFAULT_RECIPES_URL)
+                        self.assertNotIn('recipes_url', json.loads(path.read_text()))
+                finally:
+                    await migrated.close()
+
+    async def test_saving_settings_preserves_directories_saved_by_another_launcher(self):
+        path = self.manager.config_path
+        saved = str(path.parent / 'other')
+        path.write_text(json.dumps({'models_dir': saved}))
+        self.manager.configure(enable_profiler=True)
+        self.assertEqual(json.loads(path.read_text()), {'models_dir': saved, 'enable_profiler': True})
+
+    async def test_offline_creator_reads_only_staged_metadata(self):
+        from snowllm.hub import recipes
+        folder = self.manager.config_path.parent / ('a' * 32)
+        folder.mkdir()
+        endpoint = '/daemon/local-recipes/inspect-snapshot'
+        body = dict(repo='org/model', snapshot=folder.name)
+        sha = 'd' * 40
+        def write(name, data):
+            (folder / name).write_text(json.dumps(data))
+
+        with patch.dict(os.environ, SNOWLLM_SANDBOX_CHILD='1',
+                        SNOWLLM_RECIPES_URL=str(folder.parent / 'recipes.json')), patch.object(
+                            recipes, 'open_http', side_effect=AssertionError('offline')):
+            transport = httpx.ASGITransport(app=create_app(self.manager))
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+                reply = await client.post('/daemon/local-recipes/inspect', json=dict(source='huggingface', value='org/model'))
+                self.assertEqual(reply.status_code, 400)
+                self.assertEqual((await client.post(endpoint, json=dict(body, snapshot='../'))).status_code, 422)
+                write('revision', {'sha': 'invalid'})
+                self.assertEqual((await client.post(endpoint, json=body)).status_code, 400)
+                write('revision', {'sha': sha})
+                response = await client.post(endpoint, json=body)
+                self.assertEqual((response.status_code, response.text), (202, sha))
+                write('page-0', [dict(type='file', path='model-Q4_K_M.gguf', size=4)])
+                self.assertEqual((await client.post(endpoint, json=body)).json()['weights'][0]['precision'], 'Q4_K_M')
+                write('page-1', [dict(type='file', path=name, size=1)
+                                 for name in ('a.safetensors', 'config.json', 'model.safetensors.index.json')])
+                self.assertEqual((await client.post(endpoint, json=body)).text, 'index')
+                write('config.json', {'architectures': ['Gemma4ForConditionalGeneration']})
+                write('model.safetensors.index.json', {'weight_map': {'layer': 'a.safetensors'}})
+                reply = (await client.post(endpoint, json=body)).json()
+                self.assertTrue(reply['weights'][0]['supported'])
+                self.assertEqual([row['format'] for row in reply['weights']], ['Safetensors', 'GGUF'])
+
+    async def test_hf_endpoint_in_creator_and_downloads(self):
+        from snowllm.hub import recipes
+        path = self.manager.config_path
+        base = 'https://mirror.example/hf'
+        sha = 'a' * 40
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        with patch.dict(os.environ, HF_ENDPOINT='', HF_TOKEN='fixture', SNOWLLM_CONFIG=str(path)):
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+                for bad in ('file:///tmp', 'https://user:pw@host', 'http://host/?key=x', 'https://', 'invalid'):
+                    self.assertEqual((await client.put('/daemon/config', json={'hf_endpoint': bad})).status_code, 400)
+                response = await client.put('/daemon/config', json={'hf_endpoint': base + '/'})
+                self.assertEqual(response.json()['hf_endpoint'], base)
+                self.assertNotIn('Authorization', recipes.headers(base))
+                self.assertEqual(recipes.headers('https://huggingface.co')['Authorization'], 'Bearer fixture')
+                tree = [dict(path='q4.gguf', type='file', size=4)]
+                with patch.object(recipes, '_fetch_json', side_effect=[({'sha': sha}, None), (tree, httpx.Response(200)),
+                                                                       (tree, httpx.Response(200))]) as fetch:
+                    with patch.dict(os.environ, SNOWLLM_CONFIG=str(path.with_name('unrelated.json'))):
+                        reply = await client.post('/daemon/local-recipes/inspect',
+                                                  json=dict(source='huggingface', value='org/model'))
+                    self.assertEqual(reply.status_code, 200, reply.text)
+                    recipe = recipes.Recipe(dict(id='tiny', repo='org/model', revision=sha))
+                    blob, = recipes.resolve(recipe, path.parent)
+                    self.assertEqual(blob.url, f'{base}/org/model/resolve/{sha}/q4.gguf')
+                    self.assertTrue(all(c.args[0].startswith(base + '/api/models/') for c in fetch.call_args_list))
+                with patch.dict(os.environ, HF_ENDPOINT='https://trusted.example/'):
+                    self.assertEqual(self.manager.status()['hf_endpoint_source'], 'environment')
+                    self.assertEqual(recipes.endpoint(), 'https://trusted.example')
+                await client.put('/daemon/config', json={'hf_endpoint': None})
+                self.assertEqual(recipes.endpoint(), 'https://huggingface.co')
+                self.assertNotIn('hf_endpoint', json.loads(path.read_text()))
+
+    async def test_mirror_token_is_write_only_and_bound_to_the_approved_endpoint(self):
+        from snowllm import settings
+        from snowllm.hub import recipes
+        path = self.manager.config_path
+        key = settings.hf_token_path(path)
+        first, other = 'https://mirror.example/hf', 'https://another.example'
+        secret = 'hf_synthetic_fixture'
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        with patch.dict(os.environ, SNOWLLM_CONFIG=str(path), HF_ENDPOINT='', HF_TOKEN='',
+                        HUGGING_FACE_HUB_TOKEN='', HF_HOME=str(path.parent)):
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+                async def save(code=200, **fields):
+                    reply = await client.put('/daemon/config', json=fields)
+                    self.assertEqual(reply.status_code, code)
+                    self.assertNotIn(secret, reply.text)
+                    self.assertNotIn(secret, path.read_text())
+                    return reply.json()
+
+                await save(422, hf_token=[secret])
+                await save(400, hf_token=secret + '\nextra')
+                state = await save(hf_endpoint=first, hf_token=secret)
+                self.assertTrue(state['hf_token_saved'])
+                self.assertFalse(state['hf_send_token'])
+                if os.name == 'posix':
+                    self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn('Authorization', recipes.headers(first + '/api/models'))
+                self.assertEqual(recipes.headers('https://huggingface.co')['Authorization'], 'Bearer ' + secret)
+                await save(400, hf_send_token=True)
+                state = await save(hf_send_token=True, hf_token=secret)
+                self.assertTrue(state['hf_send_token'])
+                with patch.dict(os.environ, HF_TOKEN='host-only'):
+                    self.assertEqual(recipes.headers(first + '/api/models')['Authorization'], 'Bearer ' + secret)
+                    for url in (other, first + '2/api/models', first.replace('https:', 'http:') + '/x'):
+                        self.assertNotIn('Authorization', recipes.headers(url))
+                with patch.dict(os.environ, SNOWLLM_CONFIG=str(path.parent / 'other.json')):
+                    self.assertEqual(recipes.headers(first + '/x', path)['Authorization'], 'Bearer ' + secret)
+                self.assertNotIn(secret, (await client.get('/daemon/status')).text)
+                await save(400, hf_endpoint=other, hf_send_token=True)
+                self.assertFalse((await save(hf_endpoint=other))['hf_send_token'])
+                await save(hf_endpoint=first)
+                self.assertNotIn('Authorization', recipes.headers(first + '/api/models'))
+                await save(hf_token=secret, hf_send_token=True)
+                await save(hf_send_token=False)
+                self.assertNotIn('Authorization', recipes.headers(first + '/api/models'))
+                self.assertFalse((await save(hf_token=None))['hf_token_saved'])
+                self.assertFalse(key.exists())
+
+    async def test_recipe_sources(self):
+        from snowllm.hub import recipes
+        path = self.manager.config_path
+        local = Path(__file__).resolve().parents[1] / 'recipes-v3/lfm2.5-8b-a1b.json'
+        remote = 'https://example.org/recipe.json'
+        sources = [str(local), remote]
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        with patch.dict(os.environ, SNOWLLM_RECIPES_URL='', XDG_CACHE_HOME=str(path.parent)), \
+             patch.object(recipes, '_fetch_json', return_value=({'recipes': [dict(id='other', repo='org/new')]}, None)):
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+                for invalid in ([str(path)], [remote, remote], [recipes.CATALOGUE_URL],
+                                [remote, dict(url=remote, name='Duplicate')], [dict(name='Missing URL')]):
+                    reply = await client.put('/daemon/config', json={'recipe_sources': invalid})
+                    self.assertEqual(reply.status_code, 400)
+                self.assertEqual(json.loads(path.read_text()), {})
+                for url, name in zip(sources, ('lfm2.5-8b-a1b', 'other')):
+                    state = await client.put('/daemon/config', json=dict(recipe_sources=sources, recipes_url=url))
+                    self.assertEqual(state.json()['recipe_sources'], sources)
+                    self.assertEqual(state.json()['bundled_recipes_dir'], str(recipes.bundle_directory()))
+                    self.assertEqual(state.json()['local_recipes_dir'], str(path.parent / 'recipes'))
+                    rows = (await client.get('/daemon/recipes')).json()['recipes']
+                    self.assertTrue(rows[0]['id'].startswith(name))
+                with patch.object(recipes, 'catalogue', side_effect=AssertionError('rename must not reload')):
+                    for label in ('  测试源  ', 'Mirror', '   '):
+                        entries = [str(local), dict(url=remote, name=label)]
+                        state = await client.put('/daemon/config', json=dict(recipe_sources=entries))
+                        expected = [str(local), dict(url=remote, name=label.strip()) if label.strip() else remote]
+                        self.assertEqual(state.json()['recipe_sources'], expected)
+                        self.assertEqual(json.loads(path.read_text())['recipe_sources'], expected)
+                        self.assertEqual(state.json()['recipes_url'], remote)
+                reset = await client.put('/daemon/config', json=dict(recipe_sources=[], recipes_url=None))
+                self.assertEqual(reset.json()['recipes_url'], recipes.CATALOGUE_URL)
+                self.assertEqual(json.loads(path.read_text()), {})
+
     async def test_offload_directory_save_override_and_clear(self):
         from snowllm.checkpoint.expert_cache import ExpertDiskCache
         from snowllm.config import disk_offload_directory
@@ -304,8 +508,6 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.post("/v1/chat/completions", json={})).status_code, 404)
             self.assertEqual((await client.post("/daemon/inference/chat/completions", json={})).status_code, 503)
             self.assertEqual((await client.post("/daemon/load", json={"model": "x", "options": ["--port=1"]})).status_code, 409)
-            self.assertEqual((await client.post("/daemon/load", json={"model": "x"}, headers={"origin": "https://example.org"})).status_code, 403)
-            self.assertEqual((await client.get("/daemon/status", headers={"host": "evil.example"})).status_code, 403)
             self.manager.state, self.manager.backend = "ready", "http://127.0.0.1:12345"
             response = await client.post("/daemon/inference/chat/completions", json={"stream": True})
             self.assertEqual(response.status_code, 200)
@@ -326,6 +528,36 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                     cached = await client.get(path, headers={'If-None-Match': response.headers['etag']})
                     self.assertEqual(cached.status_code, 304)
                     self.assertEqual(cached.headers['cache-control'], 'no-cache')
+
+    async def test_defaults_only_skips_catalogue(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(self.manager)),
+                                     base_url="http://127.0.0.1") as client:
+            normal = await client.get('/daemon/recipes?bundle=true')
+            with patch('snowllm.hub.recipes.catalogue', side_effect=AssertionError('unexpected inventory')):
+                light = await client.get('/daemon/recipes?bundle=true&defaults_only=true')
+            self.assertEqual(light.json(), {'load_defaults': normal.json()['load_defaults']})
+
+    async def test_telemetry_loads_between_samples(self):
+        manager = self.manager
+        def snapshot(*states):
+            manager.accept_snapshot({'models': [dict(id=i, instance=i, state=s) for i, s in states]})
+        snapshot(('a', 'loading'))
+        snapshot(('a', 'ready'))
+        snapshot(('a', 'draining'))
+        snapshot(('a', 'ready'), ('b', 'ready'), ('c', 'failed'))
+        snapshot(('a', 'ready'), ('b', 'ready'))
+        snapshot()
+        snapshot(('d', 'ready'))
+        snapshot()
+        app = create_inference_app(manager, api_key='secret')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
+            url = '/health?telemetry=true'
+            self.assertNotIn('telemetry', (await client.get(url)).json())
+            client.headers['Authorization'] = 'Bearer secret'
+            with patch('snowllm.usage.enabled', return_value=True):
+                self.assertEqual((await client.get(url)).json(), {'telemetry': {'load_count': 3}})
+            with patch('snowllm.usage.enabled', return_value=False):
+                self.assertEqual((await client.get(url)).json(), {})
 
     async def test_bundle_catalogue_references_survive_download_and_load(self):
         from snowllm.hub import recipes
@@ -455,7 +687,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
         self.manager.state, self.manager.backend = "ready", "http://127.0.0.1:12345"
         inference = create_inference_app(self.manager, api_key="request-secret")
-        admin = create_app(self.manager, admin_key="admin-secret", admin_url="https://models.example")
+        admin = create_app(self.manager, admin_key="admin-secret")
         request_key = {"Authorization": "Bearer request-secret"}
         admin_key = {"Authorization": "Bearer admin-secret"}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=inference),
@@ -478,22 +710,18 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.post("/daemon/inference/chat/completions",
                 headers={**admin_key, "Origin": "https://models.example"})).status_code, 200)
             self.assertEqual((await client.post("/daemon/inference/chat/completions",
-                headers={**admin_key, "Origin": "https://other.example"})).status_code, 403)
+                headers={"Origin": "https://other.example"})).status_code, 401)
 
-    async def test_unkeyed_management_honors_remote_bind_and_public_url(self):
-        cases = (
-            ({}, "http://192.168.1.10:8001", 403),
-            ({"admin_host": "0.0.0.0"}, "http://192.168.1.10:8001", 200),
-            ({"admin_url": "https://models.example"}, "http://models.example", 200),
-        )
-        for settings, url, expected in cases:
-            with self.subTest(settings=settings):
-                app = create_app(self.manager, **settings)
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=url) as client:
-                    self.assertEqual((await client.get("/")).status_code, expected)
-                    self.assertEqual((await client.get("/daemon/status")).status_code, expected)
-                    self.assertEqual((await client.get("/daemon/status",
-                        headers={"Origin": "https://other.example"})).status_code, 403)
+    async def test_management_accepts_forwarded_host_and_browser_navigation(self):
+        app = create_app(self.manager)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+            for host in ("workstation:8001", "localhost:18001", "models.example"):
+                with self.subTest(host=host):
+                    headers = {"Host": host, "Origin": "https://portal.example", "Sec-Fetch-Site": "cross-site"}
+                    self.assertEqual((await client.get("/", headers=headers)).status_code, 200)
+                    response = await client.get("/daemon/status", headers=headers)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertNotIn("Access-Control-Allow-Origin", response.headers)
 
     async def test_worker_uses_current_python_and_configured_environment(self):
         with patch("subprocess.Popen") as popen:

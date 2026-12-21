@@ -10,6 +10,7 @@ import threading
 import uvicorn
 
 from .api import create_app, create_inference_app
+from .listeners import bind_listeners
 from .logging import access_log_config
 from ..auth import is_loopback
 from ..control import advertised_url, local_url
@@ -41,7 +42,7 @@ async def serve(manager, *, host, port, admin_host, admin_port, api_key=None, ad
     servers = [
         Listener(uvicorn.Config(create_inference_app(manager, api_key=api_key), host=host, port=port,
                                log_level="info", log_config=log_config, timeout_graceful_shutdown=15)),
-        Listener(uvicorn.Config(create_app(manager, admin_host=admin_host, admin_key=admin_key, admin_url=admin_url),
+        Listener(uvicorn.Config(create_app(manager, admin_key=admin_key),
                                host=admin_host, port=admin_port,
                                log_level="info", log_config=log_config, proxy_headers=False,
                                timeout_graceful_shutdown=15)),
@@ -57,8 +58,7 @@ async def serve(manager, *, host, port, admin_host, admin_port, api_key=None, ad
     try:
         # Reserve both ports before serving either endpoint. A bind failure must not
         # leave a partially started daemon or launch a browser.
-        for server in servers:
-            sockets.append(server.config.bind_socket())
+        bind_listeners(servers, sockets)
         if admin_key is None and (not is_loopback(admin_host.lower()) or admin_url):
             logging.getLogger("uvicorn.error").warning(
                 "Web UI and management API exposed without auth. "

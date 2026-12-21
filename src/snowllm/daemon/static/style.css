@@ -9,9 +9,23 @@
 .client-config-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; }
 .client-config-header p { margin: 0; }
 .client-config-preview { max-height: 320px; margin: 8px 0 0; padding: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); font: 12px/1.6 ui-monospace, monospace; }
-#recipes-settings-form .settings-footer,
+#hf-settings-form .settings-footer,
 #library-settings-form .settings-footer,
 #profiling-settings-form .settings-footer { margin-top: 24px; }
+#hf-settings-form .resource-switch { margin-top: 16px; }
+#hf-settings-form .resource-switch:has(input:disabled) { cursor: default; opacity: .65; }
+
+#recipe-sources { list-style: none; padding: 0; margin: 8px 0 14px; }
+.recipe-source-row { display: grid; grid-template-columns: 9rem minmax(0,1fr) 5rem; align-items: center; gap: 12px; margin-top: 8px; font-size: 14px; }
+.recipe-source-row code { background: var(--paper); padding: 11px 12px; border-radius: 8px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; user-select: all; }
+.recipe-source-row .button { padding-inline: 8px; }
+.recipe-source-row > input { min-width: 0; }
+@media (max-width: 700px) {
+  .recipe-source-row { grid-template-columns: minmax(0,1fr) auto; gap: 6px; margin-top: 14px; }
+  .recipe-source-row > :first-child { grid-column: 1 / -1; }
+  .recipe-source-row > code:last-child { grid-column: 1 / -1; }
+}
+[data-catalog-source] { text-overflow: ellipsis; }
 
 .connection{margin-top:auto}
 

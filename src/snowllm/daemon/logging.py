@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from copy import deepcopy
 import logging
+import os
 import re
 
 from uvicorn.config import LOGGING_CONFIG
@@ -21,6 +22,9 @@ class PollingAccessFilter(logging.Filter):
 
 def access_log_config():
     config = deepcopy(LOGGING_CONFIG)
+    if os.getenv('SNOWLLM_SANDBOX_CHILD') == '1' and os.getenv('FORCE_COLOR'):
+        for formatter in config['formatters'].values():
+            formatter['use_colors'] = True
     config['filters'] = {'polling': {'()': PollingAccessFilter}}
     config['loggers']['uvicorn.access']['filters'] = ['polling']
     return config

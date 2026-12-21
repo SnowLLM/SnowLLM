@@ -55,7 +55,11 @@ def read_json(path):
 
 
 def read_json_stream(stream):
+    return json.loads(read_metadata(stream))
+
+
+def read_metadata(stream):
     data = stream.read(MAX_JSON_BYTES + 1)
     if len(data) > MAX_JSON_BYTES:
         raise ValueError('JSON metadata exceeds 16 MiB')
-    return json.loads(data)
+    return data

@@ -590,8 +590,9 @@ class RecipeCompatibilityTests(unittest.TestCase):
         old = 'https://snowllm.dev/recipe.json'
         with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', {}, clear=True):
             path = Path(folder) / 'config.json'
-            url, source = config.recipes_source(path, {'recipes_url': old})
-            self.assertEqual((url, source), (config.DEFAULT_RECIPES_URL, 'config'))
+            url, source = config.recipes_source(path, dict(models_dir=folder, library_path=None, recipes_url=old))
+            self.assertEqual((url, source), (config.DEFAULT_RECIPES_URL, 'default'))
+            self.assertEqual(config.recipes_source(path, {'recipes_url': old}), (old, 'config'))
             self.assertEqual(config.recipes_source(path, {}, override=old), (old, 'command-line'))
             pinned = 'https://snowllm.dev/recipes/0.3.13.json'
             self.assertEqual(config.recipes_source(path, {'recipes_url': pinned}), (pinned, 'config'))

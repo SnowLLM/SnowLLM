@@ -252,6 +252,15 @@ test('update banner renders both channels, their notes and exact commands withou
   assert.equal(nodes.get('update-releases').children.length, 1);
   assert.match(nodes.get('update-title').textContent, /SnowLLM 0\.3\.20 is available/);
   assert.equal(nodes.get('update-releases').children[0].children[1].textContent, 'Legacy notes');
+  context.renderUpdate({ releases: [
+    { component: 'Runtime', current: '0.4.8', version: '0.4.9', command: 'snowllm-sandbox upgrade' },
+    { component: 'Sandbox', current: '0.1.0', version: '0.1.1', command: 'python -m pip install --upgrade snowllm-sandbox' },
+  ] });
+  const sandbox = nodes.get('update-releases').children;
+  assert.equal(sandbox[0].children[0].textContent, 'SnowLLM Runtime 0.4.8 → 0.4.9');
+  assert.equal(sandbox[0].children[1].textContent, 'snowllm-sandbox upgrade');
+  assert.equal(sandbox[1].children[0].textContent, 'SnowLLM Sandbox 0.1.0 → 0.1.1');
+  assert.equal(sandbox[1].children.length, 2);
   context.renderUpdate({ current: '0.3.20', releases: [] });
   assert.equal(nodes.get('update-notice').hidden, true);
   context.renderUpdate(undefined);
@@ -909,7 +918,8 @@ test('an invalid local input stays in its tab and does not become a Hugging Face
   const model = {variants: {}, sources: {}, presets: {}}, methods = {};
   const controls = {};
   function element() {
-    return {dataset: {}, classList: {add() {}}, append(...children) {
+    return {dataset: {}, children: [], classList: {add() {}}, append(...children) {
+      this.children.push(...children);
       for (const child of children) child.parent = this;
     }, setAttribute() {}, replaceChildren() {}, focus() {}};
   }
@@ -925,6 +935,10 @@ test('an invalid local input stays in its tab and does not become a Hugging Face
     button: (name, click) => controls[name] = {...element(), click}, allowEmpty: () => true,
     post: async () => { throw new Error('Invalid path'); }, refresh() {}, updatePrecisions() {}});
   const input = controls['Local path'];
+  assert.equal(controls['Hugging Face'].parent.children[0], controls['Hugging Face']);
+  assert(visible(controls['Repository ID or URL']));
+  assert(!visible(input));
+  controls['Local weights'].click();
   input.value = 'org/model';
   await input.onchange();
   await assert.rejects(editor.validate(), /Invalid path/);

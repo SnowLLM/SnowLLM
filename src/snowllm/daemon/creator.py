@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
+from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import SnowLLMError
+from ..settings import hf_endpoint
 from ..hub.model_recipes import draft_methods
 from ..hub.local_recipes import Store, blank, empty_model, entries, make_preset, local_error
-from ..hub.weight_sources import inspect_hub, inspect_local
+from ..hub.weight_sources import inspect_hub, inspect_local, inspect_snapshot
 
 
 class WeightLookup(BaseModel):
@@ -47,13 +51,29 @@ class Change(BaseModel):
 
 def creator_routes(manager):
     router = APIRouter(prefix='/daemon/local-recipes')
+    sandbox = os.getenv('SNOWLLM_SANDBOX_CHILD') == '1'
+
+    if sandbox:
+        @router.post('/inspect-snapshot', include_in_schema=False)
+        def parse_snapshot(snapshot: str = Body(pattern='^[0-9a-f]{32}$'), repo: str = Body(max_length=4096)):
+            folder = Path(os.environ['SNOWLLM_RECIPES_URL']).parent / snapshot
+            try:
+                result = inspect_snapshot(repo, folder)
+                if isinstance(result, str):
+                    return PlainTextResponse(result, status_code=202)
+                return result
+            except (SnowLLMError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError) as exc:
+                raise HTTPException(400, str(exc)) from exc
 
     @router.post('/inspect')
     def inspect(body: WeightLookup):
         try:
             if body.source == 'local':
                 return inspect_local(body.value)
-            return inspect_hub(body.value, body.revision)
+            if sandbox:
+                raise ValueError('Update the Sandbox launcher to inspect Hugging Face repositories.')
+            return inspect_hub(body.value, body.revision, base=hf_endpoint(manager.config)[0],
+                               config_path=manager.config_path)
         except (SnowLLMError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise HTTPException(400, str(exc)) from exc
 

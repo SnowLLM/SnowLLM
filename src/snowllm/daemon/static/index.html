@@ -5,8 +5,8 @@
   <meta name="color-scheme" content="light"><meta name="theme-color" content="#101820">
   <title>SnowLLM</title>
   <link rel="icon" href="/ui/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/ui/style.css?v=14">
-  <script type="module" src="/ui/app.js?v=24"></script>
+  <link rel="stylesheet" href="/ui/style.css?v=17">
+  <script type="module" src="/ui/app.js?v=28"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -363,10 +363,38 @@
           <div class="settings-footer"><button type="submit" class="button primary" data-i18n="Save">Save</button></div>
         </form>
       </article>
-      <article class="panel settings-panel"><h2><span data-i18n="Recipe catalogue">Recipe catalogue</span></h2><form id="recipes-settings-form"><label for="recipes-url"><span data-i18n="URL or JSON file">URL or JSON file</span></label><input id="recipes-url" placeholder="https://snowllm.dev/recipe-v3.json"><div id="recipes-override" class="banner" hidden></div><div class="settings-footer"><button class="button primary" type="submit"><span data-i18n="Save">Save</span></button></div></form></article>
       <article class="panel settings-panel">
         <details>
           <summary><span data-i18n="Developer settings">Developer settings</span></summary>
+          <form id="hf-settings-form">
+            <label for="hf-endpoint" data-i18n="Hugging Face endpoint (HF_ENDPOINT)">Hugging Face endpoint (HF_ENDPOINT)</label>
+            <input id="hf-endpoint" type="url" spellcheck="false" autocomplete="off" aria-describedby="hf-hint">
+            <p id="hf-hint" class="field-hint" data-i18n="Applies to new repository lookups and downloads. Clear to restore the default.">Applies to new repository lookups and downloads. Clear to restore the default.</p>
+            <div id="hf-override" class="banner" hidden></div>
+            <label for="hf-token">HF Token</label>
+            <div class="input-action">
+              <input id="hf-token" type="password" autocomplete="new-password" spellcheck="false">
+              <button type="button" class="button secondary" id="hf-token-clear" hidden data-i18n="Remove saved token">Remove saved token</button>
+            </div>
+            <label class="resource-switch">
+              <input type="checkbox" id="hf-send-token" role="switch" aria-describedby="hf-mirror-hint">
+              <span class="resource-switch-track" aria-hidden="true"></span>
+              <span data-i18n="Allow this mirror to receive my HF token">Allow this mirror to receive my HF token</span>
+            </label>
+            <p id="hf-mirror-hint" class="field-hint"></p>
+            <div class="settings-footer"><button type="submit" class="button primary" data-i18n="Save">Save</button></div>
+          </form>
+          <label id="recipe-sources-title" for="recipes-url" data-i18n="Recipe sources">Recipe sources</label>
+          <ul id="recipe-sources" aria-labelledby="recipe-sources-title"></ul>
+          <form id="recipes-settings-form">
+            <div class="recipe-source-row">
+              <input id="recipe-source-name" aria-label="Name (optional)" data-i18n-aria-label="Name (optional)" placeholder="Name (optional)" data-i18n-placeholder="Name (optional)">
+              <input id="recipes-url" required spellcheck="false" aria-describedby="recipe-source-hint" placeholder="Remote URL or local path to recipe.json" data-i18n-placeholder="Remote URL or local path to recipe.json">
+              <button class="button secondary" type="submit" data-i18n="Add">Add</button>
+            </div>
+            <p id="recipe-source-hint" class="field-hint" data-i18n="Local paths refer to the machine running SnowLLM. Selecting an official or custom source in Models also changes the service default.">Local paths refer to the machine running SnowLLM. Selecting an official or custom source in Models also changes the service default.</p>
+            <div id="recipes-override" class="banner" hidden></div>
+          </form>
           <form id="library-settings-form">
             <label for="library-path"><span data-i18n="Custom kernel library">Custom kernel library</span></label>
             <input id="library-path" placeholder="Bundled kernels (default)" data-i18n-placeholder="Bundled kernels (default)">

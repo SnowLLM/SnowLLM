@@ -153,23 +153,25 @@ def main(argv):
             validate_listener_keys(admin_key, api_key)
         except ValueError as exc:
             p.error(str(exc))
-        # Probe before creating the manager so a second daemon cannot disturb the first.
-        probe_url = local_admin_url if a.admin_url else advertised_url(a.admin_host, a.admin_port)
-        with httpx.Client(timeout=1, trust_env=False) as client:
-            for url in dict.fromkeys((probe_url, local_admin_url)):
-                try:
-                    response = client.get(url + "/daemon/status", headers=bearer_headers(admin_key))
-                except httpx.HTTPError:
-                    continue
-                if response.is_success:
-                    browser_url = a.admin_url or url
-                    print(f"SnowLLM Web UI already running at {browser_url}")
-                    if api_auth or admin_auth:
-                        print("Restart the service for changes to the authentication settings to take effect.")
-                    print(json.dumps(response.json(), indent=2, ensure_ascii=False))
-                    if not a.no_browser:
-                        open_browser(browser_url)
-                    return 0
+        # The sandbox launcher already reserved both public ports and selected private guest ports.
+        sandbox = os.getenv("SNOWLLM_SANDBOX_CHILD") == "1"
+        if not sandbox:
+            probe_url = local_admin_url if a.admin_url else advertised_url(a.admin_host, a.admin_port)
+            with httpx.Client(timeout=1, trust_env=False) as client:
+                for url in dict.fromkeys((probe_url, local_admin_url)):
+                    try:
+                        response = client.get(url + "/daemon/status", headers=bearer_headers(admin_key))
+                    except httpx.HTTPError:
+                        continue
+                    if response.is_success:
+                        browser_url = a.admin_url or url
+                        print(f"SnowLLM Web UI already running at {browser_url}")
+                        if api_auth or admin_auth:
+                            print("Restart the service for changes to the authentication settings to take effect.")
+                        print(json.dumps(response.json(), indent=2, ensure_ascii=False))
+                        if not a.no_browser:
+                            open_browser(browser_url)
+                        return 0
         from .server import serve
         from .manager import DaemonManager
         try:
@@ -189,7 +191,7 @@ def main(argv):
                 print(f"Management API key: {admin_key}", flush=True)
         if a.show_keys and (api_key or admin_key):
             print("Use --no-show-keys to hide API keys.", flush=True)
-        if os.getenv("SNOWLLM_SANDBOX_CHILD") != "1":
+        if not sandbox:
             print("Use snowllm load MODEL, snowllm status, snowllm unload MODEL_ID or --all; Ctrl+C stops all owned tasks.", flush=True)
         try:
             asyncio.run(serve(manager, host=a.host, port=a.port,

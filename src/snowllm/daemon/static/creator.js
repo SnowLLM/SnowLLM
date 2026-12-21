@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { t } from './i18n.js';
-import { weightEditor, weightLabel } from './creator-weights.js';
+import { weightEditor, weightLabel } from './creator-weights.js?v=2';
 import { presetEditor, presetId } from './creator-presets.js';
 import { presetSettings } from './creator-settings.js';
 

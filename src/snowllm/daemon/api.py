@@ -3,17 +3,18 @@ import asyncio
 import json
 from pathlib import Path
 import shutil
-from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, SecretStr
 
 from .host_metrics import host_sample
-from .manager import DaemonManager, ModelDirectoryConflict
-from ..auth import authorized, inference_auth_failure, is_loopback, unauthorized
+from .manager import DaemonManager
+from ..settings import ModelDirectoryConflict
+from ..errors import SnowLLMError
+from ..auth import authorized, inference_auth_failure, unauthorized
 from ..targets import Target
 from ..loading import LoadBatch, serving_model_row
 
@@ -46,6 +47,10 @@ class Directory(BaseModel):
     models_dir: str | None = Field(None, min_length=1)
     models_dirs: list[str] | None = Field(None, min_length=1)
     recipes_url: str | None = None
+    hf_endpoint: str | None = None
+    hf_token: SecretStr | None = None
+    hf_send_token: bool = Field(default=False, strict=True)
+    recipe_sources: list[str | dict[str, str]] | None = None
     library_path: str | None = None
     enable_profiler: bool = Field(default=False, strict=True)
     record_resource_history: bool = Field(default=False, strict=True)
@@ -80,29 +85,19 @@ def storage_bytes(path):
     return total
 
 
-def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None, admin_url=None):
+def create_app(manager: DaemonManager, *, admin_key=None):
     # The dual-server runner owns the shared manager's lifetime.
     app = FastAPI(title="SnowLLM management")
     assets = Path(__file__).parent / "static"
-    public_host = urlsplit(admin_url).netloc if admin_url else None
-    local_only = admin_key is None and is_loopback(admin_host.lower())
 
     @app.middleware("http")
     async def management(request, call_next):
-        authority = request.headers.get("host", "").lower()
-        try:
-            host = urlsplit("//" + authority).hostname
-        except ValueError:
-            host = None
-        if not host or (local_only and authority != public_host and host != "testserver" and not is_loopback(host)):
-            return JSONResponse({"detail": "invalid management host"}, status_code=403)
-        origin = request.headers.get("origin")
-        expected_origin = admin_url if authority == public_host else str(request.base_url).rstrip("/")
-        if (origin and origin != expected_origin) or request.headers.get("sec-fetch-site") == "cross-site":
-            return JSONResponse({"detail": "cross-origin requests are not allowed"}, status_code=403)
         if not authorized(request.headers, admin_key, admin=True):
             return unauthorized(admin=True)
         response = await call_next(request)
+        if response.status_code == 422 and request.url.path == '/daemon/config':
+            # Validation details can include the original credential input.
+            response = JSONResponse({'detail': 'Invalid settings.'}, status_code=422)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = (
@@ -161,11 +156,18 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
     app.include_router(creator_routes(manager))
 
     @app.get("/daemon/recipes")
-    async def catalogue(refresh: bool = False, bundle: bool = False, local: bool = False):
+    async def catalogue(refresh: bool = False, bundle: bool = False, local: bool = False, defaults_only: bool = False):
         from ..hub import recipes
-        from ..errors import SnowLLMError
 
         def inventory():
+            from ..cli import parser
+            from ..defaults import DEFAULT_GPU_UTIL
+            cli = parser()
+            defaults = {key: cli.get_default(key) for key in recipes.SETTABLE}
+            defaults['max_gpu_mem_util'] = DEFAULT_GPU_UTIL
+            defaults['dflash_p_min'] = cli.get_default('dflash_p_min')
+            if defaults_only:
+                return {"load_defaults": defaults}
             roots = [Path(value) for value in getattr(manager, 'models_dirs', [manager.models_dir])]
             url = manager.status()["recipes_url"]
             errors = []
@@ -176,12 +178,6 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
                 book = recipes.catalogue(url=url, refresh=refresh, bundle=bundle, roots=roots)
             from ..hub.inventory import catalogue_rows
             rows = catalogue_rows(book, roots, url, bundle=bundle, local=local)
-            from ..cli import parser
-            from ..defaults import DEFAULT_GPU_UTIL
-            cli = parser()
-            defaults = {key: cli.get_default(key) for key in recipes.SETTABLE}
-            defaults['max_gpu_mem_util'] = DEFAULT_GPU_UTIL
-            defaults['dflash_p_min'] = cli.get_default('dflash_p_min')
             return {"recipe_types": recipes.RECIPE_TYPES, "recipes": rows, "load_defaults": defaults, "errors": errors}
         try:
             return await asyncio.to_thread(inventory)
@@ -331,10 +327,16 @@ def create_app(manager: DaemonManager, *, admin_host="127.0.0.1", admin_key=None
     async def config(body: Directory):
         try:
             changes = body.model_dump(exclude_unset=True)
+            if body.hf_token is not None:
+                changes['hf_token'] = body.hf_token.get_secret_value()
+            if 'recipe_sources' in changes:
+                from ..hub.recipes import check_sources
+                await asyncio.to_thread(check_sources, manager.config_path, manager.status()['recipe_sources'],
+                                        body.recipe_sources, body.recipes_url)
             return manager.configure(changes.pop("models_dir", None), **changes)
         except ModelDirectoryConflict as exc:
             return JSONResponse(status_code=400, content=dict(detail=str(exc), template=exc.template, paths=exc.paths))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, SnowLLMError) as exc:
             raise HTTPException(400, str(exc))
 
     @app.post("/daemon/pull")

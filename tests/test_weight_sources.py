@@ -18,9 +18,9 @@ class WeightSourceTests(unittest.TestCase):
                     f'/org/model/resolve/{sha}/model.safetensors.index.json': index}
         tree = [dict(type='file', path=p, size=1) for p in files]
         with patch.object(recipes, 'tree', return_value=tree) as get_tree, patch.object(
-                recipes, '_fetch_json', side_effect=lambda url: (payloads[url.removeprefix(recipes.endpoint())], None)):
+                recipes, '_fetch_json', side_effect=lambda url, **kw: (payloads[url.removeprefix(recipes.endpoint())], None)):
             result = inspect_hub('https://huggingface.co/org/model/tree/v1')
-        get_tree.assert_called_once_with('org/model', sha)
+        get_tree.assert_called_once_with('org/model', sha, base=recipes.endpoint(), config_path=None)
         self.assertEqual(result['revision'], sha)
         return result
 
