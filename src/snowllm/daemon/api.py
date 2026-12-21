@@ -392,6 +392,23 @@ def create_inference_app(manager: DaemonManager, *, api_key=None):
         failure = inference_auth_failure(request, api_key, ready=path == "health" and manager.worker_state() == "ready")
         if failure is not None:
             return failure
+        if path == 'health' and request.method == 'GET' and request.query_params.get('telemetry') == 'true':
+            from ..usage import enabled
+            if not enabled(manager.config_path):
+                return {}
+            reporter = manager.telemetry
+            if reporter and reporter.events is not None and 'after' in request.query_params:
+                try:
+                    after = int(request.query_params['after'])
+                except ValueError:
+                    raise HTTPException(400, 'invalid telemetry cursor') from None
+                final = request.query_params.get('final') == '1'
+                return {'events': await reporter.sandbox_events(after, final)}
+            try:
+                sample = await manager.telemetry_sample() or {}
+            except (httpx.HTTPError, ValueError):
+                sample = {}
+            return {'telemetry': {**sample, 'load_count': manager.load_count}}
         return await forward(manager, path, request, strip_credentials=api_key is not None)
 
     return app

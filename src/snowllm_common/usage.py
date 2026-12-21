@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import platform
 import sys
+import time
 
 ENDPOINT = "https://status.snowllm.dev"
 INTERVAL = 600
@@ -38,3 +39,10 @@ def operating_system() -> str:
                             or "microsoft" in platform.version().lower()):
         return "wsl"
     return {"darwin": "macos"}.get(name, name)
+
+
+def payload(session, version, started, count, *, model_class, gpu_arch, prefill_tokens, decode_tokens):
+    return dict(session_uuid=session, snowllm_version=version, os=operating_system(),
+                uptime_s=int(time.monotonic() - started), load_count=count,
+                model_class=model_class, gpu_arch=gpu_arch,
+                prefill_tokens=prefill_tokens, decode_tokens=decode_tokens)

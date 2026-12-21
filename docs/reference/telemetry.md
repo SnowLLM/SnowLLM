@@ -18,7 +18,7 @@ SnowLLM reports usage statistics by default. Reports only include a one-time ses
 | `os` | `linux`, `wsl`, `windows`, or `macos`. |
 | `gpu_arch` | AMD GPU architectures separated by `;`, preserving duplicates; `null` if unrecognized. |
 | `uptime_s` | Seconds since service startup. |
-| `load_count` | Successful model loads this session. |
+| `load_count` | Load sequence number for this model instance. When idle, the total number of successful loads this session. |
 | `model_class` | Current model architecture class, or `null` if unloaded. Qwen4-35B-A3B reports `Qwen4MoeForConditionalGeneration`. Qwen3.8-Flash-Next reports `Qwen4ExpForConditionalGeneration`. |
 | `prefill_tokens` | Cumulative prefill tokens since loading, excluding prefix-cache hits. |
 | `decode_tokens` | Cumulative accepted decode tokens since loading, excluding discarded speculative tokens. |
@@ -27,7 +27,11 @@ SnowLLM reports usage statistics by default. Reports only include a one-time ses
 
 Reports are sent via HTTPS JSON POST to `https://status.snowllm.dev/` at startup, every 10 minutes, after each successful model load, and before unloading.
 
-[Telemetry source code](https://github.com/SnowLLM/SnowLLM/blob/main/snowllm/telemetry.py)
+The Web UI and `snowllm load` report each model instance separately. Changing the default model preserves the load number and counters of each instance. Reloading a model assigns a new number.
+
+In Sandbox, the host launcher sends reports. The Web UI Runtime keeps recent load and unload events in memory. The launcher reads new events through the local pipe every five seconds. Periodic reports still go out every ten minutes. The launcher attempts a final sample on graceful shutdown. Forced termination, network outages and bursts of events can cause missing reports.
+
+[Telemetry source code](https://github.com/SnowLLM/SnowLLM/blob/main/src/snowllm/telemetry.py)
 
 ## Disable telemetry {#enablement-and-opt-out}
 

@@ -271,7 +271,7 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         import json
         self.manager.process = self.manager.backend = None
         self.manager.models = []
-        async def start():
+        async def start(*, enable_profiler=False):
             self.manager.process = SimpleNamespace(pid=12345, poll=lambda: None)
             self.manager.backend = 'http://worker'
             self.manager.shared_worker = True

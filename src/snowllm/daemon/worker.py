@@ -5,6 +5,7 @@ import os
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from ..targets import Target
+from ..telemetry import enabled, model_snapshot
 from ..loading import LoadBatch
 from ..serve.routing import RequestUsage
 from .tasks import HISTORY_LIMIT
@@ -86,27 +87,48 @@ def configure(app, registry):
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    def with_usage(snapshot):
+        if enabled():
+            samples = {}
+            for row in snapshot['models']:
+                if row['state'] != 'ready':
+                    continue
+                state = registry.records[row['id']].state
+                if getattr(state, 'model', None) is not None:
+                    runtime = row.get('runtime_config') or {}
+                    samples[row['instance']] = model_snapshot(state, runtime.get('gpu_arch'))
+            snapshot['model_telemetry'] = samples
+        return snapshot
+
     @app.get('/worker/status')
     async def status():
-        return {**registry.snapshot(), 'request_usage': usage.snapshot()}
+        return with_usage({**registry.snapshot(), 'request_usage': usage.snapshot()})
 
     @app.post('/worker/load')
     async def load(body: LoadModel):
         try:
-            return await registry.load(
+            return with_usage(await registry.load(
                 body.model,
                 body.options,
                 body.id,
                 target=body.target,
                 sources=model_sources(body), timeout=body.timeout,
-            )
+            ))
         except (ValueError, RuntimeError, MemoryError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post('/worker/unload')
     async def unload(body: SelectModel):
         try:
-            result = await registry.unload(body.id, body.force)
+            record = registry.records.get(body.id)
+            # Keep only the CPU counters until in-flight requests have drained.
+            acct = None
+            if enabled() and record and record.state and not record.frozen:
+                acct = getattr(record.state.engine.engine, 'acct', None)
+            result = with_usage(await registry.unload(body.id, body.force))
+            if acct is not None and 'model_telemetry' in result:
+                result['model_telemetry'][record.instance] = dict(
+                    prefill_tokens=acct.prefill_tokens, decode_tokens=acct.decode_tokens)
             return {**result, 'request_usage': usage.snapshot()}
         except (ValueError, RuntimeError, LookupError) as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -114,15 +136,15 @@ def configure(app, registry):
     @app.post('/worker/load-many')
     async def load_many(body: BatchLoad):
         try:
-            return await registry.load_many([item.model_dump() for item in body.models],
-                                            sources=model_sources(body), timeout=body.timeout)
+            return with_usage(await registry.load_many(
+                [item.model_dump() for item in body.models], sources=model_sources(body), timeout=body.timeout))
         except (ValueError, RuntimeError, MemoryError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post('/worker/default')
     async def default(body: SelectModel):
         try:
-            return registry.set_default(body.id)
+            return with_usage(registry.set_default(body.id))
         except (ValueError, RuntimeError, LookupError) as exc:
             raise HTTPException(409, str(exc)) from exc
 

@@ -221,6 +221,103 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.registry.load('other', [], 'Local-512K')
 
+    async def test_managed_usage_per_instance_and_sandbox_events(self):
+        import os
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import AsyncMock, patch
+        from fastapi import FastAPI
+        from snowllm.daemon.api import create_app, create_inference_app
+        from snowllm.daemon.manager import DaemonManager
+        from snowllm.daemon.worker import configure
+        from snowllm.telemetry import Telemetry
+
+        class DeepSeekV41ForCausalLM:
+            pass
+
+        def build(source, options, model_id):
+            item = state(model_id or source)
+            item.model = DeepSeekV41ForCausalLM()
+            item.engine.engine.runtime_config['gpu_arch'] = 'gfx1151'
+            item.engine.engine.acct = SimpleNamespace(prefill_tokens=0, decode_tokens=0)
+            return item
+
+        self.registry.builder = build
+        worker = FastAPI()
+        configure(worker, self.registry)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), \
+                patch('snowllm.daemon.worker.enabled', return_value=True):
+            manager = DaemonManager(Path(folder) / 'config.json')
+            await manager.client.aclose()
+            manager.stop_process = AsyncMock()
+            manager.client = httpx.AsyncClient(transport=httpx.ASGITransport(worker))
+
+            async def start(**kwargs):
+                manager.process = SimpleNamespace(pid=1234, poll=lambda: None)
+                manager.backend = 'http://worker'
+                manager.shared_worker = True
+
+            manager._start_shared_worker = start
+            self.addAsyncCleanup(manager.close)
+            admin = httpx.AsyncClient(transport=httpx.ASGITransport(create_app(manager)), base_url='http://admin')
+            self.addAsyncCleanup(admin.aclose)
+
+            async def submit(action, **body):
+                response = await admin.post('/daemon/models/' + action, json=body)
+                self.assertEqual(response.status_code, 200, response.text)
+                await manager.task
+                self.assertIsNone(manager.error)
+
+            reporter = manager.telemetry = Telemetry(manager._telemetry_samples)
+            reporter.emit()
+            await submit('load', models=[dict(model='private-a')])
+            self.assertIsNone(reporter.queue.get_nowait()['model_class'])
+            first = reporter.queue.get_nowait()
+            self.assertEqual((first['load_count'], first['model_class'], first['gpu_arch']),
+                             (1, 'DeepSeekV41ForCausalLM', 'gfx1151'))
+            self.assertNotIn('private', str(first))
+            await submit('load', models=[dict(model='private-b'), dict(model='private-c')])
+            self.assertEqual([reporter.queue.get_nowait()['load_count'] for _ in range(2)], [2, 3])
+            await manager.set_default('private-b')
+            await manager.refresh()
+            self.assertTrue(reporter.queue.empty())
+            for i, record in enumerate(self.registry.records.values(), 1):
+                record.state.engine.engine.acct.prefill_tokens = i * 10
+            await reporter.refresh()
+            reporter.emit()
+            rows = [reporter.queue.get_nowait() for _ in range(3)]
+            self.assertEqual([(r['load_count'], r['prefill_tokens']) for r in rows], [(1, 10), (2, 20), (3, 30)])
+            self.registry.records['private-a'].state.engine.engine.acct.decode_tokens = 7
+            await submit('unload', id='private-a')
+            last = reporter.queue.get_nowait()
+            self.assertEqual((last['load_count'], last['decode_tokens']), (1, 7))
+            await submit('unload', id='private-b')
+            await submit('unload', id='private-c')
+            self.assertFalse(reporter.models)
+
+            manager.telemetry = None
+            with patch.dict(os.environ, SNOWLLM_SANDBOX_CHILD='1', SNOWLLM_TELEMETRY_CHILD='1'), \
+                    patch('snowllm.daemon.manager.telemetry_enabled', return_value=True), \
+                    patch('snowllm.usage.enabled', return_value=True):
+                manager.start_telemetry()
+                api = create_inference_app(manager, api_key='secret')
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(api), base_url='http://api') as client:
+                    url = '/health?telemetry=true&after='
+                    self.assertNotIn('events', (await client.get(url + '0')).json())
+                    client.headers['Authorization'] = 'Bearer secret'
+                    await submit('load', models=[dict(model='private-a')])
+                    self.registry.records['private-a'].state.engine.engine.acct.decode_tokens = 15
+                    await submit('unload', id='private-a')
+                    events = (await client.get(url + '0')).json()['events']
+                    self.assertEqual([(e['load_count'], e['decode_tokens']) for e in events], [(0, 0), (1, 0), (1, 15)])
+                    self.assertNotIn('private', str(events))
+                    self.assertEqual((await client.get(url + '3')).json()['events'], [])
+                    await submit('load', models=[dict(model='private-b')])
+                    self.registry.records['private-b'].state.engine.engine.acct.decode_tokens = 9
+                    final = (await client.get(url + '4&final=1')).json()['events']
+                    self.assertEqual([(e['load_count'], e['decode_tokens']) for e in final], [(2, 9)])
+                    self.assertTrue(manager.telemetry.queue.empty())
+
     async def test_worker_load_endpoint_routes_target_to_backend(self):
         from fastapi import FastAPI
         from snowllm.daemon.worker import configure

@@ -83,6 +83,8 @@ class DaemonManager:
         self.closing = False
         self.storage_busy = False
         self.telemetry = None
+        self.load_count = 0
+        self._loaded_instances = set()
         self.resource_history = ResourceHistory(
             self.config.get("record_resource_history", False),
             path=self.config_path.with_suffix(".resource-history.json"),
@@ -96,13 +98,27 @@ class DaemonManager:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5), trust_env=False)
 
     def start_telemetry(self):
-        if os.getenv("SNOWLLM_TELEMETRY_CHILD") == "1":
+        sandbox = os.getenv("SNOWLLM_SANDBOX_CHILD") == "1"
+        if os.getenv("SNOWLLM_TELEMETRY_CHILD") == "1" and not sandbox:
             return
         if not telemetry_enabled(self.config_path):
             announce_opt_out()
         elif self.telemetry is None:
-            self.telemetry = Telemetry(self.telemetry_sample)
+            self.telemetry = Telemetry(self._telemetry_samples, local_only=sandbox)
             self.telemetry.start()
+
+    async def _telemetry_samples(self):
+        if not self.shared_worker:
+            return await self.telemetry_sample()
+        backend = self.backend
+        if backend:
+            response = await self.client.get(backend + "/worker/status", timeout=1)
+            response.raise_for_status()
+            if backend == self.backend:
+                samples = response.json().get("model_telemetry")
+                if samples is None and len(self._loaded_instances) == 1:
+                    return await self.telemetry_sample()
+                return samples
 
     async def telemetry_sample(self):
         backend = self.backend
@@ -258,6 +274,9 @@ class DaemonManager:
         return f"inference exited with code {self.process.returncode}; see {self.log_path}"
 
     def _record_worker_exit(self):
+        if self.telemetry:
+            self.telemetry.reconcile(set(), {})
+        self._loaded_instances.clear()
         self.error = self.worker_error()
         self.state = 'failed'
         self.shared_worker = False
@@ -456,8 +475,10 @@ class DaemonManager:
                         if "models" in data:
                             self.shared_worker = True
                             self.accept_snapshot(data)
-                        if self.telemetry:
-                            self.telemetry.loaded(response.json().get("telemetry"))
+                        else:
+                            self.load_count += 1
+                            if self.telemetry:
+                                self.telemetry.loaded(data.get("telemetry"))
                         return
                 except httpx.HTTPError:
                     pass
@@ -484,6 +505,24 @@ class DaemonManager:
             if task and task['kind'] == 'inference':
                 task['metrics'] = metrics
         self.models = snapshot.get('models', [])
+        # An existing model can return to ready after another model's graph capture.
+        instances = {row['instance'] for row in self.models
+                     if row.get('instance') and row['state'] not in ('failed', 'skipped')}
+        self._loaded_instances.intersection_update(instances)
+        samples = snapshot.get('model_telemetry', {})
+        if self.telemetry:
+            self.telemetry.reconcile(instances, samples)
+        for row in self.models:
+            instance = row.get('instance')
+            if not instance or row['state'] != 'ready' or instance in self._loaded_instances:
+                continue
+            self._loaded_instances.add(instance)
+            self.load_count += 1
+            if self.telemetry:
+                data = samples.get(instance)
+                if data is None and row['id'] == snapshot.get('default_model'):
+                    data = snapshot.get('telemetry')
+                self.telemetry.loaded(data, instance)
         self.process_config = snapshot.get('process_config')
         self.memory = snapshot.get('memory', {})
         self.queues = snapshot.get('queues', {})
