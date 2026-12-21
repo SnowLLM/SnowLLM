@@ -1,7 +1,7 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
-## 0.4.8 — 2026-12-21
+## 0.4.9 — 2026-12-21
 
 - Create local recipes with multiple presets in the Web UI and try the optional SnowLLM Sandbox 0.1.0 launcher on Linux and Windows.
   在 Web UI 中为自定义模型创建包含多个预设的本地配方。Linux 和 Windows 用户还可选用 SnowLLM Sandbox 0.1.0 启动器。
