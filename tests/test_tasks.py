@@ -372,12 +372,18 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.active, 0)
         self.assertEqual(self.manager.jobs.records[row['id']]['state'], 'cancelled')
 
+    @patch('snowllm.daemon.worker.enabled', new=lambda: True)
     async def test_inference_usage_follows_task_id_across_concurrent_requests(self):
         worker = FastAPI()
         worker.add_middleware(ModelRouting)
-        snapshot = dict(models=[dict(id='main', target='gpu', state='ready')], default_model='main')
-        configure(worker, SimpleNamespace(snapshot=lambda: snapshot,
-                                          acquire=lambda name: SimpleNamespace(active=1, state=object())))
+        snapshot = dict(models=[dict(id='main', instance='test', target='gpu', state='ready')], default_model='main')
+        record = SimpleNamespace(active=0, state=object())
+
+        def acquire(name):
+            record.active += 1
+            return record
+
+        configure(worker, SimpleNamespace(snapshot=lambda: snapshot, records={'main': record}, acquire=acquire))
         entered, release = asyncio.Event(), asyncio.Event()
 
         @worker.post('/v1/chat/completions')
@@ -417,6 +423,7 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tasks[0]['metrics']['decode_tok_s'], 16)
         self.assertEqual(tasks[0]['metrics']['completion_tokens'], 5)
         self.assertEqual(tasks[1]['metrics'], rows[1]['metrics'])
+        self.assertEqual(record.active, 0)
         self.assertNotIn('private reply', json.dumps(tasks))
         self.assertFalse(worker.state.request_usage.active)
 
