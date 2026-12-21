@@ -9,9 +9,10 @@ import socketserver
 from urllib.parse import parse_qs, urlsplit
 
 from .access import authorized
-from .control import local_url
 from .common import SnowLLMError
+from .inspection import inspect_repository
 from .management import request
+from .settings import ModelDirectoryConflict
 
 _STATIC = Path(__file__).with_name('static')
 _TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
@@ -57,22 +58,12 @@ class Admin(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def dispatch(self):
-        address, port = self.connection.getsockname()[:2]
-        names = {address, self.server.host.lower()}
-        if address in ('127.0.0.1', '::1'):
-            names.add('localhost')
-        allowed = {local_url(name, port) for name in names}
-        if port == 80:
-            allowed.update(url[:-3] for url in list(allowed))
-        origin = 'http://' + self.headers.get('Host', '').lower()
-        if len(self.headers.get_all('Host', [])) != 1 or origin not in allowed or (
-                self.headers.get('Origin', origin) != origin or
-                self.headers.get('Sec-Fetch-Site') in ('cross-site', 'same-site')):
-            return self.reply({'detail': 'invalid origin'}, 403)
         if not authorized(self.headers, self.server.key, admin=True):
             return self.reply({'detail': 'management key required'}, 401)
         try:
             self.route()
+        except ModelDirectoryConflict as exc:
+            self.reply(dict(detail=str(exc), template=exc.template, paths=exc.paths), 400)
         except (SnowLLMError, ValueError, KeyError, TypeError, RecursionError) as exc:
             self.reply({'detail': redact_urls(str(exc))}, 400)
         except (OSError, http.client.HTTPException):
@@ -108,10 +99,25 @@ class Admin(BaseHTTPRequestHandler):
             with asset.open('rb') as stream:
                 shutil.copyfileobj(stream, self.wfile)
             return
+        if self.command == 'PUT' and path == '/daemon/config':
+            changes = json.loads(body)
+            storage = {'models_dir', 'models_dirs', 'recipes_url', 'recipe_sources', 'hf_endpoint',
+                       'hf_token', 'hf_send_token'}
+            if isinstance(changes, dict) and storage.intersection(changes):
+                if changes.keys() - storage:
+                    raise ValueError('Save shared settings separately from Runtime settings')
+                manager.configure(changes)
+                return self.forward('GET', '/daemon/status', '', None)
         if get and path == '/daemon/recipes' and params.get('local') != ['true']:
             rows = manager.inventory(params.get('bundle') == ['true'], params.get('refresh') == ['true'])
             rows['load_defaults'] = self.server.defaults
             return self.reply(rows)
+        if self.command == 'POST' and path == '/daemon/local-recipes/inspect':
+            data = json.loads(body)
+            if isinstance(data, dict) and data.get('source') == 'huggingface':
+                code, result = inspect_repository(manager, self.server.bridge, data)
+                self.headers_for(code, 'application/json', len(result))
+                return self.wfile.write(result)
         if get and path == '/daemon/logs' and params.get('download') == ['true'] and manager.process:
             text = ''
             if manager.log.exists():
@@ -153,8 +159,8 @@ class Admin(BaseHTTPRequestHandler):
                 return
             result = json.loads(data)
             if isinstance(result, dict) and 'inference_url' in result:
-                result.update(inference_url=self.server.api_url, sandbox=True,
-                              recipes_url='configured' if manager.source else 'bundled')
+                result.update(manager.storage, inference_url=self.server.api_url, sandbox=True, update=manager.update,
+                              local_recipes_dir=self.server.local_recipes_dir)
                 if download := manager.status():
                     result['download'] = download
             self.reply(result, response.status)

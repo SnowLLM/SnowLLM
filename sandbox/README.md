@@ -1,141 +1,194 @@
 # SnowLLM Sandbox
 
-`snowllm-sandbox` is an optional launcher for the regular `snowllm` Runtime. It uses the Python standard library and has no Python package dependencies. The regular `snowllm` command and installation stay available independently.
+Run [SnowLLM](https://snowllm.dev/) in an isolated Python environment on Linux or Windows. The **launcher** (`snowllm-sandbox`) handles downloads and listens for requests on the host. The **Runtime** (`snowllm`) loads models and runs inference inside the sandbox without direct internet access.
 
-## Installation
+The launcher uses only the Python standard library. Each Runtime has its own environment for SnowLLM, kernels, PyTorch and other dependencies.
 
-Use a clean CPython 3.10–3.14 environment with pip and venv. On Linux install Bubblewrap (`bwrap`) and enable unprivileged user namespaces. On 64-bit Windows the experimental backend uses AppContainer and NTFS permissions. No Docker service is required. A backend error stops the launch.
+[User guide](https://snowllm.dev/docs/guides/sandbox) · [中文指南](https://snowllm.dev/docs/zh/guides/sandbox) · [Supported APUs](https://snowllm.dev/docs/getting-started/installation#choose-your-apu-target)
 
-```sh
-python -m pip install snowllm-sandbox==0.1.0.dev2
-snowllm-sandbox recipes --bundle
-snowllm-sandbox webui --models-dir ./models --enable-auth
-```
+## Quick start
 
-Sandbox `0.1.0.dev2` uses SnowLLM `0.4.8.dev5` by default. To keep using an existing `0.4.8.dev4` Runtime, pass `--runtime-version 0.4.8.dev4` when starting the launcher.
+Use a dedicated CPython 3.10–3.14 environment with pip and venv.
 
-The terminal prints the key file locations. Open http://127.0.0.1:8001/ and sign in as `snowllm` with the management key. Download a model and load it from the Web UI. Use the separate inference key for http://127.0.0.1:8000/v1. Use separate `SNOWLLM_ADMIN_API_KEY` and `SNOWLLM_API_KEY` values or key files if you supply your own.
-
-## Listener addresses
-
-| Launcher listener | Options | Default |
-| --- | --- | --- |
-| Inference API for direct serving and Web UI | `--host`, `--port` | `127.0.0.1:8000` |
-| Web UI and management API | `--admin-host`, `--admin-port` | `127.0.0.1:8001` |
-
-Use different ports for the two listeners. The launcher binds these addresses on the host and forwards requests over pipes. Inside the sandbox both services bind to `127.0.0.1`. Linux reuses the port numbers in a separate network namespace. Windows selects separate internal ports.
-
-For example, to offer inference on all IPv4 interfaces while keeping management local, run
+- **Linux x86_64** requires Bubblewrap (`bwrap`) and unprivileged user namespaces.
+- **Windows 11 x64** uses AppContainer. Check [long path support](https://snowllm.dev/docs/guides/windows-pagefile#long-paths) before installation. The first launch can take longer while the launcher grants the sandbox read and execute permissions on the Runtime directory. Later launches reuse these permissions.
 
 ```sh
-snowllm-sandbox webui --host 0.0.0.0 --port 9000 --admin-host 127.0.0.1 --admin-port 9001 --enable-auth
-snowllm-sandbox status --admin-host 127.0.0.1 --admin-port 9001 --admin-api-key-file PATH_TO_MANAGEMENT_KEY
+python -m pip install snowllm-sandbox
+snowllm-sandbox webui
 ```
 
-Run the second command in another terminal using the printed management key path. Management commands also accept `--port` as an alias for `--admin-port`. The launcher warns when either listener binds to a non-loopback address without authentication. Anyone who can reach an unauthenticated management listener can download, load and unload models. Use `--enable-webui-auth` for management, `--enable-api-auth` for inference or `--enable-auth` for both. Use a trusted network or a secure tunnel for remote access. The launcher serves plain HTTP.
+On first launch, check the proposed Runtime version, GPU target and directory. Enter `y` to install and continue, or press Enter to cancel. For unattended setup, run `snowllm-sandbox install` before starting the Web UI.
 
-## CLI routing
+Run `snowllm-sandbox` to see the available commands, Sandbox ABI and active Runtime. Use `snowllm-sandbox --help` to skip the Runtime check.
 
-| Command after `snowllm-sandbox` | Handler |
+## Manage Runtime versions
+
+Once the service starts, the launcher checks PyPI for its own updates and the SnowLLM index for compatible managed Runtimes in the background. The terminal and Web UI show available versions and upgrade commands. Set `SNOWLLM_NO_UPDATE_CHECK=1` to disable startup checks.
+
+The Sandbox ABI identifies the interface shared by the launcher and Runtime. The launcher checks that interface inside the sandbox before selecting a Runtime. Checking an installed version works offline and does not give the probe access to model directories or the recipe catalogue.
+
+| Task | Command |
 | --- | --- |
-| `install`, `upgrade` | Terminal only. Provision a new private Runtime. |
-| `recipes`, `pull` | Host. No Runtime required. |
-| `webui` | Host serves the packaged UI and download endpoints. It forwards the other management requests to the isolated daemon. |
-| `status`, `load`, `unload`, `default`, `webui logs`, `webui pull` | Local clients of the running management listener. Supply `--admin-api-key-file` or the management key environment variable when authenticated. |
-| `MODEL [options]`, other commands | Run `snowllm` inside isolation. Forward the inference listener for direct serving. Windows allocates a separate internal port. |
-| `-- ARGS...` | Pass arguments directly to isolated `snowllm` without opening listeners. |
+| Show the launcher version | `snowllm-sandbox --version` |
+| Show the active Runtime version | `snowllm-sandbox -- --version` |
+| Install a compatible Runtime | `snowllm-sandbox install` |
+| Upgrade the Runtime | `snowllm-sandbox upgrade` |
+| Include development releases | `snowllm-sandbox upgrade --pre` |
+| Install or switch to a specific version | `snowllm-sandbox install --runtime-version VERSION` |
+| Try a version for one launch | `snowllm-sandbox webui --runtime-version VERSION` |
+| Reinstall the active version | `snowllm-sandbox install --force` |
+| Remove the active version | `snowllm-sandbox uninstall` |
+| Remove a specific version | `snowllm-sandbox uninstall --runtime-version VERSION` |
 
-For direct serving, download first. Use the same model roots across commands. By default the launcher uses the native model directory settings, falling back to `~/models`. Set `SNOWLLM_MODELS` or a JSON list in `SNOWLLM_MODEL_DIRS` to select dedicated directories. Downloads go to the first one. Use absolute paths for local checkpoints inside those roots. The sandbox has its own working directory.
+Replace `VERSION` with an exact release number. Use `--runtime-dir DIR` on each command to select a different managed directory.
 
-```sh
-snowllm-sandbox pull b/qwen3.8-flash-next-iq4-xs
-snowllm-sandbox b/qwen3.8-flash-next-iq4-xs --port 8000
-snowllm-sandbox -- --version
-```
+### Select a release
 
-With the Web UI running you can also use `snowllm-sandbox load MODEL -- OPTIONS` in a second terminal. Options after the separator go to the model worker. The Web UI starts with the bundled catalogue unless you specify a trusted source with `--catalogue`, `SNOWLLM_RECIPES_URL` or the native configuration. Refresh fetches the configured or default catalogue. The browser submits a recipe ID. The host resolves its files, verifies available checksums, and owns progress, cancellation and resume. Local recipes, directory browsing and settings use the Runtime's own management API.
+By default, `install` and `upgrade` select the latest stable release for the launcher's ABI from [runtime-index.json](https://snowllm.dev/runtime-index.json). If that ABI has only development releases, a development launcher can select one by default. The index supplies version numbers only. Packages come from the configured package sources.
 
-## Files visible in the Web UI
+Automatic selection refuses downgrades. To roll back or bypass the index, specify `--runtime-version VERSION`. The launcher reuses an installed version if the target matches and validation succeeds. Otherwise, a new version gets its own directory. Installation updates the active selection only after validation. The next launch uses that selection.
 
-The directory picker shows the sandbox filesystem. For example, mounting `/srv/models` lets you browse its contents and move up to `/srv`. Other host folders there remain invisible unless mounted separately. Use `--models-dirs` at startup to expose multiple model directories. These mounts are read-only. The Runtime reports filesystem errors when an operation such as model deletion requires write access.
+### Reinstall or remove a version
 
-The Runtime keeps its settings, local recipes, logs and resource history in a private writable `webui/` directory under the managed Runtime directory. The resource history switch and saved samples survive restarts. This directory is shared across Runtime versions in the same installation. Keep it separate from model files, credentials and the launcher's own configuration. Treat its contents as untrusted Runtime data.
+Stop services using that version first. To change its GPU target or rebuild a damaged environment, use `install --force` with the desired `--target` and `--runtime-version`. The installer renames the existing directory to `VERSION.bak` and tries to restore it if installation fails. After an interruption, inspect the paths in the recovery instructions before moving any files.
 
-Settings saved in the browser apply inside the sandbox. Startup overrides for model roots and the catalogue still take precedence. Saving a path cannot mount new host directories. Local recipes can use files visible to the Runtime. Online repository lookups from the editor require network access and will fail in the offline Runtime. Use the launcher's catalogue downloads or provide local files.
+**Uninstall deletes everything in the displayed version directory.** Press Enter to cancel. For non-interactive use, pass `--yes`. Removing the active version clears the selection. You can select another installed version with `install --runtime-version VERSION`.
 
-## Runtime lifecycle
+The launcher, other versions, model storage, Web UI settings, local recipes and pip cache remain in place. Keep personal files outside Runtime directories.
 
-Run `snowllm-sandbox --help` to see the default SnowLLM version. Before launch, the launcher runs the Runtime's version command inside the sandbox with no model directories or catalogue mounted. The version identifies the running application. It does not authenticate the installed files.
+## Serve a model from the terminal
 
-If the Runtime is missing, cannot be verified or reports a different version, an interactive terminal offers to install a new environment and continue. The prompt shows the version, target and directory. Press Enter to decline. Without an interactive terminal, startup stops and prints an installation command. For unattended use or hardware other than the default `gfx1151`, run `snowllm-sandbox install --target gfx1151` first with the appropriate target.
-
-Use `--runtime-version` for an exact SnowLLM release and `--runtime-dir` for the directory that holds managed environments. Both options apply to the current command. Repeat them on subsequent launches to keep using the same selection.
+You can list bundled recipes and download weights before installing a Runtime. The `b/` prefix selects a bundled recipe. This example uses the Q4_K_M preset of LFM2.5-8B-A1B with DSpark.
 
 ```sh
-snowllm-sandbox install --target gfx1151 --runtime-version 0.4.8.dev4 --runtime-dir ./runtimes
-snowllm-sandbox --runtime-version 0.4.8.dev4 --runtime-dir ./runtimes -- --version
-snowllm-sandbox webui --runtime-version 0.4.8.dev4 --runtime-dir ./runtimes --enable-auth
+snowllm-sandbox recipes --bundle
+snowllm-sandbox pull b/lfm2.5-8b-a1b:q4-k-m-dspark
+snowllm-sandbox b/lfm2.5-8b-a1b:q4-k-m-dspark --port 8000
 ```
 
-The same options work with `upgrade` and direct model serving. Put them before the `--` separator. Arguments after it go to the Runtime. `snowllm-sandbox --version` prints only the launcher's version. Changing the Runtime leaves the launcher's Web UI and bundled catalogue unchanged.
+The last command starts a standalone inference server. If the Web UI is already using port 8000, load the model from the Web UI or run `snowllm-sandbox load b/lfm2.5-8b-a1b:q4-k-m-dspark` in another terminal.
 
-Each installation step runs in a sandbox. The launcher creates a fresh venv offline. Only the download steps get network access. AMD publishes `rocm` 7.14.0 as a source archive. The downloader checks its pinned SHA-256 digest, then a separate offline process builds the wheel without access to the pip cache or pip configuration. All other packages require compatible wheels.
+| While the Web UI is running | Command |
+| --- | --- |
+| Check service and model status | `snowllm-sandbox status` |
+| Start a download | `snowllm-sandbox webui pull RECIPE` |
+| Read download logs | `snowllm-sandbox webui logs --download` |
+| Load a model with inference options | `snowllm-sandbox load MODEL -- OPTIONS` |
+| Choose the default model | `snowllm-sandbox default MODEL_ID` |
+| Unload a model from memory | `snowllm-sandbox unload MODEL_ID` |
 
-AMD packages use the AMD index. For SnowLLM and its dependencies, the downloader uses PyPI or your configured mirror. It reads one configuration file, preferring `PIP_CONFIG_FILE`, then the environment, user and system pip configurations in that order. Linux mounts the file read-only. Windows uses a temporary read-only copy of `pip.ini`. The downloader can read any credentials in that file. Use a dedicated configuration if needed. The installer keeps its own `pip-cache` under the managed Runtime directory.
+Use `snowllm-sandbox -- ARGS` to pass arguments directly to the isolated SnowLLM CLI without opening host listeners.
 
-Run `snowllm-sandbox upgrade --target gfx1151` to create a fresh environment for the launcher's default version. This requires compatible wheels for your platform.
+## Network and authentication
 
-For an unpublished build or an offline machine, provide a directory with one complete, resolved set of compatible wheels including SnowLLM, kernels, PyTorch and all dependencies. An optional trusted `sha256sum` manifest must cover every wheel by filename.
+| Service | Default address | Address options | Enable authentication |
+| --- | --- | --- | --- |
+| Inference API | `127.0.0.1:8000` | `--host`, `--port` | `--enable-api-auth` |
+| Web UI and management API | `127.0.0.1:8001` | `--admin-host`, `--admin-port` | `--enable-webui-auth` |
+
+Use separate ports. This example makes inference available on all IPv4 interfaces, keeps management local and enables both keys.
+
+```sh
+snowllm-sandbox webui --host 0.0.0.0 --port 18000 --admin-port 18001 --enable-auth
+```
+
+The launcher prints the paths to generated key files. Sign in to the Web UI as `snowllm` with the contents of the management key file. Use the separate inference key in API clients. To check status from a second terminal, replace `KEY_FILE` with the management key path.
+
+```sh
+snowllm-sandbox status --admin-port 18001 --admin-api-key-file KEY_FILE
+```
+
+To supply your own keys, use `--admin-api-key-file` and `--api-key-file`, or set `SNOWLLM_ADMIN_API_KEY` and `SNOWLLM_API_KEY` to distinct values. The launcher serves plain HTTP. Anyone who can reach an unauthenticated management listener can change settings, download weights and load or unload models.
+
+## Models, recipes and settings
+
+Sandbox and the native Web UI share the host configuration and model directories by default. Downloads go to the first model directory. SnowLLM searches all configured directories when loading.
+
+| Location | Linux default | Windows default |
+| --- | --- | --- |
+| Host configuration | `~/.config/snowllm/config.json` | `%APPDATA%\SnowLLM\config.json` |
+| Models | `~/models` | `%USERPROFILE%\models` |
+| Managed directory | `~/.local/share/snowllm/sandbox` | `%LOCALAPPDATA%\SnowLLM\sandbox` |
+
+- **Models.** Use `--models-dir DIR` or `--models-dirs DIR1 DIR2` on Web UI startup. For multiple commands, set `SNOWLLM_MODELS` to one directory or `SNOWLLM_MODEL_DIRS` to a JSON array of paths. Restart Sandbox after changing directories. The file picker shows the sandbox filesystem. The Runtime can read mounted models. To delete weight files, use the host.
+- **Runtime data.** Set `SNOWLLM_SANDBOX_HOME` to change the managed directory. On Linux the default honors `XDG_DATA_HOME`. Each managed directory has a shared `webui/` folder for Runtime settings, logs and resource history. Local recipes are stored in `webui/recipes/`, separately from native recipes.
+- **External environments.** Set `SNOWLLM_RUNTIME` to an existing venv built with the same base interpreter. The launcher checks compatibility inside the sandbox. You maintain this environment yourself. An explicit `--runtime-dir` selects managed environments instead.
+
+### Custom models
+
+Under **Settings → Developer settings**, add a remote recipe catalogue or the absolute path to a JSON file on the host. You can give each source a display name. For the default catalogue, the launcher can fall back to its cache, locally installed recipes and bundled recipes if the network is unavailable.
+
+- **Remote weights.** Add the JSON as a recipe source, select it under **Models**, then download the desired preset. The launcher handles network access. The recipe editor can inspect Hugging Face repositories by passing a read-only metadata snapshot to the offline Runtime.
+- **Local weights.** Mount the directory containing the weights. Use **Models → Create recipe** or **Import JSON**. Check that each path in the recipe is visible inside the sandbox. A `local/` recipe runs in the offline Runtime and cannot fetch missing files from the internet.
+
+See the [Occamy and MedGemma examples](https://snowllm.dev/docs/guides/custom-models) for downloadable recipes.
+
+The Hugging Face endpoint and recipe sources are shared with the native Web UI. To authorize a mirror in the Web UI, enter the token and enable **Allow this mirror to receive my HF token**. Changing the mirror requires new authorization. Environment and cached credentials follow `HF_ENDPOINT`. See [configuration precedence](https://snowllm.dev/docs/reference/configuration#overrides).
+
+## Installation details
+
+The installer detects the GPU target. If it finds several targets or cannot identify one, specify yours explicitly. For a Radeon 780M, use `snowllm-sandbox install --target gfx1103`. Run `snowllm-sandbox install --help` for supported targets.
+
+AMD packages come from the AMD index. SnowLLM and its dependencies use PyPI or your configured mirror. The downloader uses `PIP_CONFIG_FILE` if set. Otherwise, it takes the first configuration it finds in the Python environment, user directory or system directory, in that order. Linux mounts the file read-only. Windows supplies a temporary read-only copy of `pip.ini`. The downloader can read credentials in that file. Its cache lives in `pip-cache/` under the managed directory.
+
+Only package download steps have network access during installation. The installer verifies the pinned digest of the ROCm source archive before building it offline, without access to the pip cache or configuration. Other packages require wheels. Wheel installation, the version probe and `pip check` run in separate offline processes.
+
+### Offline installation
+
+Prepare a directory with one complete set of wheels for your Python version, platform and GPU. Include SnowLLM, kernels, PyTorch and all dependencies.
 
 ```sh
 snowllm-sandbox install --wheelhouse ./wheels --sha256 ./SHA256SUMS
 ```
 
-Wheel installation, `pip check` and `snowllm --version` run offline in separate sandbox processes. The launcher switches the `active` file only after validation, including an exact version match for offline installs. Previous environments remain for running sessions. Remove unused versions manually when all sessions have stopped.
+The installer infers the Runtime version from the SnowLLM wheel filename and skips GPU detection and the online index. The optional `sha256sum` manifest must cover every wheel by filename. Use a manifest from a trusted source. The version and ABI checks establish compatibility only.
 
-The default state directory is `~/.local/share/snowllm/sandbox` (honoring `XDG_DATA_HOME`) or `%LOCALAPPDATA%\SnowLLM\sandbox`. Override it with `SNOWLLM_SANDBOX_HOME`. To use an existing venv built with the same base interpreter, set `SNOWLLM_RUNTIME` to that venv. The launcher checks its version inside the sandbox and never upgrades it. An explicit `--runtime-dir` takes precedence over both environment variables and selects managed installation.
+## Isolation and permissions
 
-## Runtime memory limit
+The launcher runs on the host. The Runtime and downloaded packages run inside isolation. If the isolation backend fails, startup stops. Keep the launcher in a dedicated environment and never activate a managed Runtime on the host.
 
-Set `SNOWLLM_SANDBOX_MEMORY_MIB` to a positive integer in MiB before starting the launcher to cap each sandboxed process tree, including sandboxed installation steps. By default the launcher adds no memory quota. Choose a limit that covers the interpreter, libraries, metadata, host weights, caches, workspaces and temporary allocations. The engine's `--max-host-mem` controls host offload planning separately. The launcher, host downloads, other sandbox instances and GPU memory have separate resource usage.
+| Component | Access |
+| --- | --- |
+| Launcher | Host listeners, shared settings, credentials, catalogue and model downloads |
+| Offline metadata parser | Launcher code, Python standard library and supplied metadata, without model directories or HF credentials |
+| Inference Runtime | GPU devices, read-only model directories and recipe snapshots, a writable Web UI state directory and the inference key |
 
-* Linux needs a user systemd manager, `systemd-run` with `--expand-environment=no`, and a delegated cgroup v2 memory controller. The launcher creates a separate user scope and checks `memory.max` and `memory.swap.max=0` before executing Bubblewrap. This scope can be outside the launcher's own cgroup. Leave the option unset when a supervisor already limits the entire launcher tree and must retain control of that tree.
-* Windows sets and checks the Job Object limit on total committed memory across the AppContainer process tree before creating the child.
-* If the requested limit cannot be applied, startup fails. Exceeding the limit can cause allocation failures or terminate a worker. Set `SNOWLLM_TEST_SYSTEMD_SCOPE=1` when running the sandbox tests to exercise the Linux scope with a small CPU fixture.
+Keep the management key, Hugging Face credentials, host configuration and catalogue files outside model and Runtime directories. Use private download directories without untrusted concurrent writers. The launcher rejects linked model directories and hard-linked management or Hugging Face credentials. Treat Runtime output and writable Web UI state as untrusted.
 
-## GGUF discovery and parsing
+On Linux, Bubblewrap creates a separate network namespace with loopback. On Windows, each process tree runs in an AppContainer. Read and execute permissions for the Runtime and base Python installation persist across launches. Temporary grants cover model reads and Web UI state writes. Forced termination can leave temporary grants or profiles behind. Windows resources already available to AppContainers may remain accessible.
 
-The host checks filenames and the presence of up to 256 parts. Inventory status does not validate the contents. Downloads can hash the file bytes. Only the Runtime parses GGUF metadata, so update the Runtime as well as the launcher to get both protections.
+The launcher forwards requests to the guest services over pipes. The guest cannot use this bridge to open arbitrary outbound connections. Isolation still depends on the operating system, GPU driver and how clients handle model output.
 
-The reader limits each GGUF checkpoint across all its shards to 64 MiB of encoded header fields, 65,536 metadata pairs, 131,072 tensor descriptors and 4,194,304 array elements including nested elements. It accepts up to eight array levels, 8 MiB per string value and 1,024 bytes per key or tensor name. Decoded Python objects can use more memory than their encoded fields.
+### Files and requests
 
-Before loading weights, the reader checks one to four positive dimensions, complete quantization blocks per row, signed 64-bit sizes and offsets, alignment, non-overlapping tensor ranges and file bounds. Each ordinary shard has its own payload. Byte-range parts share a single logical payload with the header in the first part. Checkpoints outside these limits are rejected.
+- An offline parser expands external recipes and selects files from repository listings. The launcher checks the returned entries and their destinations before downloading. It verifies available checksums. Only the Runtime parses GGUF headers, so a completed download can still fail validation at load time.
+- Catalogue and weight downloads can follow redirects to other origins. The launcher strips authorization on cross-origin redirects. Repository pagination stays on the same origin and path. The recipe editor accepts redirects to the requested metadata path or its Hugging Face resolve-cache equivalent on the same origin.
+- Metadata is limited to 16 MiB per document or parser reply and 64 MiB per repository listing. The management service accepts JSON requests up to 1 MiB, or 64 MiB for chat completions.
+- Each listener accepts up to 32 concurrent connections. A stalled socket write closes that channel after one second. A pipe write timeout ends the session. These deadlines apply to writes, so inference can take longer between responses.
 
-## Security boundary
+### Resource limits
 
-* The host follows HTTP(S) redirects and repository pagination across origins, including private mirrors and CDNs. Choose trusted catalogue sources and mirrors. Only the configured Hugging Face origin (scheme, hostname and port) receives the HF token. File URLs stay in the host catalogue. The Runtime receives a snapshot with file identifiers and checksums. Use private model directories with no concurrent untrusted writers. Linked model directories and junctions are not valid download destinations.
-* The launcher checks resolved paths before sharing them. Keep the host configuration, management key, Hugging Face credentials, original catalogue and its cache outside the Runtime and model directories. Hard-linked management and Hugging Face credentials are rejected because a second name may be inside a shared directory. The launcher still passes a private copy of the inference key to the Runtime.
-* The launcher limits each listener to 32 concurrent connections. A socket write that blocks for one second closes that channel. Each pipe frame has a one-second deadline including the wait for the writer. A timeout closes all channels and ends the Runtime session because a partial frame would corrupt the shared stream. This deadline does not limit inference time between frames.
-* Metadata JSON is limited to 16 MiB per document. The management listener limits JSON requests to 1 MiB, or 64 MiB for chat completions. The launcher filters control characters from interactive Runtime output. Redirected output is raw.
-* Trust the launcher, its Python installation, OS, package indexes, catalogue sources and model directory ownership. Use a dedicated launcher environment to avoid unrelated Python startup hooks. Keep credentials and unrelated files out of mounted directories. Do not activate the Runtime venv on the host.
-* Bubblewrap isolates the process tree and filesystem. Only package downloads share the host network. The Runtime sees loopback, system binaries and libraries, a temporary home, read-only Runtime, recipe snapshot and model roots. GPU runs also expose system device information, ROCm when installed, KFD and AMD render nodes. The private Runtime is writable during installation. `SNOWLLM_SANDBOX_CPU=1` omits GPU mounts for Linux tests.
-* Windows creates a fresh AppContainer profile for each process, grants internetClient only for package downloads, applies temporary access grants with `icacls`, and places the process tree in a kill-on-close job. The process tree uses a private desktop so Python DLLs can initialize in a non-interactive SSH session. Normal shutdown removes the grants and profile. A forced launcher termination may leave a profile or stale ACL entries. Windows still permits access to resources already available to AppContainers. Verify loopback inside the container, device access and permissions on the target machine before relying on this experimental backend.
-* The host opens channels over anonymous pipes to the guest listeners. The guest cannot request outbound connections through this bridge. The management key and Hugging Face credentials stay on the host. The inference service receives its own key. The host serves packaged static assets and handles catalogue downloads. Other `/daemon/` requests go to the installed Runtime. Runtime installation is a terminal operation.
-* The host samples health counters for best-effort usage telemetry. It sends only the session, platform, version, uptime, sampled load count, recognized model class, GPU architecture and token counts. Short sessions or model switches between samples can be missed. Set `SNOWLLM_NO_USAGE_STATS=1`, `DO_NOT_TRACK=1` or use the native `do_not_track` file to disable telemetry. The guest is an untrusted source of counters.
-* The launcher imposes no CPU, GPU or disk quotas. The Runtime memory limit is optional. The kernel, GPU driver and client handling of inference responses remain part of the security boundary.
+Sandbox sets no CPU, GPU, disk or memory quotas by default. Set `SNOWLLM_SANDBOX_MEMORY_MIB` to a positive integer to limit memory for each sandboxed process tree, including installation steps. The engine's `--max-host-mem` separately controls host weight placement.
 
-## Build and test
+- Linux requires a user systemd manager, a delegated cgroup v2 memory controller and `systemd-run` with `--expand-environment=no`. Each process tree uses a separate scope with swap disabled. If a supervisor already manages the memory limit, leave this setting unset to retain its scope.
+- Windows applies a Job Object limit to the total committed memory of the process tree.
 
-The launcher sources live in `src/snowllm_sandbox/`. Build from the repository root with `python -m pip wheel --no-deps ./sandbox`. The build backend packages the launcher with its shared Python modules, catalogue and static Web UI. The resulting source distribution builds independently. The two wheels own different files.
+Startup fails if the requested limit cannot be applied. Exceeding it can cause allocation failures or terminate a worker.
 
-Review `src/snowllm_sandbox/` and `src/snowllm_common/` for the launcher Python code. The `COMMON` allowlist in `sandbox/backend.py` selects modules from `src/snowllm_common/`. Both wheels place these modules under their own package name, so neither requires a separate common distribution. The native package also looks in the shared directory when run from a checkout.
+### Usage statistics
 
-The launcher uses `hub/recipes.py` for catalogue and download operations and `hub/recipe_cli.py` for the terminal interface. It checks download paths and allowed recipe fields. Only the Runtime includes `hub/serving.py`, `limits.py` and `weight_map.py`. A custom recipe with invalid memory or placement settings can download successfully and fail validation when the Runtime reads it.
+The launcher samples Runtime counters and reports a session ID, platform, Runtime version, uptime, load count, recognized model class, GPU architecture and token counts. Set `SNOWLLM_NO_USAGE_STATS=1` or `DO_NOT_TRACK=1` to opt out. The host also honors the native `do_not_track` file.
 
-Run `python tests/test_sandbox.py` with setuptools, wheel and pip available. It builds from the source distribution and uses a local CPU fixture for isolation, installation, failed upgrades, CLI forwarding and Web UI downloads. The runtime integration test requires Bubblewrap on Linux or a Windows host.
+## Review, build and test
 
-On Windows 11 build 26300 with Python 3.12, the AppContainer checks passed over SSH on a Radeon 780M (gfx1103). A separate smoke test used the SnowLLM daemon, local HTTP downloads and authenticated loopback listeners. Interactive desktop sessions remain unverified.
+Review the launcher in `src/snowllm_sandbox/` and the shared modules selected by `sandbox/backend.py` from `src/snowllm_common/`. The launcher wheel contains its own copies of these modules, the Web UI assets and bundled recipes.
 
-On Ubuntu 26.04.1 with Python 3.14 and Bubblewrap 0.11.1, the sandbox detected a Radeon 8060S (gfx1151). Only the loopback interface was visible inside the network namespace.
+From the repository root, with pip, setuptools and wheel installed, run
 
-On both systems, `snowllm-sandbox "b/lfm2.5-8b-a1b:q4-k-m-dspark"` served LFM2.5-8B-A1B with local weights and a prepared Runtime (SnowLLM 0.4.7, snowllm-kernels 0.4.4, PyTorch 2.12.0+rocm7.14.0). The bundled recipe used an 8192-token context, one request at a time and no weight offload. A short request through the forwarded `/v1/chat/completions` endpoint returned the correct answer with `finish_reason=stop`. Allow enough output tokens for both reasoning and the final answer.
+```sh
+python -m pip wheel --no-deps ./sandbox
+python tests/test_sandbox.py
+```
+
+The tests build the launcher from its source distribution and use small CPU fixtures to exercise installation, upgrades, removal, CLI forwarding and Web UI downloads. Isolation tests require Bubblewrap on Linux or AppContainer on Windows.

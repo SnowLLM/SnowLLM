@@ -106,11 +106,37 @@ class Process:
         check(kernel.TerminateJobObject(self.job, 1))
 
 
-def grant_access(cleanup, system, principal, root, models, catalogue, install, check_access, env):
-    def icacls(path, *arguments):
-        subprocess.run([str(system / 'icacls.exe'), str(path), *arguments], check=True, stdout=subprocess.DEVNULL)
+def sid_text(sid):
+    text = w.LPWSTR()
+    check(advapi.ConvertSidToStringSidW(sid, byref(text)))
+    try:
+        return '*' + text.value
+    finally:
+        kernel.LocalFree(text)
 
-    grants = {root: 'RX', **{path: 'RX' for path in models}}
+
+def directory_capability(path, startup):
+    # Bind the capability to this directory, not to a replacement or a renamed backup.
+    info = path.stat()
+    name = f'SnowLLM.{info.st_dev}.{info.st_ino}.{os.path.normcase(path)}'
+    groups, sids = c.POINTER(w.LPVOID)(), c.POINTER(w.LPVOID)()
+    ng, ns = w.DWORD(), w.DWORD()
+    derive = c.WinDLL('kernelbase', use_last_error=True).DeriveCapabilitySidsFromName
+    check(derive(name, byref(groups), byref(ng), byref(sids), byref(ns)))
+    for entries, count in ((groups, ng.value), (sids, ns.value)):
+        startup.callback(kernel.LocalFree, entries)
+        for i in range(count):
+            startup.callback(kernel.LocalFree, w.LPVOID(entries[i]))
+    return w.LPVOID(sids[0])
+
+
+def icacls(path, *arguments):
+    exe = Path(os.environ['SystemRoot']) / 'System32/icacls.exe'
+    return subprocess.check_output([str(exe), str(path), *arguments])
+
+
+def grant_access(cleanup, startup, principal, root, models, catalogue, install, check_access, env):
+    grants = {root: 'RX', **{path: 'R' for path in models}}
     if install:
         grants.update({path: 'RX' for path in install.read})
         grants.update({path: 'M' for path in install.write})
@@ -122,7 +148,7 @@ def grant_access(cleanup, system, principal, root, models, catalogue, install, c
             grants[folder] = 'RX'
             env['PIP_CONFIG_FILE'] = str(config)
     if catalogue:
-        grants[catalogue.parent] = 'RX'
+        grants[catalogue.parent] = 'R'
     if 'SNOWLLM_CONFIG' in env:
         grants[Path(env['SNOWLLM_CONFIG']).parent] = 'M'
     base = Path(sys.base_prefix)
@@ -130,12 +156,29 @@ def grant_access(cleanup, system, principal, root, models, catalogue, install, c
         grants[base] = 'RX'
     for path in grants:
         check_access(path)
+    capabilities, missing = [], []
     for path, rights in grants.items():
-        icacls(path, '/grant', f'{principal}:(OI)(CI)({rights})')
+        if not install and rights == 'RX':
+            sid = directory_capability(path, startup)
+            capabilities.append(sid)
+            rule = sid_text(sid) + ':(OI)(CI)(RX)'
+            if rule[1:].encode() not in icacls(path):
+                missing.append((path, rule))
+            continue
+        rules = [f'{principal}:(OI)(CI)({rights})']
+        if rights == 'R':
+            rules.append(f'{principal}:(CI)(X)')  # Traverse directories only.
+        icacls(path, '/grant', *rules)
         cleanup.callback(icacls, path, '/remove:g', principal)
         if rights == 'M':
             icacls(path, '/setintegritylevel', '(OI)(CI)L')
             cleanup.callback(icacls, path, '/setintegritylevel', '(OI)(CI)M')
+    if missing:
+        print('Setting up Windows sandbox permissions. The first launch may take a while...',
+              file=sys.stderr, flush=True)
+        for path, rule in missing:
+            icacls(path, '/grant:r', rule)
+    return capabilities
 
 
 def standard_handles(startup, process, pipes, probe):
@@ -145,28 +188,31 @@ def standard_handles(startup, process, pipes, probe):
         os.set_inheritable(handle, True)
         return msvcrt.get_osfhandle(handle)
 
-    def pipe(read):
-        r, wfd = os.pipe()
-        local, remote = (r, wfd) if read else (wfd, r)
+    def redirect(stream, mode, pipe=False):
+        if not pipe:
+            file = stream or startup.enter_context(open(os.devnull, mode))
+            return None, inherit(file.fileno())
+        read, write = os.pipe()
+        local, remote = (read, write) if mode == 'wb' else (write, read)
         startup.callback(os.close, remote)
-        return os.fdopen(local, 'rb' if read else 'wb'), inherit(remote)
+        return os.fdopen(local, 'rb' if mode == 'wb' else 'wb'), inherit(remote)
 
     info = StartupInfoEx(cb=sizeof(StartupInfoEx), flags=subprocess.STARTF_USESTDHANDLES)
-    if pipes:
-        process.stdin, info.stdin = pipe(False)
-    else:
-        info.stdin = inherit(startup.enter_context(open(os.devnull, 'rb')).fileno())
-    if pipes or probe or sys.stdout.isatty():
-        process.stdout, info.stdout = pipe(True)
-    else:
-        info.stdout = inherit(sys.stdout.fileno())
-    if probe:
-        info.stderr = inherit(startup.enter_context(open(os.devnull, 'wb')).fileno())
-    elif sys.stderr.isatty():
-        process.stderr, info.stderr = pipe(True)
-    else:
-        info.stderr = inherit(sys.stderr.fileno())
+    process.stdin, info.stdin = redirect(None, 'rb', pipes)
+    process.stdout, info.stdout = redirect(sys.stdout, 'wb', pipes or probe or sys.stdout.isatty())
+    process.stderr, info.stderr = redirect(None if probe else sys.stderr, 'wb', not probe and sys.stderr.isatty())
     return info
+
+
+def create_profile(cleanup):
+    name = 'SnowLLM.' + uuid.uuid4().hex
+    sid = w.LPVOID()
+    hr = userenv.CreateAppContainerProfile(name, name, name, None, 0, byref(sid))
+    if hr:
+        raise c.WinError(hr)
+    cleanup.callback(userenv.DeleteAppContainerProfile, name)
+    cleanup.callback(advapi.FreeSid, sid)
+    return name, sid
 
 
 def spawn(root, command, env, models, catalogue, install, pipes, memory, check_access, probe=False):
@@ -174,34 +220,24 @@ def spawn(root, command, env, models, catalogue, install, pipes, memory, check_a
         raise RuntimeError('64-bit Windows is required')
     process = Process()
     with ExitStack() as cleanup, ExitStack() as startup:
-        name = 'SnowLLM.' + uuid.uuid4().hex
-        caps = SecurityCapabilities()
-        sid = w.LPVOID()
-        hr = userenv.CreateAppContainerProfile(name, name, name, None, 0, byref(sid))
-        if hr:
-            raise c.WinError(hr)
-        cleanup.callback(userenv.DeleteAppContainerProfile, name)
-        startup.callback(advapi.FreeSid, sid)
-        caps.sid = sid.value
-        if install and install.online:
-            # internetClient is granted only to the package downloader.
-            internet = w.LPVOID()
-            check(advapi.ConvertStringSidToSidW('S-1-15-3-1', byref(internet)))
-            startup.callback(kernel.LocalFree, internet)
-            capability = SidAndAttributes(internet, 4)
-            caps.capabilities = c.addressof(capability)
-            caps.count = 1
-        text = w.LPWSTR()
-        check(advapi.ConvertSidToStringSidW(sid, byref(text)))
-        startup.callback(kernel.LocalFree, text)
-        principal = '*' + text.value
+        name, sid = create_profile(cleanup)
         system = Path(os.environ['SystemRoot']) / 'System32'
         work = Path(os.environ['LOCALAPPDATA']) / 'Packages' / name / 'AC' / 'Temp'
         work.mkdir(parents=True, exist_ok=True)
         env.update(SystemRoot=os.environ['SystemRoot'], PATH=f'{root}/Scripts;{system}',
                    USERPROFILE=str(work), TEMP=str(work), TMP=str(work), APPDATA=str(work),
                    LOCALAPPDATA=os.environ['LOCALAPPDATA'])
-        grant_access(cleanup, system, principal, root, models, catalogue, install, check_access, env)
+        sids = grant_access(cleanup, startup, sid_text(sid), root, models, catalogue, install, check_access, env)
+        if install and install.online:
+            internet = w.LPVOID()
+            check(advapi.ConvertStringSidToSidW('S-1-15-3-1', byref(internet)))
+            startup.callback(kernel.LocalFree, internet)
+            sids.append(internet)
+        caps = SecurityCapabilities(sid=sid.value)
+        if sids:
+            entries = (SidAndAttributes * len(sids))(*(SidAndAttributes(s, 4) for s in sids))
+            caps.capabilities = c.addressof(entries)
+            caps.count = len(entries)
         info = standard_handles(startup, process, pipes, probe)
         ui = private_desktop(name, startup)
         env['SNOWLLM_DESKTOP_HANDLES'] = ','.join(str(h.value) for h in ui)

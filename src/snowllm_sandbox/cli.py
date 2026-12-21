@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 import http.client
 from http.server import ThreadingHTTPServer
 import json
@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlencode
 import webbrowser
 
-from . import __version__
+from . import __version__, term
 from .bridge import Bridge, background, output
 from .control import advertised_url, arguments, local_host, management_request
 from .access import auth_enabled, is_loopback, read_key, startup_key
@@ -26,12 +26,9 @@ from .access import auth_enabled, is_loopback, read_key, startup_key
 def client(args, defaults=None):
     command, *rest = args
     parser = argparse.ArgumentParser(prog='snowllm-sandbox ' + command, allow_abbrev=False)
-    parser.add_argument('--admin-host', default='127.0.0.1')
-    parser.add_argument('--admin-port', '--port', type=int, default=8001)
-    parser.add_argument('--admin-api-key-file', type=Path)
-    if defaults:
-        parser.set_defaults(admin_host=defaults.admin_host, admin_port=defaults.admin_port,
-                            admin_api_key_file=defaults.admin_api_key_file)
+    parser.add_argument('--admin-host', default=getattr(defaults, 'admin_host', '127.0.0.1'))
+    parser.add_argument('--admin-port', '--port', type=int, default=getattr(defaults, 'admin_port', 8001))
+    parser.add_argument('--admin-api-key-file', type=Path, default=getattr(defaults, 'admin_api_key_file', None))
     arguments(parser, command)
     trailing = []
     if command == 'load' and '--' in rest:
@@ -84,7 +81,6 @@ def listener(stack, server, handler, host, port, key):
 
     instance = stack.enter_context(Listener((host, port), handler, bind_and_activate=False))
     instance.server_bind()
-    instance.host = host
     if not key and not is_loopback(instance.server_address[0]):
         name, option = (('Web UI and management API', '--enable-webui-auth') if server is ThreadingHTTPServer
                         else ('Inference API', '--enable-api-auth'))
@@ -110,7 +106,7 @@ def parse_launch(argv):
         parser.add_argument('--enable-webui-auth', action=argparse.BooleanOptionalAction)
         parser.add_argument('--no-browser', action='store_true')
         storage = parser.add_mutually_exclusive_group()
-        storage.add_argument('--models-dir')
+        storage.add_argument('--models-dir', dest='models_dirs', metavar='MODELS_DIR')
         storage.add_argument('--models-dirs', nargs='+')
         parser.add_argument('--catalogue')
         parser.add_argument('--load-timeout', type=float, default=600)
@@ -122,7 +118,7 @@ def parse_launch(argv):
             opts.enable_api_auth = opts.enable_webui_auth = True
         forwarded = ['webui', '--no-browser', '--no-show-keys', '--load-timeout', str(opts.load_timeout)]
     else:
-        parser.set_defaults(admin_port=8001, admin_host='127.0.0.1', models_dirs=None, models_dir=None, catalogue=None)
+        parser.set_defaults(admin_port=8001, admin_host='127.0.0.1', models_dirs=None, catalogue=None)
         opts, forwarded = parser.parse_known_args([] if argv[0] == '--' else argv)
     if webui and not opts.action and opts.admin_port == opts.port:
         parser.error('management and inference ports must be different')
@@ -131,15 +127,6 @@ def parse_launch(argv):
     if not 0 < opts.port <= 65535 or not 0 < opts.admin_port <= 65535:
         parser.error('invalid port')
     return parser, opts, forwarded
-
-
-def guest_ports(api, admin):
-    if sys.platform != 'win32':
-        return api, admin
-    with socket.socket() as first, socket.socket() as second:
-        first.bind(('127.0.0.1', 0))
-        second.bind(('127.0.0.1', 0))
-        return first.getsockname()[1], second.getsockname()[1]
 
 
 def guest_args(argv, forwarded, opts, ports, key_file):
@@ -167,36 +154,36 @@ def start_listener(stack, server, bridge):
 def wait_for_admin(process, bridge):
     from .management import request
 
-    for _ in range(300):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
         if bridge.timed_out:
             raise TimeoutError('IPC bridge write timed out')
         if process.poll() is not None:
             raise RuntimeError('Runtime exited during startup')
-        try:
-            with request(bridge, 'GET', '/daemon/status', timeout=2) as response:
-                if response.status == 200:
-                    break
-        except (OSError, http.client.HTTPException):
-            pass
+        with suppress(ConnectionError, TimeoutError):
+            with request(bridge, 'GET', '/daemon/recipes?bundle=true&defaults_only=true', timeout=3) as response:
+                if response.status != 200:
+                    raise RuntimeError(f'Cannot read Runtime load defaults (HTTP {response.status})')
+                data = json.loads(response.read(4 << 20))
+                if not isinstance(data, dict) or not isinstance(data.get('load_defaults'), dict):
+                    raise RuntimeError('Invalid Runtime load defaults')
+                return data['load_defaults']
         time.sleep(.1)
-    else:
-        raise RuntimeError('Runtime failed to start')
-    with request(bridge, 'GET', '/daemon/recipes?bundle=true') as response:
-        return json.loads(response.read(4 << 20)).get('load_defaults', {})
+    raise TimeoutError('Runtime management API did not start within 30 seconds')
 
 
 def serve(argv):
-    from . import runtime, usage
+    from . import releases, runtime, usage
+    from .hub import recipes
     from .management import Management, report
     from .router import Admin, Inference
-    from .settings import default_config_path, models_directories, read_config, recipes_source
+    from .settings import default_config_path, initialize_config, models_directories, read_config, recipes_source
 
+    selection = None
     if argv[0] != 'webui':
         selection, argv = runtime.options().parse_known_args(argv)
         if not argv:
             raise ValueError('specify webui, a model, or -- followed by a Runtime command')
-    else:
-        selection = None
     raw, webui = argv[0] == '--', argv[0] == 'webui'
     parser, opts, forwarded = parse_launch(argv)
     if webui and opts.action:
@@ -205,41 +192,52 @@ def serve(argv):
         argv = argv[1:]
 
     config = read_config()
+    if webui:
+        initialize_config(default_config_path(), config)
     source, source_type = recipes_source(values=config, override=opts.catalogue)
     check_access = runtime.access_check(config, opts.admin_api_key_file if webui else None, source)
     selection = selection or opts
-    root = runtime.ensure(check_access, selection)
-    if webui:
-        print(f'SnowLLM Sandbox {__version__} | SnowLLM Runtime {selection.runtime_version}')
-        print('Runtime directory:', root, flush=True)
-    if argv == ['--version']:
-        print('snowllm', selection.runtime_version)
-        return 0
-    if not webui and (not argv or argv[0] == '--version' or '--help' in argv or '-h' in argv):
-        return runtime.run(root, ['-m', 'snowllm.cli', *argv], check_access=check_access)
-
-    def key(file, active, admin=False):
-        enabled = auth_enabled(parser, active, config, admin=admin)
-        value, path = startup_key(parser, file, default_config_path(), config, enabled=enabled, admin=admin)
-        if path:
-            print('Key file:', path, flush=True)
-        return value
-
-    roots, _ = models_directories(values=config, override=opts.models_dirs or opts.models_dir)
-    check_access(root)
-    for directory in roots:
-        if directory in (Path.home(), Path(directory.anchor)) or directory in root.parents or root == directory:
-            parser.error(f'choose a dedicated models directory: {directory}')
-        check_access(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-
-    state = runtime.state_directory(selection.runtime_dir, root, roots, check_access)
     with ExitStack() as stack:
+        root = runtime.ensure(check_access, selection, stack)
+        recipes.__version__ = selection.runtime_version
+        if webui:
+            print(term.paint(f'SnowLLM Sandbox {__version__} | SnowLLM Runtime {selection.runtime_version}',
+                             term.BOLD, stream=sys.stdout))
+            print('Runtime directory:', root, flush=True)
+        if argv == ['--version']:
+            print('snowllm', selection.runtime_version)
+            return 0
+        if not webui and (not argv or argv[0] == '--version' or '--help' in argv or '-h' in argv):
+            return runtime.run(root, ['-m', 'snowllm.cli', *argv], check_access=check_access)
+        runtime.warn_long_paths()
+
+        def key(file, active, admin=False):
+            enabled = auth_enabled(parser, active, config, admin=admin)
+            value, path = startup_key(parser, file, default_config_path(), config, enabled=enabled, admin=admin)
+            if path:
+                print('Key file:', path, flush=True)
+            return value
+
+        roots, _ = models_directories(values=config, override=opts.models_dirs)
+        check_access(root)
+        state = runtime.state_directory(selection.runtime_dir, root, roots, check_access)
+
+        def check_directory(directory):
+            if directory in (Path.home(), Path(directory.anchor)) or any(
+                    directory.is_relative_to(other) or other.is_relative_to(directory) for other in (root, state)):
+                raise ValueError(f'choose a dedicated models directory: {directory}')
+            check_access(directory)
+
+        for directory in roots:
+            check_directory(directory)
+            directory.mkdir(parents=True, exist_ok=True)
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         catalogue = folder / 'catalogue/recipes.json'
         if any(folder.resolve().is_relative_to(directory) for directory in [root, *roots]):
             raise ValueError('Keep the launcher temporary directory outside shared paths')
-        manager = Management(roots, folder, catalogue, None if source_type == 'default' else source)
+        manager = Management(roots, folder, catalogue, opts.catalogue, config=config,
+                             models_override=opts.models_dirs, check_directory=check_directory,
+                             bundled_only=not webui and source_type == 'default')
         stack.callback(manager.cancel)
         if raw or argv[0] in ('bench', '--managed-worker'):
             return runtime.run(root, ['-m', 'snowllm.cli', *argv], check_access=check_access,
@@ -257,9 +255,14 @@ def serve(argv):
                 parser.error('management and inference keys must be different')
             admin = listener(stack, ThreadingHTTPServer, Admin, opts.admin_host, opts.admin_port, admin_key)
             admin.manager, admin.key = manager, admin_key
+            admin.local_recipes_dir = str(state / 'recipes')
             admin.api_url = advertised_url(host, opts.port)
 
-        ports = guest_ports(opts.port, opts.admin_port)
+        ports = opts.port, opts.admin_port
+        if sys.platform == 'win32' and not webui:
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                ports = sock.getsockname()[1], opts.admin_port
         args = guest_args(argv, forwarded, opts, ports, key_file)
         script = Path(__file__).with_name('bridge.py').read_text(encoding='utf-8')
         process = stack.enter_context(runtime.launch(root, ['-S', '-c', script, *map(str, ports), *args],
@@ -273,16 +276,19 @@ def serve(argv):
             admin.defaults = wait_for_admin(process, bridge)
             start_listener(stack, admin, bridge)
             url = advertised_url(opts.admin_host, opts.admin_port)
-            print('SnowLLM Sandbox API:', admin.api_url + '/v1')
-            print('SnowLLM Sandbox Web UI:', url, flush=True)
+            print('SnowLLM Sandbox API:', term.paint(admin.api_url + '/v1', term.CYAN, stream=sys.stdout))
+            print('SnowLLM Sandbox Web UI:', term.paint(url, term.CYAN, stream=sys.stdout), flush=True)
             if not opts.no_browser:
                 background(webbrowser.open, url)
         else:
             print('SnowLLM Sandbox API:', advertised_url(host, opts.port) + '/v1', file=sys.stderr, flush=True)
+        if os.getenv('SNOWLLM_NO_UPDATE_CHECK') != '1':
+            background(releases.check_updates, manager, selection.runtime_version, selection.runtime_dir)
         if usage.enabled():
             stop = threading.Event()
+            reporter = background(report, bridge, stop, api_key, selection.runtime_version)
+            stack.callback(reporter.join, 3)
             stack.callback(stop.set)
-            background(report, bridge, stop, api_key, selection.runtime_version)
         while process.poll() is None:
             if bridge.timed_out:
                 raise TimeoutError('IPC bridge write timed out')
@@ -298,27 +304,40 @@ def main():
         signal.signal(signal.SIGTERM, signal.default_int_handler)
     args = sys.argv[1:]
     try:
+        if args[:1] == ['uninstall']:
+            from . import runtime
+            return runtime.uninstall(args[1:])
         if args[:1] in (['install'], ['upgrade']):
             from . import runtime
             return runtime.install(args[1:], args[0])
         if args[:1] in (['recipes'], ['pull']):
             from .hub import recipes
+            from .runtime import active_version, managed_dir
+            if not os.getenv('SNOWLLM_RUNTIME'):
+                recipes.__version__ = active_version(managed_dir()) or ''
             return recipes.main(args[0], args[1:])
         if args == ['--version']:
             print('snowllm-sandbox', __version__)
             return 0
         if not args or args in (['-h'], ['--help']):
             from . import runtime
-            print('snowllm-sandbox install | upgrade | recipes | pull | webui | status | load | unload | default')
-            print('Install or launch with --runtime-version VERSION and --runtime-dir DIR.')
-            print(f'Default SnowLLM Runtime: {runtime.__version__}')
+            print('snowllm-sandbox install | upgrade | uninstall | recipes | pull | webui | status | load | unload | default')
+            print('Install and upgrade detect the GPU automatically. Use --target GFX to override.')
+            print('Select a Runtime with --runtime-version VERSION and --runtime-dir DIR.')
+            print(f'Sandbox ABI {runtime.SANDBOX_ABI}. Install selects a compatible SnowLLM Runtime.')
             print('Other commands run as snowllm inside the offline sandbox.')
             print('Use -- for raw CLI passthrough without port forwarding.')
+            if not args:
+                print()
+                runtime.warn_long_paths()
+                print(runtime.ensure(status=True))
             return 0
         if args[0] in ('status', 'load', 'unload', 'default'):
             return client(args)
         return serve(args)
     except KeyboardInterrupt:
+        if args[:1] in (['install'], ['upgrade']):
+            print('snowllm-sandbox: Runtime installation interrupted.', file=sys.stderr)
         return 130
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, http.client.HTTPException) as exc:
         print(f'snowllm-sandbox: {exc}', file=sys.stderr)

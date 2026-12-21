@@ -9,7 +9,7 @@ from setuptools import build_meta
 
 # Only these shared modules enter the launcher's private namespace.
 COMMON = (
-    '_version.py', 'common.py', 'term.py', 'settings.py', 'host_memory.py',
+    'common.py', 'term.py', 'settings.py', 'host_memory.py',
     'access.py', 'locking.py', 'usage.py', 'targets.py', 'control.py',
     'model_files.py', 'safetensors_files.py', 'checkpoint/gguf/files.py',
     'hub/download.py', 'hub/inventory.py', 'hub/model_recipes.py',
@@ -31,6 +31,8 @@ def _build(build, output, settings):
         source = root.parent / 'src'
         shutil.copytree(source / package.name, package, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         common = source / 'snowllm_common'
+        abi = runpy.run_path(str(common / '_version.py'))['SANDBOX_ABI']
+        (package / '_version.py').write_text(f'SANDBOX_ABI = {abi}\n', encoding='utf-8')
         for name in COMMON:
             (package / name).parent.mkdir(exist_ok=True, parents=True)
             if (package / name).exists():
@@ -40,6 +42,9 @@ def _build(build, output, settings):
             (package / name / '__init__.py').touch()
         native = source / 'snowllm'
         models = runpy.run_path(str(native / 'models/__init__.py'))['supported']()
+        # Some runtime classes differ from their checkpoint architecture names.
+        models.extend(['DeepSeekV4ForCausalLM', 'DeepSeekV41ForCausalLM', 'Gemma4TextModel',
+                       'InklingTextModel', 'TableClassifier', 'TableUNet', 'SLANet'])
         (package / '_models.py').write_text(f'MODELS = {models!r}\n', encoding='utf-8')
         recipes = package / 'hub/bundle'
         recipes.mkdir()

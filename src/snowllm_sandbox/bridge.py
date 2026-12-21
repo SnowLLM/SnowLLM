@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import codecs
+from contextlib import ExitStack, suppress
 import itertools
 import os
 import re
@@ -30,9 +31,8 @@ def output(stream, *, progress=False):
         return stream.buffer.write
     decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
     controls = dict.fromkeys((*range(9), 11, 12, *range(14, 32), *range(127, 160)))
-    if progress:
-        del controls[ord('\x1b')]
-    color = not os.getenv('NO_COLOR')
+    del controls[ord('\x1b')]
+    color = not os.getenv('NO_COLOR') and os.getenv('TERM') != 'dumb'
     pending = ''
 
     def filter_escape(match):
@@ -41,7 +41,7 @@ def output(stream, *, progress=False):
         # A pipe read can end anywhere in a terminal sequence.
         if not command and match.end() == len(match.string):
             pending = match[0]
-        elif command == 'K' and params == '2':
+        elif progress and command == 'K' and params == '2':
             return match[0]
         elif command == 'm' and color and (not params or all(map(_STYLE.fullmatch, params.split(';')))):
             return match[0]
@@ -50,10 +50,8 @@ def output(stream, *, progress=False):
     def write(data):
         nonlocal pending
         text = decoder.decode(data).translate(controls)
-        if progress:
-            text, pending = pending + text, ''
-            text = _CSI.sub(filter_escape, text)
-        stream.write(text)
+        text, pending = pending + text, ''
+        stream.write(_CSI.sub(filter_escape, text))
     return write
 
 
@@ -133,19 +131,13 @@ class Bridge:
             pass
         finally:
             self.close(channel)
-            try:
+            with suppress(ValueError, OSError):
                 self.send(channel, b'')
-            except (ValueError, OSError):
-                pass
 
     def close(self, channel):
-        sock = self.channels.pop(channel, None)
-        if sock:
-            try:
+        if sock := self.channels.pop(channel, None):
+            with sock, suppress(ValueError, OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            except (ValueError, OSError):
-                pass
-            sock.close()
 
     def open_channel(self, sock, index):
         channel = next(self.ids)
@@ -207,15 +199,41 @@ class Bridge:
             self.shutdown()
 
 
+def webui_ports(stack, args, handles):
+    from pathlib import Path
+    root = Path(sys.executable).parent.parent
+    # Older Runtime wheels bind the port numbers themselves.
+    inherit = (root / 'Lib/site-packages/snowllm/daemon/listeners.py').is_file()
+    ports, fds = [], []
+    for option in ('--port', '--admin-port'):
+        sock = stack.enter_context(socket.socket())
+        if inherit:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.set_inheritable(True)
+            fds.append(sock.fileno())
+        sock.bind(('127.0.0.1', 0))
+        ports.append(sock.getsockname()[1])
+        args[args.index(option) + 1] = str(ports[-1])
+    if inherit:
+        handles.extend(fds)
+        os.environ['SNOWLLM_LISTENER_HANDLES'] = ','.join(map(str, fds))
+    else:
+        stack.close()
+    return ports
+
+
 def child():
-    bridge = Bridge(sys.stdin.buffer, sys.stdout.buffer, tuple(map(int, sys.argv[1:3])),
-                    on_timeout=lambda: os._exit(1))
+    args, ports = sys.argv[3:], tuple(map(int, sys.argv[1:3]))
     info = None
-    if os.name == 'nt':
-        handles = list(map(int, os.environ['SNOWLLM_DESKTOP_HANDLES'].split(',')))
-        info = subprocess.STARTUPINFO(lpAttributeList={'handle_list': handles})
-    proc = subprocess.Popen([sys.executable, '-I', '-u', '-m', 'snowllm.cli', *sys.argv[3:]],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, startupinfo=info)
+    with ExitStack() as stack:
+        if os.name == 'nt':
+            handles = list(map(int, os.environ['SNOWLLM_DESKTOP_HANDLES'].split(',')))
+            if args[0] == 'webui':
+                ports = webui_ports(stack, args, handles)
+            info = subprocess.STARTUPINFO(lpAttributeList={'handle_list': handles})
+        proc = subprocess.Popen([sys.executable, '-I', '-X', 'utf8', '-u', '-m', 'snowllm.cli', *args],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, startupinfo=info)
+    bridge = Bridge(sys.stdin.buffer, sys.stdout.buffer, ports, on_timeout=lambda: os._exit(1))
     # AppContainer can deny access to NUL. A closed pipe gives the child EOF.
     proc.stdin.close()
 
