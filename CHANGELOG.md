@@ -1,6 +1,21 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.8 — 2026-12-21
+
+- Create local recipes with multiple presets in the Web UI and try the optional SnowLLM Sandbox 0.1.0 launcher on Linux and Windows.
+  在 Web UI 中为自定义模型创建包含多个预设的本地配方。Linux 和 Windows 用户还可选用 SnowLLM Sandbox 0.1.0 启动器。
+- Run DeepSeek V4.1 Flash 1214 with Unsloth’s UD-IQ1_S or UD-IQ1_M GGUF, adaptive DSpark and streamed vision. Plan for 192 GiB of system RAM or use disk offload. Both presets enable disk offload by default. Startup reuses the expert cache and handles long prompts within the configured host memory budget.
+  支持 Unsloth 的 DeepSeek V4.1 Flash 1214 UD-IQ1_S 和 UD-IQ1_M，启用自适应 DSpark 和流式视觉。建议配备 192 GiB 系统内存，或开启磁盘卸载。两个预设均默认开启磁盘卸载，可复用专家缓存，并修复了长提示词可能超出主机内存预算的问题。
+- Chat Completions, Responses and Messages support required and named tool calls, strict JSON Schema validation and streaming tool arguments.
+  Chat Completions、Responses 和 Messages 支持强制调用工具、指定函数、严格 JSON Schema 校验和工具参数增量输出。
+- Configure Hugging Face endpoints, credentials and named recipe sources in Developer settings. Track downloads and per-request token counts and throughput in Tasks. Fix missing model and token statistics for models loaded through the Web UI or `snowllm load`.
+  在开发者设置中配置 Hugging Face 端点、凭据和自定义配方来源。在任务中心查看下载进度、每次请求的 token 数和吞吐量。修复通过 Web UI 或 `snowllm load` 加载模型时漏报模型和 token 统计的问题。
+- Install the preview launcher separately with `python -m pip install snowllm-sandbox`. Run `snowllm-sandbox webui` to detect the GPU and install a compatible Runtime. The launcher and Runtime report updates separately. Use `snowllm-sandbox upgrade` to update the Runtime.
+  运行 `python -m pip install snowllm-sandbox` 单独安装沙箱预览版启动器，再运行 `snowllm-sandbox webui` 自动检测 GPU 并安装兼容的 Runtime。启动器和 Runtime 分别提示更新。使用 `snowllm-sandbox upgrade` 升级 Runtime。
+- The `snowllm pi` command has been removed. Use **Settings → Client configuration templates** in the Web UI.
+  移除 `snowllm pi` 命令。请在 Web UI 的「设置 → 客户端配置模板」中配置 Pi。
+
 ## 0.4.8.dev5 — 2026-12-20
 
 - Install `snowllm-sandbox==0.1.0.dev2` to use the new Sandbox launcher. It checks the Runtime version in isolation, offers to install it when needed and shows the active version and directory at startup. Use `--runtime-version` and `--runtime-dir` to select a different version or location.

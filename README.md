@@ -15,6 +15,7 @@ SnowLLM is fast with:
 
 ## Recent News
 
+- **2026-12-21** — **SnowLLM 0.4.8** adds [custom model recipes](https://snowllm.dev/docs/guides/custom-models) and streaming tool arguments. Try [Sandbox (Preview)](https://snowllm.dev/docs/guides/sandbox) on Linux and Windows.
 - **2026-12-17** — **DeepSeek V4.1 Flash 1214** now supports [Unsloth’s 1-bit GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) with adaptive DSpark and streamed vision. (Plan for 192 GiB of system RAM or enable [disk offload](https://snowllm.dev/docs/disk-offload), preferably with two NVMe SSDs.)
 - **2026-12-04** — **Qwen4-35B-A3B** and **Gemma 4 26B-A4B IT** support image input and adaptive MTP. Qwen4 decodes PG-19 at **64.8 tok/s** with 32K input on Ryzen AI Max+ 395. [Benchmarks](https://snowllm.dev/benchmark/?model=Qwen4-35B-A3B%20UD-Q4_K_M#benchmarks).
 - **2026-11-30** — Choose model weights, a draft model and a vision head in the Web UI.
