@@ -3,12 +3,16 @@
 
 ## 0.4.10 — 2026-12-22
 
-- SnowLLM Sandbox now bundles the matching SnowLLM wheel. Install it in a separate Python environment from native SnowLLM. Run `snowllm webui` to set up the Runtime on first use. Manage it with `snowllm-sandbox install`, `info` and `uninstall`.
-  SnowLLM Sandbox 现在内置同版本的 SnowLLM wheel。请与原生版分开安装在不同的 Python 环境中。首次运行 `snowllm webui` 时自动安装 Runtime。使用 `snowllm-sandbox install`、`info` 和 `uninstall` 管理环境。
-- To upgrade, stop the service and run `python -m pip install -U snowllm-sandbox`. This replaces `snowllm-sandbox upgrade`. On the next launch, the new launcher syncs its managed Runtime in place and reuses unchanged dependencies. Windows installation progress now preserves colors and clears previous lines.
-  升级时先停止服务，再运行 `python -m pip install -U snowllm-sandbox`，原有的 `snowllm-sandbox upgrade` 命令已移除。下次启动时，新版启动器会原地同步自己管理的 Runtime，复用未变化的依赖。修复了 Windows 安装进度条丢失颜色和残留旧行的问题。
-- Improve speculative decoding on Qwen models, including long-context attention on Qwen4 and Qwen3.8 Flash Next. Supported Qwen and Gemma 4 GGUF models can opt into `--mtp-head-shortlist`. This option uses additional memory and may change draft acceptance. It stays off by default.
-  优化 Qwen 模型的推测解码，包括 Qwen4 和 Qwen3.8 Flash Next 的长上下文注意力。支持的 Qwen 和 Gemma 4 GGUF 模型可通过 `--mtp-head-shortlist` 启用草稿候选筛选。该选项会增加显存占用，可能影响草稿接受率，默认关闭。
+- Optimize long-context decoding on Qwen4 and Qwen3.8 Flash Next. Reduce the work needed to verify multiple draft tokens per step on Qwen models.
+  优化 Qwen4 和 Qwen3.8 Flash Next 的长上下文解码，降低 Qwen 模型每步验证多个草稿 token 的开销。
+- Extend `--mtp-head-shortlist` to Q6_K draft heads on supported Qwen GGUF models and the Q8_0 assistant for Gemma 4 26B-A4B. This option is off by default. It uses extra GPU memory and can change draft acceptance. The target model still verifies drafts using the full vocabulary.
+  `--mtp-head-shortlist` 现支持部分 Qwen GGUF 模型的 Q6_K 草稿输出头，以及 Gemma 4 26B-A4B 的 Q8_0 辅助模型。该选项默认关闭，开启后会额外占用显存，可能影响草稿接受率。主模型仍使用完整词表验证草稿。
+- SnowLLM Sandbox now bundles the matching SnowLLM wheel. Install Sandbox and native SnowLLM in separate Python environments. Run `snowllm webui` to set up the Runtime automatically on first use. You can run `snowllm recipes` and `snowllm pull` before installing the Runtime.
+  SnowLLM Sandbox 现在内置同版本的 SnowLLM wheel。请将沙箱版和原生版安装在不同的 Python 环境中。首次运行 `snowllm webui` 时会自动安装 Runtime。安装 Runtime 前也可以用 `snowllm recipes` 查看配方、用 `snowllm pull` 下载模型。
+- **Sandbox upgrade** — Stop the service and run `python -m pip install -U snowllm-sandbox` in the launcher's environment. This replaces `snowllm-sandbox upgrade`. If you’re upgrading from 0.1.0, the first run of `snowllm webui` creates a new Runtime and leaves the old one on disk. Future upgrades reuse the same environment and keep unchanged dependencies such as PyTorch and ROCm.
+  **沙箱升级** — 先停止服务，再在启动器所在的环境中运行 `python -m pip install -U snowllm-sandbox`，原来的 `snowllm-sandbox upgrade` 命令已移除。从 0.1.0 升级后，首次运行 `snowllm webui` 会新建 Runtime，旧环境仍保留在磁盘上。此后可原地升级，复用版本未变的 PyTorch、ROCm 等依赖。
+- Fix Windows Sandbox installation progress bars losing their colors and leaving old lines on screen.
+  修复 Windows 下沙箱安装进度条丢失颜色、刷新后残留旧行的问题。
 
 ## 0.4.9 — 2026-12-21
 
