@@ -1,6 +1,13 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.11 — 2026-12-22
+
+- Fix repeated `!` output on Qwen3.8 Flash Next when automatic memory planning moves weights to host memory during startup. Layers now refresh cached tensor addresses after the move. [#13](https://github.com/SnowLLM/SnowLLM/issues/13)
+  修复 Qwen3.8 Flash Next 启动时自动内存规划将权重移至主机内存后，模型可能连续输出 `!` 的问题。权重迁移完成后，相关层会刷新缓存的张量地址。
+- Keep Qwen3.5 MTP weights separate from main model layer selections and release temporary pinned buffers during weight packing.
+  修复 Qwen3.5 主模型分层迁移时误移 MTP 权重的问题，并在权重打包过程中及时释放临时锁页内存。
+
 ## 0.4.10 — 2026-12-22
 
 - Optimize long-context decoding on Qwen4 and Qwen3.8 Flash Next. Reduce the work needed to verify multiple draft tokens per step on Qwen models.
