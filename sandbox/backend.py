@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
+import sys
 import tempfile
 
 from setuptools import build_meta
@@ -15,6 +17,28 @@ COMMON = (
     'hub/download.py', 'hub/inventory.py', 'hub/model_recipes.py',
     'hub/recipes.py', 'hub/recipe_cli.py',
 )
+
+
+def _bundle_runtime(root, destination, version):
+    destination.mkdir()
+    name = f'snowllm-{version}-py3-none-any.whl'
+    if wheel := os.getenv('SNOWLLM_RUNTIME_WHEEL'):
+        if Path(wheel).name != name:
+            raise ValueError(f'Expected {name}')
+        shutil.copyfile(wheel, destination / name)
+        return
+    with tempfile.TemporaryDirectory() as temp:
+        stage = Path(temp)
+        for folder in ('src/snowllm', 'src/snowllm_common', 'recipes-v3'):
+            shutil.copytree(root / folder, stage / folder, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        for file in ('pyproject.toml', 'MANIFEST.in', 'README.md', 'CHANGELOG.md', 'LICENSE',
+                     'benchmarks/data/pg19_context_bench.txt'):
+            (stage / file).parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(root / file, stage / file)
+        subprocess.run([sys.executable, '-c', 'from setuptools import build_meta; import sys; '
+                        'build_meta.build_wheel(sys.argv[1])', str(destination)], cwd=stage, check=True)
+        if not (destination / name).is_file():
+            raise ValueError(f'Expected {name}')
 
 
 def _build(build, output, settings):
@@ -31,8 +55,9 @@ def _build(build, output, settings):
         source = root.parent / 'src'
         shutil.copytree(source / package.name, package, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         common = source / 'snowllm_common'
-        abi = runpy.run_path(str(common / '_version.py'))['SANDBOX_ABI']
-        (package / '_version.py').write_text(f'SANDBOX_ABI = {abi}\n', encoding='utf-8')
+        shutil.copyfile(common / '_version.py', package / '_version.py')
+        version = runpy.run_path(str(common / '_version.py'))['__version__']
+        _bundle_runtime(root.parent, package / 'bundle', version)
         for name in COMMON:
             (package / name).parent.mkdir(exist_ok=True, parents=True)
             if (package / name).exists():

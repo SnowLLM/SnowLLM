@@ -5,8 +5,8 @@ function managementArgs(managementUrl) {
   return ['--admin-host', address.hostname.replace(/^\[|\]$/g, ''), '--admin-port', address.port || '80'];
 }
 
-export function modelLoadCommand(request, managementUrl, sandbox = false) {
-  const args = [sandbox ? 'snowllm-sandbox' : 'snowllm', 'load', ...managementArgs(managementUrl)];
+export function modelLoadCommand(request, managementUrl) {
+  const args = ['snowllm', 'load', ...managementArgs(managementUrl)];
   if (request.id) args.push(`--id=${request.id}`);
   args.push(`${request.target}:${request.model}`);
   if (request.options.length) args.push('--', ...request.options);

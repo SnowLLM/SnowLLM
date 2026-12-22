@@ -6,7 +6,7 @@ AI 辅助代码审计加快了软件漏洞的发现速度。为减轻漏洞利�
 
 ## 安装与启动 {#install}
 
-使用独立的 Python 3.10–3.14 环境，确保已安装 pip 和 venv。支持的 AMD APU 见 [APU target 列表](../getting-started/installation#choose-your-apu-target)。
+使用独立、可写的 Python 3.10–3.14 环境，确保已安装 pip 和 venv。原生版和沙箱版都提供 `snowllm` 命令，请分别安装在不同环境中。支持的 AMD APU 见 [APU target 列表](../getting-started/installation#choose-your-apu-target)。
 
 - **Linux x86_64** 需要安装 Bubblewrap（`bwrap`），并允许普通用户创建用户命名空间。
 - **Windows 11 x64** 推荐开启[长路径支持](./windows-pagefile#long-paths)。首次启动时，启动器需要为 AppContainer 沙箱设置 Runtime 目录的读取和执行权限，因此启动较慢。后续启动会复用这些权限。
@@ -15,40 +15,28 @@ AI 辅助代码审计加快了软件漏洞的发现速度。为减轻漏洞利�
 
 ```sh
 python -m pip install snowllm-sandbox
-snowllm-sandbox webui
+snowllm webui
 ```
 
-首次启动时，终端会显示待安装的 Runtime 版本、GPU target 和安装目录。输入 `y` 确认，安装完成后会继续启动。
+启动器内置同版本的 SnowLLM wheel。首次启动 Web UI 时，启动器自动检测 GPU、安装 Runtime 及其依赖，校验通过后继续启动。首次安装可能需要下载数 GiB 文件。`snowllm recipes`、`snowllm pull` 和 `snowllm status` 等命令无需初始化 Runtime。
 
-::: tip 确认启动器版本
-运行 `snowllm-sandbox` 可查看支持的命令、Sandbox ABI 和当前 Runtime。本文的版本选择与卸载命令适用于帮助中列出 `uninstall` 的启动器。旧版本的命令以 `snowllm-sandbox --help` 为准。
-:::
+无人值守部署可先执行 `snowllm-sandbox install`。如果未检测到受支持的 GPU，或检测到了多个 target，可以手动指定。例如，Radeon 780M 使用 `snowllm-sandbox install --target gfx1103`。
 
-无人值守安装可先运行 `snowllm-sandbox install`。如果未检测到受支持的 GPU，或检测到多个 target，可手动指定。例如，Radeon 780M 使用 `snowllm-sandbox install --target gfx1103`。
+## 升级与维护 {#runtime}
 
-## 升级与切换 Runtime {#runtime}
-
-安装和升级时，启动器优先选择兼容的最新稳定版。升级或切换版本后，下次启动时生效。
+先停止正在运行的服务，然后在原 Python 环境中执行 `python -m pip install -U snowllm-sandbox`。下次执行需要 Runtime 的命令时，启动器会原地同步版本，复用 PyTorch、ROCm 等未变化的依赖。也可以运行 `snowllm-sandbox install` 立即同步。
 
 | 操作 | 命令 |
 | --- | --- |
-| 升级 Runtime | `snowllm-sandbox upgrade` |
-| 安装或切换版本（含回退） | `snowllm-sandbox install --runtime-version VERSION` |
-| 仅本次启动使用指定版本 | `snowllm-sandbox webui --runtime-version VERSION` |
-| 重装当前版本 | `snowllm-sandbox install --force` |
+| 查看状态、版本、目录和磁盘占用 | `snowllm-sandbox info` 或 `snowllm-sandbox` |
+| 安装指定版本 | `python -m pip install snowllm-sandbox==VERSION` |
+| 安装中断或 Python ABI 变化后重建 | `snowllm-sandbox install --force` |
 
-将 `VERSION` 替换为完整版本号。重装前请先停止使用该版本的服务。
+将 `VERSION` 替换为内置 Runtime 的发行版本号。需要同时使用多个版本时，为每个版本创建独立的 Python 环境。原地升级不保留回滚副本。启动器会拒绝修改正在使用的 Runtime。
 
-### 卸载 Runtime {#uninstall}
+### 卸载 {#uninstall}
 
-| 操作 | 命令 |
-| --- | --- |
-| 卸载当前版本 | `snowllm-sandbox uninstall` |
-| 卸载指定版本 | `snowllm-sandbox uninstall --runtime-version VERSION` |
-
-请先停止使用该版本的服务。**确认后会删除所示版本目录中的全部文件**。直接按回车可取消，非交互环境需显式传入 `--yes`。
-
-启动器、其他 Runtime、模型目录、Web UI 设置、本地配方和 pip 缓存都会保留。卸载当前版本后，默认选择会清空。可用 `install --runtime-version VERSION` 选择另一个已安装的版本。
+执行 `snowllm-sandbox uninstall`，核对路径后确认删除当前环境的 Runtime。非交互环境可加 `--yes`。模型、设置、本地配方和下载缓存都会保留。如果还要卸载启动器，**先删除 Runtime**，再执行 `python -m pip uninstall snowllm-sandbox`。单独运行 pip 卸载会保留 Runtime 文件。
 
 ## 模型目录与配置 {#storage}
 
@@ -58,11 +46,11 @@ Sandbox 与原版 Web UI 默认共用主机配置和模型目录。下载写入�
 | --- | --- | --- |
 | 主机配置 | `~/.config/snowllm/config.json` | `%APPDATA%\SnowLLM\config.json` |
 | 模型目录 | `~/models` | `%USERPROFILE%\models` |
-| Runtime 管理目录 | `~/.local/share/snowllm/sandbox` | `%LOCALAPPDATA%\SnowLLM\sandbox` |
+| Web UI 数据与 pip 缓存 | `~/.local/share/snowllm/sandbox` | `%LOCALAPPDATA%\SnowLLM\sandbox` |
 
-管理目录下的 `webui/` 保存沙箱内的设置、日志和资源历史，`webui/recipes/` 保存本地配方。同一管理目录中的各版本共用这些数据。原版 Web UI 有独立的本地配方目录。
+Runtime 默认位于启动器所在 Python 环境的 `site-packages/.snowllm/venv`。表中的数据目录保存 `pip-cache/`、Web UI 设置、日志、资源历史和 `webui/recipes/` 中的本地配方。如果用 `SNOWLLM_RUNTIME` 指定自行管理的环境，其中的 SnowLLM 版本必须与 Sandbox 版本完全一致。Sandbox 不会更新该环境。
 
-要更换管理目录，设置 `SNOWLLM_SANDBOX_HOME`，或在安装和启动命令中都传入 `--runtime-dir DIR`。更多设置见[配置参考](../reference/configuration)。
+要同时更换 Runtime 和数据目录，设置 `SNOWLLM_SANDBOX_HOME`，或在安装、启动与维护命令中都传入 `--runtime-dir DIR`。更多设置见[配置参考](../reference/configuration)。
 
 ## 隔离范围 {#isolation}
 

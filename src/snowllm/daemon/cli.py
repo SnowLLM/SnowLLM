@@ -62,14 +62,7 @@ def parser(*, startup_defaults=None):
         action.add_argument("--admin-port", "--port", dest="admin_port", type=int, default=argparse.SUPPRESS,
                             help="management port (--port is a compatibility alias)")
         management_client_arguments(action, nested=True)
-        if name == "config":
-            storage = action.add_mutually_exclusive_group()
-            storage.add_argument("--models-dir")
-            storage.add_argument("--models-dirs", nargs="+", metavar="DIR")
-            action.add_argument("--recipes-url", help="catalogue URL or local JSON file; empty resets the default")
-            action.add_argument("--library-path", help="development kernel library file; empty uses bundled kernels")
-        else:
-            arguments(action, name)
+        arguments(action, name)
     for name in ("status", "load", "unload", "default"):
         action = commands.add_parser(name)
         action.add_argument("--admin-port", "--port", dest="admin_port", type=int, default=8001,
@@ -205,14 +198,7 @@ def main(argv):
     if a.command == "webui" and (a.enable_api_auth is not None or a.enable_webui_auth is not None):
         p.error("authentication switches apply only to Web UI startup")
     admin_key = read_key(p, a.admin_api_key_file, admin=True)
-    if action == "config":
-        method, endpoint, params = "PUT", "config", None
-        fields = ("models_dir", "models_dirs", "recipes_url", "library_path")
-        payload = {key: getattr(a, key) for key in fields if getattr(a, key) is not None}
-        if not payload:
-            p.error("config requires --models-dir, --models-dirs, --recipes-url, or --library-path")
-    else:
-        method, endpoint, payload, params = management_request(p, action, a, [*options, *trailing])
+    method, endpoint, payload, params = management_request(p, action, a, [*options, *trailing])
     try:
         with httpx.Client(timeout=10, trust_env=False, headers=bearer_headers(admin_key)) as client:
             response = client.request(method, f"{a.admin_url or local_admin_url}/daemon/{endpoint}",

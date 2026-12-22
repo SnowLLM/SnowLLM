@@ -24,10 +24,7 @@ from dataclasses import dataclass
 from ..common import LAUNCHER, SnowLLMError
 from ..model_files import linked, read_json
 from ..settings import atomic_write
-if LAUNCHER:
-    from .. import __version__
-else:
-    from .._version import __version__
+from .._version import __version__
 
 CHUNK_BYTES = 32 << 20
 BLOCK_BYTES = 1 << 20

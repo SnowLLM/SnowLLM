@@ -131,4 +131,4 @@ snowllm webui config --library-path ""
 服务启动后会在后台检查一次更新。设置 `SNOWLLM_NO_UPDATE_CHECK=1` 可关闭启动时的检查。
 
 - 常规安装通过当前 Python 环境的 pip 查询版本和更新说明，沿用其源、镜像、代理和认证配置。
-- [沙箱启动器](../guides/sandbox)从 PyPI 检查自身版本，从 SnowLLM 版本索引检查兼容的 Runtime。终端和 Web UI 仅提示新版本和升级命令，不会自动安装。由 `SNOWLLM_RUNTIME` 指定的外部环境需自行维护。
+- [沙箱启动器](../guides/sandbox)从 PyPI 检查自身更新。通过 pip 升级启动器后，下次启动会将受管理的 Runtime 同步到内置版本。关闭更新提示不会关闭版本同步。如果设置了 `SNOWLLM_RUNTIME`，请自行将外部环境中的 SnowLLM 更新至与 Sandbox 完全相同的版本。

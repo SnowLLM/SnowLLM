@@ -144,4 +144,4 @@ Changes apply to future loads and downloads. Files are not moved; a library chan
 Services check for updates once in the background after startup. Set `SNOWLLM_NO_UPDATE_CHECK=1` to disable startup checks.
 
 - Native installations use pip in the current Python environment for version checks and release notes, following its index, mirror, proxy and authentication settings.
-- The [Sandbox launcher](../guides/sandbox) checks PyPI for launcher updates and the SnowLLM version index for compatible Runtimes. The terminal and Web UI show available versions and upgrade commands. Nothing is installed automatically. You maintain external environments selected with `SNOWLLM_RUNTIME` yourself.
+- The [Sandbox launcher](../guides/sandbox) checks PyPI for launcher updates. Upgrade the launcher with pip. The next launch synchronizes the managed Runtime to the bundled version, even when update notifications are off. If you set `SNOWLLM_RUNTIME`, keep SnowLLM in that environment at the exact Sandbox version.

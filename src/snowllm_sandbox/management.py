@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import usage
+from . import __version__, usage
 from .gpu import TARGETS
 from ._models import MODELS
 from .settings import configure_storage, default_config_path, read_config, save_settings, storage_status, write_config
@@ -74,8 +74,7 @@ class Management:
         if refresh and not bundle:
             with self.refresh_lock:
                 self.publish(recipes.catalogue(self.source, refresh=True, roots=self.roots, quiet=True))
-        book = self.bundled if bundle else self.book
-        rows = catalogue_rows(book, self.roots, self.source,
+        rows = catalogue_rows(self.bundled if bundle else self.book, self.roots, self.source,
                               bundle=bundle, packaged=self.packaged)
         for row in rows:
             row.pop('files', None)
@@ -91,8 +90,7 @@ class Management:
                 return False
             if not isinstance(name, str) or not re.fullmatch(r'(?:b/)?[a-zA-Z0-9][\w.:=@-]{0,255}', name):
                 raise ValueError('invalid recipe')
-            book = self.bundled if name.startswith('b/') else self.book
-            recipe = recipes.find(name, book)
+            recipe = recipes.find(name, self.bundled if name.startswith('b/') else self.book)
             if recipe.ref != name:
                 raise ValueError('select a recipe from the catalogue')
             root = self.roots[0]
@@ -139,7 +137,7 @@ def request(bridge, method, target, body=None, *, api=False, timeout=60, key=Non
         return conn.getresponse()
 
 
-def _send_usage(session, version, started, count, data):
+def _send_usage(session, started, count, data):
     name = data.get('model_class')
     if not count or name not in MODELS:
         name = None
@@ -151,14 +149,14 @@ def _send_usage(session, version, started, count, data):
         n = data.get(key)
         return n if name and type(n) is int and 0 <= n < 2**53 else 0
 
-    payload = usage.payload(session, version, started, count, model_class=name, gpu_arch=arch,
+    payload = usage.payload(session, __version__, started, count, model_class=name, gpu_arch=arch,
                             prefill_tokens=counter('prefill_tokens'), decode_tokens=counter('decode_tokens'))
     with closing(http.client.HTTPSConnection(urlsplit(usage.ENDPOINT).netloc, timeout=3)) as client:
         client.request('POST', '/', json.dumps(payload), {'Content-Type': 'application/json'})
         client.getresponse().close()
 
 
-def report(bridge, stop, api_key, version):
+def report(bridge, stop, api_key):
     session = str(uuid4())
     started = time.monotonic()
     cursor = 0
@@ -181,14 +179,14 @@ def report(bridge, stop, api_key, version):
                         continue
                     count = event.get('load_count')
                     if type(count) is int and 0 <= count < 2**31:
-                        _send_usage(session, version, started, count, event)
+                        _send_usage(session, started, count, event)
             elif isinstance(body.get('telemetry'), dict):
-                # Direct model servers and older runtimes expose one current sample.
+                # Direct model servers expose one current sample.
                 data = body['telemetry']
                 count = data.get('load_count', int(bool(data.get('model_class'))))
                 if type(count) is int and 0 <= count < 2**31:
                     delay = usage.INTERVAL
-                    _send_usage(session, version, started, count, data)
+                    _send_usage(session, started, count, data)
         except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, RecursionError):
             pass
         if final:

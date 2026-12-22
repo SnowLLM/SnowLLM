@@ -9,22 +9,13 @@ from .common import SnowLLMError
 from .hub import recipes
 from .model_files import MAX_JSON_BYTES, read_metadata
 
-_WORKER = """
-import importlib.util as util, sys
-spec = util.spec_from_file_location('snowllm_sandbox', sys.argv[1])
-package = sys.modules[spec.name] = util.module_from_spec(spec)
-spec.loader.exec_module(package)
-from snowllm_sandbox.metadata import worker
-worker()
-"""
-
 
 def _parse(options, documents):
     # Load the package directly so Windows need not grant access to its parent directory.
     root = Path(__file__).resolve().parent
     check = runtime.access_check()
     check(root)
-    args = ['-B', '-S', '-c', _WORKER, str(root / '__init__.py')]
+    args = ['-B', '-S', str(root / 'bootstrap.py'), 'metadata']
     with runtime.launch(root, args, check_access=check, launcher=True, pipes=True, probe=True) as process:
         with process.stdin as stream:
             stream.write(json.dumps(options).encode() + b'\n')
@@ -73,10 +64,8 @@ def worker():
         documents.append(stream.read(int.from_bytes(size, 'big')))
     try:
         if 'pre' in options:
-            from .releases import select, select_launcher
-            if options.get('launcher'):
-                select = select_launcher
-            result = [select(documents[0], options['pre'])]
+            from .releases import select_launcher
+            result = [select_launcher(documents[0], options['pre'])]
         elif 'official' in options:
             url = recipes.CATALOGUE_URL if options['official'] else 'custom catalogue'
             raw = recipes._as_catalogue(json.loads(documents[0]))

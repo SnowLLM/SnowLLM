@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import subprocess
@@ -138,22 +139,32 @@ serve('--admin-port')
 """
 
 
-FIXTURE_VERSION = '0.9.1.dev12'
+FIXTURE_VERSION = runpy.run_path(str(ROOT / 'src/snowllm_common/_version.py'))['__version__']
 
 
-def fixture(folder, code=RUNTIME, version=FIXTURE_VERSION, abi=None):
-    from snowllm_sandbox._version import SANDBOX_ABI
-    abi = SANDBOX_ABI if abi is None else abi
+def fixture(folder, code=RUNTIME, version=FIXTURE_VERSION, requirements=()):
     info = f'snowllm-{version}.dist-info/'
     files = {'snowllm/__init__.py': '', 'snowllm/cli.py': code,
-             'snowllm/_version.py': f'SANDBOX_ABI = {abi}\n',
              'snowllm/daemon/listeners.py': (ROOT / 'src/snowllm/daemon/listeners.py').read_bytes(),
              info + 'METADATA': f'Metadata-Version: 2.1\nName: snowllm\nVersion: {version}\n',
              info + 'WHEEL': 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n'}
+    files[info + 'METADATA'] += ''.join(f'Requires-Dist: {req}\n' for req in requirements)
     files[info + 'RECORD'] = ''.join(name + ',,\n' for name in [*files, info + 'RECORD'])
     with zipfile.ZipFile(folder / f'snowllm-{version}-py3-none-any.whl', 'w') as wheel:
         for name, value in files.items():
             wheel.writestr(name, value)
+
+
+def dependency(folder, name, version):
+    dist = name.replace('-', '_')
+    info = f'{dist}-{version}.dist-info/'
+    files = {f'{dist}/keep': 'original',
+             info + 'METADATA': f'Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n',
+             info + 'WHEEL': 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n'}
+    files[info + 'RECORD'] = ''.join(name + ',,\n' for name in [*files, info + 'RECORD'])
+    with zipfile.ZipFile(folder / f'{dist}-{version}-py3-none-any.whl', 'w') as wheel:
+        for path, data in files.items():
+            wheel.writestr(path, data)
 
 
 def port():
@@ -182,6 +193,7 @@ class Sandbox(unittest.TestCase):
         folder = base / 'launcher' / ('Scripts' if os.name == 'nt' else 'bin')
         subprocess.run([folder / 'python', '-m', 'pip', 'install', '--no-index', cls.wheel],
                        cwd=base, check=True, stdout=subprocess.DEVNULL)
+        cls.proxy = folder / ('snowllm.exe' if os.name == 'nt' else 'snowllm')
         cls.exe = folder / ('snowllm-sandbox.exe' if os.name == 'nt' else 'snowllm-sandbox')
         cls.env = dict(os.environ, SNOWLLM_CONFIG=str(base / 'config.json'), SNOWLLM_MODELS=str(base / 'models'),
                        SNOWLLM_SANDBOX_HOME=str(base / 'state'), SNOWLLM_NO_USAGE_STATS='1', SNOWLLM_NO_UPDATE_CHECK='1',
@@ -190,8 +202,8 @@ class Sandbox(unittest.TestCase):
                     'SNOWLLM_SANDBOX_MEMORY_MIB'):
             cls.env.pop(key, None)
 
-    def cli(self, *args, code=0, env=None):
-        result = subprocess.run([self.exe, *args], cwd=self.base, env=env or self.env,
+    def cli(self, *args, code=0, env=None, proxy=False):
+        result = subprocess.run([self.proxy if proxy else self.exe, *args], cwd=self.base, env=env or self.env,
                                 capture_output=True, text=True, timeout=90)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout
@@ -216,9 +228,6 @@ class Sandbox(unittest.TestCase):
             common = ROOT / 'src/snowllm_common'
             for path in common.rglob('*.py'):
                 name = path.relative_to(common).as_posix()
-                if name == '_version.py':
-                    self.assertRegex(wheel.read('snowllm_sandbox/_version.py').decode(), r'^SANDBOX_ABI = [1-9][0-9]*\s*$')
-                    continue
                 self.assertEqual(wheel.read(f'snowllm_sandbox/{name}'), path.read_bytes(), name)
             self.assertFalse(any(name.startswith('snowllm_common/') for name in wheel.namelist()))
         from snowllm_sandbox import __version__
@@ -226,7 +235,13 @@ class Sandbox(unittest.TestCase):
         from importlib.metadata import version
         self.assertEqual(self.cli('--version').strip(), f'snowllm-sandbox {__version__}')
         self.assertEqual(__version__, version('snowllm-sandbox'))
-        self.assertIn(f'Sandbox ABI {runtime.SANDBOX_ABI}', self.cli('--help'))
+        with zipfile.ZipFile(runtime.bundled_wheel()) as inner:
+            self.assertIn(f'snowllm-{__version__}.dist-info/METADATA', inner.namelist())
+            self.assertEqual(inner.read('snowllm/_version.py'), (common / '_version.py').read_bytes())
+        self.assertEqual(self.cli('--version', proxy=True).strip(), f'snowllm {__version__}')
+        self.assertIn('snowllm webui', self.cli(proxy=True))
+        self.assertTrue(json.loads(self.cli('recipes', '--bundle', '--json', proxy=True)))
+        self.assertIn(f'Bundled SnowLLM {__version__}', self.cli('--help'))
         self.assertTrue(json.loads(self.cli('recipes', '--bundle', '--json')))
         self.cli('webui', '--help')
         from unittest.mock import Mock, patch
@@ -246,7 +261,7 @@ class Sandbox(unittest.TestCase):
             health.return_value.__enter__.return_value.read.return_value = json.dumps({
                 'telemetry': {'model_class': 'private', 'gpu_arch': 'gfx1151', 'decode_tokens': 8,
                               'prefill_tokens': -5, 'prompt': 'private', 'load_count': 4}})
-            management.report(Mock(), stop, 'test-key', FIXTURE_VERSION)
+            management.report(Mock(), stop, 'test-key')
             self.assertEqual([call.kwargs['key'] for call in health.call_args_list], ['test-key'] * 2)
             https.assert_called_with('status.snowllm.dev', timeout=3)
             body = https.return_value.request.call_args.args[2]
@@ -270,7 +285,7 @@ class Sandbox(unittest.TestCase):
             reply = health.return_value.__enter__.return_value
             reply.read.side_effect = [TimeoutError(), json.dumps({'events': events}),
                                       json.dumps({'events': events}), json.dumps({'events': [sample]})]
-            management.report(Mock(), stop, 'test-key', FIXTURE_VERSION)
+            management.report(Mock(), stop, 'test-key')
             self.assertEqual(health.call_args.args[2], '/health?telemetry=true&after=2&final=1')
             payloads = [json.loads(call.args[2]) for call in https.return_value.request.call_args_list]
             self.assertEqual([row['load_count'] for row in payloads], [0, 1, 1])
@@ -279,7 +294,7 @@ class Sandbox(unittest.TestCase):
             for key in ('model_class', 'gpu_arch', 'prefill_tokens', 'decode_tokens'):
                 self.assertEqual(payloads[-1][key], sample[key])
         with patch.object(management.usage, 'enabled', return_value=False), patch.object(management, 'request') as health:
-            management.report(Mock(), stop, None, FIXTURE_VERSION)
+            management.report(Mock(), stop, None)
             health.assert_not_called()
 
     def test_model_files(self):
@@ -675,14 +690,16 @@ class Sandbox(unittest.TestCase):
     def test_launcher_status(self):
         env = dict(self.env, SNOWLLM_SANDBOX_HOME=str(self.base / 'no-runtime'))
         help_text = self.cli('--help', env=env)
-        self.assertIn('snowllm-sandbox install | upgrade | uninstall', help_text)
+        self.assertIn('snowllm-sandbox install | uninstall | info', help_text)
         self.assertNotIn('not installed', help_text)
         result = self.cli(env=env)
-        self.assertTrue(result.startswith(help_text))
+        self.assertEqual(result, self.cli("info", env=env))
         self.assertIn('Runtime is not installed. Run snowllm-sandbox install', result)
         self.assertFalse(Path(env['SNOWLLM_SANDBOX_HOME']).exists())
         external = dict(env, SNOWLLM_RUNTIME=str(self.base / 'missing'))
-        self.assertIn('Check SNOWLLM_RUNTIME', self.cli(env=external))
+        self.cli('info', env=external, code=1)
+        self.cli('upgrade', code=1)
+        self.cli('install', '--runtime-version', '0.4.9', code=2)
 
     def test_gpu_targets(self):
         from snowllm_sandbox import gpu
@@ -714,18 +731,24 @@ class Sandbox(unittest.TestCase):
             devices.return_value.append(r'PCI\VEN_1002&DEV_1586&REV_00')
             with self.assertRaisesRegex(RuntimeError, 'gfx1103, gfx1151.*upgrade --target'):
                 gpu.detect_target('snowllm-sandbox upgrade')
-        with patch.dict(os.environ, self.env, clear=True), patch.object(runtime, 'provision') as provision, \
-             patch.object(runtime.releases, 'latest', return_value='0.9.1') as latest, \
-             patch.object(runtime, 'detect_target', return_value='gfx1150') as detect:
-            runtime.install([])
-            self.assertEqual(provision.call_args.args[2], 'gfx1150')
-            runtime.install([], 'upgrade')
-            self.assertEqual(provision.call_args.args[2], 'gfx1150')
-            runtime.install(['--target', 'gfx1152'])
-            self.assertEqual(provision.call_args.args[2], 'gfx1152')
-            runtime.install(['--wheelhouse', 'wheels', '--runtime-version', '0.4.7'])
-            self.assertEqual(latest.call_count, 3)
-            self.assertEqual(detect.call_count, 2)
+        with patch.dict(os.environ, self.env, clear=True), \
+             patch.object(runtime, 'detect_target', return_value='gfx1150') as detect, \
+             patch.object(runtime, 'create_environment', side_effect=KeyboardInterrupt):
+            wheels = self.base / 'target-wheels'
+            wheels.mkdir()
+            fixture(wheels)
+            for i, (flags, want) in enumerate([([], 'gfx1150'), (['--target', 'gfx1152'], 'gfx1152'),
+                                               (['--wheelhouse', str(wheels)], None)]):
+                env = runtime.Environment(self.base / f'target-{i}')
+                args = ['--runtime-dir', str(env.base)]
+                with self.assertRaises(KeyboardInterrupt):
+                    runtime.manage('install', args + flags)
+                self.assertEqual(env.read()['target'], want)
+                if want:
+                    with self.assertRaises(KeyboardInterrupt):
+                        runtime.manage('install', args + ['--force'])
+                    self.assertEqual(env.read()['target'], want)
+            detect.assert_called_once()
 
     @unittest.skipUnless(os.name == 'nt' or shutil.which('bwrap'), 'requires Bubblewrap or Windows')
     def test_update_notices(self):
@@ -733,210 +756,86 @@ class Sandbox(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from snowllm_sandbox import releases
-        index = {str(releases.SANDBOX_ABI): {'stable': ['0.4.9'], 'dev': ['0.4.10.dev1']},
-                 '999': {'stable': ['9.0.0']}}
         files = {v: [dict(filename=f'snowllm_sandbox-{v}-py3-none-any.whl', yanked=v == '0.1.2')]
-                 for v in ['0.1.1', '0.1.2', '0.1.3.dev1', 'bad version']}
-        def fetch(url, headers, **kwargs):
-            self.assertEqual(headers, {})
-            return io.BytesIO(json.dumps({releases.INDEX: index, releases.PYPI: {'releases': files}}[url]).encode())
+                 for v in ['0.1.1', '0.1.2', '0.1.3.dev1']}
+        data = json.dumps({'releases': files}).encode()
         with patch.dict(os.environ, self.env, clear=True), patch.object(releases, '__version__', '0.1.0'), \
-                patch.object(releases, 'open_http', fetch):
+             patch.object(releases, 'open_http', return_value=io.BytesIO(data)) as fetch:
             manager = SimpleNamespace(update=None)
-            releases.check_updates(manager, '0.4.8', Path('test dir'))
-            runtime, launcher = manager.update['releases']
-            self.assertEqual(runtime['version'], '0.4.9')
-            self.assertIn('upgrade --runtime-dir', runtime['command'])
+            releases.check_updates(manager)
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[0], releases.PYPI)
+            launcher, = manager.update['releases']
             self.assertEqual(launcher['version'], '0.1.1')
             self.assertIn('snowllm-sandbox==0.1.1', launcher['command'])
-            manager.update = None
-            index.clear()
-            releases.check_updates(manager, '0.4.8', None)
-            self.assertEqual(manager.update['releases'], [launcher])
-            manager.update = None
-            os.environ['SNOWLLM_RUNTIME'] = 'external'
-            files.clear()
-            releases.check_updates(manager, '0.4.8', None)
-            self.assertIsNone(manager.update)
-
-    def test_runtime_index(self):
-        from unittest.mock import patch
-        from snowllm_sandbox import releases
-        abi = str(releases.SANDBOX_ABI)
-        table = {abi: {'stable': ['0.4.10.post1', '0.4.9', '0.4.10.post2', '0.4.10'],
-                       'dev': ['0.4.11.dev9', '0.4.11.dev10']},
-                 '999': {'stable': ['9.0.0']}}
-        self.assertEqual(releases.select(json.dumps(table), False), '0.4.10.post2')
-        self.assertEqual(releases.select(json.dumps(table), True), '0.4.11.dev10')
-        table[abi]['stable'] = ['0.4.11']
-        self.assertEqual(releases.select(json.dumps(table), True), '0.4.11')
-        for index in ({}, [], {abi: '0.4.7'}, {abi: {'stable': '0.4.7'}},
-                      {abi: {'stable': ['0.4.7.dev1']}}, {abi: {'dev': ['0.4.7']}},
-                      {abi: {'stable': [True]}}, {abi: {'stable': ['../bad']}}):
-            with self.assertRaises(ValueError):
-                releases.select(json.dumps(index), True)
-        with patch.object(releases, '__version__', '0.1.0'), self.assertRaisesRegex(ValueError, '--pre'):
-            releases.select(json.dumps({abi: {'dev': ['0.4.8.dev1']}}), False)
-        with patch.object(releases, '__version__', '0.1.0.dev3'):
-            self.assertEqual(releases.select(json.dumps({abi: {'dev': ['0.4.8.dev1']}}), False), '0.4.8.dev1')
-
-    @unittest.skipUnless(os.name == 'nt' or shutil.which('bwrap'), 'requires Bubblewrap or Windows')
-    def test_index_install(self):
-        import io
-        from unittest.mock import patch
-        from snowllm_sandbox import releases, runtime
-        from snowllm_sandbox.managed import active_version
-        base = self.base / 'index-install'
-        options = ['--target', 'gfx1103', '--runtime-dir', str(base)]
-        group = {'stable': ['0.4.9', '0.4.10'], 'dev': ['0.4.11.dev1']}
-        data = json.dumps({str(releases.SANDBOX_ABI): group, '999': {'stable': ['9.0.0']}}).encode()
-
-        def download(root, directory, cache, target, version, check):
-            fixture(directory, version=version, abi=999 if version == '0.4.12' else None)
-            return directory
-
-        with patch.dict(os.environ, self.env, clear=True), patch.object(runtime, 'download', download), \
-             patch.object(releases, 'open_http', side_effect=lambda *a, **kw: io.BytesIO(data)) as fetch:
-            runtime.install(options)
-            self.assertEqual(active_version(base), '0.4.10')
-            runtime.install([*options, '--pre'], 'upgrade')
-            self.assertEqual(active_version(base), '0.4.11.dev1')
-            self.assertEqual(self.cli('--runtime-dir', base, '--', '--version').strip(), 'snowllm 0.4.11.dev1')
-            self.assertEqual(self.cli('--runtime-dir', base, '--runtime-version', '0.4.10', '--', '--version').strip(),
-                             'snowllm 0.4.10')
-            self.assertEqual(active_version(base), '0.4.11.dev1')
-            with self.assertRaisesRegex(RuntimeError, 'downgrade'):
-                runtime.install(options, 'upgrade')
-            self.assertEqual(fetch.call_count, 3)
-            fetch.side_effect = AssertionError('unexpected network request')
-            with self.assertRaisesRegex(RuntimeError, 'Sandbox ABI 999'):
-                runtime.install([*options, '--runtime-version', '0.4.12'])
-            self.assertFalse((base / '0.4.12').exists())
-            self.assertEqual(active_version(base), '0.4.11.dev1')
-            runtime.install([*options, '--runtime-version', '0.4.10'])
-            self.assertEqual(active_version(base), '0.4.10')
-            runtime.uninstall(['--runtime-dir', str(base), '--runtime-version', '0.4.11.dev1', '--yes'])
-            self.assertFalse((base / '0.4.11.dev1').exists())
-            self.assertEqual(active_version(base), '0.4.10')
-            (base / '.runtimes/active').write_text('../bad')
-            with self.assertRaisesRegex(RuntimeError, 'Invalid active'):
-                active_version(base)
 
     def test_uninstall(self):
         from unittest.mock import patch
-        from snowllm_sandbox.managed import Environment, active_version
+        from snowllm_sandbox.managed import Environment
         base = self.base / 'remove runtime'
-        base.mkdir()
-        old, current = (Environment(base, version) for version in ('0.4.9', '0.4.10'))
         env = dict(self.env, SNOWLLM_SANDBOX_HOME=str(base))
-        for item in old, current:
-            with item.install('gfx1103', None):
-                (item.root / 'wheel').touch()
+        item = Environment(base)
+        with item.using(exclusive=True):
+            item.root.mkdir()
+            item.write(dict(target='gfx1103', version=FIXTURE_VERSION), 'ready')
         for name in ('pip-cache', 'webui', 'models'):
             (base / name).mkdir()
             (base / name / 'keep').touch()
-        env['SNOWLLM_MODELS'] = str(base / 'models')
         self.cli('uninstall', '--help', env=env)
         with patch.object(sys, 'stdin') as stdin:
             stdin.readline.return_value = '\n'
-            current.uninstall()
-        result = subprocess.run([self.exe, 'uninstall'], env=env, input='yes\n', capture_output=True, text=True)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('--yes', result.stderr)
-        self.cli('uninstall', '-y', code=2, env=dict(env, SNOWLLM_RUNTIME=str(current.root)))
-        self.cli('uninstall', '-y', code=1, env=dict(env, SNOWLLM_MODELS=str(current.root / 'models')))
-        self.cli('uninstall', '--runtime-version', '../webui', '--yes', code=2, env=env)
-        with current.using():
+            item.uninstall(lambda path: None)
+        self.cli('uninstall', code=1, env=env)
+        self.cli('uninstall', '-y', code=2, env=dict(env, SNOWLLM_RUNTIME=str(item.root)))
+        self.cli('uninstall', '-y', code=1, env=dict(env, SNOWLLM_MODELS=str(item.root / 'models')))
+        with item.using():
             self.cli('uninstall', '--yes', code=1, env=env)
-            self.cli('uninstall', '--runtime-dir', base, '--runtime-version', old.version, '-y')
-        self.assertFalse(old.root.exists() or old.record.exists())
-        self.assertEqual(active_version(base), current.version)
-        self.assertTrue((current.root / 'wheel').is_file())
         self.cli('uninstall', '--yes', env=env)
-        self.assertFalse(current.root.exists() or current.record.exists())
-        self.assertIsNone(active_version(base))
-        self.assertIn('No active Runtime', self.cli('uninstall', '--yes', env=env))
+        self.assertFalse(item.root.exists() or item.record.exists())
+        self.assertIn('not installed', self.cli('uninstall', '--yes', env=env))
         for name in ('pip-cache', 'webui', 'models'):
             self.assertTrue((base / name / 'keep').is_file())
 
     def test_uninstall_refuses_unmanaged_and_linked_paths(self):
         from snowllm_sandbox.managed import Environment
-        base = self.base / 'uninstall-unmanaged'
-        item = Environment(base, '1.2.3')
-        item.state.mkdir(parents=True)
-        item.root.mkdir()
+        item = Environment(self.base / 'unmanaged')
+        item.root.mkdir(parents=True)
         (item.root / 'keep').touch()
         with self.assertRaisesRegex(RuntimeError, 'unmanaged'):
-            item.uninstall(yes=True)
-        self.assertTrue((item.root / 'keep').exists())
-        item.root.rename(item.backup)
-        with self.assertRaisesRegex(RuntimeError, 'Backup'):
-            item.uninstall(yes=True)
-        target = item.root.with_name('saved')
-        item.backup.rename(target)
+            item.uninstall(lambda path: None, yes=True)
+        target = item.base / 'saved'
+        item.root.rename(target)
         try:
             item.root.symlink_to(target, target_is_directory=True)
         except OSError:
             return
         with self.assertRaisesRegex(RuntimeError, 'linked'):
-            item.uninstall(yes=True)
+            item.uninstall(lambda path: None, yes=True)
         self.assertTrue((target / 'keep').exists())
 
-    def test_runtime_prompt(self):
+    def test_auto_install(self):
         from contextlib import ExitStack
         from unittest.mock import Mock, patch
         from snowllm_sandbox import runtime
-        base = self.base / 'prompt state'
-        selection = runtime.options().parse_args(['--runtime-version', '0.4.7', '--runtime-dir', str(base)])
-        check = Mock()
-        with ExitStack() as leases, patch.object(runtime, 'detect_target', return_value='gfx1103') as detect, \
-             patch.object(runtime, 'provision') as install, \
-             patch.object(sys, 'stdin') as stdin, patch.object(sys, 'stderr') as stderr:
-            stdin.isatty.return_value = stderr.isatty.return_value = True
-            for answer in ('\n', 'no\n', ''):
-                stdin.readline.return_value = answer
-                with self.assertRaisesRegex(RuntimeError, 'snowllm-sandbox install'):
-                    runtime.ensure(check, selection, leases)
-            install.assert_not_called()
-            self.assertFalse(base.exists())
-            stdin.readline.return_value = 'y\n'
-            base.mkdir()
-            (base / 'active').write_text('0.4.7-abcdef')
-            (base / '0.4.7-abcdef').mkdir()
-            env = runtime.Environment(base, '0.4.7')
-
-            def create(*args, **kwargs):
-                with env.install('gfx1103', None, **kwargs):
-                    pass
-
-            install.side_effect = create
-            with patch.object(runtime, 'installed_version', return_value='0.4.7') as probe:
-                self.assertEqual(runtime.ensure(check, selection, leases), env.root)
-                probe.assert_called_once_with(env.root, check)
-                install.assert_called_once_with(base, '0.4.7', 'gfx1103', check, activate=False)
-                detect.reset_mock()
-                self.assertEqual(runtime.ensure(check, selection, leases), env.root)
-                detect.assert_not_called()
-            with patch.object(runtime, 'installed_version', return_value='0.4.6'):
-                with self.assertRaisesRegex(RuntimeError, '0.4.6.*--force'):
-                    runtime.ensure(check, selection, leases)
-            self.assertEqual(install.call_count, 1)
-            self.assertEqual((base / 'active').read_text(), '0.4.7-abcdef')
-
-    def test_runtime_selection(self):
-        from unittest.mock import patch
-        from snowllm_sandbox import runtime
-        base = self.base / 'empty runtime'
-        args = ['--runtime-dir', str(base), '--runtime-version', '0.4.7']
-        for command in (['webui', *args], ['model', *args], [*args, '--', '--help']):
-            result = subprocess.run([self.exe, *command], cwd=self.base, env=self.env, input='yes\n',
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn('snowllm-sandbox install --runtime-version 0.4.7', result.stderr)
-            self.assertIn(str(base), result.stderr)
-            self.assertFalse(base.exists())
-        for invalid in ('../other', '0.4.7.*', '0.4.7;extra', 'latest', '0.4.8.dev1\n'):
-            self.cli('install', '--runtime-version', invalid, code=2)
+        base = self.base / 'auto'
+        env = runtime.Environment(base)
+        def create(item, target, check, data):
+            with item.using(exclusive=True):
+                python = runtime.interpreter(item.root)
+                python.parent.mkdir(parents=True)
+                python.touch()
+                item.write(dict(version=FIXTURE_VERSION, target=target, python=sys.implementation.cache_tag), 'ready')
+        with patch.object(runtime, 'provision', side_effect=create) as setup, \
+             patch.object(runtime, 'installed_version', return_value=FIXTURE_VERSION):
+            with ExitStack() as leases:
+                self.assertEqual(runtime.ensure(Mock(), base, leases), env.root)
+                self.assertEqual(runtime.ensure(Mock(), base, leases), env.root)
+                setup.assert_called_once()
+                with self.assertRaisesRegex(RuntimeError, 'in use'), env.using(exclusive=True):
+                    self.fail('upgraded a running Runtime')
+            with patch.object(runtime, 'installed_version', return_value='0.0.1'), ExitStack() as leases:
+                with self.assertRaisesRegex(RuntimeError, '--force'):
+                    runtime.ensure(Mock(), base, leases)
 
     @unittest.skipUnless(sys.platform == 'win32', 'requires Windows')
     def test_windows_runtime_permissions(self):
@@ -1019,71 +918,17 @@ class Sandbox(unittest.TestCase):
                     runtime.stage(self.base, [], runtime.Install(online=True), None, 'ROCm source download')
 
     def test_runtime_interruption(self):
-        from snowllm_sandbox.managed import Environment
-        script = """
-import os, sys
-from pathlib import Path
-from snowllm_sandbox.managed import Environment
-env = Environment(Path(sys.argv[1]), '0.4.7')
-with env.install('gfx1151', None, force=True):
-    (env.root / 'partial').touch()
-    os._exit(23)
-"""
-        python = self.exe.parent / ('python.exe' if os.name == 'nt' else 'python')
-        for previous in (False, True):
-            base = self.base / f'interrupted-{previous}'
-            base.mkdir()
-            env = Environment(base, '0.4.7')
-            if previous:
-                with env.install('gfx1103', None):
-                    (env.root / 'original').touch()
-            result = subprocess.run([python, '-I', '-c', script, base], timeout=15)
-            self.assertEqual(result.returncode, 23)
-            for action in (env.using(), env.install(None, None), env.install(None, None, force=True)):
-                with self.assertRaisesRegex(RuntimeError, 'Incomplete|Backup') as error:
-                    with action:
-                        self.fail('accepted an interrupted installation')
-                self.assertIn('0.4.7.partial', str(error.exception))
-                self.assertEqual('0.4.7.bak' in str(error.exception), previous)
-            self.assertTrue((env.root / 'partial').exists())
-            self.assertEqual((env.backup / 'original').exists(), previous)
-
-    def test_force_cancel(self):
-        from contextlib import redirect_stderr
-        from io import StringIO
-        from snowllm_sandbox.managed import Environment
-        base = self.base / "user's runtime"
-        base.mkdir()
-        env = Environment(base, '0.4.7')
-        with env.install('gfx1103', None):
-            (env.root / 'original').touch()
-        with redirect_stderr(StringIO()) as log, self.assertRaises(KeyboardInterrupt):
-            with env.install('gfx1103', None, force=True):
-                (env.root / 'partial').touch()
-                raise KeyboardInterrupt
-        self.assertIn('Rename-Item' if os.name == 'nt' else 'mv ', log.getvalue())
-        self.assertIn('0.4.7.partial', log.getvalue())
-        self.assertIn('0.4.7.bak', log.getvalue())
-        self.assertTrue((env.root / 'partial').is_file())
-        self.assertTrue((env.backup / 'original').is_file())
-
-    def test_rollback_failure(self):
-        from contextlib import redirect_stderr
-        from io import StringIO
         from unittest.mock import patch
-        from snowllm_sandbox.managed import Environment
-        base = self.base / 'rollback'
-        base.mkdir()
-        env = Environment(base, '0.4.7')
-        with env.install(None, None):
-            (env.root / 'original').touch()
-        with patch.object(shutil, 'rmtree', side_effect=PermissionError('busy')), redirect_stderr(StringIO()) as log:
-            with self.assertRaisesRegex(RuntimeError, 'install failed'):
-                with env.install(None, None, force=True):
-                    raise RuntimeError('install failed')
-        self.assertIn('Rollback failed: busy', log.getvalue())
-        self.assertIn('0.4.7.bak', log.getvalue())
-        self.assertTrue((env.backup / 'original').is_file())
+        from snowllm_sandbox import runtime
+        env = runtime.Environment(self.base / 'interrupted')
+        with patch.object(runtime, 'create_environment', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                runtime.provision(env, 'gfx1103', lambda p: None, self.base)
+        self.assertEqual(env.read()['phase'], 'installing')
+        with self.assertRaisesRegex(RuntimeError, '--force'):
+            runtime.provision(env, 'gfx1103', lambda p: None, self.base)
+        env.uninstall(lambda p: None, yes=True)
+        self.assertIsNone(env.read())
 
     def test_lock_io_error(self):
         from unittest.mock import patch
@@ -1095,60 +940,23 @@ with env.install('gfx1151', None, force=True):
 
     def test_runtime_lock(self):
         from snowllm_sandbox.managed import Environment
-        base = self.base / 'runtime-lock'
-        base.mkdir()
-        env = Environment(base, '0.4.7')
-        with env.install('gfx1103', None):
-            (env.root / 'original').touch()
-        with env.using():
-            with env.install('gfx1103', None) as fresh:
-                self.assertFalse(fresh)
-            with self.assertRaisesRegex(RuntimeError, 'in use'):
-                with env.install('gfx1103', None, force=True):
-                    self.fail('replaced a running Runtime')
-            with Environment(base, '0.4.8.dev5').install('gfx1103', None):
-                pass
-        with env.install('gfx1151', None, force=True):
-            self.assertTrue((env.backup / 'original').exists())
-        self.assertEqual(env.read()['target'], 'gfx1151')
-        self.assertFalse(env.backup.exists())
-        self.assertFalse((base / 'active').exists())
-        data = dict(env.read(), version=env.version, phase='ready')
-        env.record.write_text(json.dumps(data))
-        self.assertEqual(env.read()['target'], 'gfx1151')
-        for invalid in (dict(data, phase='installing'), {'target': 'gfx1151'}):
-            env.record.write_text(json.dumps(invalid))
+        env = Environment(self.base / 'lock')
+        with env.using(exclusive=True):
+            env.root.mkdir()
+            env.write(dict(target='gfx1103', version=FIXTURE_VERSION), 'ready')
+            with self.assertRaisesRegex(RuntimeError, 'in use'), env.using():
+                self.fail('read a changing Runtime')
+        with env.using(), env.using():
+            with self.assertRaisesRegex(RuntimeError, 'in use'), env.using(exclusive=True):
+                self.fail('replaced a running Runtime')
+        from snowllm_sandbox.managed import external_lease
+        with external_lease(env.root):
+            with self.assertRaisesRegex(RuntimeError, 'in use'), env.using(exclusive=True):
+                self.fail('replaced an externally selected Runtime')
+        for value in ({'version': FIXTURE_VERSION}, {'phase': 'installing'}):
+            env.record.write_text(json.dumps(value))
             with self.assertRaisesRegex(RuntimeError, 'Invalid Runtime metadata'):
                 env.read()
-
-    def test_unmanaged_directories(self):
-        from snowllm_sandbox.managed import Environment
-        base = self.base / 'unmanaged'
-        base.mkdir()
-        for index in range(2):
-            env = Environment(base, f'0.4.{index}')
-            path = (env.root, env.backup)[index]
-            path.mkdir()
-            (path / 'keep').touch()
-            with self.assertRaisesRegex(RuntimeError, 'unmanaged|Backup'):
-                with env.install(None, None, force=True):
-                    self.fail('overwrote unrelated files')
-            self.assertTrue((path / 'keep').exists())
-
-    def test_runtime_commit_failure(self):
-        from unittest.mock import patch
-        from snowllm_sandbox import managed
-        base = self.base / 'failed commit'
-        base.mkdir()
-        env = managed.Environment(base, '0.4.7')
-        with env.install('gfx1103', None):
-            (env.root / 'original').touch()
-        with patch.object(managed, 'atomic_write', side_effect=OSError('disk full')):
-            with self.assertRaisesRegex(OSError, 'disk full'):
-                with env.install('gfx1151', None, force=True):
-                    pass
-        self.assertTrue((env.root / 'original').is_file())
-        self.assertEqual(env.read()['target'], 'gfx1103')
 
     def test_mixed_target_wheelhouse(self):
         from unittest.mock import patch
@@ -1159,7 +967,111 @@ with env.install('gfx1151', None, force=True):
             (wheels / f'rocm_sdk_device_{target}-7.14.0-py3-none-any.whl').touch()
         with patch.object(runtime, 'create_environment', side_effect=AssertionError('unexpected install')):
             with self.assertRaisesRegex(ValueError, 'single matching GPU'):
-                runtime.provision(self.base / 'mixed state', '0.4.7', 'gfx1103', runtime.access_check({}), wheels)
+                runtime.provision(runtime.Environment(self.base / 'mixed state'), 'gfx1103', runtime.access_check({}), self.base, wheels)
+
+    @unittest.skipUnless(os.name == 'nt' or shutil.which('bwrap'), 'requires Bubblewrap or Windows')
+    def test_incremental_sync(self):
+        import packaging
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        from snowllm_sandbox import runtime
+        from snowllm_sandbox.managed import Environment
+        state = self.base / 'sync'
+        env = Environment(state)
+        first, second = self.base / 'first', self.base / 'second'
+        first.mkdir()
+        second.mkdir()
+        for name, version in [('torch', runtime.TORCH), ('torchvision', runtime.VISION),
+                              ('rocm', runtime.ROCM), ('snowllm-kernels', '1.0')]:
+            dependency(first, name, version)
+        fixture(first, requirements=['snowllm-kernels==1.0'])
+        fixture(second, version='1.1.2', requirements=['snowllm-kernels==1.0', 'Torch>=2,<3',
+                                                       'absent; python_version < "3.0"'])
+        new = next(second.glob('*.whl'))
+        original = next(first.glob('snowllm-*.whl'))
+        check = runtime.access_check({})
+        runtime.provision(env, 'gfx1103', check, state, first)
+        # The real Runtime depends on packaging. Keep the test wheelhouse offline.
+        site, = env.root.glob('**/site-packages/snowllm')
+        shutil.copytree(Path(packaging.__file__).parent, site.with_name('packaging'),
+                        ignore=shutil.ignore_patterns('__pycache__'))
+
+        def signatures():
+            return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in env.root.rglob('keep')}
+
+        previous = signatures()
+        self.assertEqual(len(previous), 4)
+        with patch.object(runtime, 'create_environment', side_effect=AssertionError('unexpected venv creation')), \
+             patch.object(runtime, 'download', side_effect=AssertionError('unexpected download')):
+            for version, wheel in [('1.1.2', new), (FIXTURE_VERSION, original)]:
+                with patch.object(runtime, '__version__', version), patch.object(runtime, 'bundled_wheel', return_value=wheel):
+                    with ExitStack() as leases:
+                        self.assertEqual(runtime.ensure(check, state, leases), env.root)
+                        self.assertEqual(env.read()['version'], version)
+                        self.assertEqual(signatures(), previous)
+                        with self.assertRaisesRegex(RuntimeError, 'in use'):
+                            runtime.provision(env, 'gfx1103', check, state, force=True)
+
+        fixture(second, version='1.1.2', requirements=['snowllm-kernels==2.0', 'torch>=2', 'new-package>=1.2',
+                                                       'ignore-me; extra == "optional"'])
+        stage = runtime.stage
+        downloads = []
+        def download(root, args, permissions, check_access, label):
+            if not permissions.online:
+                return stage(root, args, permissions, check_access, label)
+            self.assertNotEqual(root, env.root)
+            self.assertNotIn(env.root, permissions.read + permissions.write)
+            self.assertEqual(args[-3:], ['--no-deps', 'snowllm-kernels==2.0', 'new-package>=1.2'])
+            downloads.append(root)
+            dest = Path(args[args.index('--dest') + 1])
+            dependency(dest, 'snowllm-kernels', '2.0')
+            dependency(dest, 'new-package', '1.3')
+
+        with patch.object(runtime, '__version__', '1.1.2'), patch.object(runtime, 'bundled_wheel', return_value=new), \
+             patch.object(runtime, 'stage', side_effect=download), patch.dict(os.environ, PIP_CONFIG_FILE=os.devnull):
+            runtime.provision(env, 'gfx1103', check, state)
+        self.assertEqual(len(downloads), 1)
+        self.assertFalse(downloads[0].exists())
+        self.assertEqual(runtime.inspect_packages(env.root, check)[0]['snowllm-kernels'], '2.0')
+        after = signatures()
+        self.assertEqual({p for p in previous if after[p] != previous[p]},
+                         {p for p in previous if p.parent.name == 'snowllm_kernels'})
+
+    def test_package_probe_boundary(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from snowllm_sandbox import runtime
+        batch = self.base / 'probe-wheels'
+        batch.mkdir()
+        fixture(batch, requirements=['new-package>=1.2'])
+        bundle, = batch.glob('*.whl')
+        with patch.object(runtime, 'launch') as launch:
+            process = launch.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            header = b'3.12.0\n2.12.0\n0.27.0\n7.14.0\n1.0\n'
+            process.stdout = BytesIO(header + b'1\n')
+            _, missing = runtime.inspect_packages(self.base, lambda path: None, bundle)
+            self.assertEqual(missing, ['new-package>=1.2'])
+            launch.assert_called_once()
+            self.assertTrue(launch.call_args.kwargs['probe'])
+            for invalid in (b'', b'1\n1\n', b'--index-url\n', b'2\n'):
+                process.stdout = BytesIO(header + invalid)
+                with self.assertRaisesRegex(RuntimeError, 'Invalid dependency'):
+                    runtime.inspect_packages(self.base, lambda path: None, bundle)
+
+    def test_default_environment(self):
+        from unittest.mock import patch
+        from snowllm_sandbox import runtime
+        with patch.dict(os.environ, SNOWLLM_SANDBOX_HOME=''):
+            self.assertEqual(runtime.managed_dir(), Path(runtime.__file__).resolve().parents[1] / '.snowllm')
+            self.assertNotEqual(runtime.managed_dir(), runtime.data_dir())
+
+    def test_conflicting_entry_points(self):
+        from unittest.mock import patch
+        from snowllm_sandbox import common
+        with patch('importlib.metadata.distribution') as dist, self.assertRaisesRegex(SystemExit, 'separate Python'):
+            common.check_cli_packages()
+        dist.assert_called_once_with('snowllm')
 
     def test_install_stages(self):
         from unittest.mock import patch
@@ -1181,7 +1093,7 @@ with env.install('gfx1151', None, force=True):
             return 0
 
         with patch.dict(os.environ, PIP_CONFIG_FILE=str(config)), patch.object(runtime, 'run', side_effect=simulate) as run:
-            files = runtime.download(base / 'root', wheels, cache, 'gfx1150', '0.4.7', runtime.access_check({}))
+            files = runtime.download(base / 'root', wheels, cache, 'gfx1150', runtime.bundled_wheel(), runtime.access_check({}))
         self.assertEqual(files, wheels / 'files')
         calls = [(call.args[1], call.kwargs['install']) for call in run.call_args_list]
         self.assertEqual(len(calls), 5)
@@ -1206,7 +1118,7 @@ with env.install('gfx1151', None, force=True):
         self.assertEqual(calls[-1][1].config, config)
         self.assertIn('torch[device-gfx1150]==2.12.0+rocm7.14.0', calls[-2][0])
         self.assertIn(runtime.AMD, calls[-2][0])
-        self.assertEqual(calls[-1][0][-1], 'snowllm==0.4.7')
+        self.assertIn(str(files / runtime.bundled_wheel().name), calls[-1][0])
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('bwrap'), 'requires Bubblewrap')
     def test_install_isolation(self):
@@ -1462,6 +1374,32 @@ else:
                     write(bytes([b]))
                 self.assertEqual(sink.getvalue(), '雪red\n' if no_color else '雪\x1b[31mred\x1b[0m\n')
 
+    def test_windows_pip_progress(self):
+        import io
+        from unittest.mock import patch
+        from snowllm_sandbox import runtime
+
+        script = """
+import sys
+from pip._vendor.rich import console
+from pip._vendor.rich.live import Live
+console.WINDOWS = True
+sys.stdout.reconfigure(encoding='ascii')
+""" + runtime._WINDOWS_PIP_PROGRESS + """
+with Live('[green]━[/green] rocm-sdk-device-gfx1103', console=console.Console(), auto_refresh=False) as bar:
+    bar.update('[green]━[/green] torch', refresh=True)
+"""
+        env = dict(self.env, TERM='xterm', FORCE_COLOR='1', COLUMNS='80')
+        env.pop('NO_COLOR', None)
+        env.pop('COLORTERM', None)
+        python = runtime.interpreter(self.base / 'launcher')
+        data = subprocess.check_output([python, '-I', '-c', script], env=env)
+        sink = io.StringIO()
+        sink.isatty = lambda: True
+        with patch.dict(os.environ, NO_COLOR='', TERM='xterm'):
+            runtime.copy_console(io.BytesIO(data), sink, progress=True)
+        self.assertIn('rocm-sdk-device-gfx1103\r\x1b[2K\x1b[32m━\x1b[0m torch', sink.getvalue())
+
     def test_installer_terminal_output(self):
         import io
         from unittest.mock import patch
@@ -1479,35 +1417,26 @@ else:
                 self.assertEqual(sink.getvalue(), bar + '\r\x1b[2K50%\n')
 
     @unittest.skipUnless(os.name == 'nt' or shutil.which('bwrap'), 'requires Bubblewrap or Windows')
-    def test_pinned_runtime_and_isolated_version_check(self):
+    def test_isolated_version_check(self):
         base = self.base / 'custom state'
-        wheels = self.base / 'pinned wheels'
+        wheels = self.base / 'local wheels'
         wheels.mkdir()
-        fixture(wheels, version='0.4.7')
-        select = ['--runtime-dir', str(base), '--runtime-version', '0.4.7']
+        fixture(wheels, version='9.8.7')
+        select = ['--runtime-dir', str(base)]
         custom = dict(self.env, SNOWLLM_RUNTIME=str(self.base / 'absent'))
+        self.cli('install', *select, '--wheelhouse', wheels, env=custom, code=2)
+        next(wheels.glob('*.whl')).unlink()
+        fixture(wheels)
         self.cli('install', *select, '--wheelhouse', wheels, env=custom)
-        root = base / '0.4.7'
+        root = base / 'venv'
         external = dict(self.env, SNOWLLM_RUNTIME=str(root))
-        self.assertEqual(self.cli(*select, '--', '--version', env=custom).strip(), 'snowllm 0.4.7')
-        self.assertEqual(self.cli('--runtime-dir', base, '--', '--version').strip(), 'snowllm 0.4.7')
-        self.assertEqual(self.cli('--', '--version', env=external).strip(), 'snowllm 0.4.7')
-        self.assertEqual(self.cli('--runtime-version', '0.4.7', '--', '--version', env=external).strip(),
-                         'snowllm 0.4.7')
-        wrong = ['--runtime-version', '0.4.8.dev1']
-        for opts, env, message in [(['--runtime-dir', str(base)], self.env, 'snowllm-sandbox install'),
-                                   ([], external, 'externally managed')]:
-            result = subprocess.run([self.exe, 'webui', *opts, *wrong], env=env, stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=15)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn(message, result.stderr)
-            if env is external:
-                self.assertIn('0.4.7', result.stderr)
-            self.assertIn('0.4.8.dev1', result.stderr)
-        self.cli('upgrade', '--runtime-dir', base, *wrong, '--wheelhouse', wheels, code=1)
-        self.assertFalse((base / '0.4.8.dev1').exists())
-        self.assertEqual(self.cli(*select, '--', '--version').strip(), 'snowllm 0.4.7')
+        self.assertEqual(self.cli(*select, '--', '--version', env=custom).strip(), f'snowllm {FIXTURE_VERSION}')
+        self.assertEqual(self.cli('--', '--version', env=external).strip(), f'snowllm {FIXTURE_VERSION}')
         module, = root.glob('**/site-packages/snowllm/cli.py')
+        module.write_text("print('snowllm 0.0.1')\n")
+        self.cli('--', '--version', env=external, code=1)
+        self.cli('info', env=external, code=1)
+        self.assertEqual(module.read_text(), "print('snowllm 0.0.1')\n")
         module.write_text("import sys\nprint('snowllm 0.4.7')\nprint('unexpected output')\n"
                           "print('private diagnostic', file=sys.stderr)\n")
         result = subprocess.run([self.exe, *select, '--', '--version'], env=self.env, stdin=subprocess.DEVNULL,
@@ -1530,19 +1459,18 @@ else:
         self.cli('install', '--wheelhouse', wheels, '--sha256', manifest, code=2)
         manifest.write_text(f'{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}')
         self.cli('install', '--wheelhouse', wheels, '--sha256', manifest)
-        self.assertIn(f'Runtime {FIXTURE_VERSION} is installed', self.cli())
-        root = base / 'state' / FIXTURE_VERSION
+        self.assertIn(f'Runtime: {FIXTURE_VERSION}', self.cli())
+        root = base / 'state/venv'
         marker = root / 'original'
         marker.touch()
         fixture(wheels, 'raise SystemExit(17)')
         self.cli('install', '--wheelhouse', wheels)
-        self.cli('upgrade', '--wheelhouse', wheels)
+        self.cli('upgrade', code=1)
         self.assertTrue(marker.exists())
         self.cli('install', '--target', 'gfx1103', '--wheelhouse', wheels, code=1)
         self.cli('install', '--force', '--wheelhouse', wheels, code=1)
-        self.assertTrue(marker.exists())
-        self.assertFalse(root.with_name(root.name + '.bak').exists())
-        self.assertEqual((base / 'state/.runtimes/active').read_text().strip(), FIXTURE_VERSION)
+        self.assertFalse(marker.exists())
+        self.assertIn('incomplete', self.cli('info', code=1))
         fixture(wheels)
         self.cli('install', '--force', '--wheelhouse', wheels)
         self.assertFalse(marker.exists())
@@ -1610,7 +1538,7 @@ else:
         api_host, admin_host = '127.0.0.2', '127.0.0.3'
         log = base / 'webui.log'
         with log.open('wb') as output:
-            process = subprocess.Popen([self.exe, 'webui', '--no-browser', '--catalogue', catalogue,
+            process = subprocess.Popen([self.proxy, 'webui', '--no-browser', '--catalogue', catalogue,
                                         '--host', api_host, '--port', str(api),
                                         '--admin-host=' + admin_host, f'--admin-port={admin}'],
                                        cwd=base, env=self.env, stdout=output, stderr=subprocess.STDOUT)
@@ -1734,7 +1662,8 @@ else:
         self.assertIn(('/hf/org/model/resolve/main/tiny.gguf', 'Bearer hf_browser_fixture'), mirror_requests)
         request('/daemon/config', dict(hf_token=None), method='PUT')
         request('/daemon/config', {'hf_endpoint': None, 'recipe_sources': []}, method='PUT')
-        changed = request('/daemon/config', {'models_dir': str(base / 'next')}, method='PUT')
+        changed = json.loads(self.cli('webui', '--admin-host', admin_host, '--admin-port', str(admin),
+                                      'config', '--models-dir', str(base / 'next'), proxy=True))
         self.assertEqual(changed['models_dir'], str(base / 'models'))
         self.assertEqual(changed['saved_models_dir'], str(base / 'next'))
         self.assertEqual(json.loads((base / 'config.json').read_text())['models_dir'], str(base / 'next'))

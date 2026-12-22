@@ -114,7 +114,7 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     }
     cmdEl.textContent = install.replace(/^(?=.)/gm, "$ ");
     copyBtn.disabled = !install;
-    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : sandbox ? "$ snowllm-sandbox webui" : "$ snowllm webui";
+    document.getElementById("start-cmd").textContent = copyBtn.disabled ? "" : "$ snowllm webui";
     document.getElementById("copy-start").disabled = copyBtn.disabled;
     document.getElementById("guides-label").textContent = t(choice.os === "linux" ? "install.usefulLink" : "install.usefulLinks");
     document.getElementById("docker-guide").hidden = sandbox;

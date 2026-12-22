@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from email.parser import BytesParser
 from functools import cache
 import hashlib
 import json
@@ -12,17 +13,19 @@ import shutil
 import stat
 import sys
 import tempfile
+import zipfile
 
 from . import releases, usage
 from .bridge import background, output
 from .gpu import TARGETS, detect_target
-from .managed import Environment, active_version
+from .managed import Environment, external_lease
 from .model_files import linked
-from .term import shell_command
-from ._version import SANDBOX_ABI
+from ._version import __version__
 
 AMD = 'https://repo.amd.com/rocm/whl-multi-arch/'
 ROCM = '7.14.0'
+TORCH = f'2.12.0+rocm{ROCM}'
+VISION = f'0.27.0+rocm{ROCM}'
 ROCM_SHA256 = '77c622d8eef7bf7fa1af70d410a05a621abbd2baaf53e52ab268dc6d140e15b2'
 
 
@@ -44,18 +47,25 @@ def warn_long_paths():
           'See https://snowllm.dev/docs/guides/windows-pagefile#long-paths', file=sys.stderr, flush=True)
 
 
-def options():
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument('--runtime-version', type=releases.exact_version, metavar='VERSION',
-                        help='select an exact SnowLLM version')
-    parser.add_argument('--runtime-dir', type=Path, metavar='DIR',
-                        help='directory for managed Runtime environments')
+def options(command=None):
+    parser = argparse.ArgumentParser(prog=f'snowllm-sandbox {command}' if command else None,
+                                     add_help=bool(command), allow_abbrev=False)
+    parser.add_argument('--runtime-dir', type=Path, metavar='DIR', help='override the managed Runtime directory')
     return parser
 
 
 def managed_dir(directory=None):
     if path := directory or os.getenv('SNOWLLM_SANDBOX_HOME'):
-        return Path(path).expanduser().resolve()
+        path = Path(path).expanduser().absolute()
+        if linked(path):
+            raise ValueError('Runtime directory must not be a link')
+        return path.resolve()
+    return Path(__file__).resolve().parents[1] / '.snowllm'
+
+
+def data_dir(directory=None):
+    if directory or os.getenv('SNOWLLM_SANDBOX_HOME'):
+        return managed_dir(directory)
     if os.name == 'nt':
         return (Path(os.environ['LOCALAPPDATA']) / 'SnowLLM/sandbox').resolve()
     path = Path(os.getenv('XDG_DATA_HOME', Path.home() / '.local/share')) / 'snowllm/sandbox'
@@ -67,7 +77,7 @@ def interpreter(root):
 
 
 def state_directory(directory, root, models, check_access):
-    state = managed_dir(directory) / 'webui'
+    state = data_dir(directory) / 'webui'
     if linked(state):
         raise ValueError('Sandbox state must be a private directory, not a link')
     check_access(state)
@@ -83,77 +93,49 @@ def installed_version(root, check_access):
     if not (root / 'pyvenv.cfg').is_file() or not interpreter(root).is_file():
         return None
     # Even a version query executes code from the untrusted venv.
-    probe = ("from snowllm import _version; print(getattr(_version, 'SANDBOX_ABI', 0)); "
-             "import runpy; runpy.run_module('snowllm.cli', run_name='__main__')")
-    with launch(root, ['-c', probe, '--version'], check_access=check_access, probe=True) as process:
+    with launch(root, ['-m', 'snowllm.cli', '--version'], check_access=check_access, probe=True) as process:
         if process.wait(timeout=15):
             return None
         result = process.stdout.read(128)
-    match = re.fullmatch(rb'([0-9]{1,9})\r?\nsnowllm ([0-9a-z.]{1,64})\r?\n?', result)
-    if match and releases.valid(version := match[2].decode('ascii')):
-        abi = int(match[1])
-        if abi != SANDBOX_ABI:
-            raise RuntimeError(f'SnowLLM {version} reports Sandbox ABI {abi or "unknown"}, '
-                               f'expected {SANDBOX_ABI}. Run snowllm-sandbox install to select a compatible Runtime.')
+    match = re.fullmatch(rb'snowllm ([0-9a-z.]{1,64})\r?\n?', result)
+    if match and releases.valid(version := match[1].decode('ascii')):
         return version
 
 
-def ensure(check_access=None, opts=None, leases=None, *, status=False):
-    pinned = None if status else opts.runtime_version
-    directory = None if status else opts.runtime_dir
-    external = directory is None and os.getenv('SNOWLLM_RUNTIME')
-    base = managed_dir(directory)
-    version = pinned or (None if external else active_version(base))
-    interactive = not status and sys.stdin and sys.stdin.isatty() and sys.stderr.isatty()
-    if not external and not version:
-        if not interactive:
-            message = 'SnowLLM Runtime is not installed. Run ' + shell_command(
-                ['snowllm-sandbox', 'install'] + (['--runtime-dir', str(base)] if directory else []))
-            if status:
-                return message
-            raise RuntimeError(message)
-        version = releases.latest()
-    root = Path(external).expanduser().resolve() if external else base / version
-    env = Environment(root.parent, root.name) if releases.valid(root.name) else None
-    managed = env and (env.record.is_file() if external else env.present())
-    with ExitStack() as probe:
-        if managed:
-            probe.enter_context(env.using())
-        current = installed_version(root, check_access or access_check()) if managed or external else None
-        if current and (not version or current == version):
-            if status:
-                return f'SnowLLM Runtime {current} is installed. Run snowllm-sandbox webui.'
-            opts.runtime_version = current
-            leases.enter_context(probe.pop_all())
-            return root
+def verify_external(root, check):
+    actual = installed_version(root, check)
+    if actual != __version__:
+        raise RuntimeError(f'SNOWLLM_RUNTIME requires SnowLLM {__version__}, found {actual or "no verified version"} '
+                           f'in {root}. Update the external environment or unset SNOWLLM_RUNTIME.')
+    return actual
 
-    reason = f'Found SnowLLM {current}. Requested {version}.' if current else f'Cannot verify SnowLLM in {root}.'
-    if external:
-        message = f'{reason} Check SNOWLLM_RUNTIME (externally managed) or use --runtime-dir.'
-    else:
-        if not managed:
-            reason = 'SnowLLM Runtime is not installed.'
-        command = ['snowllm-sandbox', 'install'] + (['--force'] if managed else [])
-        if not status:
-            command.extend(['--runtime-version', version, '--runtime-dir', str(root.parent)])
-        example = shell_command(command)
-        message = f'{reason} Run {example}.'
-    if status:
-        return message
-    if external or managed or not interactive:
-        raise RuntimeError(message)
-    warn_long_paths()
-    target = detect_target(example)
-    print(f'{reason}\nInstall SnowLLM {version} for {target} under {root.parent} and continue? [y/N] ',
-          end='', file=sys.stderr, flush=True)
-    if sys.stdin.readline().strip().lower() not in ('y', 'yes'):
-        raise RuntimeError(f'Runtime unchanged. Run {example}')
-    provision(root.parent, version, target, check_access, activate=not pinned)
-    receipt = leases.enter_context(env.using())
-    if receipt['target'] != target or installed_version(root, check_access) != version:
-        raise RuntimeError('Runtime changed during startup. Please retry.')
-    opts.runtime_version = version
-    return root
+
+def external_root(directory):
+    if not directory and (path := os.getenv('SNOWLLM_RUNTIME')):
+        return Path(path).expanduser().resolve()
+
+
+def check_ready(record, root):
+    if not record or record['phase'] != 'ready' or not interpreter(root).is_file():
+        raise RuntimeError('Runtime is incomplete. Run snowllm-sandbox install --force to rebuild.')
+    if record.get('python') != sys.implementation.cache_tag:
+        raise RuntimeError('Python ABI changed. Run snowllm-sandbox install --force to rebuild.')
+
+
+def ensure(check_access, directory, leases):
+    if root := external_root(directory):
+        leases.enter_context(external_lease(root))
+        verify_external(root, check_access)
+        return root
+    env = Environment(managed_dir(directory))
+    current = env.read()
+    if not current or current['version'] != __version__:
+        provision(env, None, check_access, data_dir(directory))
+    record = leases.enter_context(env.using())
+    check_ready(record, env.root)
+    if record['version'] != __version__ or installed_version(env.root, check_access) != __version__:
+        raise RuntimeError('Cannot verify Runtime. Run snowllm-sandbox install --force to rebuild.')
+    return env.root
 
 
 def access_check(config=None, admin_file=None, source=None):
@@ -173,7 +155,7 @@ def access_check(config=None, admin_file=None, source=None):
     tokens = {recipes.token_path(), Path.home() / '.cache/huggingface/token'}
     if hf_path := os.getenv('HF_TOKEN_PATH'):
         tokens.add(Path(hf_path).expanduser())
-    tokens.update(p.with_name('stored_tokens') for p in list(tokens))
+    tokens |= {p.with_name('stored_tokens') for p in tokens}
     tokens.add(hf_token_path(path))
     files = [('host configuration', path.resolve())]
     if source:
@@ -234,15 +216,14 @@ def launch(root, args, *, check_access, models=(), catalogue=None, state=None, i
     executable = sys._base_executable if launcher or (install and install.bootstrap) else interpreter(root)
     pip = install and args[:2] == ['-m', 'pip']
     terminal = sys.stdout.isatty() and sys.stderr.isatty() and os.getenv('TERM') not in ('dumb', 'unknown')
-    progress = pip and terminal
-    if terminal and not install and not probe and not os.getenv('NO_COLOR'):
+    progress = pip and terminal and not probe
+    if progress:
+        # pip's Rich renderer sees a pipe, even when the launcher has a terminal.
+        env.update(TERM='xterm', FORCE_COLOR='1', COLUMNS=str(min(shutil.get_terminal_size().columns, 512)))
+    elif terminal and not install and not probe and not os.getenv('NO_COLOR'):
         env['FORCE_COLOR'] = '1'
     if install:
         env['PIP_CONFIG_FILE'] = os.devnull
-        if progress:
-            # pip's Rich renderer sees a pipe, even when the launcher has a terminal.
-            columns = shutil.get_terminal_size().columns
-            env.update(TERM='xterm', FORCE_COLOR='1', COLUMNS=str(min(columns, 512)))
         if install.target:
             env['ROCM_SDK_TARGET_FAMILY'] = install.target
     if sys.platform == 'linux':
@@ -250,7 +231,8 @@ def launch(root, args, *, check_access, models=(), catalogue=None, state=None, i
     elif sys.platform == 'win32':
         from .windows import spawn
         if pip:
-            args = ['-c', _WINDOWS_TEMP + _RUN_PIP, *args[2:]]
+            setup = _WINDOWS_TEMP + (_WINDOWS_PIP_PROGRESS if progress else '')
+            args = ['-c', setup + _RUN_PIP, *args[2:]]
     else:
         raise RuntimeError('SnowLLM Sandbox requires Linux or Windows')
     process = spawn(root, [str(executable), '-I', *args], env, models, catalogue, install, pipes,
@@ -335,6 +317,16 @@ def mkdir(path, mode=0o777, *, dir_fd=None):
 os.mkdir = mkdir
 """
 
+_WINDOWS_PIP_PROGRESS = """
+from contextlib import suppress
+for stream in (sys.stdout, sys.stderr):
+    stream.reconfigure(encoding='utf-8')
+# Rich must emit standard ANSI to the launcher pipe instead of calling Win32 console APIs on it.
+with suppress(ImportError):
+    from pip._vendor.rich import console
+    console.WINDOWS = False
+"""
+
 _RUN_PIP = """
 import runpy
 runpy.run_module('pip', run_name='__main__', alter_sys=True)
@@ -393,8 +385,8 @@ pathlib.Path(sys.argv[3]).write_bytes(data)
 """
 
 
-def download(root, directory, cache, target, version, check_access):
-    cache.mkdir(mode=0o700, exist_ok=True)
+def download_config(cache, check_access):
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     if linked(cache) or not cache.is_dir():
         raise ValueError('the sandbox pip cache must be a dedicated directory')
     config = pip_config()
@@ -402,12 +394,23 @@ def download(root, directory, cache, target, version, check_access):
         check_access(config)
         if config.is_relative_to(cache):
             raise ValueError('keep pip configuration outside the writable sandbox pip cache')
+    return config
+
+
+_PIP = ['-m', 'pip', '--isolated', '--disable-pip-version-check', '--no-input']
+
+
+def download_args(cache):
+    return [*_PIP, '--cache-dir', str(cache), 'download', '--only-binary=:all:']
+
+
+def download(root, directory, cache, target, bundle, check_access):
+    config = download_config(cache, check_access)
     sources, built = directory.parent / 'sources', directory.parent / 'built'
     sources.mkdir()
     built.mkdir()
     archive = sources / f'rocm-{ROCM}.tar.gz'
-    pip = ['-m', 'pip', '--isolated', '--disable-pip-version-check', '--no-input']
-    fetch = [*pip, '--cache-dir', str(cache), 'download', '--only-binary=:all:']
+    fetch = download_args(cache)
     stage(root, ['-c', _FETCH_ROCM, AMD + archive.name, ROCM_SHA256, str(archive)],
           Install(write=(sources,), online=True), check_access, 'ROCm source download')
     # pip checks the parent of --dest even when the directory already exists.
@@ -417,141 +420,251 @@ def download(root, directory, cache, target, version, check_access):
     if sys.platform == 'win32':
         build = ['-c', _WINDOWS_ROCM_BUILD, str(archive), ROCM_SHA256, str(deps), str(built)]
     else:
-        build = [*pip, 'wheel', '--no-cache-dir', '--no-deps', '--no-index', '--find-links', str(deps),
+        build = [*_PIP, 'wheel', '--no-cache-dir', '--no-deps', '--no-index', '--find-links', str(deps),
                  '--wheel-dir', str(built), str(archive)]
     stage(root, build, Install(read=(sources,), write=(built,), target=target), check_access, 'Offline ROCm build')
     output = wheel_files(built)
     if len(output) != 1 or not output[0].name.startswith(f'rocm-{ROCM}-'):
         raise RuntimeError('unexpected ROCm wheel')
-    torch = f'torch[device-{target}]==2.12.0+rocm{ROCM}'
-    vision = f'torchvision==0.27.0+rocm{ROCM}'
+    packages = (f'torch[device-{target}]=={TORCH}', f'torchvision=={VISION}')
     files = directory / 'files'
     fetch += ['--dest', str(files)]
-    stage(root, [*fetch, '--index-url', AMD, str(output[0]), torch, vision],
+    stage(root, [*fetch, '--index-url', AMD, str(output[0]), *packages],
           Install(read=(built,), write=(directory, cache), online=True), check_access, 'AMD wheel download')
-    resolved = [str(path) for path in wheel_files(files)]
-    stage(root, [*fetch, *resolved, f'snowllm=={version}'],
+    shutil.copyfile(bundle, files / bundle.name)
+    stage(root, [*fetch, *map(str, wheel_files(files))],
           Install(write=(directory, cache), online=True, config=config), check_access, 'SnowLLM wheel download')
     return files
 
 
-def uninstall(argv):
-    from .settings import models_directories
+def validate(root, check):
+    if installed_version(root, check) != __version__:
+        raise RuntimeError(f'Cannot verify SnowLLM {__version__}. Use --force to reinstall.')
+    if run(root, ['-m', 'pip', '--isolated', 'check'], check_access=check):
+        raise RuntimeError('Runtime dependency check failed. Use --force to reinstall.')
 
-    parser = argparse.ArgumentParser(prog='snowllm-sandbox uninstall', parents=[options()], allow_abbrev=False,
-                                     description='Remove one managed Runtime. Defaults to the active version.')
-    parser.add_argument('-y', '--yes', action='store_true', help='skip confirmation')
-    args = parser.parse_args(argv)
-    if os.getenv('SNOWLLM_RUNTIME') and args.runtime_dir is None:
-        parser.error('SNOWLLM_RUNTIME is externally managed. Specify --runtime-dir to select a managed installation.')
-    base = managed_dir(args.runtime_dir)
-    version = args.runtime_version or active_version(base)
-    if not version:
-        print('No active Runtime. Use --runtime-version VERSION to remove a specific installation.')
-        return 0
-    env = Environment(base, version)
-    access_check()(env.root)
-    if any(path.is_relative_to(env.root) for path in models_directories()[0]):
-        raise RuntimeError('Move the configured model directory outside the Runtime before uninstalling.')
-    env.uninstall(yes=args.yes)
+
+_AMD_VERSIONS = {'torch': TORCH, 'torchvision': VISION, 'rocm': ROCM}
+_PACKAGES = (*_AMD_VERSIONS, 'snowllm-kernels')
+_INSPECT = f"""
+from contextlib import suppress
+from importlib.metadata import PackageNotFoundError, version
+import sys
+
+def installed(name):
+    with suppress(PackageNotFoundError):
+        return version(name)
+
+print(sys.version.split()[0])
+for name in {_PACKAGES!r}:
+    print(installed(name) or '-')
+if specs := sys.argv[1:]:
+    from packaging.requirements import Requirement
+    for req in map(Requirement, specs):
+        if req.marker and not req.marker.evaluate(dict(extra='')):
+            print(0)
+            continue
+        current = installed(req.name)
+        print(int(not current or not req.specifier.contains(current, prereleases=True)))
+"""
+
+
+def inspect_packages(root, check, bundle=None):
+    specs = []
+    if bundle:
+        with zipfile.ZipFile(bundle) as archive:
+            metadata = archive.read(f'snowllm-{__version__}.dist-info/METADATA')
+        specs = BytesParser().parsebytes(metadata, headersonly=True).get_all('Requires-Dist', [])
+    args = ['-c', _INSPECT, *specs]
+    with launch(root, args, check_access=check, probe=True) as process:
+        if process.wait(timeout=30):
+            raise RuntimeError('Cannot inspect Runtime packages. Run snowllm-sandbox install --force.')
+        rows = process.stdout.read(1024 + 3 * len(specs)).splitlines()
+    names = ('Python', *_PACKAGES)
+    versions, flags = rows[:len(names)], rows[len(names):]
+    if len(versions) != len(names) or not all(re.fullmatch(rb'[a-zA-Z0-9.+_-]{1,80}', v) for v in versions):
+        raise RuntimeError('Invalid Runtime package versions.')
+    # Only the trusted launcher supplies requirement strings to the online downloader.
+    if len(flags) != len(specs) or any(flag not in (b'0', b'1') for flag in flags):
+        raise RuntimeError('Invalid dependency check response.')
+    missing = [spec for spec, flag in zip(specs, flags) if flag == b'1']
+    return dict(zip(names, (v.decode('ascii') for v in versions))), missing
+
+
+def info(directory):
+    print(f'SnowLLM Sandbox {__version__}')
+    external = external_root(directory)
+    env = None if external else Environment(managed_dir(directory))
+    root = external or env.root
+    print('Runtime path:', root)
+    lease = external_lease(root) if external else env.using()
+    with lease as record:
+        if external:
+            print('Externally managed via SNOWLLM_RUNTIME')
+        elif not record:
+            print('Runtime is not installed. Run snowllm-sandbox install or snowllm webui.')
+            return 0
+        else:
+            print('GPU target:', record['target'] or 'unknown')
+            print('Disk usage:', env.size())
+            try:
+                check_ready(record, root)
+            except RuntimeError as exc:
+                print('Status:', exc)
+                return 1
+        check = access_check()
+        actual = verify_external(root, check) if external else installed_version(root, check)
+        if not actual:
+            raise RuntimeError('Cannot verify Runtime. Run snowllm-sandbox install --force.')
+        print('Runtime:', actual)
+        print('Status:', 'ready' if actual == __version__ else f'update needed to {__version__}')
+        packages, _ = inspect_packages(root, check)
+        for name, value in packages.items():
+            print(f'{name}: {value}')
     return 0
 
 
-def install(argv, action='install'):
-    parser = argparse.ArgumentParser(prog='snowllm-sandbox ' + action, parents=[options()], allow_abbrev=False)
-    parser.add_argument('--pre', action='store_true', help='include development releases in index selection')
-    parser.add_argument('--target', choices=TARGETS, help='GPU target (default: auto-detect)')
-    parser.add_argument('--force', action='store_true', help='reinstall this version even if already installed')
-    parser.add_argument('--wheelhouse', type=Path, help='install an already resolved local wheel set offline')
-    parser.add_argument('--sha256', type=Path, help='trusted sha256sum manifest for every wheel')
+def manage(command, argv):
+    parser = options(command)
+    if command == 'info':
+        return info(parser.parse_args(argv).runtime_dir)
+    if command == 'uninstall':
+        parser.add_argument('-y', '--yes', action='store_true', help='skip confirmation')
+    else:
+        parser.add_argument('--target', choices=TARGETS, help='GPU target (default: reuse or auto-detect)')
+        parser.add_argument('--force', action='store_true', help='rebuild the Runtime from scratch')
+        parser.add_argument('--wheelhouse', type=Path, help='install local wheels offline')
+        parser.add_argument('--sha256', type=Path, help='trusted sha256sum manifest for the local wheels')
     args = parser.parse_args(argv)
-    check_access = access_check()
-    if os.getenv('SNOWLLM_RUNTIME') and args.runtime_dir is None:
-        parser.error('unset SNOWLLM_RUNTIME or specify --runtime-dir to manage a private environment')
-    warn_long_paths()
+    if external_root(args.runtime_dir):
+        parser.error('SNOWLLM_RUNTIME is externally managed. Unset it or specify --runtime-dir.')
+    env = Environment(managed_dir(args.runtime_dir))
+    if command == 'uninstall':
+        env.uninstall(access_check(), yes=args.yes)
+        return 0
+    if args.sha256 and not args.wheelhouse:
+        parser.error('--sha256 requires --wheelhouse')
     try:
-        if args.pre and (args.runtime_version or args.wheelhouse):
-            parser.error('--pre applies only to index selection')
-        base = managed_dir(args.runtime_dir)
-        version = args.runtime_version
-        if not version and args.wheelhouse:
-            matches = [path.name.split('-')[1] for path in wheel_files(args.wheelhouse)
-                       if path.name.startswith('snowllm-')]
-            if len(matches) != 1 or not releases.valid(matches[0]):
-                raise ValueError('Provide exactly one SnowLLM Runtime wheel.')
-            version = matches[0]
-        if not version:
-            current = active_version(base)
-            version = current if args.force and current else releases.latest(args.pre)
-            if current and releases.rank(current) > releases.rank(version):
-                raise RuntimeError(f'Active Runtime {current} is newer than {version}. '
-                                   'Use --runtime-version for an explicit downgrade.')
-        target = args.target
-        if not args.wheelhouse and not target:
-            target = detect_target(parser.prog)
-            print(f'Detected GPU target: {target}', flush=True)
-        provision(base, version, target, check_access,
+        provision(env, args.target, access_check(), data_dir(args.runtime_dir),
                   args.wheelhouse, args.sha256, force=args.force)
     except ValueError as exc:
         parser.error(str(exc))
     return 0
 
 
-def validate(root, version, check_access):
-    actual = installed_version(root, check_access)
-    if actual != version:
-        found = actual or 'no verifiable version'
-        raise RuntimeError(f'Expected SnowLLM {version}, found {found}. Use --force to reinstall.')
-    if run(root, ['-m', 'pip', '--isolated', 'check'], check_access=check_access):
-        raise RuntimeError('Runtime dependency check failed. Use --force to reinstall.')
+def bundled_wheel():
+    path = Path(__file__).with_name('bundle') / f'snowllm-{__version__}-py3-none-any.whl'
+    if linked(path) or not path.is_file():
+        raise RuntimeError('Missing bundled Runtime wheel. Reinstall snowllm-sandbox.')
+    return path
 
 
-def provision(base, version, target, check_access, wheelhouse=None, sha256=None, *, force=False, activate=True):
+def local_wheels(source, folder, target, manifest):
     from .hub.download import digest
-    base.mkdir(parents=True, mode=0o700, exist_ok=True)
-    env = Environment(base, version)
-    check_access(env.root)
-    check_access(env.backup)
-    sources = wheel_files(wheelhouse) if wheelhouse else []
-    if sources:
-        devices = {name for path in sources for name in TARGETS
-                   if path.name.lower().startswith(('rocm_sdk_device_' + name + '-', 'amd_torch_device_' + name + '-'))}
-        if len(devices) > 1 or (devices and target and target not in devices):
-            raise ValueError('Provide wheels for a single matching GPU target.')
-        target = next(iter(devices), target)
-    checksums = sha256.read_bytes() if sha256 else None
-    manifest_hash = hashlib.sha256(checksums).hexdigest() if checksums is not None else None
+    files = [shutil.copyfile(path, folder / path.name) for path in wheel_files(source)]
+    devices = {name for path in files for name in TARGETS
+               if path.name.lower().startswith(('rocm_sdk_device_' + name + '-', 'amd_torch_device_' + name + '-'))}
+    if len(devices) > 1 or (devices and target and target not in devices):
+        raise ValueError('Provide wheels for a single matching GPU target.')
+    bundle = bundled_wheel()
+    runtime = [path.name for path in files if path.name.lower().startswith('snowllm-')]
+    if runtime and runtime != [bundle.name]:
+        raise ValueError(f'Expected a single SnowLLM {__version__} wheel.')
+    if manifest is not None:
+        hashes = {name: value for value, name in (row.split(maxsplit=1) for row in manifest.decode().splitlines()
+                                                  if row.strip())}
+        for path in files:
+            if digest(path) != hashes.get(path.name):
+                raise ValueError(f'missing or incorrect hash for {path.name}')
+    if not runtime:
+        shutil.copyfile(bundle, folder / bundle.name)
+    return next(iter(devices), target)
+
+
+_PIP_INSTALL = [*_PIP, 'install', '--no-index', '--no-cache-dir', '--only-binary=:all:']
+
+
+def incremental(root, directory, cache, target, check):
+    bundle = bundled_wheel()
+    packages, missing = inspect_packages(root, check, bundle)
+    amd_changed = any(packages[name] != want for name, want in _AMD_VERSIONS.items())
+    if amd_changed and not target:
+        raise RuntimeError('Unknown GPU target. Run snowllm-sandbox install --force --target GFX.')
+    if amd_changed or missing:
+        downloader = directory.parent / 'downloader'
+        downloader.mkdir()
+        create_environment(downloader, check)
+    if amd_changed:
+        return download(downloader, directory, cache, target, bundle, check), None
+
+    files = directory / 'files'
+    files.mkdir()
+    local = shutil.copyfile(bundle, files / bundle.name)
+    args = [*_PIP_INSTALL, '--find-links', str(files), str(local)]
+    if missing:
+        fetch = [*download_args(cache), '--dest', str(files)]
+        permissions = Install(write=(directory, cache), online=True, config=download_config(cache, check))
+        stage(downloader, [*fetch, '--no-deps', *missing], permissions, check, 'Runtime dependency download')
+        with launch(root, [*args, '--dry-run', '--quiet'], install=Install(read=(files,)),
+                    check_access=check, probe=True) as probe:
+            transitive = probe.wait(timeout=60)
+        if transitive:
+            stage(downloader, [*fetch, *missing], permissions, check, 'Transitive dependency download')
+    return files, args
+
+
+def provision(env, target, check, data, wheelhouse=None, sha256=None, *, force=False):
+    warn_long_paths()
     root = env.root
-    with env.install(target, manifest_hash, force=force, activate=activate) as fresh:
+    check(root)
+    manifest = sha256.read_bytes() if sha256 else None
+    checksum = hashlib.sha256(manifest).hexdigest() if manifest is not None else None
+    with env.using(exclusive=True) as old, tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp).resolve() / 'wheels'
+        directory.mkdir()
+        fresh = not old or force
+        target = target or (old and old['target'])
+        if wheelhouse:
+            target = local_wheels(wheelhouse, directory, target, manifest)
+        elif not target and fresh:
+            target = detect_target('snowllm-sandbox install')
         if not fresh:
-            validate(root, version, check_access)
-            print(f'SnowLLM {version} is already installed. Using {root}.', file=sys.stderr)
-            return root
-        with tempfile.TemporaryDirectory(dir=base) as tmp:
-            wheels = Path(tmp) / 'wheels'
-            wheels.mkdir()
-            create_environment(root, check_access)
-            if sources:
-                for src in sources:
-                    shutil.copyfile(src, wheels / src.name)
-            else:
-                print(f'Preparing SnowLLM {version} and {target} wheels...', flush=True)
-                wheels = download(root, wheels, base / 'pip-cache', target, version, check_access)
-            paths = wheel_files(wheels)
-            if checksums is not None:
-                hashes = {name: value for value, name in
-                          (row.split(maxsplit=1) for row in checksums.decode().splitlines() if row.strip())}
-                for path in paths:
-                    if digest(path) != hashes.get(path.name):
-                        raise ValueError(f'missing or incorrect hash for {path.name}')
+            check_ready(old, root)
+            if target and target != old['target']:
+                raise RuntimeError('GPU target mismatch. Use --force to rebuild.')
+            if old['version'] == __version__:
+                if checksum and checksum != old.get('manifest'):
+                    raise RuntimeError('Different wheel manifest. Use --force to replace it.')
+                validate(root, check)
+                print(f'SnowLLM {__version__} is already installed. Using {root}.', file=sys.stderr)
+                return
+        cache = data / 'pip-cache'
+        receipt = dict(target=target, manifest=checksum, version=__version__, python=sys.implementation.cache_tag)
+        print(f'Preparing SnowLLM {__version__} for {target or "offline installation"}...', flush=True)
+        args = None
+        if not fresh and not wheelhouse:
+            directory, args = incremental(root, directory, cache, target, check)
+        if old and force:
+            env.check_removal(check)
+        env.write(receipt, 'installing')
+        try:
+            if fresh:
+                if old and root.exists():
+                    shutil.rmtree(root)
+                root.mkdir(mode=0o700)
+                create_environment(root, check)
+                if not wheelhouse:
+                    directory = download(root, directory, cache, target, bundled_wheel(), check)
+            if not args:
+                requirements = directory / 'install.txt'
+                with requirements.open('x', encoding='utf-8') as out:
+                    out.writelines(path.as_uri() + '\n' for path in wheel_files(directory))
+                args = [*_PIP_INSTALL, '--no-deps', '-r', str(requirements)]
             print(f'Installing offline into {root} ...', flush=True)
-            pip = ['-m', 'pip', '--isolated', '--disable-pip-version-check', 'install',
-                   '--no-index', '--no-deps', '--no-cache-dir', '--only-binary=:all:']
-            manifest = wheels / 'install.txt'
-            with manifest.open('x', encoding='utf-8') as out:
-                out.writelines(path.as_uri() + '\n' for path in paths)
-            stage(root, [*pip, '-r', str(manifest)], Install(read=(wheels,), write=(root,)),
-                  check_access, 'Offline wheel installation')
-            validate(root, version, check_access)
-    print(f'SnowLLM {version} Runtime ready.', file=sys.stderr)
-    return root
+            stage(root, args, Install(read=(directory,), write=(root,)), check, 'Offline wheel installation')
+            validate(root, check)
+            env.write(receipt, 'ready')
+        except BaseException:
+            print('Runtime installation incomplete. Run snowllm-sandbox install --force.', file=sys.stderr)
+            raise
+    print(f'SnowLLM {__version__} Runtime ready.', file=sys.stderr)

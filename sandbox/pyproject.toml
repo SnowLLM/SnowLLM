@@ -12,13 +12,14 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
+snowllm = "snowllm_sandbox.cli:proxy"
 snowllm-sandbox = "snowllm_sandbox.cli:main"
 
 [tool.setuptools.dynamic]
-version = {attr = "snowllm_sandbox.__version__"}
+version = {attr = "snowllm_sandbox._version.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["snowllm_sandbox*"]
 
 [tool.setuptools.package-data]
-snowllm_sandbox = ["hub/bundle/*.json", "static/*", "static/locales/*.json"]
+snowllm_sandbox = ["bundle/*.whl", "hub/bundle/*.json", "static/*", "static/locales/*.json"]

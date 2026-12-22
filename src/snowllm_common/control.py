@@ -52,6 +52,12 @@ def arguments(p, name):
         p.add_argument("--download", action="store_true")
     elif name == "pull":
         p.add_argument("recipe")
+    elif name == "config":
+        storage = p.add_mutually_exclusive_group()
+        storage.add_argument("--models-dir")
+        storage.add_argument("--models-dirs", nargs="+", metavar="DIR")
+        p.add_argument("--recipes-url", help="catalogue URL or local JSON file; empty resets the default")
+        p.add_argument("--library-path", help="development kernel library file; empty uses bundled kernels")
 
 
 def management_request(p, action, a, options):
@@ -97,4 +103,10 @@ def management_request(p, action, a, options):
         method, payload = "POST", dict(recipe=a.recipe)
     elif action == "logs":
         params = {"download": str(a.download).lower()}
+    elif action == "config":
+        method, endpoint, params = "PUT", "config", None
+        fields = ("models_dir", "models_dirs", "recipes_url", "library_path")
+        payload = {key: getattr(a, key) for key in fields if getattr(a, key) is not None}
+        if not payload:
+            p.error("config requires --models-dir, --models-dirs, --recipes-url, or --library-path")
     return method, endpoint, payload, params

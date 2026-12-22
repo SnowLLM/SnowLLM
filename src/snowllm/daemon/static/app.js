@@ -238,7 +238,7 @@ function addLoadCard(selection = null) {
       variant: row.variant, draft: row.spec, vision: row.vision_head}});
   }));
   fields['save-load-settings'].addEventListener('click', () => saveLoadSettings(card));
-  fields['copy-load-command'].addEventListener('click', () => action(fields['copy-load-command'], () => copyText(modelLoadCommand(modelLoadRequest(card), location.href, status?.sandbox))));
+  fields['copy-load-command'].addEventListener('click', () => action(fields['copy-load-command'], () => copyText(modelLoadCommand(modelLoadRequest(card), location.href))));
   fields['reset-load-settings'].addEventListener('click', () => resetLoadSettings(card));
   fields['browse-model'].addEventListener('click', () => openDirectory(fields['load-path'].id));
   fields['remove-model'].addEventListener('click', () => {

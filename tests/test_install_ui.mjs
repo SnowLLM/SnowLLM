@@ -156,7 +156,7 @@ test('the install selector hides superseded dev and switches its commands to sta
     for (const id of ['build-row', 'stable-version-row', 'target-row', 'docker-guide']) assert.equal(versionsById[id].hidden, true)
     assert.equal(versionsById['sandbox-guide'].hidden, false)
     assert.equal(context.cmdEl.textContent, '$ python -m pip install snowllm-sandbox')
-    assert.equal(versionsById['start-cmd'].textContent, '$ snowllm-sandbox webui')
+    assert.equal(versionsById['start-cmd'].textContent, '$ snowllm webui')
     assert.equal(context.copyBtn.disabled, false)
     for (const os of ['windows', 'wsl2']) {
       context.choice.os = os

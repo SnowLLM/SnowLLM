@@ -817,6 +817,8 @@ def _build_prepared(a, model, recipe, scheduler=None):
 
 
 def main() -> None:
+    from .common import check_cli_packages
+    check_cli_packages()
     argv = sys.argv[1:]
     if "--managed-worker" in argv:
         from .daemon.worker import main as worker_main

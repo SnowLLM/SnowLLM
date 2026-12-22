@@ -35,8 +35,8 @@ test('copied load command preserves the recipe, target, ID, service address and 
     'snowllm load --admin-host ::1 --admin-port 8001 npu:/models/example');
   assert.equal(modelLoadCommand({model: 'b/example', target: 'gpu', options: []}, 'https://models.example/#workspace'),
     'snowllm load --admin-url https://models.example gpu:b/example');
-  assert.equal(modelLoadCommand({model: 'tiny', target: 'gpu', options: ['--flag']}, 'http://localhost:8301/', true),
-    'snowllm-sandbox load --admin-host localhost --admin-port 8301 gpu:tiny -- --flag');
+  assert.equal(modelLoadCommand({model: 'tiny', target: 'gpu', options: ['--flag']}, 'http://localhost:8301/'),
+    'snowllm load --admin-host localhost --admin-port 8301 gpu:tiny -- --flag');
 });
 
 test('copied load commands preserve shell metacharacters as literal arguments', () => {
@@ -253,14 +253,11 @@ test('update banner renders both channels, their notes and exact commands withou
   assert.match(nodes.get('update-title').textContent, /SnowLLM 0\.3\.20 is available/);
   assert.equal(nodes.get('update-releases').children[0].children[1].textContent, 'Legacy notes');
   context.renderUpdate({ releases: [
-    { component: 'Runtime', current: '0.4.8', version: '0.4.9', command: 'snowllm-sandbox upgrade' },
     { component: 'Sandbox', current: '0.1.0', version: '0.1.1', command: 'python -m pip install --upgrade snowllm-sandbox' },
   ] });
   const sandbox = nodes.get('update-releases').children;
-  assert.equal(sandbox[0].children[0].textContent, 'SnowLLM Runtime 0.4.8 → 0.4.9');
-  assert.equal(sandbox[0].children[1].textContent, 'snowllm-sandbox upgrade');
-  assert.equal(sandbox[1].children[0].textContent, 'SnowLLM Sandbox 0.1.0 → 0.1.1');
-  assert.equal(sandbox[1].children.length, 2);
+  assert.equal(sandbox[0].children[0].textContent, 'SnowLLM Sandbox 0.1.0 → 0.1.1');
+  assert.equal(sandbox[0].children.length, 2);
   context.renderUpdate({ current: '0.3.20', releases: [] });
   assert.equal(nodes.get('update-notice').hidden, true);
   context.renderUpdate(undefined);

@@ -49,10 +49,9 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/src
         run: |
-          python -m pip install --upgrade pip setuptools packaging fastapi uvicorn httpx 'pydantic>=2' transformers 'jinja2>=3.1.0' pillow
+          python -m pip install --upgrade pip setuptools wheel packaging fastapi uvicorn httpx 'pydantic>=2' transformers 'jinja2>=3.1.0' pillow
           python -m unittest discover -s tests -p test_build_wheel.py
           python -m unittest discover -s tests -p test_release_dependencies.py
-          python -m unittest discover -s tests -p test_runtime_index.py
           python -m unittest discover -s tests -p test_benchmark.py
           python -m unittest discover -s tests -p test_tasks.py
           node --test tests/test_webui.mjs
@@ -72,6 +71,13 @@ jobs:
               echo "::error::expected $expected in dist/, found: $got" >&2
               exit 1
           }
+
+      - name: Bundle the verified Runtime in the matching Sandbox wheel
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          export SNOWLLM_RUNTIME_WHEEL="$PWD/dist/snowllm-$version-py3-none-any.whl"
+          python -m pip wheel --no-deps --no-build-isolation ./sandbox -w dist
+          unzip -p "dist/snowllm_sandbox-$version-py3-none-any.whl" "snowllm_sandbox/bundle/$(basename "$SNOWLLM_RUNTIME_WHEEL")" | cmp - "$SNOWLLM_RUNTIME_WHEEL"
 
       - uses: pypa/gh-action-pypi-publish@release/v1
 

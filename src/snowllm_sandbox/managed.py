@@ -2,30 +2,22 @@
 from contextlib import contextmanager, ExitStack
 import errno
 import json
+import os
+from pathlib import Path
 import shutil
 import sys
 
+from .gpu import TARGETS
 from .locking import locked
 from .model_files import linked
 from .releases import valid
-from .settings import atomic_write
-from .term import shell_command
+from .settings import atomic_write, models_directories
 
 
 def _plain(path):
     if linked(path):
         raise RuntimeError(f'Refusing linked Runtime path: {path}')
     return path
-
-
-def active_version(base):
-    path = _plain(_plain(base / '.runtimes') / 'active')
-    if not path.exists():
-        return None
-    value = path.read_text(encoding='utf-8').strip()
-    if not valid(value):
-        raise RuntimeError(f'Invalid active Runtime version in {path}. Use install --runtime-version VERSION.')
-    return value
 
 
 @contextmanager
@@ -41,57 +33,56 @@ def _lock(path, exclusive):
 
 
 class Environment:
-    def __init__(self, base, version):
-        self.version = version
-        self.root = base / version
-        self.backup = base / (version + '.bak')
-        self.state = _plain(base / '.runtimes')
-        self.record = self.state / (version + '.json')
-        self.lock = self.state / (version + '.lock')
-
-    def present(self):
-        return any(_plain(path).exists() for path in (self.root, self.backup, self.record))
-
-    def manual_steps(self):
-        def move(src, dst):
-            if sys.platform == 'win32':
-                path = str(src).replace("'", "''")
-                return f"Rename-Item -LiteralPath '{path}' -NewName '{dst.name}'"
-            return shell_command(['mv', '-nT', '--', str(src), str(dst)])
-
-        steps = ['Inspect the paths before moving the incomplete Runtime or restoring a backup.']
-        if self.root.exists():
-            steps.append(move(self.root, self.root.with_name(self.version + '.partial')))
-        if self.backup.exists():
-            steps.append(move(self.backup, self.root))
-        return '\n'.join(steps)
+    def __init__(self, base):
+        self.base = _plain(base)
+        self.root = base / 'venv'
+        self.record = base / 'runtime.json'
+        self.lock = base / 'runtime.lock'
 
     def read(self):
-        if _plain(self.backup).exists():
-            raise RuntimeError(f'Backup already exists at {self.backup}.\n{self.manual_steps()}')
-        if not _plain(self.root).is_dir() or not _plain(self.record).is_file():
-            raise RuntimeError(f'Incomplete or unmanaged Runtime at {self.root}. Check {self.record}.\n{self.manual_steps()}')
+        _plain(self.base)
+        exists = _plain(self.root).exists()
+        if not _plain(self.record).is_file():
+            if exists:
+                raise RuntimeError(f'Refusing unmanaged Runtime at {self.root}.')
+            return None
         data = json.loads(self.record.read_text(encoding='utf-8'))
-        if (not isinstance(data, dict) or not {'target', 'manifest'} <= data.keys()
-                or data.get('phase', 'ready') != 'ready'):
+        if (not isinstance(data, dict) or not valid(data.get('version')) or data.get('format') != 1
+                or data.get('phase') not in ('installing', 'ready') or 'target' not in data
+                or (data['target'] is not None and data['target'] not in TARGETS)):
             raise RuntimeError(f'Invalid Runtime metadata: {self.record}')
         return data
 
     @contextmanager
-    def using(self):
-        # Keep the shared lock from the version probe through process exit.
-        if not self.state.is_dir():
-            raise RuntimeError(f'Unmanaged Runtime directory at {self.root}.')
-        with _lock(self.lock, False):
+    def using(self, *, exclusive=False):
+        if exclusive:
+            self.base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif not self.base.is_dir():
+            yield None
+            return
+        with _lock(self.lock, exclusive):
             yield self.read()
 
-    def uninstall(self, *, yes=False):
-        if not self.state.is_dir() or not self.present():
-            raise RuntimeError(f'No managed Runtime at {self.root}.')
-        with _lock(self.state / 'install.lock', True), _lock(self.lock, True):
-            self.read()
-            active = active_version(self.root.parent) == self.version
-            print(f'SnowLLM Runtime {self.version} at {self.root}', flush=True)
+    def write(self, data, phase):
+        atomic_write(_plain(self.record), json.dumps(dict(data, phase=phase, format=1)), sync=True)
+
+    def check_removal(self, check_access):
+        check_access(_plain(self.root))
+        if any(path.is_relative_to(self.root) for path in models_directories()[0]):
+            raise RuntimeError('Move the configured model directory outside the Runtime before removing it.')
+        if Path(sys.prefix).resolve().is_relative_to(self.root):
+            raise RuntimeError('Refusing to remove the launcher environment.')
+
+    def uninstall(self, check_access, *, yes=False):
+        if not self.base.is_dir():
+            print('Runtime is not installed.')
+            return
+        with self.using(exclusive=True) as current:
+            if not current:
+                print('Runtime is not installed.')
+                return
+            self.check_removal(check_access)
+            print(f'SnowLLM Runtime {current["version"]} at {self.root} ({self.size()})', flush=True)
             if not yes:
                 if not sys.stdin or not sys.stdin.isatty():
                     raise RuntimeError('Uninstall requires confirmation. Use --yes to proceed non-interactively.')
@@ -99,52 +90,26 @@ class Environment:
                 if sys.stdin.readline().strip().lower() not in ('y', 'yes'):
                     print('Runtime unchanged.')
                     return
-            shutil.rmtree(_plain(self.root))
+            if _plain(self.root).exists():
+                shutil.rmtree(self.root)
             self.record.unlink()
-            if active:
-                (self.state / 'active').unlink()
-            print(f'Uninstalled SnowLLM Runtime {self.version}.')
+            print('Uninstalled SnowLLM Runtime.')
 
-    @contextmanager
-    def install(self, target, manifest, *, force=False, activate=True):
-        self.state.mkdir(mode=0o700, exist_ok=True)
-        with _lock(self.state / 'install.lock', True):
-            with self._install(target, manifest, force) as fresh:
-                yield fresh
-            if activate:
-                atomic_write(_plain(self.state / 'active'), self.version + '\n', sync=True)
+    def size(self):
+        total = 0
+        for folder, dirs, files in os.walk(_plain(self.root)):
+            dirs[:] = [d for d in dirs if not linked(Path(folder) / d)]
+            total += sum((Path(folder) / name).lstat().st_size for name in files)
+        return f'{total / (1 << 30):.2f} GiB' if total >= 1 << 30 else f'{total / (1 << 20):.1f} MiB'
 
-    @contextmanager
-    def _install(self, target, manifest, force):
-        old = self.read() if self.present() else None
-        if old and not force:
-            if target and target != old['target']:
-                raise RuntimeError(f'GPU target mismatch ({old["target"] or "unknown"} vs {target}). Use --force.')
-            if manifest and manifest != old['manifest']:
-                raise RuntimeError('Different wheel manifest. Use --force to replace it.')
-            yield False
-            return
 
-        with _lock(self.lock, True):
-            if old:
-                self.root.rename(self.backup)
-            created = False
-            try:
-                self.root.mkdir(mode=0o700)
-                created = True
-                yield True
-                atomic_write(self.record, json.dumps(dict(target=target, manifest=manifest)), sync=True)
-            except KeyboardInterrupt:
-                print(self.manual_steps(), file=sys.stderr)
-                raise
-            except Exception:
-                try:
-                    if created and _plain(self.root).exists():
-                        shutil.rmtree(self.root)
-                    if old:
-                        self.backup.rename(self.root)
-                except OSError as exc:
-                    print(f'Rollback failed: {exc}\n{self.manual_steps()}', file=sys.stderr)
-                raise
-            if old:
-                shutil.rmtree(self.backup)
+@contextmanager
+def external_lease(root):
+    # An explicit SNOWLLM_RUNTIME can still point to another launcher's managed environment.
+    if root == root.parent / 'venv' and (root.parent / 'runtime.json').is_file():
+        with Environment(root.parent).using() as record:
+            if not record or record['phase'] != 'ready':
+                raise RuntimeError(f'Incomplete Runtime at {root}.')
+            yield
+    else:
+        yield

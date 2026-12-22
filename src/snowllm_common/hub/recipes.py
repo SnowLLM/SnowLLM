@@ -16,6 +16,7 @@ import urllib.parse
 from collections.abc import Callable
 
 from .. import term
+from .._version import __version__
 from ..common import COMMAND, DEFAULT_CONTEXT_TARGET, DEFAULT_MAX_NUM_SEQS, LAUNCHER, SnowLLMError
 from ..model_files import linked, model_file, read_json, read_json_stream, read_metadata, relative_parts, under, visible
 from ..settings import (DEFAULT_HF_ENDPOINT, DEFAULT_RECIPES_URL, atomic_write, default_config_path,
@@ -24,10 +25,7 @@ from ..settings import (DEFAULT_HF_ENDPOINT, DEFAULT_RECIPES_URL, atomic_write, 
 from .download import DEFAULT_JOBS, PART_SUFFIX, USER_AGENT, Blob, fetch, held, human, open_http, origin
 from .model_recipes import expand, recommended, version
 
-if LAUNCHER:
-    __version__ = ''
-else:
-    from .._version import __version__
+if not LAUNCHER:
     from .serving import checkpoint, fetched_bytes, locate, shortfall, validate_placement
 
 CATALOGUE_URL = DEFAULT_RECIPES_URL
@@ -464,7 +462,7 @@ def _catalogue(raw: dict, url: str, *, bundle: bool = False) -> list[Recipe]:
     if int(raw.get("schema", 0)) > SCHEMA:
         raise SnowLLMError(
             f"{url} is schema {raw['schema']}, this snowllm understands {SCHEMA}. "
-            f"Upgrade: pip install --upgrade snowllm")
+            f"Upgrade: pip install --upgrade {'snowllm-sandbox' if LAUNCHER else 'snowllm'}")
     try:
         entries = _model_entries(raw["models"], url) if "models" in raw else raw["recipes"]
         if any("local_path" in r or r.get("id", "").startswith("local/") for r in entries):
@@ -799,8 +797,8 @@ def pull(recipe: Recipe, dest: pathlib.Path, jobs: int = DEFAULT_JOBS, verify: b
 def why(recipe: Recipe) -> str:
     if recipe.status == COMING_SOON:
         return f"{recipe.id}: coming soon; this model is not supported for serving yet"
-    if LAUNCHER:
-        return f"{recipe.id} needs SnowLLM {recipe.requires} or newer. Run snowllm-sandbox upgrade."
+    if LAUNCHER or os.getenv("SNOWLLM_SANDBOX_CHILD") == "1":
+        return f"{recipe.id} needs SnowLLM {recipe.requires} or newer. Run python -m pip install -U snowllm-sandbox."
     return (f"{recipe.id} wants snowllm {recipe.requires} or newer and this is "
             f"{__version__}: pip install --upgrade snowllm snowllm-kernels")
 

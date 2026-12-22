@@ -2,6 +2,3 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 __version__ = "0.4.9"
-
-# Bump only for incompatible changes to the launcher/Runtime contract.
-SANDBOX_ABI = 1

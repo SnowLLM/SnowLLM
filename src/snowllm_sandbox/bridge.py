@@ -200,25 +200,17 @@ class Bridge:
 
 
 def webui_ports(stack, args, handles):
-    from pathlib import Path
-    root = Path(sys.executable).parent.parent
-    # Older Runtime wheels bind the port numbers themselves.
-    inherit = (root / 'Lib/site-packages/snowllm/daemon/listeners.py').is_file()
     ports, fds = [], []
     for option in ('--port', '--admin-port'):
         sock = stack.enter_context(socket.socket())
-        if inherit:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            sock.set_inheritable(True)
-            fds.append(sock.fileno())
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.set_inheritable(True)
+        fds.append(sock.fileno())
         sock.bind(('127.0.0.1', 0))
         ports.append(sock.getsockname()[1])
         args[args.index(option) + 1] = str(ports[-1])
-    if inherit:
-        handles.extend(fds)
-        os.environ['SNOWLLM_LISTENER_HANDLES'] = ','.join(map(str, fds))
-    else:
-        stack.close()
+    handles.extend(fds)
+    os.environ['SNOWLLM_LISTENER_HANDLES'] = ','.join(map(str, fds))
     return ports
 
 

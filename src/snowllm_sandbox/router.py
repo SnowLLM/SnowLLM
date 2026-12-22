@@ -52,10 +52,10 @@ class Admin(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(length))
         self.end_headers()
 
-    def reply(self, value, code=200):
-        content = json.dumps(value, allow_nan=False).encode()
-        self.headers_for(code, 'application/json', len(content))
-        self.wfile.write(content)
+    def reply(self, value, code=200, content_type='application/json'):
+        data = value if isinstance(value, bytes) else json.dumps(value, allow_nan=False).encode()
+        self.headers_for(code, content_type, len(data))
+        self.wfile.write(data)
 
     def dispatch(self):
         if not authorized(self.headers, self.server.key, admin=True):
@@ -107,7 +107,7 @@ class Admin(BaseHTTPRequestHandler):
                 if changes.keys() - storage:
                     raise ValueError('Save shared settings separately from Runtime settings')
                 manager.configure(changes)
-                return self.forward('GET', '/daemon/status', '', None)
+                return self.forward('GET', '/daemon/status')
         if get and path == '/daemon/recipes' and params.get('local') != ['true']:
             rows = manager.inventory(params.get('bundle') == ['true'], params.get('refresh') == ['true'])
             rows['load_defaults'] = self.server.defaults
@@ -116,8 +116,7 @@ class Admin(BaseHTTPRequestHandler):
             data = json.loads(body)
             if isinstance(data, dict) and data.get('source') == 'huggingface':
                 code, result = inspect_repository(manager, self.server.bridge, data)
-                self.headers_for(code, 'application/json', len(result))
-                return self.wfile.write(result)
+                return self.reply(result, code)
         if get and path == '/daemon/logs' and params.get('download') == ['true'] and manager.process:
             text = ''
             if manager.log.exists():
@@ -127,36 +126,31 @@ class Admin(BaseHTTPRequestHandler):
                         stream.readline(65536)
                     text = redact_urls(stream.read(65536).decode(errors='replace'))
             return self.reply({'text': text})
-        if self.command == 'POST' and path in ('/daemon/pull', '/daemon/download/cancel'):
-            if path == '/daemon/pull':
-                data = json.loads(body)
-                if not isinstance(data, dict) or set(data) != {'recipe'}:
-                    raise ValueError('expected recipe ID only')
-                if not manager.start(data['recipe']):
-                    return self.forward(self.command, path, url.query, body)
-            elif not manager.process:
-                return self.forward(self.command, path, url.query, body)
-            else:
-                manager.cancel()
-            return self.forward('GET', '/daemon/status', '', None)
+        if self.command == 'POST' and path == '/daemon/pull':
+            data = json.loads(body)
+            if not isinstance(data, dict) or set(data) != {'recipe'}:
+                raise ValueError('expected recipe ID only')
+            if manager.start(data['recipe']):
+                return self.forward('GET', '/daemon/status')
+        if self.command == 'POST' and path == '/daemon/download/cancel' and manager.process:
+            manager.cancel()
+            return self.forward('GET', '/daemon/status')
         if path.startswith('/daemon/'):
-            return self.forward(self.command, path, url.query, body)
+            return self.forward(self.command, url.geturl(), body)
         self.reply({'detail': 'Unknown route'}, 403)
 
-    def forward(self, method, path, query, body):
+    def forward(self, method, target, body=None):
         manager = self.server.manager
-        target = path + ('?' + query if query else '')
         with request(self.server.bridge, method, target, body, timeout=600) as response:
-            if response.getheader('Content-Type', '').split(';')[0] == 'text/event-stream':
+            content_type = response.getheader('Content-Type', '').split(';')[0]
+            if content_type == 'text/event-stream':
                 self.headers_for(response.status, 'text/event-stream')
                 while chunk := response.read1(65536):
                     self.wfile.write(chunk)
                 return
             data = response.read(16 << 20)
-            if response.getheader('Content-Type', '').startswith('text/plain'):
-                self.headers_for(response.status, 'text/plain', len(data))
-                self.wfile.write(data)
-                return
+            if content_type == 'text/plain':
+                return self.reply(data, response.status, content_type)
             result = json.loads(data)
             if isinstance(result, dict) and 'inference_url' in result:
                 result.update(manager.storage, inference_url=self.server.api_url, sandbox=True, update=manager.update,

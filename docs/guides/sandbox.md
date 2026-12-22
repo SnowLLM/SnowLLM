@@ -6,7 +6,7 @@ The **launcher** (`snowllm-sandbox`) runs on the host. The **Runtime** (`snowllm
 
 ## Install and start {#install}
 
-Use a dedicated Python 3.10–3.14 environment with pip and venv. Check the [supported AMD APU targets](../getting-started/installation#choose-your-apu-target).
+Use a dedicated, writable Python 3.10–3.14 environment with pip and venv. Both the native and Sandbox packages provide the `snowllm` command. Install them in separate environments. Check the [supported AMD APU targets](../getting-started/installation#choose-your-apu-target).
 
 - **Linux x86_64** requires Bubblewrap (`bwrap`) and unprivileged user namespaces.
 - **Windows 11 x64** — We recommend enabling [long paths](./windows-pagefile#long-paths). The first launch may take longer while the launcher grants the AppContainer sandbox read and execute permissions on the Runtime directory. Later launches reuse these permissions.
@@ -15,40 +15,28 @@ Install the launcher and start the [Web UI](../webui).
 
 ```sh
 python -m pip install snowllm-sandbox
-snowllm-sandbox webui
+snowllm webui
 ```
 
-On first launch, the terminal shows the proposed Runtime version, GPU target and installation directory. Enter `y` to install and continue.
+The first command installs the launcher and a bundled SnowLLM wheel of the same version. On first use, the launcher detects the GPU and installs the Runtime and its dependencies. This can download several GiB. The Web UI opens after validation. Commands such as `snowllm recipes`, `snowllm pull` and `snowllm status` work without initializing a Runtime.
 
-::: tip Check your launcher
-Run `snowllm-sandbox` to see available commands, the Sandbox ABI and the active Runtime. The version selection and removal instructions below apply to launchers that list `uninstall`. For earlier releases, check `snowllm-sandbox --help`.
-:::
+For unattended setup, run `snowllm-sandbox install` in advance. If the launcher detects multiple GPUs or cannot identify a supported target, specify one explicitly, for example `snowllm-sandbox install --target gfx1103` for a Radeon 780M.
 
-For unattended setup, run `snowllm-sandbox install` first. If the launcher detects multiple GPU targets or cannot identify a supported GPU, specify the target manually. For example, use `snowllm-sandbox install --target gfx1103` for the Radeon 780M.
+## Updates and maintenance {#runtime}
 
-## Upgrade or switch Runtimes {#runtime}
-
-The launcher prefers the latest compatible stable release. Upgrades and version switches take effect on the next launch.
+Stop any running service before updating. Run `python -m pip install -U snowllm-sandbox` in the same Python environment. The next command that needs the Runtime synchronizes it in place. Unchanged dependencies, including PyTorch and ROCm, can be reused. Use `snowllm-sandbox install` to synchronize immediately.
 
 | Task | Command |
 | --- | --- |
-| Upgrade the Runtime | `snowllm-sandbox upgrade` |
-| Install, switch or roll back to a version | `snowllm-sandbox install --runtime-version VERSION` |
-| Use a version for one launch | `snowllm-sandbox webui --runtime-version VERSION` |
-| Reinstall the active version | `snowllm-sandbox install --force` |
+| Show Runtime status, versions, directory and disk usage | `snowllm-sandbox info` or `snowllm-sandbox` |
+| Use a specific release | `python -m pip install snowllm-sandbox==VERSION` |
+| Rebuild after an interrupted installation or a Python ABI change | `snowllm-sandbox install --force` |
 
-Replace `VERSION` with the full version number. Before reinstalling, stop any service using that version.
+Replace `VERSION` with a release that bundles its Runtime. Use separate Python environments for simultaneous versions. In-place updates keep no rollback copy. The launcher refuses to modify a Runtime in use.
 
-### Uninstall a Runtime {#uninstall}
+### Uninstall {#uninstall}
 
-| Task | Command |
-| --- | --- |
-| Remove the active version | `snowllm-sandbox uninstall` |
-| Remove a specific version | `snowllm-sandbox uninstall --runtime-version VERSION` |
-
-Stop any service using that version first. **Confirming deletes everything in the displayed version directory.** Press Enter to cancel. Non-interactive use requires `--yes`.
-
-The launcher, other Runtimes, model directories, Web UI settings, local recipes and pip cache remain in place. Removing the active version clears the selection. Use `install --runtime-version VERSION` to select another installed version.
+Run `snowllm-sandbox uninstall` to remove the managed Runtime. Confirm the displayed path or pass `--yes` for non-interactive use. Model files, settings, local recipes and the download cache remain in place. To remove the launcher as well, run `python -m pip uninstall snowllm-sandbox` **after** removing the Runtime. Running pip alone leaves the Runtime on disk.
 
 ## Model directories and settings {#storage}
 
@@ -58,11 +46,11 @@ Sandbox and the native Web UI share the host configuration and model directories
 | --- | --- | --- |
 | Host configuration | `~/.config/snowllm/config.json` | `%APPDATA%\SnowLLM\config.json` |
 | Models | `~/models` | `%USERPROFILE%\models` |
-| Managed Runtimes | `~/.local/share/snowllm/sandbox` | `%LOCALAPPDATA%\SnowLLM\sandbox` |
+| Web UI data and pip cache | `~/.local/share/snowllm/sandbox` | `%LOCALAPPDATA%\SnowLLM\sandbox` |
 
-Within the managed directory, `webui/` holds sandbox settings, logs and resource history. Local recipes live in `webui/recipes/`. All Runtimes in that directory share these files. The native Web UI has its own local recipe directory.
+The Runtime lives in `site-packages/.snowllm/venv` in the launcher's Python environment. The separate data directory above holds `pip-cache/`, Web UI settings, logs, resource history and local recipes in `webui/recipes/`. If you set `SNOWLLM_RUNTIME` to an environment you manage, its SnowLLM version must match the Sandbox version exactly. Sandbox never updates that environment.
 
-To change the managed directory, set `SNOWLLM_SANDBOX_HOME` or pass `--runtime-dir DIR` on both install and launch commands. See the [configuration reference](../reference/configuration) for other settings.
+Set `SNOWLLM_SANDBOX_HOME` or pass `--runtime-dir DIR` consistently to override both storage locations. See the [configuration reference](../reference/configuration).
 
 ## What the sandbox isolates {#isolation}
 

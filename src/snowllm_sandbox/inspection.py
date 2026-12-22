@@ -43,11 +43,9 @@ def inspect_repository(manager, bridge, data):
         for index, raw in enumerate(pages):
             (folder / f'page-{index}').write_bytes(raw)
         result = parse()
-        if result in (b'config', b'index'):
-            names = ['config.json']
-            if result == b'index':
-                names.append('model.safetensors.index.json')
-            for name in names:
+        metadata = {b'config': ('config.json',), b'index': ('config.json', 'model.safetensors.index.json')}
+        if result in metadata:
+            for name in metadata[result]:
                 raw, _ = fetch(f'{base}/{repo}/resolve/{sha}/{name}',
                                f'{base}/api/resolve-cache/models/{repo}/{sha}/{name}')
                 (folder / name).write_bytes(raw)

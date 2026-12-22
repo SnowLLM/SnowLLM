@@ -23,7 +23,6 @@ on:
       - src/snowllm_common/settings.py
       - src/snowllm_common/_version.py
       - scripts/build-sitemap.py
-      - scripts/build-runtime-index.py
       - scripts/check-site.py
       - scripts/build-recipes.py
       - scripts/check-recipe-clients.py
@@ -31,16 +30,11 @@ on:
       - scripts/build-benchmarks.py
       - tests/test_benchmark_page.py
       - tests/test_install_targets.py
-      - tests/test_runtime_index.py
       - tests/test_install_ui.mjs
       - .github/workflows/pages.yml
   pull_request:
     paths: *site
   workflow_dispatch:
-  # Pages deploys from the default branch, while Release runs on a tag.
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
 
 permissions:
   contents: read
@@ -49,7 +43,6 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -93,13 +86,6 @@ jobs:
 
       - name: Install channels select published releases
         run: node --test tests/test_install_ui.mjs
-
-      - name: Index published Runtimes by Sandbox ABI
-        env:
-          RELEASE: ${{ github.event.workflow_run.head_branch }}
-        run: |
-          python -m unittest discover -s tests -p test_runtime_index.py
-          python scripts/build-runtime-index.py --require "${RELEASE#v}"
 
       - uses: actions/configure-pages@v6
         if: github.event_name != 'pull_request'
