@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.10 — 2026-12-22
+
+- SnowLLM Sandbox now bundles the matching SnowLLM wheel. Install it in a separate Python environment from native SnowLLM. Run `snowllm webui` to set up the Runtime on first use. Manage it with `snowllm-sandbox install`, `info` and `uninstall`.
+  SnowLLM Sandbox 现在内置同版本的 SnowLLM wheel。请与原生版分开安装在不同的 Python 环境中。首次运行 `snowllm webui` 时自动安装 Runtime。使用 `snowllm-sandbox install`、`info` 和 `uninstall` 管理环境。
+- To upgrade, stop the service and run `python -m pip install -U snowllm-sandbox`. This replaces `snowllm-sandbox upgrade`. On the next launch, the new launcher syncs its managed Runtime in place and reuses unchanged dependencies. Windows installation progress now preserves colors and clears previous lines.
+  升级时先停止服务，再运行 `python -m pip install -U snowllm-sandbox`，原有的 `snowllm-sandbox upgrade` 命令已移除。下次启动时，新版启动器会原地同步自己管理的 Runtime，复用未变化的依赖。修复了 Windows 安装进度条丢失颜色和残留旧行的问题。
+- Improve speculative decoding on Qwen models, including long-context attention on Qwen4 and Qwen3.8 Flash Next. Supported Qwen and Gemma 4 GGUF models can opt into `--mtp-head-shortlist`. This option uses additional memory and may change draft acceptance. It stays off by default.
+  优化 Qwen 模型的推测解码，包括 Qwen4 和 Qwen3.8 Flash Next 的长上下文注意力。支持的 Qwen 和 Gemma 4 GGUF 模型可通过 `--mtp-head-shortlist` 启用草稿候选筛选。该选项会增加显存占用，可能影响草稿接受率，默认关闭。
+
 ## 0.4.9 — 2026-12-21
 
 - Create local recipes with multiple presets in the Web UI and try the optional SnowLLM Sandbox 0.1.0 launcher on Linux and Windows.
