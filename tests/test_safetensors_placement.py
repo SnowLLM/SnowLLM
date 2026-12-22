@@ -98,13 +98,11 @@ class SafetensorsPlacementTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def backend(self, room=16 << 20):
-        def need(build, cfg, kv, budget, **kwargs):
-            with ops.dry_load() as dry:
-                model = build()
-                return max(0, dry.device + self.runtime - room)
+        def need(model, cfg, kv, budget, weights, **kwargs):
+            return max(0, weights + self.runtime - room)
         mod = SimpleNamespace(validate_config=lambda cfg: None)
         with patch.object(loader.models, 'resolve', return_value=(mod, load_weights)), \
-             patch.object(loader, 'dry_need', side_effect=need), \
+             patch('snowllm.engine.carve_out_need', side_effect=need), \
              patch('snowllm._platform.gpu_mem_info', return_value=(room, room)):
             yield
 

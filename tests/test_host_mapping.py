@@ -71,6 +71,50 @@ class MappingTests(unittest.TestCase):
         _common.release_unused_host_mappings(first)
         self.assertEqual(ops.host_pinned_bytes(), start)
 
+    @torch.inference_mode()
+    def test_trunk_relocation_excludes_mtp_allocations(self):
+        from snowllm.models import placement
+        from snowllm.models.qwen3_5 import qwen3_5_weights as qwen
+
+        geo = SimpleNamespace(num_layers=1, is_moe=False)
+        reader = SimpleNamespace(read=lambda name: torch.ones(4))
+        def attention(*args):
+            module = torch.nn.Module()
+            module.w = ops.empty_bytes(128)
+            return module
+        with patch.object(qwen, 'load_full_attn', attention), \
+             patch.object(qwen, 'load_mlp_kquant', return_value=torch.nn.Module()), \
+             placement.capture_allocations() as refs:
+            main = qwen.load_decoder_layer(reader, 'main.', None, geo, True, False, 0)
+            mtp = qwen.load_decoder_layer(reader, 'mtp.', None, geo, True, False, 'mtp')
+        mapping = placement.parse('dense:1', {'dense': 128}, per_layer={'dense': {0: 128}})
+        placement.apply_device_map([main, mtp], refs, mapping)
+        self.assertTrue(ops.host_mapped(main.attn.w))
+        self.assertFalse(ops.host_mapped(mtp.attn.w))
+
+    @torch.inference_mode()
+    def test_host_placement_releases_packing_scratch_and_keeps_retry_ownership(self):
+        from snowllm.models import placement
+
+        start = ops.host_pinned_bytes()
+        mapping = placement.DeviceMap(frozenset(('dense',)), {})
+        with _common.capture_host_mappings() as retry:
+            with placement.place(mapping, 'dense', 0):
+                scratch = ops.zero_bytes(256)
+                view = ops.empty_bytes(128)[16:]
+                view.copy_(scratch[:len(view)])
+                del scratch
+                tail = ops.empty_bytes(64)
+                self.assertEqual(ops.host_pinned_bytes(),
+                                 start + _common._host_buffer_size(128) + _common._host_buffer_size(64))
+                del tail
+            self.assertEqual(ops.host_pinned_bytes(), start + _common._host_buffer_size(128))
+            self.assertTrue(ops.host_mapped(view))
+            self.assertEqual(view.count_nonzero().item(), 0)
+        del view
+        _common.release_unused_host_mappings(retry)
+        self.assertEqual(ops.host_pinned_bytes(), start)
+
     def test_scheduler_slice_offset_is_relative_to_the_gpu_storage(self):
         host = torch.arange(16, dtype=torch.float32)
         base = 0x987600000
@@ -122,6 +166,58 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(model["slice"].untyped_storage().data_ptr(), model["weight"].data_ptr())
         torch.testing.assert_close(model["weight"].cpu(), expected)
         torch.testing.assert_close(model["slice"].cpu(), expected[1::2, 2:])
+
+    @torch.inference_mode()
+    def test_dense_relocation_refreshes_cached_kernel_arguments(self):
+        from snowllm.models import placement
+
+        with placement.capture_allocations() as allocations, placement.place(None, 'dense', 0):
+            gamma = ops.empty_shaped((16,), torch.bfloat16)
+            scale = ops.empty_shaped((4,), torch.float32)
+            inject = ops.empty_shaped((4, 16), torch.bfloat16)
+            q = ops.KQuantProjWeight(ops.empty_bytes(128), ops.empty_bytes(16), 8)
+            hc = ops.HcMixWeights(gamma, q.quant, q.meta, gamma, None, 8, 16, 12, 1e-6, 0, inject)
+            linear = ops.LinearAttnWeights(None, gamma, scale, scale, gamma, None,
+                                          in_proj_ba=gamma, out_proj_kq=q, in_proj_qkv_kq=q,
+                                          in_proj_z_kq=q, out_proj_v_stored_order=True)
+        model = dict(hc=hc, linear=linear, q=q, gamma=gamma, scale=scale, inject=inject)
+        mapping = placement.DeviceMap(frozenset(('dense',)), {})
+        placement.apply_device_map(model, allocations, mapping)
+        tensors = (model['gamma'], model['scale'], model['inject'], q.quant, q.meta)
+        self.assertTrue(all(ops.host_mapped(t) for t in tensors))
+        g, s, i, a, m = (t.data_ptr() for t in tensors)
+        self.assertEqual(hc.args, [g, a, m, g, 0, 8, 0, i, 1, 16, 12, 1e-6])
+        self.assertEqual(linear.args, [0, g, s, s, g, 0, 0, 0, g, 0, 0, 0, a, m,
+                                       0, 8, a, m, 8, a, m, 8, 1])
+
+    @torch.inference_mode()
+    def test_cached_experts_follow_moved_shared_weights(self):
+        from snowllm.models import placement
+        from snowllm.ops import expert_cache
+
+        def weight(*args):
+            return ops.KQuantExpertWeight(ops.empty_bytes(128), ops.empty_bytes(16), 8)
+        store = SimpleNamespace(rows=1, mode='all', host_ids=None, host_map=None, capacity=1, experts=2,
+                                spill=None, specs=[(None, None, None)])
+        with patch.object(expert_cache, 'allocate_weight', weight):
+            cache = expert_cache.CachedExperts(store, 0)
+        with placement.capture_allocations() as refs, placement.place(None, 'shared.down', 0):
+            shared = weight()
+        other, buf = weight(), ops.empty_bytes(16).view(1, 16)
+        seen = []
+        def execute(weights, *args):
+            seen.append(tuple(weights[3].data)[:2])
+            return 0
+        lib = SimpleNamespace(snowllm_moe_cache_route=lambda *args: 0,
+                              snowllm_moe_cache_execute=execute,
+                              snowllm_moe_cache_workspace_bytes=lambda rows: 0)
+        with patch.object(expert_cache, 'tracing', return_value=True), patch.object(expert_cache, 'lib', lib):
+            cache.forward(buf, buf, other, shared, buf, buf)
+            mapping = placement.DeviceMap(frozenset(('shared.down',)), {})
+            placement.apply_device_map([cache, shared], refs, mapping)
+            cache.forward(buf, buf, other, shared, buf, buf)
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(seen[1], (shared.quant.data_ptr(), shared.meta.data_ptr()))
 
     def test_scheduler_cpu_gpu_aliases_survive_slices_and_graph_replay(self):
         buffer = host_io.MappedBuffer(torch.int64)

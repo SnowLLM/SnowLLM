@@ -90,6 +90,10 @@ def _move_weights(model, sources):
         return memo[id(obj)]
     try:
         replace(model)
+        # Pointer tables may refer to weights in a different branch of the model.
+        for obj in memo.values():
+            if hasattr(type(obj), 'refresh_weight_pointers'):
+                obj.refresh_weight_pointers()
         torch.cuda.synchronize()
     finally:
         memo.clear()
@@ -144,8 +148,13 @@ def place(dmap: "DeviceMap | None", group: str,
     if dry is not None:
         dry.placement = (group, layer)
     try:
-        with contextlib.nullcontext() if dmap is None else ops.host_memory(host):
-            yield
+        if host and dry is None:
+            from ..ops._common import mapped_weights
+            with mapped_weights():
+                yield
+        else:
+            with contextlib.nullcontext() if dmap is None else ops.host_memory(host):
+                yield
     finally:
         _scope = previous_scope
         if dry is not None:

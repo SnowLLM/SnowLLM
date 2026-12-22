@@ -7,7 +7,7 @@ from typing import NamedTuple
 import torch
 
 from .._capi import check, lib
-from ._common import Path, _chk, _chk_rows, _p, _stream, empty_bytes, empty_shaped
+from ._common import Path, WeightArgs, _chk, _chk_rows, _p, _stream, empty_bytes, empty_shaped
 from .gemm import kquant_bytes
 
 
@@ -188,7 +188,7 @@ def qwen4exp_hc_combine_norm(residual: torch.Tensor, block: torch.Tensor, inject
                                                bf16, eps, _stream()), "qwen4exp_hc_combine_norm")
 
 
-class HcMixWeights:
+class HcMixWeights(WeightArgs):
     def __init__(self, gamma: torch.Tensor, down_a: torch.Tensor,
                  down_meta: torch.Tensor | None, up_a: torch.Tensor,
                  up_meta: torch.Tensor | None, fmt: int, down_n: int, lr: int,
@@ -202,11 +202,10 @@ class HcMixWeights:
             if down_n < lr + 4:
                 raise ValueError("HC down buffer must include four injection columns")
         self.down_n, self.lr = int(down_n), int(lr)
-        self.t = (gamma, down_a, down_meta, up_a, up_meta, inject)
-        self.args = [_p(gamma), _p(down_a), _p(down_meta), _p(up_a), _p(up_meta),
-                     int(fmt), int(fmt if up_fmt is None else up_fmt), _p(inject),
-                     int(inject is not None and inject.dtype is torch.bfloat16),
-                     int(down_n), int(lr), float(eps)]
+        super().__init__(gamma, down_a, down_meta, up_a, up_meta,
+                         int(fmt), int(fmt if up_fmt is None else up_fmt), inject,
+                         int(inject is not None and inject.dtype is torch.bfloat16),
+                         self.down_n, self.lr, float(eps))
 
 
 class HcActivation(NamedTuple):

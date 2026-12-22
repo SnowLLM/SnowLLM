@@ -5,8 +5,8 @@ from .operation import operator
 import torch
 
 from .._capi import SnowLLMError, check, lib
-from ._common import (geo, KQuantProjWeight, Path, _chk, _p, _proj_shuffle_kquant, _shuffle,
-                      _stream)
+from ._common import (geo, KQuantProjWeight, Path, WeightArgs, _chk, _p, _proj_shuffle_kquant,
+                      _shuffle, _stream)
 
 
 @operator
@@ -82,7 +82,7 @@ def _fmt(w: KQuantProjWeight | None) -> int:
     return w.fmt if w is not None else 0
 
 
-class LinearAttnWeights:
+class LinearAttnWeights(WeightArgs):
     def __init__(self, in_proj: torch.Tensor | KQuantProjWeight, conv: torch.Tensor,
                  A_log: torch.Tensor, dt_bias: torch.Tensor, norm_gamma: torch.Tensor,
                  out_proj: torch.Tensor | KQuantProjWeight,
@@ -108,14 +108,10 @@ class LinearAttnWeights:
                                "quantized takes the whole in_proj to bf16")
         base = (in_proj, conv, A_log, dt_bias, norm_gamma, out_proj, in_proj_qz,
                 in_proj_qz_scale, in_proj_ba, out_proj_scale)
-        self.t = base + tuple(b for w in (in_proj_qz_kq, out_proj_kq, in_proj_qkv_kq, in_proj_z_kq)
-                              for b in _blocks(w))
-        self.args = ([_p(x) for x in base]
-                     + [_p(x) for x in _blocks(in_proj_qz_kq) + _blocks(out_proj_kq)]
-                     + [_fmt(in_proj_qz_kq), _fmt(out_proj_kq)]
-                     + [_p(x) for x in _blocks(in_proj_qkv_kq)] + [_fmt(in_proj_qkv_kq)]
-                     + [_p(x) for x in _blocks(in_proj_z_kq)] + [_fmt(in_proj_z_kq)]
-                     + [int(out_proj_v_stored_order)])
+        super().__init__(*base, *_blocks(in_proj_qz_kq), *_blocks(out_proj_kq),
+                         _fmt(in_proj_qz_kq), _fmt(out_proj_kq),
+                         *_blocks(in_proj_qkv_kq), _fmt(in_proj_qkv_kq),
+                         *_blocks(in_proj_z_kq), _fmt(in_proj_z_kq), int(out_proj_v_stored_order))
 
 
 @operator

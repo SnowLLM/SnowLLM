@@ -66,6 +66,20 @@ def _p(t: torch.Tensor | None) -> int:
     return 0 if t is None else t.data_ptr()
 
 
+class WeightArgs:
+    def __init__(self, *args):
+        self.args = list(args)
+        # Keep optional pointer slots in ABI order even when their value is null.
+        self._slots = tuple(i for i, arg in enumerate(args)
+                            if arg is None or isinstance(arg, torch.Tensor))
+        self.t = tuple(args[i] for i in self._slots)
+        self.refresh_weight_pointers()
+
+    def refresh_weight_pointers(self):
+        for i, tensor in zip(self._slots, self.t, strict=True):
+            self.args[i] = _p(tensor)
+
+
 def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
     if a.device.type == "meta" or b.device.type == "meta" or not a.numel() or not b.numel():
         return False
@@ -166,19 +180,34 @@ def capture_host_mappings():
         _mapping_attempt.reset(token)
 
 
+@contextlib.contextmanager
+def mapped_weights():
+    parent = _mapping_attempt.get()
+    with capture_host_mappings() as owned:
+        try:
+            with host_memory():
+                yield
+        finally:
+            release_unused_host_mappings(owned)
+            if parent is not None:
+                parent.extend(owned)
+
+
 def release_unused_host_mappings(owned):
     global _host_pinned
-    if not owned:
+    dead = [item for item in owned if item[0].expired()]
+    if not dead:
         return
     torch.cuda.synchronize()
-    for storage, owner, span, size in owned:
-        if storage.expired():
-            buf, base = owner
-            _hip_memory.unregister(base)
-            _mapped.remove(owner)
-            _ranges.remove(span)
-            buf.close()
-            _host_pinned -= size
+    for item in dead:
+        _, owner, span, size = item
+        buf, base = owner
+        _hip_memory.unregister(base)
+        _mapped.remove(owner)
+        _ranges.remove(span)
+        buf.close()
+        _host_pinned -= size
+        owned.remove(item)
 
 
 class _Mapped:
@@ -277,6 +306,9 @@ def _pinned(fn: Callable[..., torch.Tensor], n: int) -> torch.Tensor:
     global _host_pinned
     n = int(n)
     from ..capacity import check_host
+    # Reclaim expired packing buffers before charging the next allocation, as in dry_load.
+    if owned := _mapping_attempt.get():
+        release_unused_host_mappings(owned)
     check_host(_host_buffer_size(n), host_pinned_bytes())
     try:
         got = _register(n)

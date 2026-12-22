@@ -43,6 +43,7 @@ class QwenResources(ResourceSet):
         pooled = pooled_modules(r.model, (FullAttention, GatedDeltaNet, ShortConv))
         r.full_mods = [(i, a) for i, a in pooled if isinstance(a, FullAttention)]
         r.linear_mods = [(i, a) for i, a in pooled if isinstance(a, GatedDeltaNet)]
+        self.main_linear = [a for _, a in r.linear_mods if a not in self.draft_modules]
         r.conv_mods = [(i, a) for i, a in pooled if isinstance(a, ShortConv)]
         r.ple_mods = [m for m in r.model.modules() if isinstance(m, Ple)]
         self.indexers = ([a.indexer for _, a in r.full_mods if getattr(a, 'indexer', None) is not None]
@@ -95,12 +96,19 @@ class QwenResources(ResourceSet):
         r.d_bt, r.d_sidx, r.d_nacc = b.block_tables, b.state_indices, b.num_accepted
         r.d_pos, r.d_cu = {}, {}
 
+    def refresh_weight_pointers(self):
+        table = getattr(self.r, 'linear_table', None)
+        if table is not None and ops.drying() is None:
+            pointers = array.array('Q', (v.data_ptr() for a in self.main_linear
+                                         for v in (*a.retain, *a.w.t[2:4], *a.state)))
+            ops.copy_from_host(table, pointers)
+
     def allocate_states(self, slabs):
         r, g = self.r, self.r.geo
         rows = r.max_num_seqs*r.slots_per_request
         r.state = {}
         r.linear_table = r.linear_heads = None
-        main = [a for _, a in r.linear_mods if a not in self.draft_modules]
+        main = self.main_linear
         packed = bool(main) and ops.linear_defer_snapshots(r.T)
         deferred = packed and not r.roll_forward
         for i, a in r.linear_mods:
@@ -114,10 +122,7 @@ class QwenResources(ResourceSet):
             r.linear_table = tensor(slabs, (len(main), 7), torch.int64)
             if deferred:
                 r.linear_heads = tensor(slabs, (r.max_num_seqs,), torch.int32)
-            if ops.drying() is None:
-                pointers = array.array('Q', (v.data_ptr() for a in main
-                                             for v in (*a.retain, *a.w.t[2:4], *a.state)))
-                ops.copy_from_host(r.linear_table, pointers)
+            self.refresh_weight_pointers()
         for i, a in r.conv_mods:
             a.state = r.state[i] = (tensor(slabs, (rows, 2, g.hidden), torch.bfloat16),)
             a.retain = (tensor(slabs, (rows, r.T+2, g.hidden), torch.bfloat16)

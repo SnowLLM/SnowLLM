@@ -383,8 +383,10 @@ class CachedExperts:
                 self.spill_gate = allocate_weight(gu_fmt, width, 'gate_up', store.spill)
             self.spill_down = allocate_weight(dn_fmt, width, 'down', store.spill[offset:])
         self.lru = ExpertLRU(store.capacity, store.experts)
-        self.weights = None
-        self.weights_key = None
+        self.refresh_weight_pointers()
+
+    def refresh_weight_pointers(self):
+        self.weights = self.weights_key = None
 
     @property
     def gate(self):

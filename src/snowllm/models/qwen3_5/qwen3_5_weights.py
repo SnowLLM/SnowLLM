@@ -357,7 +357,8 @@ def kquant_experts(w: "Weights", layers: Iterable[int]) -> bool:
 def load_decoder_layer(w: "Weights", lp: str, stg: Staging, geo: ModelGeometry, is_full: bool,
                        fp8: bool, layer_idx: int | str = 0, kquant: bool = False,
                        dmap: placement.DeviceMap | None = None) -> Qwen3_5DecoderLayer:
-    lay = layer_idx if isinstance(layer_idx, int) else None
+    # A missing layer number matches every per-layer host selection.
+    lay = geo.num_layers if layer_idx == "mtp" else layer_idx
     with placement.place(dmap, "dense", lay):
         attn = (load_full_attn(w, lp, stg, geo) if is_full
                 else load_linear_attn(w, lp, stg, geo))
@@ -372,7 +373,7 @@ def load_decoder_layer(w: "Weights", lp: str, stg: Staging, geo: ModelGeometry, 
         mlp = (load_moe_kquant(w, lp, stg, geo, dmap, lay) if kquant else
                load_moe_fp8(w, lp, stg, geo, dmap, lay) if fp8 else
                load_moe(w, lp, stg, geo, dmap, lay))
-        mlp.bind_disk(geo.num_layers if layer_idx == "mtp" else lay)
+        mlp.bind_disk(lay)
     return Qwen3_5DecoderLayer(
         attn=attn, mlp=mlp, input_layernorm=norms[0], post_attention_layernorm=norms[1],
         is_full=is_full, layer_idx=layer_idx)
@@ -430,6 +431,7 @@ def load_lm_head(w: "Weights", dmap: placement.DeviceMap | None = None, *,
             proxy = ops.mtp_head_proxy_q4(raw, geo.hidden, geo.vocab_size, fmt)
             del raw
             mtp.shortlist_head = LMHead(ops.lm_head_kquant_shuffle_weight(proxy, 4))
+            del proxy
         return head
 
 

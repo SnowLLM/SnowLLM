@@ -45,6 +45,33 @@ class LinearCommitTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(x).all())
         self.assertTrue(torch.equal(x.view(torch.uint8), y.view(torch.uint8)))
 
+    @torch.inference_mode()
+    def test_commit_table_follows_moved_weights(self):
+        from snowllm.engine.cache_resources import QwenResources
+        from snowllm.models import placement
+        from snowllm.models.qwen3_5.layers import GatedDeltaNet
+
+        ops.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
+        g = ops.geo()
+        with placement.capture_allocations() as refs, placement.place(None, 'dense', 0):
+            scale = ops.empty_shaped((g.lin_num_v_heads,), torch.float32)
+            bias = ops.empty_shaped(scale.shape, torch.float32)
+            buf = ops.empty_bytes(128).view(torch.bfloat16)
+            attn = GatedDeltaNet(ops.LinearAttnWeights(buf, buf, scale, bias, buf, buf))
+        model = torch.nn.Module()
+        model.layers = torch.nn.ModuleList([attn])
+        model.mtp, model.lm_head = None, torch.nn.Module()
+        runner = SimpleNamespace(model=model, geo=g, max_num_seqs=1, slots_per_request=2,
+                                 T=8, decode_rows=8, roll_forward=True)
+        resources = model.runtime_resources = QwenResources(runner)
+        resources.states.allocate()
+        self.addCleanup(resources.close)
+        mapping = placement.DeviceMap(frozenset(('dense',)), {})
+        placement.apply_device_map(model, refs, mapping)
+        self.assertTrue(all(ops.host_mapped(t) for t in attn.w.t[2:4]))
+        expected = [v.data_ptr() for v in (*attn.retain, *attn.w.t[2:4], *attn.state)]
+        self.assertEqual(runner.linear_table.cpu().tolist(), [expected])
+
     def test_only_verified_batches_replay_deferred_graphs(self):
         from snowllm.engine.inputs import synthetic_batch
         from snowllm.engine.qwen_runner import QwenRunner
