@@ -11,7 +11,7 @@ from .. import ops
 from .._capi import SnowLLMError
 from ..trace import span
 from .forward_context import (PLAN_DECODE, PLAN_MAIN, PLAN_MTP, PLAN_MTP_DECODE,
-                              Batch, DecodeShape, ForwardContext)
+                              PLAN_MTP_SELECTED, Batch, DecodeShape, ForwardContext, i64)
 from .graphs import GraphCase, GraphInputs
 from .resources import ActivationProbe, ActivationReservation, PoolPlan, ProbeGroup, draft_pool_bytes
 from .inputs import synthetic_batch
@@ -99,7 +99,10 @@ class QwenRunner(GraphRunner):
     def _ctx(self, b: Batch, plan_key: tuple = PLAN_MAIN) -> ForwardContext:
         M = b.input_ids.numel()
         if not b.is_prefill:
-            plan_key = PLAN_MTP_DECODE if plan_key is PLAN_MTP else self._decode_plan_key(b)
+            if plan_key is PLAN_MTP:
+                plan_key = PLAN_MTP_DECODE if b.last_row is None else PLAN_MTP_SELECTED
+            else:
+                plan_key = self._decode_plan_key(b)
         return ForwardContext(
             batch=b, M=M, eps=self.model.eps,
             path=ops.Path.PREFILL if b.is_prefill else ops.Path.DECODE,
@@ -158,6 +161,8 @@ class QwenRunner(GraphRunner):
         modes = [(PLAN_MAIN, chunk, True, False), (PLAN_DECODE, decode, False, False)]
         if self.model.mtp is not None:
             modes += [(PLAN_MTP_DECODE, decode, False, True), (PLAN_MTP, chunk, True, True)]
+            if self.num_spec:
+                modes.append((PLAN_MTP_SELECTED, decode, False, True))
         ragged = False
         if self._plan_short_drafts:
             rows, ragged = self._unprepared_probe(decode)
@@ -166,11 +171,28 @@ class QwenRunner(GraphRunner):
             batch = self._probe_batch(rows, prefill)
             batch.varlen_decode = key is _UNPREPARED_DECODE and ragged
             batch.greedy_draft = draft
+            if key is PLAN_MTP_SELECTED:
+                batch.last_row = i64(list(range(0, rows, batch.tokens_per_req)))
             def walk():
                 return (self.mtp_draft(self._mtp_input(rows), batch.input_ids, batch) if draft
                         else self._forward_eager(batch))
             yield ActivationProbe(key, rows, walk,
                 lifetimes='uses' if self.plan_activations else 'references')
+
+    linear_table = linear_heads = None
+
+    def _defer_snapshots(self, batch):
+        return (self.linear_heads is not None and not batch.is_prefill
+                and batch.input_ids.numel() <= self.resources.linear_retain_rows
+                and ops.linear_defer_snapshots(batch.tokens_per_req))
+
+    def _prepare_batch(self, batch):
+        if self._defer_snapshots(batch):
+            # Graphs for these widths keep only the inputs needed to replay accepted rows.
+            if not batch.verify:
+                return batch, None
+            batch.linear_table = self.linear_table
+        return super()._prepare_batch(batch)
 
     def _graph_key(self, b: Batch, draft=False):
         if b.is_prefill or draft:
@@ -190,6 +212,11 @@ class QwenRunner(GraphRunner):
         return last, x
 
     def _execute(self, ctx):
+        b = ctx.batch
+        if b.linear_table is not None:
+            # Gather once inside the graph. QSA and PLE still need the complete slot table.
+            b.linear_start = b.state_indices[:1] if b.batch_size == 1 else ops.copy_tensor(
+                self.linear_heads[:b.batch_size], b.state_indices[::b.tokens_per_req])
         self._plan_attn(ctx)
         last, hidden = self._model_hidden(ctx)
         out = self.logits[:last.shape[0]]
@@ -204,8 +231,11 @@ class QwenRunner(GraphRunner):
 
     def _draft_hidden(self, ctx, hidden, next_ids):
         x = self.model.mtp(ctx, self.model, hidden, next_ids)
-        last = ops.gather_rows(x, ctx.batch.last_row) if ctx.batch.is_prefill else x
-        return last, last
+        rows = ctx.batch.last_row
+        if rows is not None:
+            out = None if ctx.batch.is_prefill else self.mtp_h[:rows.numel()]
+            x = ops.gather_rows(x, rows, out=out)
+        return x, x
 
     def _execute_draft(self, ctx, hidden, next_ids):
         self._plan_attn(ctx)
@@ -216,13 +246,18 @@ class QwenRunner(GraphRunner):
             proxy = getattr(self.model.mtp, 'shortlist_head', None)
             if proxy is not None and ctx.batch.greedy_draft:
                 logits = proxy(head, self.draft_logits)
-                workspace = ctx.arena.workspace(ops.mtp_head_refine_bytes(head.shape[1], logits.shape[1]))
-                ops.mtp_head_refine(head, self.model.lm_head.w, logits, workspace)
+                target = self.model.lm_head.w
+                need = ops.mtp_head_refine_bytes(head.shape[1], logits.shape[1], target.fmt)
+                ops.mtp_head_refine(head, target, logits, ctx.arena.workspace(need))
                 return logits, state
             return self.model.lm_head(head, self.draft_logits), state
 
     def linear_advance(self, state_indices: torch.Tensor, num_accepted: torch.Tensor, B: int,
                        T: int, cu_seqlens: torch.Tensor | None = None) -> None:
+        if self.linear_table is not None and self.roll_forward:
+            ops.linear_commit(self.linear_table, state_indices, num_accepted, T,
+                              per_token=False, cu_seqlens=cu_seqlens)
+            return
         for _, attn in self.linear_mods:
             ops.linear_attn_advance(attn.retain, attn.w, state_indices, num_accepted, *attn.state,
                                     B, T, cu_seqlens)
@@ -255,6 +290,8 @@ class QwenRunner(GraphRunner):
         if T > 1:
             self.d_seq[:B] = T
         b = self._pad_batch(B, T, shape.chunk if T > 1 else False)
+        if self._defer_snapshots(b):
+            b.linear_table = self.linear_table
         fields = ('input_ids', 'positions', 'slot_mapping', 'block_tables', 'seq_lens',
                   'state_indices', 'num_accepted')
         inputs = GraphInputs(GraphInputs.batch_values(b, fields), self._graph_inputs)

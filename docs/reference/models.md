@@ -43,6 +43,19 @@ On the tested Radeon 780M with a 16 GiB dedicated GPU allocation, the Inkling Q4
 
 Available context and concurrency depend on the [memory configuration](../guides/memory-management). Download size is not inference memory usage.
 
+## MTP draft vocabulary shortlisting {#mtp-head-shortlist}
+
+Add `--mtp-head-shortlist` to a native MTP preset, for example `snowllm b/qwen3.8-27b:ud-q4-k-xl-mtp --mtp-head-shortlist`. The engine defaults to off. At startup, SnowLLM builds a Q4_K copy of the GGUF draft output weights. For each draft position it uses the copy to select candidates and rescores them with the original weights. Screening can miss the original top token, so acceptance length and throughput can vary with the input. Target verification and sampling still use the full vocabulary.
+
+| Model | Draft output head | Additional resident weights |
+|---|---|---:|
+| Qwen3.6-35B-A3B and Qwen4-35B-A3B | Q8_0 or Q6_K, width 2048 | About 273 MiB |
+| Qwen3.6 / Qwen3.8-27B | Q6_K, width 5120 | About 682 MiB |
+| Qwen3.8 Flash Next | Q6_K, width 2560 | About 341 MiB |
+| Gemma 4 26B-A4B | Separate Q8_0 assistant, width 1024 | 144 MiB |
+
+Check the tensor format in the GGUF. Qwen uses the target output head and Gemma 4 uses the assistant's token embedding matrix. Q6_K and Gemma 4 require a SnowLLM-Kernels build supporting the corresponding format and width. DFlash, DSpark and safetensors are unsupported for this option.
+
 ## List and run recipes {#usage}
 
 ```sh

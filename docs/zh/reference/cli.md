@@ -112,6 +112,7 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | --- | --- | --- |
 | `--num-spec` / `--num-speculative-tokens` | `2` | 每步 MTP 草稿 token 数，启用 `--mtp-adaptive` 后表示上限。设为 `0` 可禁用 MTP。 |
 | `--mtp-adaptive` | 关闭 | 根据目标模型的验证结果调整 Qwen3.6、Qwen3.8 和 GLM-5.3-Flash 的原生 MTP 草稿长度。`--num-spec` 设置上限（正整数）。 |
+| `--mtp-head-shortlist` | 关闭 | 在支持的 GGUF MTP 草稿头上，用 Q4_K 初筛，再用原始权重复算候选分数。见[适用模型和额外显存](./models#mtp-head-shortlist)。 |
 | `--mtp-prompt-lookup` | 关闭 | 复用当前请求文本和工具返回内容作为草稿，交由目标模型验证。 |
 | `--spec-tool-draft` | 关闭 | 在自适应推测解码中，起草模型原生的工具调用标记，或根据工具 Schema 提议已确定的 token。每个候选 token 均由主模型验证。 |
 | `--mtp-head FILE` | 自动识别 | 指定独立的 GGUF MTP 头。要求 `--num-spec` 大于零，且不能同时使用 `--dflash`。 |

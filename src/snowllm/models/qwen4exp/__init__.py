@@ -6,6 +6,8 @@ from .qwen4exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel
 from .qwen4exp_mtp import Qwen4ExpMTP
 from .qwen4exp_weights import load_weights, select_geometry, validate_config
 
+supports_mtp_head_shortlist = True
+
 __all__ = [
     "PLE_TABLE",
     "PleTable",

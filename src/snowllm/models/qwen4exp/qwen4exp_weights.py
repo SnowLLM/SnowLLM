@@ -7,7 +7,7 @@ from ... import ops
 from ..._capi import GEO_QWEN38_FLASH_NEXT, GEO_QWEN4_35B_A3B, SnowLLMError, lib
 from .. import placement
 from ..geometry import Qwen4ExpGeometry, pad_gemm_n
-from ..qwen3_5.layers import LMHead, VocabEmbedding
+from ..qwen3_5.layers import VocabEmbedding
 from ..qwen3_5.qwen3_5_weights import (
     BAKED,
     BAKED_MOE,
@@ -261,18 +261,7 @@ def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
            if with_mtp and (fp8 or w.has("mtp.fc.weight")) else None)
     del stg
 
-    if mtp_head_shortlist:
-        if mtp is None or geo.hidden != 2048 or w.kquant_format("lm_head.weight") != 8:
-            raise SnowLLMError("MTP head shortlisting requires Qwen4-35B-A3B with a Q8_0 output head and MTP")
-        with placement.place(device_map, "head"):
-            raw, = w.blocks("lm_head.weight")
-            lm_head = LMHead(ops.lm_head_kquant_shuffle_weight(raw, 8))
-            proxy = ops.mtp_head_proxy_q4(raw, geo.hidden, geo.vocab_size)
-            del raw
-            mtp.shortlist_head = LMHead(ops.lm_head_kquant_shuffle_weight(proxy, 4))
-            del proxy
-    else:
-        lm_head = load_lm_head(w, device_map)
+    lm_head = load_lm_head(w, device_map, geo=geo, mtp=mtp, shortlist=mtp_head_shortlist)
     head = HcHead(_hyper(w, PREFIX + "hyper_connection_mixer.", geo, False))
     model = Qwen4ExpModel(layers, VocabEmbedding(w.read(PREFIX + "embed_tokens.weight")),
                           head, inv_freq(cfg), geo)

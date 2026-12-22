@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+import array
+
 import torch
 
 from .. import ops
+from ..defaults import SPEC_MAX_STEP_ROWS
 from ..ops._common import dry_alloc
 from ..models.qwen3_5.layers import FullAttention, GatedDeltaNet
 from ..models.lfm2.layers import ShortConv
@@ -35,6 +38,7 @@ class QwenResources(ResourceSet):
     def __init__(self, runner):
         super().__init__()
         self.r = r = runner
+        self.linear_retain_rows = r.decode_rows if r.roll_forward else min(SPEC_MAX_STEP_ROWS, r.decode_rows)
         self.draft_modules = frozenset(r.model.mtp.modules()) if r.model.mtp is not None else frozenset()
         pooled = pooled_modules(r.model, (FullAttention, GatedDeltaNet, ShortConv))
         r.full_mods = [(i, a) for i, a in pooled if isinstance(a, FullAttention)]
@@ -50,7 +54,7 @@ class QwenResources(ResourceSet):
             + [(a, ('carry', 'carry_pos')) for a in self.indexers]
             + [(a, ('compact', 'compact_table', 'plan', 'plan_ws')) for _, a in r.full_mods
                if getattr(a, 'indexer', None) is not None]
-            + [(r, ('state', 'ple_fresh', 'ple_going'))])
+            + [(r, ('state', 'ple_fresh', 'ple_going', 'linear_table', 'linear_heads'))])
         self.cache = self.add(self.allocate_cache,
             [(a, ('kv', 'kv_scale')) for _, a in r.full_mods]
             + [(a, ('pool',)) for a in self.indexers]
@@ -95,13 +99,25 @@ class QwenResources(ResourceSet):
         r, g = self.r, self.r.geo
         rows = r.max_num_seqs*r.slots_per_request
         r.state = {}
+        r.linear_table = r.linear_heads = None
+        main = [a for _, a in r.linear_mods if a not in self.draft_modules]
+        packed = bool(main) and ops.linear_defer_snapshots(r.T)
+        deferred = packed and not r.roll_forward
         for i, a in r.linear_mods:
             count = rows + (a in self.draft_modules)
             a.state = r.state[i] = (
                 tensor(slabs, (count, g.lin_conv_state, g.lin_conv_dim), torch.bfloat16),
                 tensor(slabs, (count, g.lin_num_v_heads, g.lin_head_k, g.lin_head_v), torch.float32))
-            if r.roll_forward:
-                a.retain = tuple(slabs.take(n).span() for n in ops.linear_attn_retain_bytes(r.decode_rows))
+            if r.roll_forward or (deferred and a in main):
+                a.retain = tuple(slabs.take(n).span() for n in ops.linear_attn_retain_bytes(self.linear_retain_rows))
+        if packed:
+            r.linear_table = tensor(slabs, (len(main), 7), torch.int64)
+            if deferred:
+                r.linear_heads = tensor(slabs, (r.max_num_seqs,), torch.int32)
+            if ops.drying() is None:
+                pointers = array.array('Q', (v.data_ptr() for a in main
+                                             for v in (*a.retain, *a.w.t[2:4], *a.state)))
+                ops.copy_from_host(r.linear_table, pointers)
         for i, a in r.conv_mods:
             a.state = r.state[i] = (tensor(slabs, (rows, 2, g.hidden), torch.bfloat16),)
             a.retain = (tensor(slabs, (rows, r.T+2, g.hidden), torch.bfloat16)

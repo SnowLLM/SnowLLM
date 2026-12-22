@@ -567,7 +567,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--mtp-adaptive", action=argparse.BooleanOptionalAction, default=None,
                    help='Adapt native MTP depth from verification feedback, up to a positive --num-spec.')
     g.add_argument("--mtp-head-shortlist", action=argparse.BooleanOptionalAction, default=False,
-                   help="use a Q4_K candidate projection and rerank with the original Q8_0 draft head (Qwen4-35B-A3B)")
+                   help="screen MTP candidates with Q4_K and rescore them with the original Q6_K or Q8_0 head")
     g.add_argument("--mtp-prompt-lookup", action=argparse.BooleanOptionalAction, default=False,
                    help='Reuse matching request text and tool results with MTP, DFlash or DSpark.')
     g.add_argument("--spec-tool-draft", "--mtp-tool-draft", dest="mtp_tool_draft", action=argparse.BooleanOptionalAction, default=False,

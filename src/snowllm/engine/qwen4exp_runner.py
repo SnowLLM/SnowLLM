@@ -14,6 +14,7 @@ from .forward_context import (
     PLAN_MAIN,
     PLAN_MTP,
     PLAN_MTP_DECODE,
+    PLAN_MTP_SELECTED,
     Batch,
     Qwen4ExpContext,
     i32,
@@ -142,12 +143,10 @@ class Qwen4ExpRunner(QwenRunner):
 
     def _activation_cases(self, chunk, decode):
         yield from super()._activation_cases(chunk,decode)
-        if self.num_spec and self.model.mtp is not None:
-            probes = [(decode, True, mtp_tail.HEAD_PLAN)]
-            if self._plan_short_drafts:
-                short, _ = self._unprepared_probe(decode)
-                probes += [(short, False, (*PLAN_MTP_DECODE, 'unprepared')),
-                           (short, True, (*mtp_tail.HEAD_PLAN, 'unprepared'))]
+        if self.num_spec and self.model.mtp is not None and self._plan_short_drafts:
+            short, _ = self._unprepared_probe(decode)
+            probes = [(short, False, (*PLAN_MTP_DECODE, 'unprepared')),
+                      (short, True, (*PLAN_MTP_SELECTED, 'unprepared'))]
             for rows, head, key in probes:
                 batch = self._probe_batch(rows, False)
                 batch.greedy_draft = True
@@ -177,7 +176,7 @@ class Qwen4ExpRunner(QwenRunner):
             plan_key = mtp_tail.PLAN
         if not b.is_prefill:
             if draft:
-                plan_key = PLAN_MTP_DECODE if b.last_row is None else mtp_tail.HEAD_PLAN
+                plan_key = PLAN_MTP_DECODE if b.last_row is None else PLAN_MTP_SELECTED
                 if self._plan_short_drafts and not ops.paged_attention_uses_prepared(
                         b.batch_size, b.tokens_per_req, b.varlen_attn):
                     plan_key = (*plan_key, 'unprepared')

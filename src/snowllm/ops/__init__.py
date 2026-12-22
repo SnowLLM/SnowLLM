@@ -122,6 +122,8 @@ from .attention_linear import (
     fused_linear_attn,
     fused_linear_attn_workspace_bytes,
     linear_attn_advance,
+    linear_commit,
+    linear_defer_snapshots,
     linear_attn_checkpoint_rows,
     linear_attn_retain_bytes,
     linear_in_proj_ba_shuffle_w,

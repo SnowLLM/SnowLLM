@@ -1012,6 +1012,11 @@ if hasattr(lib, "snowllm_lfm2_short_conv_spec"):
                   ("snowllm_lfm2_conv_advance", c_int, [P]*4+[c_int64]*3+[S])))
 
 _missing = []
+if hasattr(lib, 'snowllm_linear_commit'):
+    _SIGS.extend((
+        ('snowllm_linear_defer_snapshots', c_int, [c_int64]),
+        ('snowllm_linear_commit', c_int, [P, c_int64, P, P, c_int64, c_int64, c_int, P, S]),
+    ))
 if hasattr(lib, 'snowllm_hc_combine_mix'):
     _linear_args=next(args for name,_,args in _SIGS if name=='snowllm_qwen4exp_hc_linear_attn')
     _SIGS.extend((
@@ -1039,6 +1044,12 @@ if hasattr(lib, 'snowllm_mtp_head_proxy_q4'):
         ('snowllm_mtp_head_proxy_q4', c_int, [P, P, c_int, c_int, S]),
         ('snowllm_mtp_head_refine_bytes', c_int64, [c_int]*2),
         ('snowllm_mtp_head_refine', c_int, [P]*5+[c_int64]+[c_int]*3+[S]),
+    ))
+if hasattr(lib, 'snowllm_mtp_head_proxy_q4_kquant'):
+    _SIGS.extend((
+        ('snowllm_mtp_head_proxy_q4_kquant', c_int, [c_int, P, P, c_int, c_int, S]),
+        ('snowllm_mtp_head_refine_bytes_kquant', c_int64, [c_int]*3),
+        ('snowllm_mtp_head_refine_kquant', c_int, [c_int]+[P]*5+[c_int64]+[c_int]*3+[S]),
     ))
 if hasattr(lib, 'snowllm_mtp_norm_project'):
     _SIGS.append(('snowllm_mtp_norm_project', c_int, [P]*5+[c_int64,c_int64,c_int,c_float,S]))

@@ -263,7 +263,7 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
     if mtp_head is not None:
         raise SnowLLMError("an external MTP head requires a GGUF model")
     if mtp_head_shortlist:
-        raise SnowLLMError("MTP head shortlisting requires Qwen4-35B-A3B GGUF weights")
+        raise SnowLLMError("MTP head shortlisting requires GGUF weights")
     if vision_head is not None:
         raise SnowLLMError("an external vision head requires a GGUF model")
     from ..host_alloc import enabled
@@ -726,14 +726,11 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
     ):
         raw = config(rd.gguf)
         cfg = raw.get("text_config", raw)
-        if mtp_head_shortlist:
-            if not mtp or rd.gguf.arch != 'qwen4exp' or cfg['hidden_size'] != 2048:
-                raise SnowLLMError("MTP head shortlisting requires the Qwen4-35B-A3B native MTP model")
-            if not hasattr(lib, 'snowllm_mtp_head_proxy_q4'):
-                raise SnowLLMError("MTP head shortlisting requires a compatible SnowLLM-Kernels build")
         device_map, kv, moe_cache_experts = _resolve_weight_map(
             device_map, cfg, kv, moe_cache_experts, disk_offload, host_offload)
         mod, load_weights = models.resolve(raw["architectures"])
+        if mtp_head_shortlist and (not mtp or not getattr(mod, "supports_mtp_head_shortlist", False)):
+            raise SnowLLMError("MTP head shortlisting requires a supported Qwen or Gemma 4 MTP model")
         mod.validate_config(cfg)
         engram = None
         if cfg.get('engram_layer_ids'):
@@ -814,6 +811,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                     extra["fast_draft"] = True
                 if cfg.get("model_type") == "gemma4":
                     extra["mtp_rd"] = mtp_rd
+                if mtp_head_shortlist:
+                    extra["mtp_head_shortlist"] = True
                 if engram is not None:
                     extra["engram"] = engram
                 m = reads_raw(rd, cfg, want, device_map=dmap, mtp=mtp, **extra)

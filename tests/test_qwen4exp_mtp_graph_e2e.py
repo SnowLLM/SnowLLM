@@ -6,12 +6,13 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from snowllm import ops
+from snowllm._capi import GEO_QWEN4_35B_A3B
 from snowllm.benchmark import context as bc
 from snowllm.cli import build
 from snowllm.engine import SamplingParams
 from snowllm.engine.qwen4exp_spec import MtpDepth, Qwen4ExpSpecDecoder
 from snowllm.engine.request import Request
-from snowllm.engine.spec_decode import SpecDecoder
 
 
 class MtpDepthTests(unittest.TestCase):
@@ -220,8 +221,10 @@ class MtpDepthTests(unittest.TestCase):
         self.assertEqual(request.drafts, [1, 2])
 
 
-@unittest.skipUnless(os.environ.get('SNOWLLM_QWEN38_FLASH_NEXT_MTP_MODEL'),
-                     'set SNOWLLM_QWEN38_FLASH_NEXT_MTP_MODEL')
+MTP_MODEL = os.getenv('SNOWLLM_QWEN4_MTP_MODEL') or os.getenv('SNOWLLM_QWEN38_FLASH_NEXT_MTP_MODEL')
+
+
+@unittest.skipUnless(MTP_MODEL, 'set SNOWLLM_QWEN4_MTP_MODEL or SNOWLLM_QWEN38_FLASH_NEXT_MTP_MODEL')
 class Qwen4ExpMtpGraphTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -229,7 +232,7 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
         torch.set_grad_enabled(False)
         cls.k = int(os.environ.get('SNOWLLM_TEST_NUM_SPEC', '2'))
         cls.adaptive = os.environ.get('SNOWLLM_TEST_MTP_ADAPTIVE') == '1'
-        model = os.environ['SNOWLLM_QWEN38_FLASH_NEXT_MTP_MODEL']
+        model = MTP_MODEL
         with patch.dict(os.environ, SNOWLLM_MTP_DRAFT_GRAPH='1'):
             cls.state = build(model_path=model, max_num_seqs=4, max_model_len=409600,
                 num_kv_blocks=None, default_max_tokens=32, seed=73, profile_dir=None,
@@ -285,9 +288,10 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
             requests = [engine.add(ids, params) for ids in self.prompts[:count]]
             with patch.object(spec, 'propose_first', record):
                 if force_depth:
-                    with patch.object(spec.adaptive, 'select', return_value=k):
+                    with patch.object(spec.adaptive, 'select', side_effect=lambda batch, previous, cap: cap):
                         engine.run()
-                    self.assertTrue(any(len(row) == k for _, drafts, _, _ in records for row in drafts))
+                    native_depth = spec._native_limit(k)
+                    self.assertTrue(any(len(row) == native_depth for _, drafts, _, _ in records for row in drafts))
                 else:
                     engine.run()
             torch.cuda.synchronize()
@@ -300,8 +304,11 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
         self.assertEqual(arms[0], arms[1], (k, count, prefix, sampling))
 
     def test_full_proposal_graph(self):
+        # Prompt lookup can extend verification beyond the native draft depth.
+        spec = self.engine.spec
+        width = spec._native_limit(self.k) + 1
         for count in (1, 2, 3, 4):
-            self.assertIn(('mtp-proposals', count, self.k + 1), self.engine.runner.graphs)
+            self.assertIn(spec.graph_key(count, width), set(self.engine.runner.graphs))
         for count in (1, 2, 4):
             for prefix in (False, True):
                 with self.subTest(batch=count, prefix=prefix):
@@ -337,6 +344,12 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
     def test_selected_draft_matches_full_rows(self):
         engine = self.engine
         spec = engine.spec
+
+        def full_rows(batch, source, rows):
+            logits, hidden = engine.runner.mtp_draft(source, batch.input_ids, batch)
+            ops.gather_rows(spec._draft_tokens(logits), rows, out=spec.d_drafts[:len(rows), 0])
+            return ops.gather_rows(hidden, rows, out=engine.runner.mtp_h[:len(rows)])
+
         def run(count, propose):
             while engine.cache.evict():
                 pass
@@ -346,7 +359,13 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
                         for ids in self.prompts[:count]]
 
             def record(batch, source, rows):
-                hidden = propose(batch, source, rows)
+                mlp_rows = []
+                mlp = engine.runner.model.mtp.layer.mlp
+                with mlp.register_forward_pre_hook(lambda _, args: mlp_rows.append(args[1].shape[0])):
+                    hidden = propose(batch, source, rows)
+                if ops.geometry_id() == GEO_QWEN4_35B_A3B:
+                    expected = batch.num_tokens if propose is full_rows else rows.numel()
+                    self.assertEqual(mlp_rows, [expected])
                 if batch.tokens_per_req > 2:
                     selected_states.append(self.digest(hidden))
                 return hidden
@@ -357,10 +376,9 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
             return [r.out for r in requests], list(spec.accept_hist), selected_states
 
         with patch.object(spec, 'use_graphs', False):
-            for count in (1, 2):
+            for count in (1, 2, 4):
                 with self.subTest(batch=count):
-                    self.assertEqual(run(count, SpecDecoder._first_proposal.__get__(spec)),
-                                     run(count, spec._first_proposal))
+                    self.assertEqual(run(count, full_rows), run(count, spec._first_proposal))
 
 
 if __name__ == '__main__':

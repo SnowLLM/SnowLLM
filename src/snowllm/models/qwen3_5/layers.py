@@ -155,13 +155,15 @@ class GatedDeltaNet(nn.Module):
     def forward(self, ctx: ForwardContext, x: torch.Tensor, out: torch.Tensor,
                 norm: tuple = ()) -> None:
         b, (conv, rec) = ctx.batch, self.state
+        slots = b.state_indices if b.linear_start is None else b.linear_start
+        retain = self.retain if b.roll_forward or b.linear_start is not None else None
         ckpt = ((b.ckpt_at, b.ckpt_slots, b.ckpt_n, *self.ckpt)
                 if b.ckpt_n and self.ckpt is not None else None)
         with span("fused_linear_attn"), ctx.arena.frame():
             ws = ctx.arena.flat(ops.fused_linear_attn_workspace_bytes(ctx.M, ctx.path), torch.uint8)
-            ops.fused_linear_attn(x, self.w, b.cu_seqlens, b.has_state, b.state_indices, conv, rec,
+            ops.fused_linear_attn(x, self.w, b.cu_seqlens, b.has_state, slots, conv, rec,
                                   ws, out, b.batch_size, ctx.path, b.num_accepted, ckpt,
-                                  self.retain if b.roll_forward else None, *norm)
+                                  retain, *norm)
 
 
 class FusedMoE(StandardMoE):

@@ -5,6 +5,7 @@ import unittest
 
 import torch
 
+from snowllm._capi import lib
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
 
@@ -53,8 +54,15 @@ class Gemma4ServingTest(unittest.TestCase):
         self.assertEqual(warm.out, cold.out)
 
 
-    @torch.inference_mode()
     def test_assistant_matches_greedy_target_with_two_requests(self):
+        self._check_assistant(shortlist=False)
+
+    @unittest.skipUnless(hasattr(lib, "snowllm_mtp_head_refine_kquant"), "needs kquant draft heads")
+    def test_shortlist_matches_greedy_target_with_two_requests(self):
+        self._check_assistant(shortlist=True)
+
+    @torch.inference_mode()
+    def _check_assistant(self, *, shortlist):
         path = Path(os.environ["SNOWLLM_GEMMA4_GGUF"])
         root = path.parent if path.is_file() else path
         if not any(root.glob("mtp-*.gguf")):
@@ -67,7 +75,8 @@ class Gemma4ServingTest(unittest.TestCase):
                         tokenize=False, add_generation_prompt=True, enable_thinking=False)
             prompts.append(tokenizer.encode(chat, add_special_tokens=False))
         cfg = dict(ctx=512, chunk=128, slots=2, num_spec=3, prefix_ratio=0.)
-        model = loader.load(root, mtp=True, vision=False, kv=cfg)
+        model = loader.load(root, mtp=True, vision=False, kv=cfg, mtp_head_shortlist=shortlist)
+        self.assertEqual(model.mtp.shortlist_head is not None, shortlist)
         reference = None
         for depth, adaptive in ((0, False), (3, False), (3, True)):
             engine = Engine(model, max_model_len=cfg["ctx"], max_num_seqs=cfg["slots"],

@@ -275,6 +275,8 @@ class Qwen4ExpLinearAttention(GatedDeltaNet):
     def forward(self, ctx: ForwardContext, streams: torch.Tensor, out: torch.Tensor,
                 lo: torch.Tensor, mixed=None, next_mixed=None, next_lo=None) -> None:
         b, (conv, rec) = ctx.batch, self.state
+        slots = b.state_indices if b.linear_start is None else b.linear_start
+        retain = self.retain if b.roll_forward or b.linear_start is not None else None
         ckpt = ((b.ckpt_at, b.ckpt_slots, b.ckpt_n, *self.ckpt)
                 if b.ckpt_n and self.ckpt is not None else None)
         with span("fused_linear_attn"), ctx.arena.frame():
@@ -282,14 +284,14 @@ class Qwen4ExpLinearAttention(GatedDeltaNet):
                 ws = ctx.arena.flat(ops.hc_linear_step_workspace_bytes(ctx.M,self.hc.w,self.post_hc,
                     streams.shape[1],streams.shape[2],mixed,ctx.path),torch.uint8)
                 ops.hc_linear_step(streams,self.hc.w,lo,mixed,self.post_hc,next_lo,next_mixed,
-                    ctx.hc_xn,self.w,b.cu_seqlens,b.has_state,b.state_indices,conv,rec,ws,out,
+                    ctx.hc_xn,self.w,b.cu_seqlens,b.has_state,slots,conv,rec,ws,out,
                     b.batch_size,ctx.path,b.num_accepted,ckpt,
-                    self.retain if b.roll_forward else None,ctx.take_xn())
+                    retain,ctx.take_xn())
                 return
             ws = ctx.arena.flat(ops.qwen4exp_hc_linear_ws_bytes(ctx.M,self.hc.lowrank),torch.uint8)
             ops.qwen4exp_hc_linear_attn(streams,self.hc.w,lo,self.w,b.cu_seqlens,b.has_state,
-                b.state_indices,conv,rec,ws,out,b.batch_size,ctx.path,b.num_accepted,ckpt,
-                self.retain if b.roll_forward else None,ctx.take_xn())
+                slots,conv,rec,ws,out,b.batch_size,ctx.path,b.num_accepted,ckpt,
+                retain,ctx.take_xn())
 
 
 

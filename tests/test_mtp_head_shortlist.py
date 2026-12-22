@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
@@ -39,3 +41,101 @@ class DraftHeadTests(unittest.TestCase):
         self.assertGreater(kept.sum().item(), 0)
         self.assertTrue(torch.all(logits[kept] == 0).item())
         self.assertTrue(torch.isneginf(logits[~kept]).all().item())
+
+    @unittest.skipUnless(hasattr(lib, "snowllm_mtp_head_refine_kquant"), "needs kquant draft heads")
+    def test_rerank_packed_rows(self):
+        from snowllm.checkpoint.gguf.dequant import dequantize
+        from snowllm.models.projection import pack_kquant
+
+        vocab = 8192
+        rng = torch.Generator(device="cuda").manual_seed(42)
+        for fmt, hidden in ((6, 2048), (6, 2560), (6, 5120), (8, 1024), (8, 2048)):
+            with self.subTest(fmt=fmt, hidden=hidden):
+                size = lib.snowllm_kquant_gguf_bytes(fmt, vocab, hidden)
+                raw = torch.randint(256, (size,), dtype=torch.uint8, device="cuda", generator=rng)
+                if fmt == 6:
+                    raw.view(-1, 210)[:, -2:].view(torch.float16).fill_(0.00001)
+                else:
+                    raw.view(-1, 34)[:, :2].view(torch.float16).fill_(0.0005)
+                proxy = ops.mtp_head_proxy_q4(raw, hidden, vocab, fmt)
+                if fmt == 6:
+                    src = dequantize(raw[:210 * 64], "Q6_K", 256 * 64, torch.float32)
+                    approx = dequantize(proxy[:144 * 64], "Q4_K", 256 * 64, torch.float32)
+                    self.assertLess((src - approx).norm().item(), 0.1 * src.norm().item())
+                x = torch.randn(2, hidden, dtype=torch.bfloat16, device="cuda", generator=rng)
+
+                def project(w):
+                    out = torch.empty(2, vocab, dtype=torch.float32, device="cuda")
+                    size = ops.projection_workspace_bytes(w, len(x), hidden)
+                    scratch = torch.empty(size, dtype=torch.uint8, device="cuda")
+                    ops.project_packed(x, w, out, vocab, hidden, scratch)
+                    return out
+
+                target = pack_kquant(raw, fmt, vocab, hidden)
+                reference = project(target)
+                scores = project(pack_kquant(proxy, 4, vocab, hidden))
+                top = scores.argmax(dim=1, keepdim=True)
+                size = ops.mtp_head_refine_bytes(hidden, vocab, fmt)
+                ws = torch.empty(size, dtype=torch.uint8, device="cuda")
+                ops.mtp_head_refine(x, target, scores, ws)
+                kept = scores.isfinite()
+                self.assertTrue((kept.sum(1) < vocab).all().item())
+                self.assertTrue(kept.gather(1, top).all().item())
+                self.assertTrue(torch.isneginf(scores[~kept]).all().item())
+                torch.testing.assert_close(scores[kept], reference[kept])
+
+    def test_unsupported_formats_and_shapes(self):
+        for fmt, hidden, vocab in ((4, 2048, 4096), (6, 1024, 4096), (8, 2048, 64)):
+            with self.assertRaises(SnowLLMError):
+                ops.mtp_head_refine_bytes(hidden, vocab, fmt)
+
+    def test_first_draft_only_projects_accepted_rows(self):
+        from snowllm.engine.qwen_runner import QwenRunner
+
+        x = torch.randn(6, 2048, device="cuda", dtype=torch.bfloat16)
+        runner = Mock()
+        runner.model.mtp.return_value = x
+        runner.mtp_h = torch.empty_like(x[:2])
+        rows = torch.tensor([2, 3], device="cuda")
+        ctx = SimpleNamespace(batch=SimpleNamespace(last_row=rows, is_prefill=False))
+        head, state = QwenRunner._draft_hidden(runner, ctx, None, None)
+        self.assertIs(head, state)
+        self.assertEqual(state.data_ptr(), runner.mtp_h.data_ptr())
+        self.assertTrue(torch.equal(head, x[rows]))
+        ctx.batch.last_row = None
+        head, state = QwenRunner._draft_hidden(runner, ctx, None, None)
+        self.assertIs(head, x)
+        self.assertIs(state, x)
+
+    def test_selected_first_draft_has_a_separate_activation_plan(self):
+        from snowllm.engine.forward_context import PLAN_MTP_DECODE, PLAN_MTP_SELECTED
+        from snowllm.engine.qwen_runner import QwenRunner
+
+        runner = Mock(num_spec=2, plan_activations=True, _plan_short_drafts=False)
+        runner._probe_batch.side_effect = lambda n, prefill: SimpleNamespace(
+            input_ids=torch.empty(n), tokens_per_req=n // 2, last_row=None)
+        seen = {}
+        for probe in QwenRunner._activation_cases(runner, 16, 6):
+            if probe.key in (PLAN_MTP_DECODE, PLAN_MTP_SELECTED):
+                probe.run()
+                batch = runner.mtp_draft.call_args.args[-1]
+                self.assertTrue(batch.greedy_draft)
+                seen[probe.key] = batch.last_row
+        self.assertIsNone(seen[PLAN_MTP_DECODE])
+        self.assertEqual(seen[PLAN_MTP_SELECTED].tolist(), [0, 3])
+
+    def test_qwen_requires_mtp_and_compatible_head(self):
+        from snowllm.models.qwen3_5.qwen3_5_weights import load_lm_head
+
+        for mtp, fmt in ((None, 8), (Mock(), 4), (Mock(), None)):
+            weights = Mock()
+            weights.kquant_format.return_value = fmt
+            with self.assertRaises(SnowLLMError):
+                load_lm_head(weights, geo=Mock(), mtp=mtp, shortlist=True)
+            weights.blocks.assert_not_called()
+
+    def test_gemma_requires_assistant(self):
+        from snowllm.models.gemma4.weights import load_gguf_weights
+
+        with self.assertRaisesRegex(SnowLLMError, "assistant"):
+            load_gguf_weights(None, {}, [], mtp=True, mtp_head_shortlist=True)

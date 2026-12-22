@@ -346,7 +346,7 @@ class SpecDecoder:
             seq_lens=seq,
             is_prefill=False, num_tokens=B * T,
             state_indices=d_sidx,
-            num_accepted=ones if k else None,
+            num_accepted=ones if k else None, verify=True,
             cu_seqlens=cu if k else None,
             total_q_blocks=(prefill_q_host_map([T] * B)[0]
                             if k and self.runner.plan_query_tiles else 0),
@@ -376,6 +376,10 @@ class SpecDecoder:
             kept = self._accept(r, got[i], acc[i])
             r.state_head = sidx[i * state_rows + min(kept, state_rows) - 1]
             r.drafts = drafted[i] if drafted is not None and not r.done else []
+        if b.linear_table is not None:
+            # Stop tokens and length limits can truncate the GPU's accepted prefix.
+            slots, kept_rows = self.stage((), (sidx, [r.n_accepted for r in batch]))
+            ops.linear_commit(b.linear_table, slots, kept_rows, T, per_token=True)
 
     def _may_finish(self, r, k):
         if len(r.out) + k + 1 >= r.params.max_new_tokens:
@@ -456,12 +460,11 @@ class SpecDecoder:
             block_tables=bt, seq_lens=seq_lens, is_prefill=False, num_tokens=B * T,
             state_indices=self.slots.dummy_indices(B * T),
             cu_seqlens=cu, total_q_blocks=total_q_blocks,
-            chunk_decode=True,
+            chunk_decode=True, last_row=rows, greedy_draft=True,
         )
-        logits, hidden = self.runner.mtp_draft(self.runner.last_hidden, ids_next, mb)
-        ops.gather_rows(self._draft_tokens(logits), rows, out=self.d_drafts[:B, 0])
+        logits, h = self.runner.mtp_draft(self.runner.last_hidden, ids_next, mb)
+        self._store_draft_tokens(logits, self.d_drafts[:B, 0])
         if k > 1:
-            h = ops.gather_rows(hidden, rows, out=self.runner.mtp_h[:B])
             self._scratch = self._draft_states(batch)
             self._propose_rest_dev(B, h, k, nacc)
 
@@ -786,7 +789,7 @@ class DFlashDecoder(DSparkScheduling):
             cu_seqlens=cu if T > 1 else None,
             total_q_blocks=prefill_q_host_map([T] * B)[0] if T > 1 and self.runner.plan_query_tiles else 0,
             chunk_decode=T > 1,
-            roll_forward=roll,
+            roll_forward=roll, verify=True,
             prev_ids=self._ngram_context(batch, T),
             host_ids=ids, host_cu_seqlens=offsets if self.uniform_verification else None,
         )
@@ -809,7 +812,10 @@ class DFlashDecoder(DSparkScheduling):
             keep.append(kept)
             if not roll:
                 r.state_head = sidx[i * T + kept - 1]
-        if roll:
+        if b.linear_table is not None:
+            slots, accepted = self.stage((), (sidx, keep))
+            ops.linear_commit(b.linear_table, slots, accepted, T, per_token=True)
+        elif roll:
             accepted, = self.context_stage((), (keep,))
             self.runner.linear_advance(d_sidx, accepted, B, T)
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass, fields
 
 import torch
 
+from ... import ops
 from ...errors import SnowLLMError
 from ...ops.allocation import active_arena, empty
 from ...ops.gemma4_attention import attention
@@ -13,7 +14,8 @@ from ...ops.mlp import geglu
 from ...ops.operation import operator
 from ...ops.rope import rope_cos_sin_half
 from ..placement import place
-from .weights import DenseMatrix, _dense, _matrix, linear_group
+from ..projection import pack_kquant
+from .weights import DenseMatrix, _dense, _matrix, _matrix_blocks, linear_group
 
 
 @dataclass
@@ -54,12 +56,15 @@ class Gemma4Assistant:
     post: DenseMatrix
     head: DenseMatrix
     norm: torch.Tensor
+    shortlist_head: DenseMatrix | None = None
 
     def weight_tensors(self):
         yield self.norm
         yield from self.inverse.values()
         for matrix in (self.pre, self.post, self.head):
             yield from matrix.weight_tensors()
+        if self.shortlist_head is not None:
+            yield from self.shortlist_head.weight_tensors()
         for layer in self.layers:
             for field in fields(layer):
                 tensor = getattr(layer, field.name)
@@ -87,10 +92,17 @@ class Gemma4Assistant:
                 projected = normalize_rows(layer.down.linear(geglu(gate, up)), self.eps, layer.post_ffn_norm)
                 add_residual(x, projected, torch.float32, scale=layer.scale, inplace=True)
         x = normalize_rows(x, self.eps, self.norm)
-        return self.post.linear(x), self.head.linear(x)
+        state = self.post.linear(x)
+        if self.shortlist_head is None:
+            return state, self.head.linear(x)
+        logits = self.shortlist_head.linear(x)
+        need = ops.mtp_head_refine_bytes(self.head.columns, self.head.rows, self.head.weight.fmt)
+        workspace = empty(need, dtype=torch.uint8, device=x.device)
+        ops.mtp_head_refine(x, self.head.weight, logits, workspace)
+        return state, logits
 
 
-def load_assistant(rd, cfg, dmap):
+def load_assistant(rd, cfg, dmap, *, shortlist=False):
     from .model import inverse_frequencies
 
     g = rd.gguf
@@ -128,7 +140,14 @@ def load_assistant(rd, cfg, dmap):
     with place(dmap, "head"):
         pre = _matrix(rd, "nextn.pre_projection.weight", (hidden, 2 * target), torch.float32)
         post = _matrix(rd, "nextn.post_projection.weight", (target, hidden))
-        head = _matrix(rd, "token_embd.weight", (cfg["vocab_size"], hidden), torch.float32)
+        raw, fmt, vocab, _ = _matrix_blocks(rd, "token_embd.weight", (cfg["vocab_size"], hidden))
+        head = DenseMatrix(pack_kquant(raw, fmt, vocab, hidden), vocab, hidden, torch.float32)
+        proxy_head = None
+        if shortlist:
+            proxy = ops.mtp_head_proxy_q4(raw, hidden, vocab, fmt)
+            proxy_head = DenseMatrix(pack_kquant(proxy, 4, vocab, hidden), vocab, hidden, torch.float32)
+            del proxy
+        del raw
         out_norm = norm("output_norm", hidden)
         dim = cfg["global_head_dim"]
         freqs = norm("rope_freqs", dim // 2)
@@ -148,4 +167,4 @@ def load_assistant(rd, cfg, dmap):
                 norm(p + "post_ffw_norm", hidden), norm(p + "layer_output_scale", 1),
             ))
     return Gemma4Assistant(layers, local, heads, need("attention.layer_norm_rms_epsilon"),
-                           inverse, pre, post, head, out_norm)
+                           inverse, pre, post, head, out_norm, proxy_head)

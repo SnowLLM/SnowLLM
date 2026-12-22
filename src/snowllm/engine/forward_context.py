@@ -15,6 +15,7 @@ from ..ops.deepseek41 import attention_scratch_bytes
 PLAN_MAIN = ("main",)
 PLAN_MTP = ("mtp",)
 PLAN_MTP_DECODE = ("mtp_decode",)
+PLAN_MTP_SELECTED = ("mtp-decode-selected-head",)
 PLAN_DECODE = ("decode",)
 PLAN_DRAFT = ("draft",)
 
@@ -87,6 +88,9 @@ class Batch:
     image_ranges: tuple = ()
     image_lookahead: torch.Tensor | None = None
     greedy_draft: bool = False
+    verify: bool = False
+    linear_table: torch.Tensor | None = None
+    linear_start: torch.Tensor | None = None
 
     @property
     def batch_size(self) -> int:

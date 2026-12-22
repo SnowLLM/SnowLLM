@@ -177,7 +177,7 @@ def _router(rd, name, experts, hidden):
     return out
 
 
-def _matrix(rd, name, shape, dtype=torch.bfloat16):
+def _matrix_blocks(rd, name, shape):
     names = (name,) if isinstance(name, str) else name
     tensors = [_tensor(rd, key, shape) for key in names]
     t = tensors[0]
@@ -194,7 +194,12 @@ def _matrix(rd, name, shape, dtype=torch.bfloat16):
         for key, part in zip(names, tensors):
             rd.raw(key, out=raw[offset:offset + part.nbytes])
             offset += part.nbytes
-    return DenseMatrix(pack_kquant(raw, fmt, n, k), rows, k, dtype)
+    return raw, fmt, rows, k
+
+
+def _matrix(rd, name, shape, dtype=torch.bfloat16):
+    raw, fmt, rows, k = _matrix_blocks(rd, name, shape)
+    return DenseMatrix(pack_kquant(raw, fmt, pad_gemm_n(rows), k), rows, k, dtype)
 
 
 def _experts(rd, name, shape, formats, layer):
@@ -267,16 +272,21 @@ def _weights(rd, cfg, layers, dmap):
     return Gemma4Weights([_load_layer(rd, cfg, i, dmap) for i in layers], embed, head, norm, freqs)
 
 
-def load_gguf_weights(rd, cfg, layers, *, device_map=None, mtp=False, mtp_rd=None):
+def load_gguf_weights(rd, cfg, layers, *, device_map=None, mtp=False, mtp_rd=None,
+                      mtp_head_shortlist=False):
     from .assistant import load_assistant
     from .model import Gemma4TextModel
+
+    if mtp_head_shortlist and (not mtp or mtp_rd is None):
+        raise SnowLLMError("MTP head shortlisting requires the Gemma 4 assistant")
 
     if tuple(layers) != tuple(range(cfg["num_hidden_layers"])):
         raise SnowLLMError("Gemma 4 serving requires all trunk layers")
 
     def build():
         weights = _weights(rd, cfg, layers, device_map)
-        assistant = load_assistant(mtp_rd, cfg, device_map) if mtp and mtp_rd is not None else None
+        assistant = (load_assistant(mtp_rd, cfg, device_map, shortlist=mtp_head_shortlist)
+                     if mtp and mtp_rd is not None else None)
         return Gemma4TextModel(cfg, weights, assistant)
 
     model = build()

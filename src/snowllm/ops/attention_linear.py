@@ -175,6 +175,22 @@ def linear_attn_advance(retain: tuple, w: LinearAttnWeights, state_indices: torc
           "linear_attn_advance")
 
 
+def linear_defer_snapshots(width):
+    return hasattr(lib, 'snowllm_linear_commit') and bool(lib.snowllm_linear_defer_snapshots(width))
+
+
+@operator
+def linear_commit(table, slots, kept, width, *, per_token, cu_seqlens=None):
+    B = kept.numel()
+    _chk(table, 'linear commit table', torch.int64, table.shape[0], 7)
+    _chk(slots, 'linear state slots', torch.int32, B * width if per_token else B)
+    _chk(kept, 'committed lengths', torch.int32, B)
+    if cu_seqlens is not None:
+        _chk(cu_seqlens, 'linear row offsets', torch.int32, B + 1)
+    check(lib.snowllm_linear_commit(_p(table), table.shape[0], _p(slots), _p(kept), B, width,
+                                     per_token, _p(cu_seqlens), _stream()), 'linear_commit')
+
+
 @operator
 def linear_state_slots(group: int, live: int, rows: int, slots_per_request: int) -> list[int]:
     import ctypes

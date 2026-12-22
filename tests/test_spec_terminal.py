@@ -265,6 +265,11 @@ class SpecTerminalTests(unittest.TestCase):
                     decoder.runner = Mock(block_size=16, prev_context=0)
                     decoder.slots = Mock()
                     decoder.slots.name.return_value = [12, 13, 14]
+                    def prepare(b):
+                        self.assertTrue(b.verify)
+                        if kind is Qwen4ExpSpecDecoder:
+                            b.linear_table = decoder.runner.linear_table
+                    decoder.runner.forward.side_effect = prepare
                     decoder.tables = Mock()
                     decoder.messages = Mock()
                     decoder.messages.q_plan.return_value = (1, None)
@@ -293,8 +298,17 @@ class SpecTerminalTests(unittest.TestCase):
                     if closing is not None:
                         req.tool_draft = Mock(closing=closing)
                     with (patch.object(ops, 'copy_rows', lambda dest, src: dest.copy_(src)),
+                          patch.object(ops, 'linear_commit') as commit,
                           patch.object(ops, 'spec_accept', side_effect=lambda *a, out: out.fill_(accepted))):
                         SpecDecoder.verify_step(decoder, [req], 3, limit)
+                    if kind is Qwen4ExpSpecDecoder:
+                        commit.assert_called_once()
+                        table, slots, kept, width = commit.call_args.args
+                        self.assertIs(table, decoder.runner.linear_table)
+                        self.assertEqual((slots.tolist(), kept.tolist(), width), ([12, 13, 14], [len(output)], 3))
+                        self.assertTrue(commit.call_args.kwargs['per_token'])
+                    else:
+                        commit.assert_not_called()
                     self.assertEqual((req.out, req.n_accepted, req.state_head, req.finish_reason),
                                      ([1] + output, len(output), 11 + len(output), reason))
                     self.assertEqual(decoder.accept_hist[accepted - 1], 1)

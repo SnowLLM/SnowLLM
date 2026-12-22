@@ -12,7 +12,6 @@ from snowllm.engine.forward_context import QsaStep
 from snowllm._capi import lib
 
 PLAN = ('mtp-tail',)
-HEAD_PLAN = ('mtp-decode-selected-head',)
 _planning = False
 
 
