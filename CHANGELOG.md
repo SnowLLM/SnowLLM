@@ -1,6 +1,17 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.12 — 2026-12-23
+
+- Qwen3.8 Flash Next now supports experimental INT8 and NVFP4 KV caches. Qwen4-35B-A3B gains INT8 alongside NVFP4. Both models default to BF16. Keep BF16 when accuracy is the priority. [#14](https://github.com/SnowLLM/SnowLLM/issues/14)
+  Qwen3.8 Flash Next 新增实验性 INT8 和 NVFP4 KV 缓存，Qwen4-35B-A3B 在已有 NVFP4 的基础上新增 INT8。两款模型均默认使用 BF16，精度优先时建议保留默认值。
+- Fix a causal masking issue in sparse attention during prefill. Optimize Qwen4 prefill and let adaptive MTP reuse matching text from the prompt.
+  修复稀疏注意力在预填充时的因果掩码问题。优化 Qwen4 预填充，并让自适应 MTP 复用输入中已出现的文本。
+- Select Q2 draft vocabulary screening in the Web UI or use `--mtp-head-shortlist --mtp-head-shortlist-quant q2` on supported GGUF models. Screening is off by default. The original flag alone still selects Q4. The target model verifies drafts with the full vocabulary.
+  支持的 GGUF 模型可在 Web UI 中选择 Q2 草稿词表初筛，也可使用 `--mtp-head-shortlist --mtp-head-shortlist-quant q2`。初筛默认关闭，单独使用原有开关仍选择 Q4。主模型仍使用完整词表验证草稿。
+- Fix GPU memory and CPU temperature history on Windows. Preserve authentication and lease headers in File Edit benchmarks. Sandbox usage reports now include the launcher version.
+  修复 Windows 下显存和 CPU 温度历史记录的显示问题。文件编辑基准测试会保留认证和租约请求头。沙箱使用统计新增启动器版本。
+
 ## 0.4.11 — 2026-12-22
 
 - Fix repeated `!` output on Qwen3.8 Flash Next when automatic memory planning moves weights to host memory during startup. Layers now refresh cached tensor addresses after the move. [#13](https://github.com/SnowLLM/SnowLLM/issues/13)
