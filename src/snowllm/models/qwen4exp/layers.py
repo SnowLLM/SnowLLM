@@ -233,7 +233,8 @@ class Qwen4ExpFullAttention(FullAttention):
                 out,ws,ctx.batch.is_prefill,ctx.kv_int8,ctx.hc_xn)
 
     def _project(self, ctx: ForwardContext, x: torch.Tensor, proj_buf: torch.Tensor,
-                 norm: tuple, index_out: torch.Tensor | None) -> None:
+                 norm: tuple, index_out: torch.Tensor | None, *,
+                 query_rows: int | None = None) -> None:
         a = ctx.arena
         with a.frame():
             if self._input_mixed is not None:
@@ -254,7 +255,7 @@ class Qwen4ExpFullAttention(FullAttention):
             ws = a.flat(ops.qwen4exp_hc_qkv_ws_bytes(ctx.M, self.hc.lowrank), torch.uint8)
             ops.qwen4exp_hc_qkv_proj_kquant(x, self.hc.w, self._lo, self.qkv_proj.w, ws, proj_buf,
                                             ctx.path, self.qkv_proj.index, index_out,
-                                            ctx.take_xn())
+                                            ctx.take_xn(), query_rows=query_rows)
 
     def _index(self, ctx: ForwardContext, index_out: torch.Tensor) -> None:
         with span("qsa_index"):

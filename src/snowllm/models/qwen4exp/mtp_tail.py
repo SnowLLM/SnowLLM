@@ -12,6 +12,7 @@ from snowllm.engine.forward_context import QsaStep
 from snowllm._capi import lib
 
 PLAN = ('mtp-tail',)
+PREFILL_SUFFIX = ('mtp-tail-suffix',)
 _planning = False
 
 
@@ -22,10 +23,12 @@ def supported_rows(model, batch_size, kv_int8):
 
 
 def enabled(model, batch, rows, kv_int8):
-    return (batch.is_prefill and batch.need_logits and batch.last_row is not None
+    return (batch.is_prefill and batch.last_row is not None
             and batch.last_row.numel() == 1 and rows > 0
             and rows == supported_rows(model, batch.batch_size, kv_int8)
-            and batch.host_seq_lens == [rows] and batch.host_cu_seqlens == [0, rows]
+            and batch.host_cu_seqlens == [0, rows]
+            and (batch.host_seq_lens == [rows] if batch.need_logits else
+                 batch.greedy_draft and ops.tracing() is None and not _planning)
             and (_planning or os.environ.get('SNOWLLM_MTP_PREFILL_TAIL', '1') != '0'))
 
 
@@ -37,6 +40,53 @@ def planning():
         yield
     finally:
         _planning = previous
+
+
+def suffix_rows(batch_size, kv_int8, kv_format):
+    query = getattr(lib, 'snowllm_mtp_prefill_suffix_rows', None)
+    return query(batch_size, kv_int8, kv_format) if query is not None else 0
+
+
+def use_suffix(model, b, rows, kv_int8, kv_format):
+    return (b.is_prefill and b.need_logits and b.greedy_draft and b.last_row is not None
+            and b.last_row.numel() == 1 and rows > 0 and b.host_cu_seqlens == [0, rows]
+            and b.host_seq_lens is not None and len(b.host_seq_lens) == 1
+            and b.host_seq_lens[0] > rows and suffix_rows(b.batch_size, kv_int8, kv_format) > 0
+            and rows == supported_rows(model, b.batch_size, kv_int8)
+            and (_planning or ops.tracing() is None and
+                 os.environ.get('SNOWLLM_MTP_PREFILL_TAIL', '1') != '0'))
+
+
+def _finish_suffix(model, ctx, streams, lo, proj_tail, q, index_q, at):
+    layer, a, b = model.layer, ctx.arena, ctx.batch
+    attn = layer.attn
+    n = ctx.M - at
+    # Preserve the original QSA job boundaries and absolute cache positions.
+    jobs = [(start - at, *job) for start, *job in ctx.qsa_lens if start >= at]
+    blocks = sum(job[6] for job in jobs)
+    cu, = ops.metadata_ranges([(torch.int32, [(0, n, 2)])])
+    qmap = b.q_block_map[:blocks] if b.q_block_map is not None else None
+    qb = replace(b, num_tokens=n, cu_seqlens=cu, q_block_map=qmap, total_q_blocks=blocks,
+                 host_cu_seqlens=[0, n], input_ids=b.input_ids[at:], slot_mapping=b.slot_mapping[at:],
+                 positions=b.positions[:, at:], last_row=None)
+    meta = ctx.qsa._replace(weights=ctx.qsa.weights[at:], cells=ctx.qsa.cells[at:])
+    tail = streams[at:]
+    job_row = ctx.qsa_job_row[at:] if ctx.qsa_job_row is not None else None
+    tc = replace(ctx, M=n, batch=qb, qsa=meta, qsa_lens=jobs, qsa_job_row=job_row,
+                 qsa_jobs=ops.qsa_job_descriptors(jobs), residual=tail, blk=ctx.blk[:n])
+    mixed = a.new(n, ctx.geo.hidden)
+    post_lo = a.new(n, layer.mlp_hc.down.n)
+    attn._q_index = index_q[at:]
+    attn._lo = lo[at:]
+    attn._post = (tail, mixed, post_lo)
+    attn_out = a.new(*ops.attn_output_shape(n, True, False))
+    attn._attend(tc, q[at:], attn.kv, attn_out, proj_tail)
+    attn._output(tc, attn_out, proj_tail, tc.blk)
+    layer.mlp(tc, mixed, tc.blk)
+    inject = post_lo[:, layer.mlp_hc.lowrank:layer.mlp_hc.lowrank + ctx.geo.hc_count]
+    layer.combine(tc, tail, tc.blk, inject, layer.next_norm)
+    folded = ops.gather_rows(streams, b.last_row)
+    return folded, model.head_fold(ctx, folded)
 
 
 def tail_prefill(model, ctx, streams):
@@ -51,13 +101,25 @@ def tail_prefill(model, ctx, streams):
     attn._lo, attn._input_mixed, attn._post = lo, None, None
     projection_live = True
     try:
-        attn._project(ctx, streams, proj_buf, (), index_out)
+        n = B if b.need_logits else 0
+        if ctx.plan_key == PREFILL_SUFFIX:
+            n = suffix_rows(B, ctx.kv_int8, ctx.qsa_format)
+        attn._project(ctx, streams, proj_buf, (), index_out, query_rows=n)
         attn._index(ctx, index_out)
         index_q = attn._q_index
         ops.qk_norm_rope_cache(proj, attn.qk_norm_rope.q_gamma,
             attn.qk_norm_rope.k_gamma, ctx.cos, ctx.sin, q, v,
             attn.kv[0], attn.kv[1], b.slot_mapping, ctx.eps, ctx.block_size,
             k_proj=k_proj, qsa_format=ctx.qsa_format)
+        # Intermediate chunks only publish the KV and indexer state written above.
+        if not b.need_logits:
+            return None, None
+        if ctx.plan_key == PREFILL_SUFFIX:
+            at = M - n
+            ids, = ops.metadata_ranges([(torch.int32, [(at, 1, n)])])
+            proj_tail = ops.attention_projection_rows(proj, ids)
+            projection_live = False
+            return _finish_suffix(model, ctx, streams, lo, proj_tail, q, index_q, at)
         last = b.last_row
         tail_pos = a.new(3, B, dtype=torch.int64)
         for axis in range(3):

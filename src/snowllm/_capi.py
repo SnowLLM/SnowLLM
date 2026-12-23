@@ -1012,6 +1012,13 @@ if hasattr(lib, "snowllm_lfm2_short_conv_spec"):
     _SIGS.extend((("snowllm_lfm2_short_conv_spec", c_int, [P]*8+[c_int64]*4+[S]),
                   ("snowllm_lfm2_conv_advance", c_int, [P]*4+[c_int64]*3+[S])))
 
+if hasattr(lib, "snowllm_mtp_prefill_suffix_rows"):
+    _SIGS.append(("snowllm_mtp_prefill_suffix_rows", c_int64, [c_int64, c_int, c_int]))
+
+if hasattr(lib, "snowllm_mtp_hc_qkv_proj_kquant"):
+    _qkv_args = next(args for name, _, args in _SIGS if name == "snowllm_qwen4exp_hc_qkv_proj_kquant")
+    _SIGS.append(("snowllm_mtp_hc_qkv_proj_kquant", c_int, _qkv_args[:-1] + [c_int64, S]))
+
 _missing = []
 if hasattr(lib, 'snowllm_linear_commit'):
     _SIGS.extend((

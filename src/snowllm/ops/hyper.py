@@ -337,15 +337,20 @@ def qwen4exp_hc_qkv_proj_kquant(streams: torch.Tensor, hc: HcMixWeights, lo: tor
                                 w: object, ws: torch.Tensor, proj: torch.Tensor, path: Path,
                                 index_w: torch.Tensor | None = None,
                                 index_out: torch.Tensor | None = None,
-                                xn: torch.Tensor | None = None) -> None:
+                                xn: torch.Tensor | None = None, *,
+                                query_rows: int | None = None) -> None:
     M, n_hc, E = streams.shape
     _chk(streams, "streams", torch.bfloat16, M, n_hc, E)
     _chk(lo, "lo", torch.bfloat16, M, hc.down_n)
     _chk(proj, "proj", torch.bfloat16, M, proj.shape[1])
-    check(lib.snowllm_qwen4exp_hc_qkv_proj_kquant(_p(streams), *hc.args, _p(lo), _p(xn), w.fmt,
-                                                  _p(w.quant), _p(w.meta), _p(index_w),
-                                                  _p(index_out), _p(ws), _p(proj), M, int(path),
-                                                  _stream()), "qwen4exp_hc_qkv_proj_kquant")
+    args = (_p(streams), *hc.args, _p(lo), _p(xn), w.fmt, _p(w.quant), _p(w.meta),
+            _p(index_w), _p(index_out), _p(ws), _p(proj), M, int(path))
+    if query_rows is not None and hasattr(lib, "snowllm_mtp_hc_qkv_proj_kquant"):
+        check(lib.snowllm_mtp_hc_qkv_proj_kquant(*args, query_rows, _stream()),
+              "mtp_hc_qkv_proj_kquant")
+    else:
+        check(lib.snowllm_qwen4exp_hc_qkv_proj_kquant(*args, _stream()),
+              "qwen4exp_hc_qkv_proj_kquant")
 
 
 @operator

@@ -25,7 +25,7 @@ class Qwen4ExpMTP(nn.Module):
         return self.layers[0]
 
     def forward(self, ctx: Qwen4ExpContext, parent: nn.Module, hidden: torch.Tensor,
-                next_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                next_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
         a, M, geo = ctx.arena, ctx.M, parent.geo
         E, n_hc = geo.hidden, geo.hc_count
         ctx.open()
@@ -53,7 +53,7 @@ class Qwen4ExpMTP(nn.Module):
             ops.rope_cos_sin(b.positions, parent.inv_freq, ctx.cos, ctx.sin, mrope=True,
                              mscale=ctx.mscale)
             from . import mtp_tail
-            if mtp_tail.enabled(self,b,M,ctx.kv_int8):
+            if ctx.plan_key in (mtp_tail.PLAN, mtp_tail.PREFILL_SUFFIX):
                 return mtp_tail.tail_prefill(self,ctx,streams)
             if not b.is_prefill and b.last_row is not None and ops.geometry_id() == GEO_QWEN4_35B_A3B:
                 folded = a.new(b.last_row.numel(), n_hc, E)

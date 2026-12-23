@@ -35,6 +35,63 @@ class ShapeDispatchTests(unittest.TestCase):
             self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
         self.assertEqual(mtp_tail.supported_rows(model, 2, False), 0)
 
+    def test_mtp_suffix_preserves_whole_qsa_jobs(self):
+        _capi.select_geometry(_capi.GEO_QWEN4_35B_A3B)
+        model = SimpleNamespace(layer=SimpleNamespace(is_full=True, ple=None))
+        rows = mtp_tail.supported_rows(model, 1, False)
+        batch = SimpleNamespace(is_prefill=True, need_logits=True, greedy_draft=True, batch_size=1,
+                                last_row=torch.tensor([rows - 1]), host_cu_seqlens=[0, rows],
+                                host_seq_lens=[2 * rows])
+        with patch.dict(os.environ, {"SNOWLLM_MTP_PREFILL_TAIL": "1"}):
+            use = mtp_tail.use_suffix
+            self.assertFalse(use(model, batch, rows, False, 1))
+            self.assertFalse(use(model, batch, rows, True, 0))
+            self.assertFalse(use(model, batch, rows - 1, False, 0))
+            with patch.object(_capi.lib, "snowllm_mtp_prefill_suffix_rows", None, create=True):
+                self.assertFalse(use(model, batch, rows, False, 0))
+            n = mtp_tail.suffix_rows(1, False, 0)
+            self.assertEqual(use(model, batch, rows, False, 0), n > 0)
+            if n:
+                self.assertLess(n, rows)
+                jobs = ops.qsa_job_plan([0, rows], [2 * rows])
+                self.assertIn(rows - n, [job[0] for job in jobs])
+            for field, value in (("need_logits", False), ("batch_size", 2),
+                                 ("host_seq_lens", [rows]), ("is_prefill", False),
+                                 ("greedy_draft", False), ("last_row", None)):
+                with self.subTest(field=field), patch.object(batch, field, value):
+                    self.assertFalse(use(model, batch, rows, False, 0))
+            with patch.dict(os.environ, {"SNOWLLM_MTP_PREFILL_TAIL": "0"}):
+                self.assertFalse(use(model, batch, rows, False, 0))
+        _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
+        self.assertEqual(mtp_tail.suffix_rows(1, False, 0), 0)
+
+    def test_mtp_intermediate_chunk_only_publishes_cache(self):
+        _capi.select_geometry(_capi.GEO_QWEN4_35B_A3B)
+        layer = SimpleNamespace(is_full=True, ple=None)
+        model = SimpleNamespace(layer=layer)
+        rows = mtp_tail.supported_rows(model, 1, False)
+        batch = SimpleNamespace(is_prefill=True, need_logits=False, greedy_draft=True, batch_size=1,
+                                last_row=torch.tensor([rows - 1]), host_cu_seqlens=[0, rows],
+                                host_seq_lens=[rows])
+        with patch.dict(os.environ, {"SNOWLLM_MTP_PREFILL_TAIL": "1"}):
+            self.assertTrue(mtp_tail.enabled(model, batch, rows, False))
+            batch.host_seq_lens = [2 * rows]
+            self.assertTrue(mtp_tail.enabled(model, batch, rows, False))
+            self.assertFalse(mtp_tail.enabled(model, batch, rows, True))
+            with patch.object(ops, "tracing", return_value=object()):
+                self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
+            with mtp_tail.planning():
+                self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
+            for field, value in (("is_prefill", False), ("need_logits", True), ("last_row", None),
+                                 ("greedy_draft", False), ("batch_size", 2),
+                                 ("host_cu_seqlens", [0, rows - 1])):
+                with self.subTest(field=field), patch.object(batch, field, value):
+                    self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
+            with patch.object(layer, "ple", object()):
+                self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
+        with patch.dict(os.environ, {"SNOWLLM_MTP_PREFILL_TAIL": "0"}):
+            self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
+
     def test_hc_activation_uses_one_bf16_buffer(self):
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
         for enabled in (False, True):

@@ -156,22 +156,33 @@ class Qwen4ExpRunner(QwenRunner):
         rows = mtp_tail.supported_rows(self.model.mtp, 1, self.kv_int8)
         if not rows or chunk < rows:
             return
-        total,qmap=ops.prefill_q_plan([rows])
-        batch=synthetic_batch([rows],self.max_blocks_per_seq,
-            state_indices=[0],has_state=[0],last_row=[rows - 1],is_prefill=True,
-            need_logits=True,total_q_blocks=total,q_block_map=qmap)
-        batch.greedy_draft = True
-        def walk():
-            with mtp_tail.planning():
-                return self.mtp_draft(self._mtp_input(rows),batch.input_ids,batch)
-        yield ActivationProbe(mtp_tail.PLAN,rows,walk,
-            lifetimes='uses' if self.plan_activations else 'references')
+        total, qmap = ops.prefill_q_plan([rows])
+
+        def probe(key, prefix):
+            batch = synthetic_batch([rows], self.max_blocks_per_seq,
+                state_indices=[0], has_state=[int(bool(prefix))], last_row=[rows - 1],
+                seq_lens=[prefix + rows], host_seq_lens=[prefix + rows], is_prefill=True,
+                need_logits=True, total_q_blocks=total, q_block_map=qmap, greedy_draft=True)
+
+            def walk():
+                with mtp_tail.planning():
+                    return self.mtp_draft(self._mtp_input(rows), batch.input_ids, batch)
+
+            return ActivationProbe(key, rows, walk,
+                lifetimes='uses' if self.plan_activations else 'references')
+
+        yield probe(mtp_tail.PLAN, 0)
+        if self._qsa() and mtp_tail.suffix_rows(1, self.kv_int8, self.qsa_format):
+            yield probe(mtp_tail.PREFILL_SUFFIX, rows)
 
     def _ctx(self, b: Batch, plan_key: tuple = PLAN_MAIN) -> Qwen4ExpContext:
         M = b.input_ids.numel()
         draft = plan_key is PLAN_MTP
         if draft and mtp_tail.enabled(self.model.mtp,b,M,self.kv_int8):
             plan_key = mtp_tail.PLAN
+        elif (draft and self._qsa() and
+              mtp_tail.use_suffix(self.model.mtp, b, M, self.kv_int8, self.qsa_format)):
+            plan_key = mtp_tail.PREFILL_SUFFIX
         if not b.is_prefill:
             if draft:
                 plan_key = PLAN_MTP_DECODE if b.last_row is None else PLAN_MTP_SELECTED
