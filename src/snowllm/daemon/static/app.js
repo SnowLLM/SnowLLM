@@ -8,7 +8,7 @@ import { modelLoadCommand } from './commands.js';
 import { writeClipboard } from './clipboard.js';
 import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
-import { createTaskUI, renderDownloadProgress } from './tasks.js?v=3';
+import { createTaskUI, renderDownloadProgress } from './tasks.js?v=4';
 import { recipeCreator } from './creator.js?v=7';
 import { renderMarkdown } from './markdown.js';
 
@@ -844,7 +844,7 @@ function renderStatus(next) {
   $('download-card').hidden = !download;
   if (download) {
     $('download-name').textContent = download.recipe;
-    renderDownloadProgress($('download-progress'), $('download-progress-detail'), download.progress);
+    renderDownloadProgress($('download-progress'), $('download-progress-detail'), download);
     $('download-state').textContent = download.exit_code === null ? t("Downloading \u00b7 view output for transfer progress") : download.exit_code === 0 ? t("Download complete \u00b7 verified and ready") : t("Download stopped or failed (exit {0}). View output for details; a new download resumes partial files.", download.exit_code);
     $('cancel-download').hidden = download.exit_code !== null;
     if (download.exit_code !== null && finishedDownloadPid !== download.pid) {

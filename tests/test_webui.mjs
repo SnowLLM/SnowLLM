@@ -85,6 +85,39 @@ test('saved chat IDs and aliases take precedence over legacy model sources', asy
   assert.equal(resolve('Small', [legacy, {id: 'Small', source: 'other', state: 'draining'}]), 'Small');
 });
 
+test('the model download card follows the exit status even with a stale or missing progress snapshot', async () => {
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const tasks = await readFile(new URL('tasks.js', assets), 'utf8');
+  const pack = JSON.parse(await readFile(new URL('locales/zh_CN.json', assets), 'utf8'));
+  const nodes = {};
+  const context = vm.createContext({$: id => nodes[id] ??= {}, finishedDownloadPid: null, refreshCatalog() {},
+    t: (key, ...values) => pack[key].replace(/\{(\d+)\}/g, (_, i) => values[i])});
+  vm.runInContext(tasks.replace(/^import .*;$/gm, '').replace(/^export /gm, ''), context);
+  const start = app.indexOf('const download = next.download;');
+  const card = app.slice(start, app.indexOf('loadCards.forEach(renderLoadAvailability);', start));
+  const render = vm.runInContext(`next => {${card}}`, context);
+  const download = {recipe: 'lfm2.5-8b-a1b:q8-0-dspark', pid: 1, exit_code: null,
+    progress: {phase: 'downloading', done_bytes: 3976 * 2 ** 20, total_bytes: Math.round(8932.8 * 2 ** 20),
+      bytes_per_second: 53.4 * 2 ** 20, eta_seconds: 93}};
+  render({download});
+  const meter = nodes['download-progress'], detail = nodes['download-progress-detail'];
+  assert.equal(meter.value.toFixed(1), '44.5');
+  assert.match(detail.textContent, /下载文件 · 44\.5% .*剩余 93 s/);
+  for (const progress of [download.progress, {...download.progress, phase: 'checking'}, null]) {
+    render({download: {...download, exit_code: 0, progress}});
+    assert.equal(nodes['download-state'].textContent, '下载完成 · 已验证，可使用');
+    assert.equal(meter.hidden, false);
+    assert.equal(meter.value, 100);
+    assert.equal(detail.hidden, false);
+    assert.equal(detail.textContent, '100.0%');
+  }
+  for (const exit_code of [1, -15]) {
+    render({download: {...download, exit_code}});
+    assert.equal(meter.hidden, true);
+    assert.equal(detail.hidden, true);
+  }
+});
+
 test('a download appears in task activity even when the engine queue is empty', async () => {
   const source = await readFile(new URL('tasks.js', assets), 'utf8');
   const nodes = new Map();

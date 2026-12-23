@@ -6,9 +6,15 @@ const labels = {load: 'Load model', unload: 'Unload model', benchmark: 'Benchmar
 const states = {queued: 'Queued', waiting: 'Waiting', running: 'Running', cancelling: 'Cancelling',
   stopping: 'Stopping', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted'};
 
-export function renderDownloadProgress(meter, detail, progress) {
-  meter.hidden = detail.hidden = !progress;
-  if (!progress) return;
+export function renderDownloadProgress(meter, detail, download) {
+  const {exit_code, progress} = download;
+  meter.hidden = detail.hidden = exit_code === null ? !progress : exit_code !== 0;
+  if (meter.hidden) return;
+  if (exit_code === 0) {
+    meter.value = 100;
+    detail.textContent = '100.0%';
+    return;
+  }
   const percent = progress.total_bytes > 0 ? Math.max(0, Math.min(100, 100 * progress.done_bytes / progress.total_bytes)) : 0;
   meter.value = percent;
   const amount = number => Number.isFinite(number) ? `${(number / 2 ** 20).toFixed(1)} MiB` : '—';
@@ -91,7 +97,7 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark, to
       link.textContent = `${t('Download')} · ${download.recipe}`;
       state.textContent = t('Running');
       meter.setAttribute('aria-label', t('Download progress'));
-      renderDownloadProgress(meter, detail, download.progress);
+      renderDownloadProgress(meter, detail, download);
     }
   }
   const previewRows = Array.from({length: 3}, () => {
