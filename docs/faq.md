@@ -54,7 +54,7 @@ Power limits, cooling, context length and drafter settings affect throughput. Co
 
 Dense attention reads more KV history as context grows, which can slow decode. Sparse and recurrent attention have different costs. KV pools are allocated when the model loads; a longer conversation consumes more of the existing pool.
 
-Shorten unnecessary history and use prefix caching where supported. INT8 KV is experimental and unavailable for Qwen3.8 Flash Next sparse attention and DeepSeek V4; see [Long contexts](./guides/performance#long-contexts).
+Shorten unnecessary history and use prefix caching where supported. Qwen3.8 Flash Next supports experimental INT8 and NVFP4 KV caches. Keep BF16 if accuracy is your priority. DeepSeek V4 does not support INT8 KV. See [Long contexts](./guides/performance#long-contexts).
 
 ## 7. Which APIs are supported? Can I send images?
 

@@ -78,7 +78,7 @@ Power limits and thermal throttling affect throughput. Compare runs with the sam
 
 ### Hybrid sparse attention models
 
-Models such as Qwen3.8-Flash-Next and DeepSeek V4 currently do not support INT8 KV caches. Keep the default `bf16`.
+DeepSeek V4 does not support INT8 KV caches. Keep the default `bf16`.
 
 `--prefix-memory-ratio` (default `0.08`) sets the prefix-state snapshot budget: multiply the base cache size by this ratio, then divide by the size of one snapshot to obtain the snapshot count. A snapshot records attention state at a prefix position so computation can resume there on a cache hit.
 

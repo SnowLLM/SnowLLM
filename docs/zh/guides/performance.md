@@ -57,7 +57,7 @@ TBD
 
 ### 混合稀疏注意力模型
 
-Qwen3.8-Flash-Next、DeepSeek V4 等模型目前不支持 INT8 KV Cache，请保留默认的 `bf16`。
+DeepSeek V4 目前不支持 INT8 KV Cache，请保留默认的 `bf16`。
 
 顺序聊天通常保留 `--prefix-memory-ratio` 默认值 `0.08`。每个并发请求已预留两份快照的容量，用于系统提示词和最新前缀。频繁分叉、回退或交替使用多个会话时，可以提高预算以减少重复 Prefill，但会增加内存占用。
 
