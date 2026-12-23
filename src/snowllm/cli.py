@@ -584,7 +584,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--dspark-adaptive", action=argparse.BooleanOptionalAction, default=False,
                    help='Profile DSpark step costs at startup and schedule confidence prefixes.')
     g.add_argument("--kv-cache-dtype", choices=("bf16", "auto", "int8", "nvfp4"), default="bf16",
-                   help='KV cache precision. Auto uses BF16. NVFP4 supports Qwen4-35B-A3B.')
+                   help='KV cache precision. Auto uses BF16. Qwen3.8-Flash-Next and Qwen4-35B-A3B support INT8 and NVFP4 KV.')
     g.add_argument("--max-num-batched-tokens", default=DEFAULT_PREFILL_CHUNK, metavar="N",
                    type=_size, help='Prefill chunk size, e.g. 8k; fixed independently of memory budgets.')
     g.add_argument("--batch-prefill", action="store_true",

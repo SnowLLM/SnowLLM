@@ -8,15 +8,34 @@ import torch
 
 from snowllm import ops
 from snowllm.models.qwen4exp.layers import Qwen4ExpFullAttention
-from snowllm.ops import ple
+from snowllm._capi import GEO_QWEN38_FLASH_NEXT, GEO_QWEN4_35B_A3B
+from snowllm.ops import attention_full, ple
 from snowllm.ops.trace import dummy_run, pack
 
 
 class QsaLifetimeTests(unittest.TestCase):
     def test_index_query_remains_live_through_native_workspace(self):
         for prefill in (False, True):
-            with self.subTest(prefill=prefill):
-                self.check_index_query_lifetime(prefill)
+            for fmt in (0, ops.KV_NVFP4, ops.KV_QSA_INT8):
+                with self.subTest(prefill=prefill, fmt=fmt):
+                    self.check_index_query_lifetime(prefill, fmt)
+
+    def test_legacy_nvfp4_library_rejects_new_formats_before_pool_query(self):
+        with (patch.object(attention_full, 'qsa_nvfp4_available', True),
+              patch.object(attention_full, 'qsa_int8_available', False),
+              patch.object(attention_full, 'geometry_id', return_value=GEO_QWEN38_FLASH_NEXT) as geo,
+              patch.object(attention_full.lib, 'snowllm_kv_pool_bytes') as query):
+            for fmt in (ops.KV_NVFP4, ops.KV_QSA_INT8):
+                with self.assertRaisesRegex(ops.SnowLLMError, 'newer SnowLLM-Kernels'):
+                    ops.kv_pool_bytes(1, False, 16, qsa_format=fmt)
+            geo.return_value = GEO_QWEN4_35B_A3B
+            with self.assertRaisesRegex(ops.SnowLLMError, 'newer SnowLLM-Kernels'):
+                ops.kv_pool_bytes(1, False, 16, qsa_format=ops.KV_QSA_INT8)
+            with self.assertRaisesRegex(ops.SnowLLMError, 'GQA scales'):
+                ops.kv_pool_bytes(1, True, 16, qsa_format=ops.KV_NVFP4)
+            query.assert_not_called()
+            ops.kv_pool_bytes(1, False, 16, qsa_format=ops.KV_NVFP4)
+            self.assertEqual(query.call_args.args[:3], (1, 16, ops.KV_NVFP4))
 
     def test_unsupported_qsa_never_reaches_native_dispatch(self):
         q = object()
@@ -37,7 +56,7 @@ class QsaLifetimeTests(unittest.TestCase):
                     ple.qsa_attention(ctx, SimpleNamespace(compact=compact, compact_table=q), q, q, pools, q, q)
             native.assert_not_called()
 
-    def check_index_query_lifetime(self, prefill):
+    def check_index_query_lifetime(self, prefill, fmt):
         arena = ops.Arena()
         # A CPU backing buffer exercises the production arena without GPU allocation.
         arena.buf = torch.empty(8192, dtype=torch.uint8, device='cpu')
@@ -51,7 +70,7 @@ class QsaLifetimeTests(unittest.TestCase):
         batch = SimpleNamespace(is_prefill=prefill, cu_seqlens=cu,
             block_tables=table, seq_lens=lengths, q_block_map=qmap, batch_size=1,
             total_q_blocks=1, tokens_per_req=2, varlen_attn=False)
-        ctx = SimpleNamespace(arena=arena, batch=batch, kv_int8=False, kv_nvfp4=False,
+        ctx = SimpleNamespace(arena=arena, batch=batch, kv_int8=False, qsa_format=fmt,
             qsa_jobs=(ple._QsaJob * 1)() if prefill else None, qsa_job_row=None,
             num_slots=1, block_size=16,
             qsa_lens=[(0, 2, 0, 0, cu, lengths, 1, qmap)] if prefill else None,
@@ -69,6 +88,7 @@ class QsaLifetimeTests(unittest.TestCase):
 
         def native(step, workspace, size, stream):
             descriptor = ctypes.cast(step, ctypes.POINTER(ple._QsaStep)).contents
+            self.assertEqual(descriptor.kv_format, fmt)
             self.assertEqual(descriptor.inputs[0], index_q.data_ptr())
             self.assertEqual(descriptor.attention.varlen, int(prefill))
             self.assertEqual(size, 4096)

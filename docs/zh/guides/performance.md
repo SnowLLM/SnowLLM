@@ -72,3 +72,22 @@ snowllm MODEL --prefix-memory-ratio 0.16
 ```sh
 snowllm MODEL --kv-cache-dtype int8
 ```
+
+### QSA 缓存精度
+
+Qwen3.8-Flash-Next 和 Qwen4-35B-A3B 可以压缩主干和 MTP 的 K、V，索引器仍使用 BF16。三种格式可以使用同一份模型权重。Flash Next 的缓存压缩和 QSA INT8 需要配套的 SnowLLM-Kernels 构建。
+
+如果优先考虑精度，且显存充足，建议保留默认的 BF16。需要节省显存时，可以先试 INT8。NVFP4 更省显存，量化误差也可能更大。建议用自己的任务验证效果，尤其是长上下文检索。
+
+| 格式 | 每个 256 维 K 或 V 向量的字节数，含缩放因子 | 缩放因子 |
+| --- | ---: | --- |
+| BF16 | 512 | 无 |
+| INT8 | 272 | 每 32 个值共享一个 BF16 缩放因子 |
+| NVFP4 | 144 | 每 16 个值共享一个 E4M3 缩放因子 |
+
+表中只计算 K/V 缓存本身。索引缓存和压缩格式在预填充时临时展开的 BF16 页面也会占用显存。
+
+```sh
+snowllm MODEL --kv-cache-dtype int8
+snowllm MODEL --kv-cache-dtype nvfp4
+```

@@ -111,3 +111,22 @@ Dense attention reads historical KV during generation, so longer contexts increa
 ```sh
 snowllm MODEL --kv-cache-dtype int8
 ```
+
+### QSA cache precision
+
+Qwen3.8-Flash-Next and Qwen4-35B-A3B can compress K and V in both the main model and MTP. The indexer stays in BF16. You can use the same model weights with all three cache formats. Flash Next compression and QSA INT8 require a matching SnowLLM-Kernels build.
+
+Keep the default BF16 when accuracy is the priority and memory allows. If you need a smaller cache, try INT8 first. NVFP4 saves more memory and can introduce larger errors. Check results on your own prompts, especially for long-context retrieval.
+
+| Format | Bytes per 256-value K or V vector, including scales | Scale |
+| --- | ---: | --- |
+| BF16 | 512 | None |
+| INT8 | 272 | One BF16 scale per 32 values |
+| NVFP4 | 144 | One E4M3 scale per 16 values |
+
+The table covers the main K/V pools. The index cache and temporary BF16 pages used during compressed prefill also count toward GPU memory.
+
+```sh
+snowllm MODEL --kv-cache-dtype int8
+snowllm MODEL --kv-cache-dtype nvfp4
+```

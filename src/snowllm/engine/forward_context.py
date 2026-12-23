@@ -124,7 +124,7 @@ class ForwardContext:
     num_slots: int = 0
     block_size: int = 0
     kv_int8: bool = False
-    kv_nvfp4: bool = field(default=False, kw_only=True)
+    qsa_format: int = field(default=0, kw_only=True)
     mscale: torch.Tensor | None = None
 
     residual: torch.Tensor | None = None

@@ -860,9 +860,10 @@ if hasattr(lib, "snowllm_gemma4_prefill_oproj"):
         ("snowllm_gemma4_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [S]),
     ])
 
-if hasattr(lib, "snowllm_qk_norm_rope_cache_nvfp4"):
-    _SIGS.append(("snowllm_qk_norm_rope_cache_nvfp4", c_int,
-                  [P, c_int64, P, c_int64, P, c_int64] + [P]*8 + [c_int64, c_float, c_int64, S]))
+for _store in ("snowllm_qk_norm_rope_cache_nvfp4", "snowllm_qk_norm_rope_cache_qsa_int8"):
+    if hasattr(lib, _store):
+        _SIGS.append((_store, c_int,
+                      [P, c_int64, P, c_int64, P, c_int64] + [P]*8 + [c_int64, c_float, c_int64, S]))
 
 if hasattr(lib, "snowllm_gemma4_attention_layout"):
     _SIGS.extend([

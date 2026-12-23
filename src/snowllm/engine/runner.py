@@ -18,7 +18,7 @@ from .. import ops, term
 from .._capi import SnowLLMError
 from .._platform import gpu_mem_info, prepare_gpu_commit, release_device_cache, retain_device_cache
 from ..ops._common import dry_alloc
-from ..models.geometry import DFlashGeometry, DSparkGeometry
+from ..models.geometry import DFlashGeometry, DSparkGeometry, Qwen4ExpGeometry
 from ..trace import span
 from .host_io import SchedulerInputs
 from .graphs import CapturedGraph, ExpertGraph, GraphBudget, GraphInputs, capture_graph
@@ -104,13 +104,15 @@ class BaseRunner:
             self.kv_cache_dtype = "bf16"
         if self.kv_cache_dtype not in ("bf16", "int8", "nvfp4") or (kv_int8 and self.kv_cache_dtype != "int8"):
             raise SnowLLMError(f"Invalid KV cache configuration: {self.kv_cache_dtype}, kv_int8={kv_int8}")
-        self.kv_int8 = self.kv_cache_dtype == "int8"
-        self.kv_nvfp4 = self.kv_cache_dtype == "nvfp4"
-        if self.kv_nvfp4:
-            if getattr(model, "config", {}).get("model_type") != "qwen4_moe_text":
-                raise SnowLLMError("NVFP4 KV requires Qwen4-35B-A3B")
-            if not ops.qsa_nvfp4_available:
-                raise SnowLLMError("NVFP4 KV requires SnowLLM-Kernels with Qwen4 NVFP4 support")
+        qsa = isinstance(self.geo, Qwen4ExpGeometry) and self.geo.index_topk > 0
+        if self.kv_cache_dtype == "nvfp4" and not qsa:
+            raise SnowLLMError("NVFP4 KV requires Qwen3.8-Flash-Next or Qwen4-35B-A3B")
+        # GQA stores scales separately. QSA stores them inline for both packed formats.
+        self.kv_int8 = self.kv_cache_dtype == "int8" and not qsa
+        self.qsa_format = ({"int8": ops.KV_QSA_INT8, "nvfp4": ops.KV_NVFP4}.get(self.kv_cache_dtype, 0)
+                           if qsa else 0)
+        if self.qsa_format:
+            ops.check_qsa_format(self.qsa_format)
         self.plan_activations = plan_activations
         self.gpu_util, self.reserve_bytes = gpu_memory_utilization, int(reserve_bytes)
         from ..host_alloc import enabled
