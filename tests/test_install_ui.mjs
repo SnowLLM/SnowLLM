@@ -72,6 +72,13 @@ test('stable versions are sorted numerically and show the installable wheel uplo
     [['0.3.10.post1', ''], ['0.3.10', '2026-11-21'], ['0.3.9', '']])
 })
 
+test('Sandbox lists only releases with the shared Web UI command', () => {
+  const data = report(['0.1.0.dev2', '0.1.0', '0.4.10', '0.4.12', '0.4.13.dev1'])
+  const { stable, dev } = installReleases(data, 'snowllm-sandbox')
+  assert.deepEqual(stable.map(release => release.version), ['0.4.12', '0.4.10'])
+  assert.equal(dev, '0.4.13.dev1')
+})
+
 test('missing channels remain empty and invalid metadata fails visibly', () => {
   assert.deepEqual(latestReleases(report(['0.3.9'])), { stable: '0.3.9', dev: null })
   assert.deepEqual(latestReleases(report(['0.3.9.dev1'])), { stable: null, dev: '0.3.9.dev1' })
@@ -83,7 +90,7 @@ test('missing channels remain empty and invalid metadata fails visibly', () => {
 
 test('the install selector hides superseded dev and switches its commands to stable', async () => {
   const source = await readFile(new URL('../web/install-ui.js', import.meta.url), 'utf8')
-  const render = source.slice(source.indexOf('  function renderInstall()'),
+  const render = source.slice(source.indexOf('  function releasesFor('),
     source.indexOf('  document.querySelectorAll(".opts[data-axis] .opt")'))
   function button(value) {
     return { dataset: { value }, setAttribute(name, value) { this[name] = value } }
@@ -104,9 +111,14 @@ test('the install selector hides superseded dev and switches its commands to sta
       channel + '-version', { removeAttribute() {} },
     ]))
     for (const id of ['build-row', 'stable-version-row', 'target-row', 'start-cmd', 'copy-start',
-      'guides-label', 'docker-guide', 'sandbox-guide', 'windows-guide', 'wsl-guide']) versionsById[id] = {}
+      'guides-label', 'docker-guide', 'sandbox-guide', 'windows-guide', 'wsl-guide']) versionsById[id] = { hidden: false }
     const context = vm.createContext({
-      releases: installReleases(report(versions)), releaseState: 'ready', supportsTarget,
+      releaseCache: new Map([
+        ['snowllm', { state: 'ready', ...installReleases(report(versions)) }],
+        ['snowllm-sandbox', { state: 'ready', ...installReleases(report(['0.4.10', '0.4.12', '0.4.13.dev1']), 'snowllm-sandbox') }],
+      ]),
+      displayedReleases: null, supportsTarget,
+      Option: function (text, value) { this.textContent = text; this.value = value },
       choice: { channel: 'dev', os: 'linux', how: 'pip', gpu: target, apu: 'ryzen-ai-max' },
       document: {
         querySelectorAll(selector) {
@@ -117,7 +129,7 @@ test('the install selector hides superseded dev and switches its commands to sta
         querySelector() { return script },
         getElementById(id) { return versionsById[id] },
       },
-      stableEl: { options: versions.map(value => ({ value })) },
+      stableEl: { replaceChildren(...options) { this.options = options } },
       cmdEl: {}, copyBtn: {}, targetEl: {},
       TORCH_LINE: '', SNOWLLM_LINE: 'python -m pip install --upgrade ', CURL_LINE: 'curl | sh',
       t: key => key,
@@ -152,12 +164,23 @@ test('the install selector hides superseded dev and switches its commands to sta
       assert.match(context.cmdEl.textContent, /--pre snowllm/)
     }
     context.choice.how = 'sandbox'
+    context.choice.channel = 'stable'
     vm.runInContext('renderInstall()', context)
-    for (const id of ['build-row', 'stable-version-row', 'target-row', 'docker-guide']) assert.equal(versionsById[id].hidden, true)
+    for (const id of ['build-row', 'stable-version-row', 'target-row']) assert.equal(versionsById[id].hidden, false)
+    assert.equal(versionsById['docker-guide'].hidden, true)
     assert.equal(versionsById['sandbox-guide'].hidden, false)
-    assert.equal(context.cmdEl.textContent, '$ python -m pip install snowllm-sandbox')
+    assert.equal(context.stableEl.value, '0.4.12')
+    const setup = '\n$ snowllm-sandbox install --target ' + context.choice.gpu
+    assert.equal(context.cmdEl.textContent, '$ python -m pip install --upgrade "snowllm-sandbox==0.4.12"' + setup)
     assert.equal(versionsById['start-cmd'].textContent, '$ snowllm webui')
     assert.equal(context.copyBtn.disabled, false)
+    context.choice.version = '0.4.10'
+    vm.runInContext('renderInstall()', context)
+    assert.equal(context.cmdEl.textContent, '$ python -m pip install --upgrade "snowllm-sandbox==0.4.10"' + setup)
+    context.choice.channel = 'dev'
+    vm.runInContext('renderInstall()', context)
+    assert.equal(versionsById['stable-version-row'].hidden, true)
+    assert.equal(context.cmdEl.textContent, '$ python -m pip install --upgrade --pre snowllm-sandbox' + setup)
     for (const os of ['windows', 'wsl2']) {
       context.choice.os = os
       context.choice.how = 'script'

@@ -1,5 +1,5 @@
 import { t, onLanguageChange } from "./i18n.js"
-import { installReleases, supportsTarget } from "./install-releases.js?v=stable-picker-1"
+import { installReleases, supportsTarget } from "./install-releases.js?v=sandbox-picker-1"
 
   var TORCH_LINE = 'python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ '
     + '"torch[device-gfx1151]==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"\n';
@@ -10,8 +10,8 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     .filter(Boolean).join(" ");
   var choice = { os: /Windows|Win32|Win64/i.test(platform) ? "windows" : "linux",
     channel: "stable", how: "script", gpu: "gfx1151", apu: "ryzen-ai-max" };
-  var releases = { stable: [], dev: null };
-  var releaseState = "loading";
+  var releaseCache = new Map();
+  var displayedReleases;
   var cmdEl = document.getElementById("install-cmd");
   var copyBtn = document.querySelector('[data-copy="panel-install"]');
   var targetEl = document.getElementById("install-target");
@@ -35,19 +35,35 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     var url = new URL(location.href);
     url.searchParams.set("os", choice.os);
     url.searchParams.set("how", choice.how);
-    if (choice.how === "sandbox") {
-      for (const key of ["channel", "target", "apu", "version"]) url.searchParams.delete(key);
-    } else {
-      url.searchParams.set("channel", choice.channel);
-      url.searchParams.set("target", choice.gpu);
-      url.searchParams.set("apu", choice.apu);
-      if (choice.channel === "stable" && choice.version) url.searchParams.set("version", choice.version);
-      else url.searchParams.delete("version");
-    }
+    url.searchParams.set("channel", choice.channel);
+    url.searchParams.set("target", choice.gpu);
+    url.searchParams.set("apu", choice.apu);
+    if (choice.channel === "stable" && choice.version) url.searchParams.set("version", choice.version);
+    else url.searchParams.delete("version");
     history.replaceState(null, "", url);
   }
 
+  function releasesFor(packageName) {
+    if (!releaseCache.has(packageName)) {
+      releaseCache.set(packageName, { state: "loading", stable: [], dev: null });
+      loadReleases(packageName);
+    }
+    var releases = releaseCache.get(packageName);
+    if (displayedReleases !== releases) {
+      displayedReleases = releases;
+      var options = releases.stable.map(({ version, date }) =>
+        new Option(date ? version + " · " + date : version, version));
+      if (!options.length) options.push(new Option());
+      stableEl.replaceChildren(...options);
+    }
+    return releases;
+  }
+
   function renderInstall() {
+    var sandbox = choice.how === "sandbox";
+    var packageName = sandbox ? "snowllm-sandbox" : "snowllm";
+    var releases = releasesFor(packageName);
+    var releaseState = releases.state;
     var stable = releases.stable[0]?.version;
     if (releaseState === "ready") {
       for (const option of stableEl.options) option.disabled = !supportsTarget(option.value, choice.gpu);
@@ -75,15 +91,12 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     var scriptBtn = document.querySelector('.opts[data-axis="how"] .opt[data-value="script"]');
     var windows = choice.os === "windows";
     var dev = choice.channel === "dev";
-    var sandbox = choice.how === "sandbox";
-    scriptBtn.disabled = windows || blocked;
+    scriptBtn.disabled = windows || (!sandbox && blocked);
     if (windows && choice.how === "script") choice.how = "pip";
 
     var versionStatus = t(releaseState === "loading" ? "common.loading"
       : releaseState === "error" ? "install.versionUnavailable" : "install.noRelease");
-    document.getElementById("build-row").hidden = sandbox;
-    document.getElementById("stable-version-row").hidden = sandbox || dev;
-    document.getElementById("target-row").hidden = sandbox;
+    document.getElementById("stable-version-row").hidden = dev;
     stableEl.disabled = !stable || blocked;
     if (!releases.stable.length) stableEl.options[0].textContent = versionStatus;
     var devEl = document.getElementById("dev-version");
@@ -103,14 +116,15 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
     else if (stable) scriptArgs.push("--version " + stable);
     if (choice.gpu !== "gfx1151") scriptArgs.push("--target " + choice.gpu);
     var curl = CURL_LINE + (scriptArgs.length ? " -s -- " + scriptArgs.join(" ") : "");
-    var packageSpec = dev ? "--pre snowllm"
-      : stable ? '"snowllm==' + stable + '"' : "snowllm";
+    var packageSpec = dev ? "--pre " + packageName
+      : stable ? '"' + packageName + '==' + stable + '"' : packageName;
+    var pip = SNOWLLM_LINE + packageSpec;
     var missing = releaseState === "ready" && !channelVersions[choice.channel];
     var install = "";
-    if (sandbox) install = "python -m pip install snowllm-sandbox";
-    else if (!missing && !blocked && !pendingPin) {
-      install = choice.how === "script" ? curl
-        : TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + SNOWLLM_LINE + packageSpec;
+    if (!missing && !blocked && !pendingPin) {
+      if (choice.how === "script") install = curl;
+      else if (sandbox) install = pip + "\nsnowllm-sandbox install --target " + choice.gpu;
+      else install = TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + pip;
     }
     cmdEl.textContent = install.replace(/^(?=.)/gm, "$ ");
     copyBtn.disabled = !install;
@@ -165,27 +179,24 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=stable-
 
 onLanguageChange(renderInstall)
 
-async function loadReleases() {
+async function loadReleases(packageName) {
+  const pending = releaseCache.get(packageName)
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 8000)
   try {
-    const response = await fetch("https://pypi.org/pypi/snowllm/json", { signal: controller.signal })
+    const response = await fetch(`https://pypi.org/pypi/${packageName}/json`, { signal: controller.signal })
     if (!response.ok) throw new Error("Cannot load PyPI releases")
-    releases = installReleases(await response.json())
-    if (releases.stable.length) {
-      stableEl.replaceChildren(...releases.stable.map(({ version, date }) =>
-        new Option(date ? version + " · " + date : version, version)))
-    }
-    releaseState = "ready"
+    const releases = installReleases(await response.json(), packageName)
+    releaseCache.set(packageName, { ...releases, state: "ready" })
   } catch {
-    releaseState = "error"
+    releaseCache.set(packageName, { ...pending, state: "error" })
   } finally {
     clearTimeout(timeout)
+  }
+  if (displayedReleases === pending) {
     const previousChannel = choice.channel
     const previousVersion = choice.version
     renderInstall()
     if (choice.channel !== previousChannel || choice.version !== previousVersion) saveChoice()
   }
 }
-
-loadReleases()
