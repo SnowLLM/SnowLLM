@@ -10,11 +10,15 @@ except (ImportError, OSError):
     psutil = None
 
 from ..metrics import sensor_read
-from .._platform import _status_ex, windows_shared_memory
+from .._platform import _status_ex, windows_gpu_memory
 
 
-class _MemoryInfo(ct.Structure):
-    _fields_ = [('size', ct.c_int64), ('kind', ct.c_char * 256), ('bandwidth', ct.c_int64)]
+class _AdapterInfo(ct.Structure):
+    _fields_ = [('size', ct.c_int), ('index', ct.c_int), ('udid', ct.c_char * 256),
+                ('bus', ct.c_int), ('device', ct.c_int), ('function', ct.c_int), ('vendor', ct.c_int),
+                ('name', ct.c_char * 256), ('display', ct.c_char * 256), ('present', ct.c_int),
+                ('exists', ct.c_int), ('driver', ct.c_char * 256), ('driver_ext', ct.c_char * 256),
+                ('pnp', ct.c_char * 256), ('os_index', ct.c_int)]
 
 
 class _PMLog(ct.Structure):
@@ -51,8 +55,11 @@ def amd_sensors(*, integrated_only=False):
         if dll.ADL2_Adapter_NumberOfAdapters_Get(context, ct.byref(count)) != 0:
             return rows
         seen = set()
-        usage = getattr(dll, 'ADL2_Adapter_VRAMUsage_Get', None)
-        capacity = getattr(dll, 'ADL2_Adapter_MemoryInfo_Get', None)
+        addresses = {}
+        info = (_AdapterInfo * count.value)()
+        adapters = getattr(dll, 'ADL2_Adapter_AdapterInfo_Get', None)
+        if adapters and sensor_read(adapters, context, info, ct.sizeof(info)) == 0:
+            addresses = {a.index: (a.bus, a.device, a.function) for a in info}
         query = getattr(dll, 'ADL2_New_QueryPMLogData_Get', None)
         for index in range(count.value):
             identity = ct.c_int()
@@ -66,25 +73,38 @@ def amd_sensors(*, integrated_only=False):
                     continue
                 if not (flags.value & valid.value & 0x22):  # ADL_ASIC_INTEGRATED or ADL_ASIC_FUSION
                     continue
-            memory = ct.c_int()
-            if usage and sensor_read(usage, context, index, ct.byref(memory)) == 0 and memory.value >= 0:
-                row['memory_used_bytes'] = memory.value * 2**20
-                info = _MemoryInfo()
-                if capacity and sensor_read(capacity, context, index, ct.byref(info)) == 0 and info.size > 0:
-                    row['memory_total_bytes'] = info.size
             log = _PMLog(size=ct.sizeof(_PMLog))
             if query and sensor_read(query, context, index, ct.byref(log)) == 0:
                 for key, ids in [('temperature_celsius', (8, 28, 27)), ('cpu_temperature_celsius', (32,)),
                                  ('utilization_percent', (19,)), ('power_watts', (73, 23))]:
                     for sensor in ids:
                         supported, value = log.sensors[sensor]
-                        if supported and value >= 0:
+                        if supported and value >= 0 and (sensor != 32 or value > 0):
                             row[key] = value
                             break
-            if len(row) > 2:
-                rows.append(row)
+            if len(row) > 2 or index in addresses:
+                rows.append((addresses.get(index), row))
                 seen.add(identity.value)
     return rows
+
+
+def _gpu_rows(integrated_only):
+    sensors = sensor_read(amd_sensors, integrated_only=integrated_only) or []
+    # ADL can expose multiple display indices per GPU, in a different order from DXGI.
+    by_address = {address: row for address, row in sensors if address is not None}
+    unmatched = []
+    for address, memory in sensor_read(windows_gpu_memory, by_address.keys() if integrated_only else None) or []:
+        row = by_address.get(address)
+        if row is None:
+            if not integrated_only:
+                unmatched.append(memory)
+            continue
+        if 'memory_used_bytes' in memory:
+            row.update(memory_used_bytes=memory['memory_used_bytes'], memory_total_bytes=memory['memory_total_bytes'])
+        if not integrated_only:
+            row.update(shared_memory_used_bytes=memory['shared_memory_used_bytes'],
+                       shared_memory_total_bytes=memory['shared_memory_total_bytes'])
+    return [row for _, row in sensors if len(row) > 2] + unmatched
 
 
 def _physical_disk(name):
@@ -120,7 +140,5 @@ def sample_windows(sample, include_gpu, *, integrated_only=False, include_disks=
         if sensor_read(_physical_disk, name):
             sample['disks'][name] = {'read': counters.read_bytes, 'write': counters.write_bytes}
     if include_gpu:
-        sample['gpus'] = sensor_read(amd_sensors, integrated_only=integrated_only) or []
-        if not integrated_only:
-            sample['gpus'].extend(sensor_read(windows_shared_memory) or [])
+        sample['gpus'] = _gpu_rows(integrated_only)
     return sample

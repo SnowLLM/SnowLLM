@@ -41,6 +41,13 @@ class ResourceHistory:
             for sample in saved['samples']:
                 timestamp = sample['time'] + offset
                 if isfinite(timestamp) and now - HISTORY_SECONDS <= timestamp <= now:
+                    if sys.platform == 'win32':
+                        # Old ADL samples can keep the chart scale unusable after an upgrade.
+                        for gpu in sample.get('gpus', ()):
+                            if gpu.get('memory_used_bytes', 0) > gpu.get('memory_total_bytes', float('inf')):
+                                gpu.pop('memory_used_bytes', None)
+                            if gpu.get('cpu_temperature_celsius') == 0:
+                                gpu.pop('cpu_temperature_celsius')
                     self.samples.append({**sample, 'time': timestamp})
                     self.generation = max(self.generation, sample['segment'] + 1)
         except (OSError, ValueError, KeyError, TypeError) as exc:

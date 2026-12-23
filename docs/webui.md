@@ -60,7 +60,7 @@ In **Load model**, adjust the settings and select **Save as preset**. For a read
 
 **Overview → Resource history** is off by default. When enabled, the Web UI server samples every two seconds, even with no model loaded or browser open. It saves the last ten minutes beside the Web UI configuration every 30 seconds and on a normal shutdown, then restores the unexpired samples at startup. Turning recording off pauses sampling, and existing samples remain visible until they age out. It shows CPU and integrated GPU utilization and temperature, integrated GPU power, and used host RAM and integrated GPU memory. Hover or touch to inspect history. The ≈ symbol marks interpolated values. Select **Expand** to open a larger chart. Press Esc, click ×, or click outside the chart to close it.
 
-GPU curves require an AMD integrated adapter identified by the Linux amdgpu or Windows AMD driver. New chats default to a maximum output of 32,768 tokens.
+GPU curves require an AMD integrated adapter identified by the Linux amdgpu or Windows AMD driver. On Windows, GPU memory shows the dedicated memory resident on the adapter across all processes, excluding shared system memory. Unavailable readings are omitted. New chats default to a maximum output of 32,768 tokens.
 
 Overview shows the current operation and the next three queued tasks. Open **Tasks** for the full model and benchmark queue, inference requests, and recent results. Each task row offers details such as waiting reasons or errors, plus cancellation when available. Expand **Inference requests** to inspect or cancel individual requests. Benchmark client requests go directly to the worker and are not duplicated in the task center. Task records contain model and execution metadata, without prompts or replies.
 

@@ -375,12 +375,15 @@ class _SegmentStats(ctypes.Structure):
                 ('result', _StatisticsResult), ('segment', ctypes.c_uint32)]
 
 
-def _shared_resident(luid, query):
+def _adapter_memory(desc, query):
+    luid = _Luid.from_buffer_copy(desc.luid)
     stats = _SegmentStats(luid=luid)
     if ctypes.sizeof(stats) != 0x328 or query(ctypes.byref(stats)):
         return None
     count = stats.result.segment_count
-    shared = 0
+    if not count:
+        return None
+    dedicated = shared = 0
     for segment in range(count):
         stats = _SegmentStats(kind=3, luid=luid, segment=segment)
         if query(ctypes.byref(stats)):
@@ -388,12 +391,42 @@ def _shared_resident(luid, query):
         # SEGMENT_INFORMATION.Aperture distinguishes system-backed resident bytes.
         if stats.result.segment.aperture:
             shared += stats.result.segment.resident
-    return shared
+        else:
+            dedicated += stats.result.segment.resident
+    memory = {'shared_memory_used_bytes': shared, 'shared_memory_total_bytes': desc.shared}
+    if desc.dedicated and dedicated <= desc.dedicated:
+        memory.update(memory_used_bytes=dedicated, memory_total_bytes=desc.dedicated)
+    return memory
 
 
-def windows_shared_memory():
+class _OpenAdapter(ctypes.Structure):
+    _fields_ = [('luid', _Luid), ('handle', ctypes.c_uint32)]
+
+
+class _QueryAdapter(ctypes.Structure):
+    _fields_ = [('handle', ctypes.c_uint32), ('kind', ctypes.c_uint32),
+                ('data', ctypes.c_void_p), ('size', ctypes.c_uint32)]
+
+
+def _adapter_address(gdi, luid):
+    adapter = _OpenAdapter(luid=luid)
+    if gdi.D3DKMTOpenAdapterFromLuid(ctypes.byref(adapter)):
+        return None
+    try:
+        address = (ctypes.c_uint32 * 3)()
+        # KMTQAITYPE_ADAPTERADDRESS returns PCI bus, device and function.
+        info = _QueryAdapter(adapter.handle, 6, ctypes.addressof(address), ctypes.sizeof(address))
+        if not gdi.D3DKMTQueryAdapterInfo(ctypes.byref(info)):
+            return tuple(address)
+    finally:
+        gdi.D3DKMTCloseAdapter(ctypes.byref(ctypes.c_uint32(adapter.handle)))
+
+
+def windows_gpu_memory(addresses=None):
+    if addresses is not None and not addresses:
+        return []
     dxgi = ctypes.WinDLL("dxgi")
-    query = ctypes.WinDLL("gdi32").D3DKMTQueryStatistics
+    gdi = ctypes.WinDLL("gdi32")
     factory = ctypes.c_void_p()
     _check(dxgi.CreateDXGIFactory1(_guid("770aae78-f26f-4dba-a829-253c83d1b387"),
                                   ctypes.byref(factory)))
@@ -412,10 +445,12 @@ def windows_shared_memory():
                 if (desc.vendor, desc.device) == (0x1414, 0x8c):
                     continue
                 luid = _Luid.from_buffer_copy(desc.luid)
-                used = _shared_resident(luid, query)
-                if used is not None:
-                    rows.append({'card': f'{desc.name} ({index})', 'device': bytes(luid).hex(),
-                                 'shared_memory_used_bytes': used, 'shared_memory_total_bytes': desc.shared})
+                address = _adapter_address(gdi, luid) if desc.vendor == 0x1002 else None
+                if addresses is not None and address not in addresses:
+                    continue
+                memory = _adapter_memory(desc, gdi.D3DKMTQueryStatistics)
+                if memory is not None:
+                    rows.append((address, {'card': f'{desc.name} ({index})', 'device': bytes(luid).hex(), **memory}))
             finally:
                 _com(adapter, 2, ctypes.c_ulong)(adapter)
     finally:

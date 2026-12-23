@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import Mock, patch
 
-from snowllm import metrics
+from snowllm import _platform, metrics
 from snowllm.daemon import windows_metrics as win
 from snowllm.daemon.host_metrics import ResourceHistory
 
@@ -32,7 +32,7 @@ class SensorFailures(TestCase):
         with patch.object(win, 'psutil', psutil), patch.object(win, '_status_ex', side_effect=OSError()), \
                 patch.object(win, '_physical_disk', side_effect=[OSError(), True]), \
                 patch.object(win, 'amd_sensors', side_effect=RuntimeError()), \
-                patch.object(win, 'windows_shared_memory', return_value=shared):
+                patch.object(win, 'windows_gpu_memory', return_value=[(None, shared[0])]):
             sample = win.sample_windows({'disks': {}}, True)
         self.assertEqual(sample, {'disks': {'good': {'read': 1, 'write': 2}}, 'gpus': shared})
 
@@ -45,7 +45,99 @@ class SensorFailures(TestCase):
         psutil.disk_io_counters.assert_not_called()
 
 
+class WindowsGpuTests(TestCase):
+    def test_resident_bytes_by_segment_and_invalid_readings(self):
+        desc = _platform._AdapterDesc(dedicated=100, shared=200)
+        segments = [(0, 30), (1, 16), (0, 15), (1, 8)]
+
+        def query(ptr):
+            stats = ptr._obj
+            if stats.kind == 0:
+                stats.result.segment_count = len(segments)
+            else:
+                self.assertEqual(stats.kind, 3)
+                if segments[stats.segment] is None:
+                    return -1
+                segment = stats.result.segment
+                segment.aperture, segment.resident = segments[stats.segment]
+                segment.committed = 999
+            return 0
+
+        shared = {'shared_memory_used_bytes': 24, 'shared_memory_total_bytes': 200}
+        self.assertEqual(_platform._adapter_memory(desc, query),
+                         dict(shared, memory_used_bytes=45, memory_total_bytes=100))
+        segments[0] = (0, 7632661 << 20)
+        self.assertEqual(_platform._adapter_memory(desc, query), shared)
+        segments[-1] = None
+        self.assertIsNone(_platform._adapter_memory(desc, query))
+        segments.clear()
+        self.assertIsNone(_platform._adapter_memory(desc, query))
+
+    def test_history_matches_integrated_gpu_and_ignores_missing_cpu_temperature(self):
+        dll = Mock()
+
+        def count(ctx, out):
+            out._obj.value = 3
+            return 0
+
+        def adapters(ctx, info, size):
+            for i, bus in enumerate([7, 196, 196]):
+                info[i].index, info[i].bus = i, bus
+            return 0
+
+        def identity(ctx, index, out):
+            out._obj.value = 7 if index == 0 else 196
+            return 0
+
+        def family(ctx, index, flags, valid):
+            flags._obj.value = valid._obj.value = 2 if index else 1
+            return 0
+
+        def log(ctx, index, out):
+            out._obj.sensors[32][:] = (1, 0)
+            out._obj.sensors[19][:] = (1, 0)
+            return 0
+
+        dll.ADL2_Adapter_NumberOfAdapters_Get.side_effect = count
+        dll.ADL2_Adapter_AdapterInfo_Get.side_effect = adapters
+        dll.ADL2_Adapter_ID_Get.side_effect = identity
+        dll.ADL2_Adapter_ASICFamilyType_Get.side_effect = family
+        dll.ADL2_New_QueryPMLogData_Get.side_effect = log
+        memory = [((196, 0, 0), dict(memory_used_bytes=123, memory_total_bytes=456,
+                                    shared_memory_used_bytes=78, shared_memory_total_bytes=90)),
+                  ((7, 0, 0), dict(memory_used_bytes=12, memory_total_bytes=45))]
+        with patch.object(win, '_driver', return_value=(dll, None)), \
+                patch.object(win, 'windows_gpu_memory', return_value=memory) as probe:
+            row, = win._gpu_rows(True)
+        probe.assert_called_once_with({(196, 0, 0)})
+        self.assertEqual(row, dict(card='GPU 1', device='196', utilization_percent=0,
+                                   memory_used_bytes=123, memory_total_bytes=456))
+        dll.ADL2_Adapter_VRAMUsage_Get.assert_not_called()
+        dll.ADL2_Adapter_DedicatedVRAMUsage_Get.assert_not_called()
+
+    def test_memory_query_failure_preserves_sensors(self):
+        row = dict(card='GPU 0', device='123', cpu_temperature_celsius=32)
+        with patch.object(win, 'amd_sensors', return_value=[((1, 0, 0), row)]), \
+                patch.object(win, 'windows_gpu_memory', side_effect=OSError()):
+            self.assertEqual(win._gpu_rows(False), [row])
+
+
 class ResourceHistoryTests(IsolatedAsyncioTestCase):
+    def test_restore_discards_invalid_windows_readings_only(self):
+        from snowllm.config import write_config
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'resource-history.json'
+            gpu = dict(memory_used_bytes=60229 << 20, memory_total_bytes=16 << 30,
+                       cpu_temperature_celsius=0, utilization_percent=0)
+            write_config(path, {'time': 20, 'wall_time': 1000, 'samples': [
+                {'time': 19, 'segment': 0, 'gpus': [gpu]},
+            ]})
+            with patch('snowllm.daemon.host_metrics.sys.platform', 'win32'), \
+                    patch('snowllm.daemon.host_metrics.time', return_value=1000):
+                sample, = ResourceHistory(path=path).snapshot()['samples']
+            self.assertEqual(sample['gpus'], [dict(memory_total_bytes=16 << 30, utilization_percent=0)])
+
     async def test_restart_restores_recent_samples_including_the_final_batch(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / 'resource-history.json'
