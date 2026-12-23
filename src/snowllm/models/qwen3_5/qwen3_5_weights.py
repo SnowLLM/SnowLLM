@@ -381,7 +381,7 @@ def load_decoder_layer(w: "Weights", lp: str, stg: Staging, geo: ModelGeometry, 
 
 def load_weights(w: "Weights", cfg: dict, want: range, fp8: bool, with_mtp: bool,
                  device_map: placement.DeviceMap | None = None, *,
-                 mtp_head_shortlist: bool = False) -> Qwen3_5MoeForCausalLM:
+                 mtp_head_shortlist: bool = False, mtp_head_shortlist_quant: str = "q4") -> Qwen3_5MoeForCausalLM:
     types = cfg["layer_types"]
     geo = ModelGeometry.from_config(cfg)
     kquant = geo.is_moe and kquant_experts(w, want)
@@ -396,7 +396,8 @@ def load_weights(w: "Weights", cfg: dict, want: range, fp8: bool, with_mtp: bool
     mtp = (load_mtp(w, Staging(geo) if kquant else stg, geo, fp8)
            if with_mtp and w.has("mtp.fc.weight") else None)
 
-    lm_head = load_lm_head(w, device_map, geo=geo, mtp=mtp, shortlist=mtp_head_shortlist)
+    lm_head = load_lm_head(w, device_map, geo=geo, mtp=mtp, shortlist=mtp_head_shortlist,
+                           shortlist_quant=mtp_head_shortlist_quant)
     model = Qwen3_5Model(
         layers=layers,
         embed_tokens=load_embedding(w),
@@ -416,18 +417,23 @@ def load_embedding(w: "Weights") -> VocabEmbedding:
 
 
 def load_lm_head(w: "Weights", dmap: placement.DeviceMap | None = None, *,
-                 geo=None, mtp=None, shortlist=False) -> LMHead:
+                 geo=None, mtp=None, shortlist=False, shortlist_quant="q4") -> LMHead:
     with placement.place(dmap, "head"):
         fmt = w.kquant_format("lm_head.weight") if hasattr(w, "kquant_format") else None
         if shortlist:
             if mtp is None or fmt not in (6, 8):
                 raise SnowLLMError("MTP head shortlisting requires native MTP and a Q6_K or Q8_0 output head")
-            ops.mtp_head_refine_bytes(geo.hidden, geo.vocab_size, fmt)
+            if shortlist_quant == "q2":
+                ops.mtp_head_q2_bytes(geo.hidden, geo.vocab_size, fmt)
+            else:
+                ops.mtp_head_refine_bytes(geo.hidden, geo.vocab_size, fmt)
         if fmt is None:
             return LMHead(ops.lm_head_shuffle_weight(w.read("lm_head.weight")))
         raw, = w.blocks("lm_head.weight")
         head = LMHead(ops.lm_head_kquant_shuffle_weight(raw, fmt))
-        if shortlist:
+        if shortlist and shortlist_quant == "q2":
+            mtp.shortlist_q2 = ops.mtp_head_proxy_q2(raw, geo.hidden, geo.vocab_size, fmt)
+        elif shortlist:
             proxy = ops.mtp_head_proxy_q4(raw, geo.hidden, geo.vocab_size, fmt)
             del raw
             mtp.shortlist_head = LMHead(ops.lm_head_kquant_shuffle_weight(proxy, 4))

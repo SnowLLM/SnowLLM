@@ -7,6 +7,7 @@ from .qwen3_5_mtp import Qwen3_5MoeMTP
 from .qwen3_5_weights import load_weights, validate_config
 
 supports_mtp_head_shortlist = True
+supports_mtp_head_q2 = True
 
 __all__ = [
     "Qwen3_5DecoderLayer",

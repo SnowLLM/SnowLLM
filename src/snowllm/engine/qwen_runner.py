@@ -243,6 +243,13 @@ class QwenRunner(GraphRunner):
         if not ctx.batch.need_logits and ops.tracing() is None:
             return None, state
         with span("mtp lm_head"):
+            q2 = getattr(self.model.mtp, 'shortlist_q2', None)
+            if q2 is not None and ctx.batch.greedy_draft:
+                logits = self.draft_logits[:head.shape[0]]
+                target = self.model.lm_head.w
+                need = ops.mtp_head_q2_bytes(head.shape[1], logits.shape[1], target.fmt, workspace=True)
+                ops.mtp_head_q2(head, q2, target, logits, ctx.arena.workspace(need))
+                return logits, state
             proxy = getattr(self.model.mtp, 'shortlist_head', None)
             if proxy is not None and ctx.batch.greedy_draft:
                 logits = proxy(head, self.draft_logits)

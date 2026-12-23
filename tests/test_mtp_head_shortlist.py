@@ -84,6 +84,81 @@ class DraftHeadTests(unittest.TestCase):
                 self.assertTrue(torch.isneginf(scores[~kept]).all().item())
                 torch.testing.assert_close(scores[kept], reference[kept])
 
+    def test_q2_rejects_unsupported_head_before_allocating(self):
+        for fmt, hidden, vocab in ((6, 1024, 248320), (4, 4096, 248320), (8, 1024, 248320), (8, 2048, 4096)):
+            with self.assertRaises(SnowLLMError):
+                ops.mtp_head_q2_bytes(hidden, vocab, fmt)
+
+    @unittest.skipUnless(hasattr(lib, "snowllm_mtp_head_q2"), "requires Q2 MTP kernels")
+    def test_q2_head_plans(self):
+        for fmt, hidden, vocab in ((8, 1024, 262144), (8, 2048, 248320), (6, 2048, 248320),
+                                   (6, 2560, 248320), (6, 5120, 248320), (4, 4096, 154880)):
+            with self.subTest(fmt=fmt, hidden=hidden):
+                self.assertGreater(ops.mtp_head_q2_bytes(hidden, vocab, fmt), 0)
+                self.assertGreater(ops.mtp_head_q2_bytes(hidden, vocab, fmt, workspace=True), 0)
+
+    @unittest.skipUnless(hasattr(lib, "snowllm_mtp_head_q2"), "requires Q2 MTP kernels")
+    def test_q2_rescores_k_quant_rows(self):
+        from snowllm.models.projection import pack_kquant
+
+        for fmt, hidden, vocab, block in ((6, 2048, 248320, 210), (4, 4096, 154880, 144)):
+            with self.subTest(fmt=fmt):
+                raw = torch.zeros((vocab, hidden // 256, block), dtype=torch.uint8, device="cuda")
+                tail = raw[-1:]
+                tail.fill_(255)
+                if fmt == 6:
+                    tail[:, :, -2:].view(torch.float16).fill_(1.)
+                    tail[:, :, -18:-2].fill_(1)
+                else:
+                    tail[:, :, :4].view(torch.float16).fill_(1.)
+                proxy = ops.mtp_head_proxy_q2(raw.flatten(), hidden, vocab, fmt)
+                target = pack_kquant(raw.flatten(), fmt, vocab, hidden)
+                x = torch.ones(1, hidden, dtype=torch.bfloat16, device="cuda")
+                logits = torch.empty(1, vocab, dtype=torch.float32, device="cuda")
+                reference = torch.empty_like(logits)
+                size = max(ops.mtp_head_q2_bytes(hidden, vocab, fmt, workspace=True),
+                           ops.projection_workspace_bytes(target, 1, hidden))
+                ws = torch.empty(size, dtype=torch.uint8, device="cuda")
+                ops.project_packed(x, target, reference, vocab, hidden, ws)
+                ops.mtp_head_q2(x, proxy, target, logits, ws)
+                kept = logits.isfinite()
+                self.assertEqual(kept.sum().item(), 512)
+                self.assertTrue(logits[~kept].isneginf().all().item())
+                self.assertGreater(reference[0, -1].item(), 0)
+                self.assertEqual(logits.argmax().item(), vocab - 1)
+                torch.testing.assert_close(logits[kept], reference[kept])
+
+    @unittest.skipUnless(hasattr(lib, "snowllm_mtp_head_q2"), "requires Q2 MTP kernels")
+    def test_q2_rescores_q8_rows_and_checks_workspace(self):
+        from snowllm.models.projection import pack_kquant
+
+        hidden, vocab = 2048, 248320
+        raw = torch.zeros((vocab, hidden // 32, 34), dtype=torch.uint8, device="cuda")
+        raw[:, :, :2].view(torch.float16).fill_(1.)
+        raw[:, :, 2:] = 1
+        best = vocab // 2
+        raw[best, :, 2:] = 2
+        raw = raw.flatten()
+        proxy = ops.mtp_head_proxy_q2(raw, hidden, vocab, 8)
+        self.assertEqual(proxy.numel(), ops.mtp_head_q2_bytes(hidden, vocab, 8))
+        target = pack_kquant(raw, 8, vocab, hidden)
+        x = torch.ones(2, hidden, dtype=torch.bfloat16, device="cuda")
+        x[1].zero_()
+        logits = torch.empty(2, vocab, dtype=torch.float32, device="cuda")
+        size = ops.mtp_head_q2_bytes(hidden, vocab, 8, workspace=True)
+        ws = torch.empty(size, dtype=torch.uint8, device="cuda")
+        with self.assertRaisesRegex(SnowLLMError, "workspace"):
+            ops.mtp_head_q2(x, proxy, target, logits, ws[:-1])
+        ops.mtp_head_q2(x, proxy, target, logits, ws)
+        kept = logits.isfinite()
+        self.assertEqual(kept.sum(dim=1).tolist(), [512, 512])
+        self.assertTrue(logits[~kept].isneginf().all().item())
+        self.assertEqual(logits[0].argmax().item(), best)
+        self.assertEqual(logits[0, best].item(), 2 * hidden)
+        kept[0, best] = False
+        self.assertTrue((logits[0, kept[0]] == hidden).all().item())
+        self.assertTrue((logits[1, kept[1]] == 0).all().item())
+
     def test_unsupported_formats_and_shapes(self):
         for fmt, hidden, vocab in ((4, 2048, 4096), (6, 1024, 4096), (8, 2048, 64)):
             with self.assertRaises(SnowLLMError):

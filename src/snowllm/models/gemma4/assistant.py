@@ -57,6 +57,7 @@ class Gemma4Assistant:
     head: DenseMatrix
     norm: torch.Tensor
     shortlist_head: DenseMatrix | None = None
+    shortlist_q2: torch.Tensor | None = None
 
     def weight_tensors(self):
         yield self.norm
@@ -65,6 +66,8 @@ class Gemma4Assistant:
             yield from matrix.weight_tensors()
         if self.shortlist_head is not None:
             yield from self.shortlist_head.weight_tensors()
+        if self.shortlist_q2 is not None:
+            yield self.shortlist_q2
         for layer in self.layers:
             for field in fields(layer):
                 tensor = getattr(layer, field.name)
@@ -93,6 +96,12 @@ class Gemma4Assistant:
                 add_residual(x, projected, torch.float32, scale=layer.scale, inplace=True)
         x = normalize_rows(x, self.eps, self.norm)
         state = self.post.linear(x)
+        if self.shortlist_q2 is not None:
+            logits = empty(len(x), self.head.rows, dtype=torch.float32, device=x.device)
+            need = ops.mtp_head_q2_bytes(self.head.columns, self.head.rows, self.head.weight.fmt, workspace=True)
+            workspace = empty(need, dtype=torch.uint8, device=x.device)
+            ops.mtp_head_q2(x, self.shortlist_q2, self.head.weight, logits, workspace)
+            return state, logits
         if self.shortlist_head is None:
             return state, self.head.linear(x)
         logits = self.shortlist_head.linear(x)
@@ -102,7 +111,7 @@ class Gemma4Assistant:
         return state, logits
 
 
-def load_assistant(rd, cfg, dmap, *, shortlist=False):
+def load_assistant(rd, cfg, dmap, *, shortlist=False, shortlist_quant="q4"):
     from .model import inverse_frequencies
 
     g = rd.gguf
@@ -142,8 +151,10 @@ def load_assistant(rd, cfg, dmap, *, shortlist=False):
         post = _matrix(rd, "nextn.post_projection.weight", (target, hidden))
         raw, fmt, vocab, _ = _matrix_blocks(rd, "token_embd.weight", (cfg["vocab_size"], hidden))
         head = DenseMatrix(pack_kquant(raw, fmt, vocab, hidden), vocab, hidden, torch.float32)
-        proxy_head = None
-        if shortlist:
+        proxy_head = q2 = None
+        if shortlist and shortlist_quant == "q2":
+            q2 = ops.mtp_head_proxy_q2(raw, hidden, vocab, fmt)
+        elif shortlist:
             proxy = ops.mtp_head_proxy_q4(raw, hidden, vocab, fmt)
             proxy_head = DenseMatrix(pack_kquant(proxy, 4, vocab, hidden), vocab, hidden, torch.float32)
             del proxy
@@ -167,4 +178,4 @@ def load_assistant(rd, cfg, dmap, *, shortlist=False):
                 norm(p + "post_ffw_norm", hidden), norm(p + "layer_output_scale", 1),
             ))
     return Gemma4Assistant(layers, local, heads, need("attention.layer_norm_rms_epsilon"),
-                           inverse, pre, post, head, out_norm, proxy_head)
+                           inverse, pre, post, head, out_norm, proxy_head, q2)

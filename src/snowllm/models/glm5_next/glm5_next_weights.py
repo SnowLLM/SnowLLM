@@ -52,15 +52,19 @@ def validate_config(c):
         raise SnowLLMError("unsupported GLM5-Next geometry: " + ", ".join(bad))
 
 
-def projection(rd, name):
+def projection(rd, name, *, shortlist=False):
     t = rd.gguf[name]
     n, k = t.shape
     fmt = KQUANT_ID.get(t.quant.name)
     if fmt is None or not is_gemm_n_aligned(n):
         raise SnowLLMError(f"{name}: GLM quantized projection needs a supported K-quant format "
                           f"and 128-aligned output rows, got {t.quant.name} {t.shape}")
-    q, meta = ops.gemm_kquant_shuffle_b(fmt, rd.raw(name), n, k)
-    return Projection(n, k, fmt, q, meta)
+    raw = rd.raw(name)
+    q, meta = ops.gemm_kquant_shuffle_b(fmt, raw, n, k)
+    matrix = Projection(n, k, fmt, q, meta)
+    if shortlist:
+        matrix.shortlist_q2 = ops.mtp_head_proxy_q2(raw, k, n, fmt)
+    return matrix
 
 
 def _narrow_projection(rd, name, quant, rows, columns, dtype):
@@ -181,19 +185,22 @@ def _transient_need(rd, layers):
     return need
 
 
-def load_gguf_weights(rd, cfg, want, device_map=None, mtp=False):
+def load_gguf_weights(rd, cfg, want, device_map=None, mtp=False, *,
+                      mtp_head_shortlist=False, mtp_head_shortlist_quant=None):
     validate_config(cfg)
     n = cfg["num_hidden_layers"]
     if tuple(want) != tuple(range(n)):
         raise SnowLLMError(f"GLM serving requires all {n} trunk layers")
     with_mtp = mtp and cfg.get("num_nextn_predict_layers", 0) > 0
+    if mtp_head_shortlist and (not with_mtp or mtp_head_shortlist_quant != "q2"):
+        raise SnowLLMError("GLM head shortlisting requires native MTP and --mtp-head-shortlist-quant q2")
     if with_mtp:
         _validate_mtp(cfg)
     dmap = device_map
     rd.reserve_transient(_transient_need(rd, range(n + int(with_mtp))))
     embed = rd.tensor("token_embd.weight")
     with placement.place(dmap, "head"):
-        head = projection(rd, "output.weight")
+        head = projection(rd, "output.weight", shortlist=mtp_head_shortlist)
     layers = []
     for i in range(n):
         p = f"blk.{i}."

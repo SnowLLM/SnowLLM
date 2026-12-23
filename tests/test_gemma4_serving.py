@@ -55,14 +55,18 @@ class Gemma4ServingTest(unittest.TestCase):
 
 
     def test_assistant_matches_greedy_target_with_two_requests(self):
-        self._check_assistant(shortlist=False)
+        self._check_assistant()
 
     @unittest.skipUnless(hasattr(lib, "snowllm_mtp_head_refine_kquant"), "needs kquant draft heads")
     def test_shortlist_matches_greedy_target_with_two_requests(self):
-        self._check_assistant(shortlist=True)
+        self._check_assistant(quant="q4")
+
+    @unittest.skipUnless(hasattr(lib, "snowllm_mtp_head_q2"), "requires Q2 MTP kernels")
+    def test_q2_matches_greedy_target_with_two_requests(self):
+        self._check_assistant(quant="q2")
 
     @torch.inference_mode()
-    def _check_assistant(self, *, shortlist):
+    def _check_assistant(self, *, quant=None):
         path = Path(os.environ["SNOWLLM_GEMMA4_GGUF"])
         root = path.parent if path.is_file() else path
         if not any(root.glob("mtp-*.gguf")):
@@ -75,8 +79,10 @@ class Gemma4ServingTest(unittest.TestCase):
                         tokenize=False, add_generation_prompt=True, enable_thinking=False)
             prompts.append(tokenizer.encode(chat, add_special_tokens=False))
         cfg = dict(ctx=512, chunk=128, slots=2, num_spec=3, prefix_ratio=0.)
-        model = loader.load(root, mtp=True, vision=False, kv=cfg, mtp_head_shortlist=shortlist)
-        self.assertEqual(model.mtp.shortlist_head is not None, shortlist)
+        model = loader.load(root, mtp=True, vision=False, kv=cfg,
+                            mtp_head_shortlist=quant is not None, mtp_head_shortlist_quant=quant)
+        self.assertEqual(model.mtp.shortlist_head is not None, quant == "q4")
+        self.assertEqual(model.mtp.shortlist_q2 is not None, quant == "q2")
         reference = None
         for depth, adaptive in ((0, False), (3, False), (3, True)):
             engine = Engine(model, max_model_len=cfg["ctx"], max_num_seqs=cfg["slots"],

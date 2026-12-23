@@ -246,7 +246,8 @@ def load_mtp(w: object, stg: Staging, geo: Qwen4ExpGeometry, at: int) -> Qwen4Ex
 
 
 def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
-                 device_map: placement.DeviceMap | None = None, *, mtp_head_shortlist: bool = False
+                 device_map: placement.DeviceMap | None = None, *, mtp_head_shortlist: bool = False,
+                 mtp_head_shortlist_quant: str = "q4"
                  ) -> Qwen4ExpForConditionalGeneration:
     if fp8 and not hasattr(lib, "snowllm_moe_supports_fp8_bf16_shared"):
         raise SnowLLMError("Qwen4 FP8 needs SnowLLM-Kernels with BF16 shared-expert support")
@@ -261,7 +262,8 @@ def load_weights(w: object, cfg: dict, want: range, fp8: bool, with_mtp: bool,
            if with_mtp and (fp8 or w.has("mtp.fc.weight")) else None)
     del stg
 
-    lm_head = load_lm_head(w, device_map, geo=geo, mtp=mtp, shortlist=mtp_head_shortlist)
+    lm_head = load_lm_head(w, device_map, geo=geo, mtp=mtp, shortlist=mtp_head_shortlist,
+                           shortlist_quant=mtp_head_shortlist_quant)
     head = HcHead(_hyper(w, PREFIX + "hyper_connection_mixer.", geo, False))
     model = Qwen4ExpModel(layers, VocabEmbedding(w.read(PREFIX + "embed_tokens.weight")),
                           head, inv_freq(cfg), geo)

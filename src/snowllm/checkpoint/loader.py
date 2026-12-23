@@ -253,13 +253,14 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
          moe_cache_mode: str = 'all', disk_offload: int | str | None = None,
          host_offload: int | str | None = None, vision_head: str | None = None,
          vision_placement: str = "auto", mtp_head_shortlist: bool = False,
-         mtp_head: str | None = None) -> "TargetModel":
+         mtp_head: str | None = None, mtp_head_shortlist_quant: str | None = None) -> "TargetModel":
     root = pathlib.Path(path)
     if is_gguf(root):
         return load_gguf(root, layers=layers, mtp=mtp, vision=vision, device_map=device_map,
                          kv=kv, moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
                          disk_offload=disk_offload, host_offload=host_offload, vision_head=vision_head,
-                         vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist, mtp_head=mtp_head)
+                         vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist, mtp_head=mtp_head,
+                         mtp_head_shortlist_quant=mtp_head_shortlist_quant)
     if mtp_head is not None:
         raise SnowLLMError("an external MTP head requires a GGUF model")
     if mtp_head_shortlist:
@@ -698,7 +699,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
               moe_cache_mode: str = 'all', disk_offload: int | str | None = None,
               host_offload: int | str | None = None, vision_head: str | None = None,
               vision_placement: str = "auto", mtp_head_shortlist: bool = False,
-              mtp_head: str | None = None) -> "TargetModel":
+              mtp_head: str | None = None, mtp_head_shortlist_quant: str | None = None) -> "TargetModel":
     from ..host_alloc import enabled
     host_offload, disk_offload = placement_options(host_alloc=enabled(), device_map=device_map,
         host_offload=host_offload, disk_offload=disk_offload,
@@ -729,8 +730,18 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
         device_map, kv, moe_cache_experts = _resolve_weight_map(
             device_map, cfg, kv, moe_cache_experts, disk_offload, host_offload)
         mod, load_weights = models.resolve(raw["architectures"])
-        if mtp_head_shortlist and (not mtp or not getattr(mod, "supports_mtp_head_shortlist", False)):
-            raise SnowLLMError("MTP head shortlisting requires a supported Qwen or Gemma 4 MTP model")
+        if mtp_head_shortlist_quant not in (None, "q4", "q2") or (mtp_head_shortlist_quant and not mtp_head_shortlist):
+            raise SnowLLMError("invalid MTP head shortlist configuration")
+        shortlist_args = {}
+        if mtp_head_shortlist:
+            q2 = mtp_head_shortlist_quant == "q2"
+            capability = "supports_mtp_head_q2" if q2 else "supports_mtp_head_shortlist"
+            if not mtp or not getattr(mod, capability, False):
+                mode = "Q2" if q2 else "Q4"
+                raise SnowLLMError(f"{mode} head shortlisting requires a compatible GGUF model with native MTP")
+            shortlist_args["mtp_head_shortlist"] = True
+            if q2:
+                shortlist_args["mtp_head_shortlist_quant"] = "q2"
         mod.validate_config(cfg)
         engram = None
         if cfg.get('engram_layer_ids'):
@@ -811,14 +822,13 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                     extra["fast_draft"] = True
                 if cfg.get("model_type") == "gemma4":
                     extra["mtp_rd"] = mtp_rd
-                if mtp_head_shortlist:
-                    extra["mtp_head_shortlist"] = True
+                extra.update(shortlist_args)
                 if engram is not None:
                     extra["engram"] = engram
                 m = reads_raw(rd, cfg, want, device_map=dmap, mtp=mtp, **extra)
             else:
                 m = load_weights(GGUFWeightSource(rd, cfg, mtp_rd), cfg, want, False, mtp,
-                                 device_map=dmap, **({"mtp_head_shortlist": True} if mtp_head_shortlist else {}))
+                                 device_map=dmap, **shortlist_args)
             m.vision_config = None
             m.visual = None
             m.multimodal_config = raw

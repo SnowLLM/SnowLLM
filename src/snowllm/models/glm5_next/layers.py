@@ -397,7 +397,15 @@ class Glm5NextMTP(nn.Module):
         hidden = norm(x,self.head_norm,self.eps,ctx,
                       out=storage[:x.shape[0]] if storage is not None else None)
         storage = getattr(ctx,"logits",None)
-        logits = (parent.lm_head(hidden,torch.float32,ctx=ctx,
-                                out=storage[:hidden.shape[0]] if storage is not None else None)
-                  if ctx.batch.need_logits else None)
-        return logits,hidden
+        if not ctx.batch.need_logits:
+            return None, hidden
+        head = parent.lm_head
+        logits = storage[:hidden.shape[0]] if storage is not None else None
+        proxy = getattr(head, "shortlist_q2", None)
+        if proxy is None:
+            return head(hidden, torch.float32, ctx=ctx, out=logits), hidden
+        if logits is None:
+            logits = _activation(hidden, len(hidden), head.n, ctx=ctx, dtype=torch.float32)
+        ctx.workspace(ops.mtp_head_q2_bytes(head.k, head.n, head.fmt, workspace=True))
+        ops.mtp_head_q2(hidden, proxy, head, logits, ctx.ws)
+        return logits, hidden

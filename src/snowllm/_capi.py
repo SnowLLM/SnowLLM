@@ -1047,6 +1047,12 @@ if hasattr(lib, 'snowllm_flash_prepare_weight'):
         ('snowllm_flash_prepare_weight', c_int, [c_int]*2+[P]*4+[c_int64]*2+[S]),
     ))
 _SIGS.append(('snowllm_attention_projection_rows',c_int,[P,c_int64,c_int64,P,c_int,c_int64,P,S]))
+if hasattr(lib, 'snowllm_mtp_head_q2_bytes'):
+    _SIGS.extend((
+        ('snowllm_mtp_head_q2_bytes', c_int64, [c_int]*4),
+        ('snowllm_mtp_head_proxy_q2', c_int, [P, P, c_int, c_int, c_int, S]),
+        ('snowllm_mtp_head_q2', c_int, [P]*6+[c_int64]+[c_int]*4+[S]),
+    ))
 if hasattr(lib, 'snowllm_mtp_head_proxy_q4'):
     _SIGS.extend((
         ('snowllm_mtp_head_proxy_q4', c_int, [P, P, c_int, c_int, S]),

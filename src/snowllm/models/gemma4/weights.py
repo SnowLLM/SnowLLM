@@ -273,7 +273,7 @@ def _weights(rd, cfg, layers, dmap):
 
 
 def load_gguf_weights(rd, cfg, layers, *, device_map=None, mtp=False, mtp_rd=None,
-                      mtp_head_shortlist=False):
+                      mtp_head_shortlist=False, mtp_head_shortlist_quant="q4"):
     from .assistant import load_assistant
     from .model import Gemma4TextModel
 
@@ -285,7 +285,8 @@ def load_gguf_weights(rd, cfg, layers, *, device_map=None, mtp=False, mtp_rd=Non
 
     def build():
         weights = _weights(rd, cfg, layers, device_map)
-        assistant = (load_assistant(mtp_rd, cfg, device_map, shortlist=mtp_head_shortlist)
+        assistant = (load_assistant(mtp_rd, cfg, device_map, shortlist=mtp_head_shortlist,
+                                    shortlist_quant=mtp_head_shortlist_quant)
                      if mtp and mtp_rd is not None else None)
         return Gemma4TextModel(cfg, weights, assistant)
 

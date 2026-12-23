@@ -151,6 +151,7 @@ from .embedding import (
     lm_head,
     lm_head_scratch_bytes,
     lm_head_shuffle_weight,
+    mtp_head_proxy_q2, mtp_head_q2, mtp_head_q2_bytes,
     mtp_head_proxy_q4, mtp_head_refine, mtp_head_refine_bytes,
 )
 from .gemm import (

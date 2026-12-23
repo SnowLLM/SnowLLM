@@ -119,12 +119,43 @@ def mtp_head_proxy_q4(raw: torch.Tensor, hidden: int, vocab: int, fmt: int = 8):
     return q4
 
 
+def mtp_head_q2_bytes(hidden, vocab, fmt, *, workspace=False):
+    if not hasattr(lib, "snowllm_mtp_head_q2_bytes"):
+        raise SnowLLMError("Q2 MTP head shortlisting requires updated SnowLLM-Kernels")
+    size = lib.snowllm_mtp_head_q2_bytes(fmt, hidden, vocab, workspace)
+    if size < 0:
+        raise SnowLLMError(f"Q2 MTP screening unavailable for output format {fmt}, {vocab} x {hidden}. "
+                           "Check the GGUF head and SnowLLM-Kernels version.")
+    return size
+
+
 @operator
-def mtp_head_refine(x, target, logits, workspace):
+def mtp_head_proxy_q2(raw, hidden, vocab, fmt):
+    size = mtp_head_q2_bytes(hidden, vocab, fmt)
+    _chk(raw, "MTP head blocks", torch.uint8, lib.snowllm_kquant_gguf_bytes(fmt, vocab, hidden))
+    proxy = empty_bytes(size)
+    if not raw.is_meta:
+        check(lib.snowllm_mtp_head_proxy_q2(_p(raw), _p(proxy), fmt, hidden, vocab, _stream()),
+              "mtp_head_proxy_q2")
+    return proxy
+
+
+@operator
+def mtp_head_q2(x, proxy, target, logits, workspace):
+    rows, hidden = x.shape
+    vocab, fmt = logits.shape[1], target.fmt
+    _chk(proxy, "MTP Q2 proxy", torch.uint8, mtp_head_q2_bytes(hidden, vocab, fmt))
+    _check_refine(x, target, logits, workspace, mtp_head_q2_bytes(hidden, vocab, fmt, workspace=True))
+    if not x.is_meta:
+        check(lib.snowllm_mtp_head_q2(_p(x), _p(proxy), _p(target.quant), _p(target.meta), _p(logits),
+                                      _p(workspace), workspace.nbytes, rows, fmt, hidden, vocab, _stream()),
+              "mtp_head_q2")
+
+
+def _check_refine(x, target, logits, workspace, need):
     rows, hidden = x.shape
     vocab = logits.shape[1]
     fmt = target.fmt
-    need = mtp_head_refine_bytes(hidden, vocab, fmt)
     _chk(x, "MTP head hidden", torch.bfloat16, rows, hidden)
     _chk(logits, "MTP head logits", torch.float32, rows, vocab)
     _chk(target.quant, "MTP head codes", torch.uint8, lib.snowllm_kquant_quant_bytes(fmt, vocab, hidden))
@@ -132,6 +163,13 @@ def mtp_head_refine(x, target, logits, workspace):
     _chk(workspace, "MTP head workspace", torch.uint8)
     if workspace.nbytes < need:
         raise SnowLLMError("MTP head refinement workspace is too small")
+
+
+@operator
+def mtp_head_refine(x, target, logits, workspace):
+    rows, hidden = x.shape
+    vocab, fmt = logits.shape[1], target.fmt
+    _check_refine(x, target, logits, workspace, mtp_head_refine_bytes(hidden, vocab, fmt))
     if not x.is_meta:
         check(_mtp_head_op("snowllm_mtp_head_refine", fmt, _p(x), _p(target.quant), _p(target.meta),
                            _p(logits), _p(workspace), workspace.nbytes, rows, hidden, vocab, _stream()),

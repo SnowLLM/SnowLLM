@@ -68,12 +68,12 @@ class SpecTerminalTests(unittest.TestCase):
         from snowllm.engine.qwen_runner import QwenRunner
 
         runner = Mock()
-        runner.model.mtp.shortlist_head = None
+        runner.model.mtp = SimpleNamespace(shortlist_head=None, shortlist_q2=None)
         head, state = runner._draft_hidden.return_value = (object(), object())
         for need, tracing in ((False, None), (True, None), (False, object())):
             with self.subTest(need=need, tracing=tracing is not None):
                 runner.reset_mock()
-                ctx = SimpleNamespace(batch=SimpleNamespace(need_logits=need))
+                ctx = SimpleNamespace(batch=SimpleNamespace(need_logits=need, greedy_draft=True))
                 hidden, ids = object(), object()
                 with patch.object(ops, 'tracing', return_value=tracing):
                     logits, updated = QwenRunner._execute_draft(runner, ctx, hidden, ids)
@@ -85,6 +85,20 @@ class SpecTerminalTests(unittest.TestCase):
                 else:
                     runner.model.lm_head.assert_not_called()
                     self.assertIsNone(logits)
+
+    def test_sampled_qwen_draft_uses_full_head_even_with_q2(self):
+        from snowllm.engine.qwen_runner import QwenRunner
+
+        runner = Mock()
+        runner.model.mtp = SimpleNamespace(shortlist_head=None, shortlist_q2=object())
+        head, state = runner._draft_hidden.return_value = (object(), object())
+        ctx = SimpleNamespace(batch=SimpleNamespace(need_logits=True, greedy_draft=False))
+        with patch.object(ops, 'mtp_head_q2') as screen:
+            logits, updated = QwenRunner._execute_draft(runner, ctx, object(), object())
+        screen.assert_not_called()
+        runner.model.lm_head.assert_called_once_with(head, runner.draft_logits)
+        self.assertIs(logits, runner.model.lm_head.return_value)
+        self.assertIs(updated, state)
 
     def test_plain_decode_fallback_writes_shifted_mtp_cache_for_surviving_request(self):
         from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
