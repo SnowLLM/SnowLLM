@@ -129,6 +129,13 @@ def main() -> int:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="snowllm-recipes-"))
     try:
         print("=== the downloader ===")
+        progress = download.Progress(100, 45)
+        progress.progress_file = tmp / "progress.json"
+        with patch.object(progress.stopped, "wait", side_effect=[False, True]), \
+                patch.object(download, "atomic_write", side_effect=[PermissionError(), None]) as write:
+            progress.run()
+            check("a transient progress file error does not stop later updates", write.call_count == 2)
+
         one = tmp / "one"
         Handler.served = 0
         download.fetch(blobs(base, one), jobs=4, chunk=CHUNK)

@@ -194,7 +194,11 @@ class Progress(threading.Thread):
                 snapshot = dict(done_bytes=done, total_bytes=total, bytes_per_second=rate,
                                 eta_seconds=left if rate > 0 else None,
                                 phase='checking' if suffix else 'downloading')
-                atomic_write(self.progress_file, json.dumps(snapshot))
+                try:
+                    atomic_write(self.progress_file, json.dumps(snapshot))
+                except OSError:
+                    # A reader can temporarily block replacement on Windows. Try again next tick.
+                    pass
             line = (f"  {pct:5.1f}%  {human(done)} / {human(total)}  "
                     f"{human(rate)}/s  eta {duration(left)}{suffix}")
             if self.progress_file and not self.tty and not stopped and now - last_log < 5:
