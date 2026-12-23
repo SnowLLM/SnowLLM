@@ -133,6 +133,10 @@ function updateTargetSettings(card) {
   for (const id of Object.keys(inferenceOptions)) card.fields[id].disabled = npu;
   card.fields['vision-placement'].disabled = npu || card.fields['vision-placement-row'].hidden;
   for (const input of Object.values(card.specInputs)) input.disabled = npu;
+  if (card.specInputs.mtp_head_shortlist) {
+    const disabled = card.specInputs.num_spec?.value === '0' || Boolean(card.specInputs.dflash?.value?.trim());
+    card.specInputs.mtp_head_shortlist.disabled = npu || disabled;
+  }
   for (const button of card.fields['spec-fields'].querySelectorAll('.input-action button')) button.disabled = npu;
   card.fields['spec-method'].disabled = npu || !card.fields['spec-method'].options.length;
 }
@@ -159,6 +163,15 @@ function inferenceArguments(fields, specInputs) {
     if (input.disabled) continue;
     if (input.type === 'number' && !input.validity.valid) throw new Error(t(specLabels[key]) + ' · ' + input.validationMessage);
     if (!input.value.trim()) continue;
+    if (key === 'mtp_head_shortlist') {
+      if (specInputs.num_spec?.value === '0' || specInputs.dflash?.value?.trim()) continue;
+      if (input.value === 'off') options.push('--no-mtp-head-shortlist');
+      else {
+        options.push('--mtp-head-shortlist');
+        if (input.value === 'q2') options.push('--mtp-head-shortlist-quant', 'q2');
+      }
+      continue;
+    }
     const flag = key.replaceAll('_', '-');
     if (key !== 'dflash' && (input.value === 'on' || input.value === 'off')) options.push((input.value === 'on' ? '--' : '--no-') + flag);
     else options.push('--' + flag, input.type === 'number' ? String(input.valueAsNumber) : input.value.trim());
@@ -309,7 +322,11 @@ function restoreBatchCard(item) {
   const switches = new Map();
   for (const [key, input] of Object.entries(card.specInputs)) {
     const flag = key.replaceAll('_', '-');
-    if (input.tagName === 'SELECT' && Array.from(input.options).some(option => option.value === 'on')) {
+    if (key === 'mtp_head_shortlist') {
+      switches.set('--mtp-head-shortlist', [input, 'q4']);
+      switches.set('--no-mtp-head-shortlist', [input, 'off']);
+      inputs.set('--mtp-head-shortlist-quant', input);
+    } else if (input.tagName === 'SELECT' && Array.from(input.options).some(option => option.value === 'on')) {
       switches.set('--' + flag, [input, 'on']);
       switches.set('--no-' + flag, [input, 'off']);
     } else inputs.set('--' + flag, input);
@@ -500,6 +517,10 @@ function renderEffectiveSettings(container, config) {
     ['Execution mode', t(config.enforce_eager ? 'Eager' : 'CUDA graphs')], ['Prefill chunk', config.prefill_chunk]];
   for (const [key, label] of [['mtp_prompt_lookup', 'Prompt lookup'], ['mtp_tool_draft', 'Tool-call drafting']]) {
     if (typeof config[key] === 'boolean') entries.push([label, t(config[key] ? 'On' : 'Off')]);
+  }
+  if (config.num_spec > 0 && typeof config.mtp_head_shortlist === 'boolean') {
+    const mode = config.mtp_head_shortlist ? config.mtp_head_shortlist_quant || 'q4' : 'off';
+    entries.push(['Draft vocabulary screening', shortlistLabel(mode)]);
   }
   if (Number.isFinite(config.max_gpu_mem_bytes)) entries.push(['GPU memory limit', bytes(config.max_gpu_mem_bytes)]);
   if (config.device_map) entries.push(['Weight placement', config.device_map]);
@@ -1097,14 +1118,22 @@ function methodOptions(select, preset, selected = '', precision = '', manual = f
   select.replaceChildren();
   if (!preset || (manual && !precision)) return;
   const labels = {mtp: 'MTP', dflash: 'DFlash', dspark: 'DSpark', none: 'Off', auto: 'Automatic'};
-  const legacyMethod = spec => ({'mtp-adaptive': 'mtp', dflash2: 'dflash'}[spec] || spec);
+  const legacyMethod = spec => ({'mtp-adaptive': 'mtp', 'mtp-adaptive-shortlist': 'mtp', dflash2: 'dflash'}[spec] || spec);
   const method = row => row.spec_label || legacyMethod(row.spec);
   const choices = new Map();
   const rows = precisionRows(preset).filter(row => weightKey(row) === (precision || weightKey(preset)));
+  // Old saved selections can still refer to the dedicated Q4 recipe.
+  function priority(row) {
+    if (row.id === selected || (selected === 'mtp-adaptive-shortlist' && row.spec === selected)) return 5;
+    if (row.id === preset.id) return 4;
+    if (row.variant !== preset.variant) return 0;
+    if (row.spec === 'mtp-adaptive') return 3;
+    return row.spec === 'mtp-adaptive-shortlist' ? 1 : 2;
+  }
   for (const row of rows) {
     const key = method(row);
     const current = choices.get(key);
-    if (!current || (current.variant !== preset.variant && row.variant === preset.variant)) choices.set(key, row);
+    if (!current || priority(row) > priority(current)) choices.set(key, row);
   }
   const fallback = choices.get(method(preset)) || rows.find(row => row.recommended) || rows[0];
   if (!fallback) return;
@@ -1304,7 +1333,12 @@ function effectiveDefaults(recipe, selection) {
   const preset = recipes.find(row => row.id === selection);
   if (preset?.inference && recipe?.base_defaults && recipe.id !== preset.id) {
     const draft = recipe.spec === preset.spec ? preset.draft_params : {};
-    const values = {...recipe.base_defaults, ...draft, ...preset.inference};
+    const inference = {...preset.inference};
+    if (recipe.variant !== preset.variant || recipe.spec !== preset.spec) {
+      delete inference.mtp_head_shortlist;
+      delete inference.mtp_head_shortlist_quant;
+    }
+    const values = {...recipe.base_defaults, ...draft, ...inference};
     for (const key of preset.engine_defaults || []) delete values[key];
     return {...cliDefaults, ...values};
   }
@@ -1466,6 +1500,25 @@ function specCaption(caption, fieldId, help = t(caption + ' help')) {
   group.append(label, button, tip);
   return group;
 }
+function shortlistLabel(mode) {
+  return mode === 'q2' ? t('Q2 acceleration') : mode === 'q4' ? 'Q4' : t('Off');
+}
+function shortlistModes(recipe, defaults) {
+  const q4 = ['off', 'q4'];
+  const q2 = Object.hasOwn(cliDefaults, 'mtp_head_shortlist_quant') ? [...q4, 'q2'] : q4;
+  if (!recipe) return q2;
+  if (!['mtp', 'mtp-adaptive', 'mtp-adaptive-shortlist'].includes(recipe.spec)) return [];
+  if (recipe.variant === 'fp8') return [];
+  const model = recipe.model_id;
+  if (model === 'glm-5.3-flash' || recipe.serve_as === 'GLM-5.3-Flash') {
+    return q2.includes('q2') ? ['off', 'q2'] : [];
+  }
+  const supported = ['qwen4-35b-a3b', 'qwen3.6-35b-a3b', 'qwen3.6-27b', 'qwen3.8-27b',
+    'qwen3.8-flash-next', 'gemma-4-26b-a4b-it'];
+  if (supported.includes(model) || supported.includes(recipe.serve_as?.toLowerCase())) return q2;
+  if (defaults.mtp_head_shortlist) return defaults.mtp_head_shortlist_quant === 'q2' ? q2 : q4;
+  return [];
+}
 function renderSpecFields(card, recipe, defaults, saved) {
   const container = card.fields['spec-fields'];
   const previous = saved || Object.fromEntries(Object.entries(card.specInputs).map(([key, field]) => [key, field.value]));
@@ -1515,6 +1568,24 @@ function renderSpecFields(card, recipe, defaults, saved) {
     container.append(wrapper);
     input.value = previous[key] ?? previous[key === 'num_spec' ? 'spec-depth' : id] ?? '';
     card.specInputs[key] = input;
+  }
+  if (!card.source) return;
+  const modes = shortlistModes(recipe, defaults);
+  if (!modes.length) return;
+  const inherited = defaults.mtp_head_shortlist ? defaults.mtp_head_shortlist_quant || 'q4' : 'off';
+  const input = document.createElement('select');
+  input.id = card.fields['spec-method'].id + '-mtp-head-shortlist';
+  for (const mode of modes) {
+    input.append(new Option(shortlistLabel(mode), mode === inherited ? '' : mode));
+  }
+  const value = previous.mtp_head_shortlist;
+  input.value = modes.includes(value) && value !== inherited ? value : '';
+  const wrapper = element('div');
+  wrapper.append(specCaption('Draft vocabulary screening', input.id), input);
+  container.append(wrapper);
+  card.specInputs.mtp_head_shortlist = input;
+  for (const field of [card.specInputs.num_spec, card.specInputs.dflash]) {
+    field?.addEventListener('input', () => updateTargetSettings(card));
   }
 }
 function renderLoadAvailability(card) {

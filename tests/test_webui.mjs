@@ -955,3 +955,47 @@ test('an invalid local input stays in its tab and does not become a Hugging Face
   assert(visible(input));
   assert.equal(input.value, 'org/model');
 });
+
+test('MTP screening offers three modes on Qwen4 GGUF and preserves the legacy Q4 default', async () => {
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const context = vm.createContext({cliDefaults: {mtp_head_shortlist_quant: null}, t: key => key,
+    specLabels: {}, inferenceOptions: {}, element: () => ({append() {}}), specCaption: () => '',
+    document: {createElement: () => ({options: [], append(o) { this.options.push(o); }})},
+    Option: class { constructor(text, value) { Object.assign(this, {text, value}); } }});
+  vm.runInContext(app.slice(app.indexOf('function shortlistLabel('), app.indexOf('function renderLoadAvailability(')) +
+    app.slice(app.indexOf('function inferenceArguments('), app.indexOf('function renderLoadCards(')), context);
+  const card = {source: 'recipe', specInputs: {}, fields: {'spec-fields': {replaceChildren() {}, append() {}}, 'spec-method': {id: 'a'}}};
+  const recipe = {model_id: 'qwen4-35b-a3b', variant: 'ud-q4-k-m', spec: 'mtp-adaptive'};
+  const render = (overrides = {}, defaults = {}, saved = {}) => {
+    context.renderSpecFields(card, {...recipe, ...overrides}, defaults, saved);
+    return card.specInputs.mtp_head_shortlist;
+  };
+  const flags = () => Array.from(context.inferenceArguments({}, card.specInputs));
+  const field = render();
+  assert.deepEqual(field.options.map(o => o.text), ['Off', 'Q4', 'Q2 acceleration']);
+  assert.deepEqual(flags(), []);
+  field.value = 'q4';
+  assert.deepEqual(flags(), ['--mtp-head-shortlist']);
+  render({}, {}, {mtp_head_shortlist: 'q2'});
+  assert.deepEqual(flags(), ['--mtp-head-shortlist', '--mtp-head-shortlist-quant', 'q2']);
+  card.specInputs.num_spec = {value: '0'};
+  assert.deepEqual(flags(), ['--num-spec', '0']);
+  const legacy = render({spec: 'mtp-adaptive-shortlist'}, {mtp_head_shortlist: true});
+  assert.equal(legacy.options.find(o => o.value === '').text, 'Q4');
+  legacy.value = 'off';
+  assert.deepEqual(flags(), ['--no-mtp-head-shortlist']);
+  assert.equal(render({spec: 'dflash2'}), undefined);
+  assert.equal(render({spec: 'none'}), undefined);
+  assert.equal(render({variant: 'fp8'}), undefined);
+  for (const model_id of ['qwen3.6-35b-a3b', 'qwen3.6-27b', 'qwen3.8-27b', 'qwen3.8-flash-next', 'gemma-4-26b-a4b-it']) {
+    assert.deepEqual(render({model_id}).options.map(o => o.value), ['', 'q4', 'q2']);
+  }
+  const glm = render({model_id: 'glm-5.3-flash', spec: 'mtp'});
+  assert.deepEqual(glm.options.map(o => o.value), ['', 'q2']);
+  glm.value = 'q2';
+  assert.deepEqual(flags(), ['--mtp-head-shortlist', '--mtp-head-shortlist-quant', 'q2']);
+  assert.equal(render({model_id: 'other'}), undefined);
+  context.cliDefaults = {};
+  assert.equal(render().options.length, 2);
+  assert.equal(render({model_id: 'glm-5.3-flash'}), undefined);
+});
