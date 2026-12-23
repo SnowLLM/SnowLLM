@@ -163,7 +163,7 @@ Startup fails if the requested limit cannot be applied. Exceeding it can cause a
 
 ### Usage statistics
 
-The launcher samples Runtime counters and reports a session ID, platform, Runtime version, uptime, load count, recognized model class, GPU architecture and token counts. Set `SNOWLLM_NO_USAGE_STATS=1` or `DO_NOT_TRACK=1` to opt out. The host also honors the native `do_not_track` file.
+The launcher samples Runtime counters and reports a session ID, platform, launcher and Runtime versions, uptime, load count, recognized model class, GPU architecture and token counts. Set `SNOWLLM_NO_USAGE_STATS=1` or `DO_NOT_TRACK=1` to opt out. The host also honors the native `do_not_track` file.
 
 ## Review, build and test
 

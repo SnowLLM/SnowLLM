@@ -14,7 +14,8 @@ SnowLLM reports usage statistics by default. Reports only include a one-time ses
 | Field | Meaning |
 | --- | --- |
 | `session_uuid` | In-memory UUIDv4; regenerated on restart. |
-| `snowllm_version` | SnowLLM version. |
+| `snowllm_version` | SnowLLM Runtime version. |
+| `sandbox_version` | Launcher version, sent only by `snowllm-sandbox`. Older launchers omit this field. |
 | `os` | `linux`, `wsl`, `windows`, or `macos`. |
 | `gpu_arch` | AMD GPU architectures separated by `;`, preserving duplicates; `null` if unrecognized. |
 | `uptime_s` | Seconds since service startup. |

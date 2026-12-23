@@ -14,7 +14,8 @@ SnowLLM 默认上报使用统计，仅包含一次性会话 ID、软件版本、
 | 字段 | 含义 |
 | --- | --- |
 | `session_uuid` | 仅存于内存的 UUIDv4，重启更换。 |
-| `snowllm_version` | SnowLLM 版本。 |
+| `snowllm_version` | SnowLLM Runtime 版本。 |
+| `sandbox_version` | Sandbox 启动器版本，仅由 `snowllm-sandbox` 上报。旧版启动器会省略此字段。 |
 | `os` | `linux`、`wsl`、`windows` 或 `macos`。 |
 | `gpu_arch` | AMD GPU 架构，以 `;` 分隔，保留重复值；无法识别时为 `null`。 |
 | `uptime_s` | 服务启动后的秒数。 |

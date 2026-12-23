@@ -260,20 +260,24 @@ class Sandbox(unittest.TestCase):
              patch.object(http.client, 'HTTPSConnection') as https:
             health.return_value.__enter__.return_value.read.return_value = json.dumps({
                 'telemetry': {'model_class': 'private', 'gpu_arch': 'gfx1151', 'decode_tokens': 8,
+                              'sandbox_version': 'private',
                               'prefill_tokens': -5, 'prompt': 'private', 'load_count': 4}})
             management.report(Mock(), stop, 'test-key')
             self.assertEqual([call.kwargs['key'] for call in health.call_args_list], ['test-key'] * 2)
             https.assert_called_with('status.snowllm.dev', timeout=3)
             body = https.return_value.request.call_args.args[2]
             self.assertNotIn('private', body)
-            self.assertEqual(json.loads(body)['load_count'], 4)
-            self.assertEqual(json.loads(body)['decode_tokens'], 0)
-            self.assertEqual(json.loads(body)['prefill_tokens'], 0)
+            payload = json.loads(body)
+            self.assertEqual(payload['sandbox_version'], __version__)
+            self.assertEqual(payload['snowllm_version'], FIXTURE_VERSION)
+            self.assertEqual(payload['load_count'], 4)
+            self.assertEqual(payload['decode_tokens'], 0)
+            self.assertEqual(payload['prefill_tokens'], 0)
         self.cli('webui', '--no-browser', code=1, env=dict(self.env, SNOWLLM_RUNTIME=str(self.base/'absent')))
 
     def test_telemetry_events_and_final_sample(self):
         from unittest.mock import Mock, patch
-        from snowllm_sandbox import management
+        from snowllm_sandbox import __version__, management
         stop = Mock()
         stop.wait.side_effect = [False, False, True]
         sample = dict(model_class='DeepSeekV41ForCausalLM', load_count=1, gpu_arch='gfx1151;gfx1151',
@@ -289,6 +293,8 @@ class Sandbox(unittest.TestCase):
             self.assertEqual(health.call_args.args[2], '/health?telemetry=true&after=2&final=1')
             payloads = [json.loads(call.args[2]) for call in https.return_value.request.call_args_list]
             self.assertEqual([row['load_count'] for row in payloads], [0, 1, 1])
+            self.assertEqual({row['sandbox_version'] for row in payloads}, {__version__})
+            self.assertEqual({row['snowllm_version'] for row in payloads}, {FIXTURE_VERSION})
             self.assertEqual(len({row['session_uuid'] for row in payloads}), 1)
             self.assertNotIn('private', json.dumps(payloads))
             for key in ('model_class', 'gpu_arch', 'prefill_tokens', 'decode_tokens'):

@@ -151,6 +151,7 @@ def _send_usage(session, started, count, data):
 
     payload = usage.payload(session, __version__, started, count, model_class=name, gpu_arch=arch,
                             prefill_tokens=counter('prefill_tokens'), decode_tokens=counter('decode_tokens'))
+    payload['sandbox_version'] = __version__
     with closing(http.client.HTTPSConnection(urlsplit(usage.ENDPOINT).netloc, timeout=3)) as client:
         client.request('POST', '/', json.dumps(payload), {'Content-Type': 'application/json'})
         client.getresponse().close()
