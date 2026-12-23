@@ -214,7 +214,7 @@ class MtpLookupTests(unittest.TestCase):
             r = Request(prompt, SamplingParams())
             lookup = MtpLookup(r, 100)
             r.out, r.drafts = end.copy(), [first]
-            lookup.propose(r, cap, False)
+            lookup.propose(r, cap)
             return lookup.suffix
 
         a = [31, 32, 33, 34, 35, 36, 37]
@@ -228,6 +228,79 @@ class MtpLookupTests(unittest.TestCase):
         self.assertEqual(match([82] + anchor + a + [81] + anchor + [51, 52, 53, 54, 80],
                                end=[82] + anchor), a)
         self.assertEqual(match([31] * 15, end=[]), [31] * 3)
+
+    def test_partial_lookup_reuses_only_the_unconsumed_tail(self):
+        for offset in (0, 1, 4):
+            with self.subTest(offset=offset):
+                r = Request([99], SamplingParams(temperature=0), out=[10, 11, 80], drafts=[81])
+                lookup = MtpLookup(r, 100)
+                previous = lookup.suffix = list(range(10, 25))
+                r.n_accepted = 3
+                lookup.propose(r, 31, previous, len(previous))
+                guard = r.drafts
+                self.assertIs(lookup.guard, guard)
+                self.assertEqual(lookup.tail, list(range(13, 25)))
+                r.out.extend([81, 13 + offset])
+                r.n_accepted = 2
+                r.drafts = [14 + offset, 15 + offset]
+                lookup.propose(r, 5, guard, 1)
+                self.assertEqual(r.drafts, list(range(14 + offset, 19 + offset)))
+                self.assertIs(lookup.suffix, r.drafts)
+                self.assertIsNone(lookup.tail)
+                self.assertIsNone(lookup.guard)
+
+    def test_tail_requires_unique_bonus_and_all_drafts(self):
+        reuse = MtpLookup._reuse_tail
+        self.assertEqual(reuse([4, 5, 6, 7], 4, [5, 6], 31), [5, 6, 7])
+        for tail in ([4, 5, 6], [3, 5, 6, 7], [4, 5, 8, 7], [4, 5, 6, 7, 4, 5, 6]):
+            self.assertEqual(reuse(tail, 4, [5, 6], 31), [])
+
+    def test_tail_stays_with_the_matching_guard_across_verification(self):
+        for cls in (Qwen4ExpSpecDecoder, Gemma4SpecDecoder):
+            with self.subTest(decoder=cls.__name__):
+                r = Request([99], SamplingParams(temperature=0, max_new_tokens=12),
+                            drafts=list(range(1, 12)))
+                spec = object.__new__(cls)
+                lookup = MtpLookup(r, 100)
+                spec.lookups = {r: lookup}
+                spec.tool_states = {}
+                lookup.suffix = r.drafts
+
+                def verify(decoder, batch, width, limit):
+                    committed, drafts = next(steps)
+                    r.out.extend(committed)
+                    r.n_accepted = len(committed)
+                    r.drafts = drafts
+
+                steps = iter([([1, 80], [81]), ([81, 3], [4, 5])])
+                with patch.object(SpecDecoder, 'verify_step', verify):
+                    spec.verify_step([r], 12, 31)
+                    self.assertIs(lookup.guard, r.drafts)
+                    spec.verify_step([r], 2, 31)
+                self.assertEqual(r.drafts, list(range(4, 11)))
+                self.assertIs(lookup.suffix, r.drafts)
+
+    def test_tail_expires_on_failed_or_replaced_guard_and_preserves_normal_lookup(self):
+        for case in ('rejected', 'replaced', 'sample', 'tool', 'clipped', 'budget', 'normal'):
+            with self.subTest(case=case):
+                r = Request([99], SamplingParams(temperature=0), out=[1, 80], drafts=[81])
+                lookup = MtpLookup(r, 100)
+                previous = lookup.suffix = list(range(1, 11))
+                r.n_accepted = 2
+                if case == 'sample':
+                    r.params.temperature = .7
+                if case == 'tool':
+                    r.tool_draft = Mock()
+                lookup.propose(r, 31, previous, 8 if case == 'clipped' else 10)
+                guard = r.drafts.copy() if case == 'replaced' else r.drafts
+                r.n_accepted = 1 if case == 'rejected' else 2
+                r.out.extend([81, 3][-r.n_accepted:])
+                r.drafts = [4, 5]
+                if case == 'normal':
+                    lookup.candidate = Mock(return_value=[4, 87, 88])
+                lookup.propose(r, 2 if case == 'budget' else 31, guard, 1)
+                self.assertEqual(r.drafts, [4, 87, 88] if case == 'normal' else [4, 5])
+                self.assertIsNone(lookup.tail)
 
     def test_lookup_source_transitions(self):
         for decoder in (Qwen4ExpSpecDecoder, Gemma4SpecDecoder):

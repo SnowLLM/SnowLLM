@@ -81,6 +81,10 @@ class MtpDepth:
 
     @staticmethod
     def _matches_passage(tokens, end, window, prefix, tail):
+        return next(MtpDepth._passage_ends(tokens, end, window, prefix, tail), None) is not None
+
+    @staticmethod
+    def _passage_ends(tokens, end, window, prefix, tail):
         start = max(0, end - window) + len(prefix) - 1
         end -= tail
         while start < end:
@@ -89,9 +93,8 @@ class MtpDepth:
             except ValueError:
                 break
             if tokens[last - len(prefix) + 1:last + 1] == prefix:
-                return True
+                yield last + 1
             start = last + 1
-        return False
 
     @staticmethod
     def _sampled(history, k, cap, remaining):
@@ -177,7 +180,7 @@ class AdaptiveMtpDecoder(SpecDecoder):
         if draft_limit is None or (not tool and self.lookups is None):
             return super().verify_step(batch, T, draft_limit)
         lookup = self.lookups.get(request) if self.lookups is not None else None
-        used_suffix = T > 1 and lookup is not None and lookup.suffix is request.drafts
+        previous = request.drafts if T > 1 and lookup is not None else None
         state = self.tool_states.get(request)
         used_tool = T > 1 and state is not None and state.suffix is request.drafts
         super().verify_step(batch, T, draft_limit)
@@ -192,7 +195,7 @@ class AdaptiveMtpDecoder(SpecDecoder):
             if lookup is None and limit >= 3:
                 lookup = self.lookups[request] = MtpLookup(request, self.runner.geo.vocab_size)
             if lookup is not None:
-                lookup.propose(request, limit, used_suffix)
+                lookup.propose(request, limit, previous, T - 1)
         if used_tool and limit >= 2 and len(request.drafts) == 1:
             # The committed MTP head already produced the first native token and its hidden state.
             self._native_rest(batch, self.runner.mtp_h[:1], min(state.native_depth, limit))

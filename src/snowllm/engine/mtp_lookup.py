@@ -62,6 +62,7 @@ class MtpLookup:
         self.native_depth = 2
         self.suffix = None
         self.guard = None
+        self.tail = None
         self._append(request.prompt)
         self.passages = defaultdict(lambda: deque(maxlen=64))
         for passage in request.lookup_passages:
@@ -156,13 +157,37 @@ class MtpLookup:
         elif extend:
             self._extend(request.drafts, width)
 
-    def propose(self, request, limit, used_suffix):
+    @staticmethod
+    def _reuse_tail(tail, last, drafts, limit):
+        probe = [last, *drafts]
+        start = None
+        for i in range(len(tail) - len(probe) + 1):
+            if tail[i:i+len(probe)] == probe:
+                if start is not None:
+                    return []
+                start = i + 1
+        if start is None:
+            return []
+        draft = tail[start:start+limit]
+        return draft if len(draft) > len(drafts) else []
+
+    def propose(self, request, limit, previous=None, width=0):
+        used_suffix = previous is not None and previous is self.suffix
+        reuse = (previous is not None and width == len(previous)
+                 and request.params.temperature <= 0 and request.tool_draft is None)
+        tail = self.tail if reuse and previous is self.guard and width == 1 else None
+        self.tail = None
         self.suffix = None
         self.guard = request.drafts if used_suffix else None
         if not used_suffix and request.drafts:
             self.native_depth = len(request.drafts)
         if limit >= 3 and request.drafts:
             draft = self.candidate(request, limit, request.drafts[0])
+            if not draft and tail and request.n_accepted == 2 and len(request.drafts) >= 2:
+                draft = self._reuse_tail(tail, request.out[-1], request.drafts, limit)
             if draft:
                 self.suffix = request.drafts = draft
                 self.guard = None
+            elif used_suffix and reuse and 1 < request.n_accepted < width:
+                # The emitted count includes the correction. Only the next guard may reuse the rest.
+                self.tail = previous[request.n_accepted:]

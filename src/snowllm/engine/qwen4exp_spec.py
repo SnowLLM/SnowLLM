@@ -114,40 +114,90 @@ class Qwen4ExpSpecDecoder(AdaptiveMtpDecoder):
         return self.runner.mtp_h[:B]
 
     @staticmethod
-    def _greedy_prompt_match(request, cap):
+    def _prompt_ends(request):
         if len(request.out) < 4 or len(request.drafts) < 2:
-            return False
+            return
         prefix = request.out[-4:] + request.drafts[:2]
-        return MtpDepth._matches_passage(request.prompt, len(request.prompt), 4096, prefix, cap - 2)
+        yield from MtpDepth._passage_ends(request.prompt, len(request.prompt), 4096, prefix, 0)
+
+    @classmethod
+    def _greedy_prompt_match(cls, request, cap):
+        end = next(cls._prompt_ends(request), None)
+        return end is not None and end + cap - 2 <= len(request.prompt)
 
     def _guarded_proposals(self, batch, pos, cu, total, k, tv, nacc, seq, states, cap):
         history = tuple(self.adaptive.samples.get(batch[0], ()))
         stable = k == cap and cap >= 7 and history[-2:] == ((cap, cap), (cap, cap))
         depth = cap if stable else 2
         self.propose_first(batch, pos, cu, total, k, tv, nacc, seq, states, depth)
-        if stable or k < 2 or not history or history[-1][1] < 2:
+        if stable or k < 2 or (history and history[-1][1] < 2):
+            return depth, nacc.tolist()
+        request = batch[0]
+        if not history and (k != 2 or cap != self.max_native_depth or self.lookups is None
+                            or request.tool_draft is not None):
             return depth, nacc.tolist()
         copied = False
         if k == 2:
-            remaining = batch[0].params.max_new_tokens - len(batch[0].out)
+            remaining = request.params.max_new_tokens - len(request.out)
+            if not history:
+                remaining -= k + 1
             if remaining < 2 * (cap + 1):
                 return depth, nacc.tolist()
-            if len(history) < 6 or any(kept < 2 for _, kept in history[-6:]):
-                copied = self._greedy_prompt_match(batch[0], cap)
+            if history and (len(history) < 6 or any(kept < 2 for _, kept in history[-6:])):
+                copied = self._greedy_prompt_match(request, cap)
                 if not copied:
                     return depth, nacc.tolist()
         count, gap = self._second_draft_margin(nacc)
-        if copied and count == 3 and gap >= 6.:
+        confident = count == 3 and gap >= 6.
+        if not history:
+            # The first short match needs the newly committed prefix and the new drafts.
+            if confident:
+                self._prompt_probe_depth = cap
+            return depth, [count]
+        if copied and confident:
             depth = cap
         else:
             depth = self.adaptive.extend(k, count - 1, history, gap, cap)
         if depth > 2:
-            with self.runner._input_scope():
-                # A replay updated the device buffers but left the Python views from graph capture.
-                self._bt = self.tables([batch[0].blocks])
-                self._scratch = self.scratch_states[:1] if self.indexer is not None else self.slots.dummy_indices(1)
-                self._propose_rest_dev(1, self.runner.mtp_streams[:1], depth, self.d_accept[:1], start=2)
+            if request.tool_draft is None and self.lookups is not None and request in self.lookups:
+                # Lookup needs only the first draft and the committed target prefix.
+                self._deferred_depth = depth
+                return 2, [count]
+            self._extend_drafts(request, depth)
         return depth, [count]
+
+    def verify_step(self, batch, T, draft_limit=None):
+        self._deferred_depth = 0
+        self._prompt_probe_depth = 0
+        super().verify_step(batch, T, draft_limit)
+        depth = self._deferred_depth or self._prompt_probe_depth
+        if not depth or batch[0].done:
+            return
+        request = batch[0]
+        lookup = self.lookups[request]
+        if self._prompt_probe_depth:
+            if lookup.suffix is request.drafts:
+                return
+            ends = self._prompt_ends(request)
+            end = next(ends, None)
+            if end is None or end + depth - 2 > len(request.prompt):
+                return
+            if next(ends, None) is None:
+                # Keep both MTP drafts and verify the copied tail as a lookup proposal.
+                request.drafts.extend(request.prompt[end:end + depth - 2])
+                lookup.suffix = request.drafts
+                return
+        lookup.native_depth = depth
+        if lookup.suffix is not request.drafts:
+            self._extend_drafts(request, depth)
+            request.drafts.extend(self.d_drafts[0, 2:depth].tolist())
+
+    def _extend_drafts(self, request, depth):
+        with self.runner._input_scope():
+            # A replay updated the device buffers but left the Python views from graph capture.
+            self._bt = self.tables([request.blocks])
+            self._scratch = self.scratch_states[:1] if self.indexer is not None else self.slots.dummy_indices(1)
+            self._propose_rest_dev(1, self.runner.mtp_streams[:1], depth, self.d_accept[:1], start=2)
 
     def _second_draft_margin(self, nacc):
         logits = self.runner.draft_logits[0]
