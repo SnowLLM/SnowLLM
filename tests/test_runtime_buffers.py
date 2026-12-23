@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 import torch
+from snowllm import ops
 from snowllm.engine.block_manager import Staging
 from snowllm.engine.sampler import Sampler
 from snowllm.engine.request import SamplingParams
@@ -11,6 +12,12 @@ from snowllm.errors import SnowLLMError
 
 
 class RuntimeBufferTests(unittest.TestCase):
+    def select_geometry(self, geometry):
+        previous = ops.geometry_id()
+        if previous >= 0:
+            self.addCleanup(ops.select_geometry, previous)
+        ops.select_geometry(geometry)
+
     def test_ngram_reuses_penalty_and_constraint_storage(self):
         from snowllm import capacity
         sampler = Sampler((), seed=1)
@@ -34,7 +41,7 @@ class RuntimeBufferTests(unittest.TestCase):
         from snowllm.engine.inputs import history_batch
         from snowllm.engine.runner import BaseRunner
         from snowllm.models.deepseek_v4.compression import Compression
-        _capi.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
+        self.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
         runner = SimpleNamespace(max_num_seqs=1, max_prefill_tokens=512, T=6, host_messages=False,
                                  max_blocks_per_seq=32, block_size=16, prev_context=0,
                                  text_only=False, plan_query_tiles=True)
@@ -61,7 +68,7 @@ class RuntimeBufferTests(unittest.TestCase):
         from snowllm import _capi, capacity
         from snowllm.engine.runner import BaseRunner
         from snowllm.engine.request import Request
-        _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
+        self.select_geometry(_capi.GEO_QWEN36_35B_A3B)
         visual = SimpleNamespace(max_images=1, max_tokens=4, out_hidden=16, reserve_workspace=None)
         runner = SimpleNamespace(max_num_seqs=2, max_prefill_tokens=8, T=1, host_messages=True,
                                  max_blocks_per_seq=4, block_size=16, prev_context=0,
@@ -115,7 +122,7 @@ class RuntimeBufferTests(unittest.TestCase):
         from snowllm.checkpoint.loader import _host_reserve
         from snowllm.engine.capacity import auxiliary_bytes
         from snowllm.engine.runner import BaseRunner
-        _capi.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
+        self.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
         class Runner(SimpleNamespace):
             create_inputs = BaseRunner.create_inputs
 
@@ -147,7 +154,7 @@ class RuntimeBufferTests(unittest.TestCase):
         from snowllm import _capi, capacity
         from snowllm.engine.runner import BaseRunner
         from snowllm.ops.attention_full import prefill_q_host_map
-        _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
+        self.select_geometry(_capi.GEO_QWEN36_35B_A3B)
         runner = SimpleNamespace(host_messages=True, max_prefill_tokens=8,
                                  max_num_seqs=2, T=3, max_blocks_per_seq=4)
         tables, stage = BaseRunner.create_inputs(runner)
