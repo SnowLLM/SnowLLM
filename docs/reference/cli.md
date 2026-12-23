@@ -112,7 +112,8 @@ These are planning ceilings, not OS-enforced allocation quotas. Allocator and gr
 | --- | --- | --- |
 | `--num-spec` / `--num-speculative-tokens` | `2` | MTP draft tokens per step, or the cap with `--mtp-adaptive`. Use `0` to disable MTP. |
 | `--mtp-adaptive` | Off | Adjust native MTP depth on Qwen3.6, Qwen3.8 and GLM-5.3-Flash from target verification feedback. Set the cap with `--num-spec` (positive integer). |
-| `--mtp-head-shortlist` | Off | On supported GGUF MTP heads, screen with Q4_K and rescore candidates with the original weights. See [supported models and memory costs](./models#mtp-head-shortlist). |
+| `--mtp-head-shortlist` | Off | Screen greedy MTP drafts and rescore candidates with the original weights. The flag alone keeps Q4. See [supported models and memory costs](./models#mtp-head-shortlist). |
+| `--mtp-head-shortlist-quant` | `q4` | With screening enabled, choose `q4` (128 candidates) or `q2` (512 candidates). Q2 requires compatible kernels and a [supported GGUF head](./models#mtp-head-shortlist). GLM-5.3-Flash supports Q2 screening only. |
 | `--mtp-prompt-lookup` | Off | Reuse matching request text and tool results as target-verified drafts. |
 | `--spec-tool-draft` | Off | With adaptive speculation, draft native tool-call markup or tokens determined by the tool schema. The target verifies every proposed token. |
 | `--mtp-head FILE` | Automatic | Select a separate GGUF MTP head. Requires positive `--num-spec` and no `--dflash`. |

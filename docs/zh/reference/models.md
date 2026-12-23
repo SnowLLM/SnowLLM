@@ -39,16 +39,25 @@ Qwen4 支持在 `POST /v1/chat/completions` 的 `tools` 字段声明函数。默
 
 ## MTP 草稿词表筛选 {#mtp-head-shortlist}
 
-在原生 MTP 预设后加 `--mtp-head-shortlist` 即可启用，例如 `snowllm b/qwen3.8-27b:ud-q4-k-xl-mtp --mtp-head-shortlist`。引擎默认关闭此选项。启用后，启动时从 GGUF 草稿输出权重生成 Q4_K 副本。每个草稿位置先用副本筛选候选 token，再用原始权重重新打分。初筛可能漏掉原始最高分 token，接受长度和吞吐可能随输入变化。主模型验证和采样仍使用完整词表。
+引擎默认关闭筛选。`--mtp-head-shortlist` 和已有筛选预设沿用 Q4_K，保留 128 个候选。Q2 保留 512 个候选。两档都在启动时生成一份初筛权重，贪心起草时用原始输出权重逐步重算候选。初筛可能漏选，影响草稿接受长度和吞吐。主模型验证和采样仍使用完整词表。
 
-| 模型 | 草稿输出头 | 额外常驻权重 |
-|---|---|---:|
-| Qwen3.6-35B-A3B、Qwen4-35B-A3B | Q8_0 或 Q6_K，2048 维 | 约 273 MiB |
-| Qwen3.6 / Qwen3.8-27B | Q6_K，5120 维 | 约 682 MiB |
-| Qwen3.8 Flash Next | Q6_K，2560 维 | 约 341 MiB |
-| Gemma 4 26B-A4B | 独立 assistant 的 Q8_0，1024 维 | 144 MiB |
+以下命令可在支持 Q2 的 SnowLLM-Kernels 上启用 Q2。若沿用旧内核，去掉 `--mtp-head-shortlist-quant q2` 即可使用 Q4。
 
-以实际 GGUF 张量格式为准。Qwen 使用主模型的输出头，Gemma 4 使用 assistant 的词嵌入矩阵。Q6_K 和 Gemma 4 需要支持相应格式及维度的 SnowLLM-Kernels。此选项不适用于 DFlash、DSpark 或 safetensors。
+```sh
+snowllm b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive --mtp-head-shortlist --mtp-head-shortlist-quant q2
+```
+
+下表仅列出额外常驻的初筛权重。运行时还会为筛选和重算分配工作区。
+
+| 模型 | 草稿输出头 | Q4 | Q2 加速 |
+|---|---|---:|---:|
+| Qwen3.6-35B-A3B、Qwen4-35B-A3B | Q8_0 或 Q6_K，2048 维 | 273 MiB | 152 MiB |
+| Qwen3.6 / Qwen3.8-27B | Q6_K，5120 维 | 682 MiB | 379 MiB |
+| Qwen3.8 Flash Next | Q6_K，2560 维 | 341 MiB | 189 MiB |
+| Gemma 4 26B-A4B | 独立 assistant 的 Q8_0，1024 维 | 144 MiB | 80 MiB |
+| GLM-5.3-Flash | Q4_K，4096 维 | 不支持 | 189 MiB |
+
+以实际 GGUF 张量格式为准。Qwen 和 GLM 使用主模型的输出头，Gemma 4 使用 assistant 的词嵌入矩阵。GLM 需要显式指定两个选项。内核必须支持对应的格式和维度。此选项不适用于 DFlash、DSpark 或 safetensors。
 
 ## 查询与启动 {#usage}
 

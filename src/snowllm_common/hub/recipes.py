@@ -38,7 +38,8 @@ SCHEMA = 3
 MANIFEST = "snowllm-recipe.json"
 _PROFILE_DIR = ".snowllm-recipes"
 SETTABLE = (
-    "num_spec", "mtp_head", "mtp_head_shortlist", "mtp_adaptive", "mtp_prompt_lookup", "mtp_tool_draft",
+    "num_spec", "mtp_head", "mtp_head_shortlist", "mtp_head_shortlist_quant",
+    "mtp_adaptive", "mtp_prompt_lookup", "mtp_tool_draft",
     "max_model_len", "max_num_seqs", "max_num_batched_tokens", "device_map",
     "vision_placement", "dflash_p_min", "dflash", "dflash_block", "dflash_adaptive", "dspark_adaptive", "kv_cache_dtype",
     "max_gpu_mem_util", "max_gpu_mem_gib", "max_host_mem_util", "max_host_mem_gib", "max_disk_mem_gib",

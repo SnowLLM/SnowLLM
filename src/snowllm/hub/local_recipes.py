@@ -12,7 +12,7 @@ from ..config import default_config_path, recipes_source
 from ..errors import SnowLLMError
 from . import recipes
 from .model_recipes import expand
-from .serving import overridden_defaults
+from .serving import overridden_defaults, preset_inference
 
 PART = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
 
@@ -132,7 +132,9 @@ def _validate_options(values):
     for key, value in values.items():
         if key not in recipes.SETTABLE:
             raise SnowLLMError(f"unknown load setting {key!r}")
-        if key in ('device_map', 'dflash', 'mtp_head', 'kv_cache_dtype', 'moe_cache_mode', 'vision_placement'):
+        if key == 'mtp_head_shortlist_quant':
+            valid = value in ('q4', 'q2')
+        elif key in ('device_map', 'dflash', 'mtp_head', 'kv_cache_dtype', 'moe_cache_mode', 'vision_placement'):
             valid = isinstance(value, str)
         elif key in ('mtp_adaptive', 'mtp_head_shortlist', 'mtp_prompt_lookup', 'mtp_tool_draft',
                      'dflash_adaptive', 'dspark_adaptive', 'host_alloc', 'enforce_eager'):
@@ -398,7 +400,7 @@ def make_preset(model, options, *, base=None, variant=None, draft=None, vision=N
     same = draft == original.get('draft')
     preset = {**original, 'variant': variant, 'draft': draft}
     draft_params = original.get('draft_params', {}) if same else {}
-    values = draft_params | original.get('inference', {})
+    values = draft_params | preset_inference(original, variant, draft)
     if row.requires and recipes.version(row.requires) > recipes.version(preset.get('requires', '')):
         preset['requires'] = row.requires
     if variant != original.get('variant') or vision is not None:

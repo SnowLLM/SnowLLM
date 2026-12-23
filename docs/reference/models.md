@@ -45,16 +45,25 @@ Available context and concurrency depend on the [memory configuration](../guides
 
 ## MTP draft vocabulary shortlisting {#mtp-head-shortlist}
 
-Add `--mtp-head-shortlist` to a native MTP preset, for example `snowllm b/qwen3.8-27b:ud-q4-k-xl-mtp --mtp-head-shortlist`. The engine defaults to off. At startup, SnowLLM builds a Q4_K copy of the GGUF draft output weights. For each draft position it uses the copy to select candidates and rescores them with the original weights. Screening can miss the original top token, so acceptance length and throughput can vary with the input. Target verification and sampling still use the full vocabulary.
+Screening defaults to off. The existing `--mtp-head-shortlist` flag and shortlist preset use Q4_K and keep 128 candidates. Q2 keeps 512 candidates. Both modes build one screening weight copy at startup and rescore candidates with the original weights at each greedy draft step. Screening can miss a token and affect acceptance length and throughput. Target verification and sampling still use the full vocabulary.
 
-| Model | Draft output head | Additional resident weights |
-|---|---|---:|
-| Qwen3.6-35B-A3B and Qwen4-35B-A3B | Q8_0 or Q6_K, width 2048 | About 273 MiB |
-| Qwen3.6 / Qwen3.8-27B | Q6_K, width 5120 | About 682 MiB |
-| Qwen3.8 Flash Next | Q6_K, width 2560 | About 341 MiB |
-| Gemma 4 26B-A4B | Separate Q8_0 assistant, width 1024 | 144 MiB |
+Use the command below with a Q2-capable SnowLLM-Kernels build. Omit `--mtp-head-shortlist-quant q2` to use Q4 with older kernels.
 
-Check the tensor format in the GGUF. Qwen uses the target output head and Gemma 4 uses the assistant's token embedding matrix. Q6_K and Gemma 4 require a SnowLLM-Kernels build supporting the corresponding format and width. DFlash, DSpark and safetensors are unsupported for this option.
+```sh
+snowllm b/qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive --mtp-head-shortlist --mtp-head-shortlist-quant q2
+```
+
+These figures cover additional resident screening weights. Screening and rescoring also use runtime workspace.
+
+| Model | Draft output head | Q4 | Q2 acceleration |
+|---|---|---:|---:|
+| Qwen3.6-35B-A3B and Qwen4-35B-A3B | Q8_0 or Q6_K, width 2048 | 273 MiB | 152 MiB |
+| Qwen3.6 / Qwen3.8-27B | Q6_K, width 5120 | 682 MiB | 379 MiB |
+| Qwen3.8 Flash Next | Q6_K, width 2560 | 341 MiB | 189 MiB |
+| Gemma 4 26B-A4B | Separate Q8_0 assistant, width 1024 | 144 MiB | 80 MiB |
+| GLM-5.3-Flash | Q4_K, width 4096 | Unsupported | 189 MiB |
+
+Check the tensor format in the GGUF. Qwen and GLM use the target output head. Gemma 4 uses the assistant's token embedding matrix. Specify both flags for GLM. The kernels must support the head format and dimensions. DFlash, DSpark and safetensors are unsupported for this option.
 
 ## List and run recipes {#usage}
 

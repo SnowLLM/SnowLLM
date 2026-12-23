@@ -51,6 +51,8 @@ def _draft_overrides(defaults, options):
     disable_mtp = options.get('num_spec') == 0 or 'dflash' in options
     if disable_mtp:
         replaced.update(('mtp_head', 'mtp_head_shortlist'))
+    if disable_mtp or 'mtp_head_shortlist' in options:
+        replaced.add('mtp_head_shortlist_quant')
     if 'mtp_head' in options:
         replaced.add('dflash')
     if defaults.get('mtp_adaptive') and (disable_mtp or options.get('mtp_adaptive') is False):
@@ -92,6 +94,13 @@ def checkpoint(name: str) -> pathlib.Path:
     return locate(name)[0]
 
 
+def preset_inference(preset, variant, draft):
+    values = preset.get('inference', {})
+    if variant == preset.get('variant') and draft == preset.get('draft', preset.get('spec')):
+        return values
+    return {k: v for k, v in values.items() if k not in ('mtp_head_shortlist', 'mtp_head_shortlist_quant')}
+
+
 def _with_preset(recipe: recipes.Recipe, preset, book) -> recipes.Recipe:
     from .recipes import Recipe
     raw = recipe.raw
@@ -105,7 +114,8 @@ def _with_preset(recipe: recipes.Recipe, preset, book) -> recipes.Recipe:
     if base is None or 'inference' not in base.raw or 'base_defaults' not in raw:
         raise SnowLLMError(f"cannot apply preset {preset!r} to {recipe.id}")
     draft = base.raw['draft_params'] if base.spec == recipe.spec else {}
-    defaults = raw['base_defaults'] | draft | base.raw['inference']
+    inference = preset_inference(base.raw, raw.get('variant'), recipe.spec)
+    defaults = raw['base_defaults'] | draft | inference
     for key in base.raw.get('engine_defaults', []):
         defaults.pop(key, None)
     minimum = max(recipe.requires, base.requires, key=version)

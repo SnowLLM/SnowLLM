@@ -133,6 +133,21 @@ class LocalRecipeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SnowLLMError):
             self.store.save(model)
 
+    def test_shortlist_precision_is_scoped_to_its_mtp_weights(self):
+        model = self.store.copy('b/qwen4-35b-a3b')
+        presets = model['presets']
+        key = model['recommended']['preset']
+        enable = '--mtp-head-shortlist'
+        presets['fast'] = local_recipes.make_preset(
+            model, [enable, '--mtp-head-shortlist-quant', 'q2'], base=key)
+        self.assertEqual(presets['fast']['inference']['mtp_head_shortlist_quant'], 'q2')
+        for args in ([enable], ['--no-mtp-head-shortlist'], ['--num-spec', '0']):
+            result = local_recipes.make_preset(model, args, base='fast')
+            self.assertNotIn('mtp_head_shortlist_quant', result['inference'])
+        result = local_recipes.make_preset(model, [], base='fast', draft='none')
+        self.assertNotIn('mtp_head_shortlist', result['inference'])
+        self.assertNotIn('mtp_head_shortlist_quant', result['inference'])
+
     def test_reset_then_save_matches_direct_launch(self):
         model = local_recipes.blank('example', str(self.file))
         model['specs']['auto']['defaults'] = dict(mtp_adaptive=True, mtp_prompt_lookup=True, num_spec=2)

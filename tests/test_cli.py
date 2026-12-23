@@ -621,6 +621,26 @@ class CLITests(unittest.TestCase):
             self.assertEqual(bound.arguments['dflash_block'], 8)
             self.assertFalse(bound.arguments['mtp_adaptive'])
 
+    def test_mtp_shortlist_modes_and_legacy_preset(self):
+        from snowllm.hub.recipes import catalogue
+        recipe = next(r for r in catalogue(bundle=True)
+                      if r.id == 'qwen4-35b-a3b:ud-q4-k-m:mtp-adaptive-shortlist')
+        enable = '--mtp-head-shortlist'
+        quant = '--mtp-head-shortlist-quant'
+        for preset, flags, enabled, precision in (
+            (None, (), False, None), (None, (enable,), True, None),
+            (None, (enable, quant, 'q2'), True, 'q2'), (recipe, (), True, None),
+            (recipe, (quant, 'q2'), True, 'q2'), (recipe, ('--no-mtp-head-shortlist',), False, None),
+            (recipe, ('--num-spec', '0'), False, None),
+        ):
+            with self.subTest(flags=flags, preset=bool(preset)):
+                _, options = self.launch_options(flags, preset)
+                self.assertEqual(options['mtp_head_shortlist'], enabled)
+                self.assertEqual(options['mtp_head_shortlist_quant'], precision)
+        for flags in ((quant, 'q2'), (enable, '--num-spec', '0'), (enable, '--dflash', 'draft')):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.launch_options(flags)
+
     def test_mtp_prompt_lookup_reaches_model_build(self):
         _, kw = self.launch_options(('--num-spec', '7', '--mtp-prompt-lookup', '--mtp-head', 'heads/mtp.gguf'))
         self.assertEqual(kw['mtp_head'], 'heads/mtp.gguf')

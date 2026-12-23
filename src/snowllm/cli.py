@@ -168,7 +168,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
           mtp_head_shortlist: bool = False, kv_cache_dtype: str | None = None,
           recipe_model: str | None = None, mtp_head: str | None = None,
           processor_dir: str | None = None, chat_template: str | None = None,
-          dsv41_expert_cache_ratio: float | None = None) -> "ServerState":
+          dsv41_expert_cache_ratio: float | None = None,
+          mtp_head_shortlist_quant: str | None = None) -> "ServerState":
     from .capacity import MemoryBudget, configure, placement_options
     limits = MemoryBudget(max_gpu_mem_util, max_host_mem_util, max_host_mem_gib,
                           max_gpu_mem_gib=max_gpu_mem_gib, max_disk_mem_gib=max_disk_mem_gib)
@@ -249,7 +250,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                            moe_cache_mode=moe_cache_mode, host_offload=host_offload,
                            mtp=bool(num_spec) and not dflash, mtp_head=mtp_head, vision=vision_head != 'none',
                            vision_head=vision_head if vision_head != 'none' else None, kv=kv,
-                           vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist)
+                           vision_placement=vision_placement, mtp_head_shortlist=mtp_head_shortlist,
+                           mtp_head_shortlist_quant=mtp_head_shortlist_quant)
 
     def start(model):
         nonlocal num_spec
@@ -376,6 +378,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                                  offload_ratio=actual_offload,
                                  num_spec=0 if engine.dflash else engine.num_spec,
                                  mtp_adaptive=engine.mtp_adaptive, mtp_head_shortlist=mtp_head_shortlist,
+                                 mtp_head_shortlist_quant=(mtp_head_shortlist_quant or 'q4') if mtp_head_shortlist else None,
                                  mtp_prompt_lookup=engine.mtp_prompt_lookup,
                                  mtp_tool_draft=engine.mtp_tool_draft,
                                  dflash_path=str(pathlib.Path(dflash).resolve()) if dflash else None,
@@ -567,7 +570,9 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--mtp-adaptive", action=argparse.BooleanOptionalAction, default=None,
                    help='Adapt native MTP depth from verification feedback, up to a positive --num-spec.')
     g.add_argument("--mtp-head-shortlist", action=argparse.BooleanOptionalAction, default=False,
-                   help="screen MTP candidates with Q4_K and rescore them with the original Q6_K or Q8_0 head")
+                   help="screen MTP candidates and rescore them with the original output head")
+    g.add_argument("--mtp-head-shortlist-quant", choices=("q4", "q2"),
+                   help="MTP screening precision (default q4). q2 supports selected GGUF Qwen, Gemma 4 and GLM heads.")
     g.add_argument("--mtp-prompt-lookup", action=argparse.BooleanOptionalAction, default=False,
                    help='Reuse matching request text and tool results with MTP, DFlash or DSpark.')
     g.add_argument("--spec-tool-draft", "--mtp-tool-draft", dest="mtp_tool_draft", action=argparse.BooleanOptionalAction, default=False,
@@ -735,6 +740,10 @@ def prepare(argv, *, managed=False):
             if key in recipes.SETTABLE and key not in replaced:
                 setattr(a, key, _at(value))
 
+    if a.mtp_head_shortlist_quant and not a.mtp_head_shortlist:
+        p.error("--mtp-head-shortlist-quant requires --mtp-head-shortlist")
+    if a.mtp_head_shortlist and (a.dflash or a.num_spec <= 0):
+        p.error("--mtp-head-shortlist requires a positive --num-spec and cannot be used with --dflash")
     if a.mtp_head and (a.dflash or a.num_spec <= 0):
         p.error("--mtp-head requires a positive --num-spec and cannot be used with --dflash")
     if a.max_model_len <= 0 or a.max_num_batched_tokens <= 0:
@@ -795,6 +804,7 @@ def _build_prepared(a, model, recipe, scheduler=None):
               mtp_window=a.mtp_window, mtp_sinks=a.mtp_sinks, mtp_adaptive=getattr(a, 'mtp_adaptive', None),
               mtp_prompt_lookup=getattr(a, 'mtp_prompt_lookup', False), mtp_tool_draft=getattr(a, 'mtp_tool_draft', False),
               mtp_head_shortlist=getattr(a, 'mtp_head_shortlist', False),
+              mtp_head_shortlist_quant=getattr(a, 'mtp_head_shortlist_quant', None),
               mtp_head=a.mtp_head, chat_template=a.chat_template, processor_dir=a.processor_dir,
               served_names=a.served_model_name,
               dflash=a.dflash, dflash_block=a.dflash_block,
