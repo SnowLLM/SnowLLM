@@ -826,6 +826,15 @@ def _build_prepared(a, model, recipe, scheduler=None):
               limit_mm_per_prompt=a.limit_mm_per_prompt, vision_head=a.vision_head, vision_placement=a.vision_placement, scheduler=scheduler)
 
 
+def inference_app(p):
+    from .serve.api import app
+    from ._rocm import torch_device_error
+
+    if error := torch_device_error():
+        p.exit(2, f'snowllm: {error}\n')
+    return app
+
+
 def main() -> None:
     from .common import check_cli_packages
     check_cli_packages()
@@ -865,9 +874,9 @@ def main() -> None:
         print(f"Inference key file: {api_key_path}", flush=True)
 
     import uvicorn
-    from .serve.api import app
     from .serve.state import install
 
+    app = inference_app(p)
     try:
         state = build_prepared(a, model, recipe)
     except (RuntimeError, MemoryError) as exc:

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+from email.message import Message
 import os
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from snowllm import _rocm
 
@@ -87,6 +88,58 @@ class KpackSearchTests(unittest.TestCase):
         _rocm.configure_kpack_search()
         self.assertEqual(os.environ['ROCM_KPACK_PATH_PREFIX'], original)
         self.discovery.assert_not_called()
+
+
+class TorchDeviceTests(unittest.TestCase):
+    def setUp(self):
+        self.torch = Mock()
+        self.torch.cuda.current_device.return_value = 1
+        self.torch.cuda.get_device_properties.return_value = SimpleNamespace(
+            name='AMD Radeon 780M', gcnArchName='gfx1103:xnack-')
+        self.wheel = Message()
+        self.wheel['Version'] = '2.12.0+rocm7.14.0'
+        self.wheel['Provides-Extra'] = 'device-gfx1103'
+        self.archives = {'torch_gfx1151.kpack'}
+        for ctx in (patch.dict(sys.modules, torch=self.torch),
+                    patch.dict(os.environ, SNOWLLM_SANDBOX_CHILD='0'),
+                    patch.object(_rocm, '_torch_archives', return_value=self.archives),
+                    patch('importlib.metadata.metadata', return_value=self.wheel)):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def test_wrong_target_reports_selected_gpu_and_exact_install_command(self):
+        self.torch.ones.side_effect = RuntimeError('CUDA error: device kernel image is invalid')
+        error = _rocm.torch_device_error()
+        self.torch.cuda.get_device_properties.assert_called_once_with(1)
+        self.assertIn('AMD Radeon 780M requires gfx1103', error)
+        self.assertIn('gfx1151', error)
+        self.assertIn('python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ '
+                      '"torch[device-gfx1103]==2.12.0+rocm7.14.0"', error)
+        self.assertEqual(len(error.splitlines()), 1)
+
+    def test_multiple_installed_targets_include_current_gpu(self):
+        self.archives.add('torch_gfx1103.kpack')
+        self.assertIsNone(_rocm.torch_device_error())
+        self.torch.ones.assert_not_called()
+
+    def test_missing_archives_and_invalid_kernel_file(self):
+        self.archives.clear()
+        self.torch.ones.return_value.item.side_effect = RuntimeError('hipErrorInvalidKernelFile')
+        self.assertIn('torch[device-gfx1103]', _rocm.torch_device_error())
+
+    def test_custom_kernels_can_work_without_an_exact_archive(self):
+        self.assertIsNone(_rocm.torch_device_error())
+        self.torch.ones.assert_called_once()
+
+    def test_unrelated_error_is_preserved(self):
+        self.torch.ones.side_effect = RuntimeError('out of memory')
+        with self.assertRaisesRegex(RuntimeError, 'out of memory'):
+            _rocm.torch_device_error()
+
+    def test_no_probe_for_other_torch_builds(self):
+        del self.wheel['Provides-Extra']
+        self.assertIsNone(_rocm.torch_device_error())
+        self.torch.ones.assert_not_called()
 
 
 if __name__ == '__main__':

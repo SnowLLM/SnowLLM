@@ -155,12 +155,13 @@ def configure(app, registry):
 
 def main(argv):
     import uvicorn
-    from ..cli import parser
-    from ..serve.api import app
+    from ..cli import inference_app, parser
     from ..serve.registry import ModelRegistry
     from .logging import access_log_config
 
-    args = parser().parse_args(argv)
+    p = parser()
+    args = p.parse_args(argv)
+    app = inference_app(p)
     source = getattr(args, 'model', None) or args.model_flag
     # Keep the recipe source so its defaults are resolved by the same builder as later loads.
     index = argv.index(source) if source else None

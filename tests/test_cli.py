@@ -247,13 +247,27 @@ class CLITests(unittest.TestCase):
             # Model contents belong to build(), not to CLI default selection.
             (Path(root)/'model.gguf').write_bytes(b'GGUF')
             native = SimpleNamespace(SnowLLMError=SnowLLMError)
-            modules = {'snowllm._capi': native, 'uvicorn': SimpleNamespace(run=Mock()),
+            modules = {'snowllm._capi': native, 'uvicorn': SimpleNamespace(run=Mock()), 'torch': None,
                        'snowllm.serve.api': SimpleNamespace(app=object()),
                        'snowllm.serve.state': SimpleNamespace(install=Mock())}
             with patch.dict(sys.modules,modules), patch.object(recipes,'locate',return_value=(Path(root),recipe)), \
                  patch.object(cli,'build',side_effect=failure) as build, patch.object(sys,'argv',['snowllm',root,*extra]):
                 cli.main()
             return build.call_args
+
+    def test_gpu_mismatch_exits_before_model_build_or_worker_start(self):
+        from snowllm.daemon import worker
+        message = 'PyTorch GPU architecture mismatch. GPU requires gfx1103.'
+        for managed in (False, True):
+            with self.subTest(managed=managed), patch('snowllm._rocm.torch_device_error', return_value=message), \
+                 patch.dict(sys.modules, {'snowllm.serve.api': SimpleNamespace(app=object())}), \
+                 contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as result:
+                if managed:
+                    worker.main([])
+                else:
+                    self.launch_options()
+            self.assertEqual(result.exception.code, 2)
+            self.assertEqual(error.getvalue(), f'snowllm: {message}\n')
 
     def test_nvfp4_kv_reaches_server_build(self):
         _, kw = self.launch_options(('--kv-cache-dtype', 'nvfp4'))
@@ -803,7 +817,7 @@ main()
                               capture_output=True, text=True, timeout=15)
 
     def test_discovery_without_gpu(self):
-        for args in ((), ('--help',), ('webui', '--help')):
+        for args in ((), ('--help',), ('webui', '--help'), ('--managed-worker', '--help')):
             with self.subTest(args=args):
                 result = self.run_cli(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
