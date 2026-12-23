@@ -599,4 +599,6 @@ def main(argv=None, *, prog=None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Initialize request headers in the same module File Edit imports for stream_chat.
+    from snowllm.benchmark import context
+    context.main()

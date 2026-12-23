@@ -453,6 +453,8 @@ class HTTPClientTests(unittest.TestCase):
         fast = PreTrainedTokenizerFast(tokenizer_object=tokenizer)
         fast.chat_template = '<user>{{ messages[0]["content"] }}</user>'
         received = []
+        request_headers = []
+        env = dict(os.environ, SNOWLLM_BENCH_LEASE='test-run', SNOWLLM_API_KEY='test-key')
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -468,6 +470,7 @@ class HTTPClientTests(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers['content-length'])))
                 received.append(body)
+                request_headers.append((self.headers.get('X-SnowLLM-Benchmark'), self.headers.get('Authorization')))
                 prompt_tokens = len(('<user>'+body['messages'][0]['content']+'</user>').encode())
                 events = [{'choices':[{'delta':{'content':'answer'}}]},
                           {'choices':[{'delta':{}, 'finish_reason':'length'}],
@@ -499,7 +502,8 @@ sys.meta_path.insert(0, Block())
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 '''
-                    result = subprocess.run([sys.executable, '-c', runner, *arguments], capture_output=True, text=True, timeout=30)
+                    result = subprocess.run([sys.executable, '-c', runner, *arguments], env=env,
+                                            capture_output=True, text=True, timeout=30)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     rows = json.loads(output.read_text())
                     self.assertEqual([row['isl'] for row in rows], [128,192])
@@ -517,13 +521,14 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                                          '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
                                          '--model', 'model', '--tokenizer', folder,
                                          '--out', str(output), *config.arguments()],
-                                        capture_output=True, text=True, timeout=30)
+                                        env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 row = json.loads(output.read_text())[-1]
                 self.assertEqual((row['workload'], row['isl']), ('file-edit', 2048))
                 self.assertNotEqual(row['corpus_sha256'], outputs[0][0]['corpus_sha256'])
                 self.assertIn('Edit metrics.py:', received[-1]['messages'][0]['content'])
                 self.assertEqual(received[-1]['max_tokens'], 1024)
+                self.assertEqual(request_headers, [('test-run', 'Bearer test-key')] * len(received))
         finally:
             server.shutdown()
             server.server_close()
