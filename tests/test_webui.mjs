@@ -442,6 +442,30 @@ test('restoring a load puts the primary API name in the form and preserves addit
     ['--served-model-name=new alias', '--served-model-name=second=2']);
 });
 
+test('batch retry preserves Q2 in either argument order and explicit screening opt-out', async () => {
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const fields = {};
+  const input = {
+    options: [{value: ''}, {value: 'q4'}, {value: 'q2'}],
+    set value(v) { this.selected = this.options.some(o => o.value === v) ? v : ''; },
+    get value() { return this.selected; },
+  };
+  const card = {source: 'path', fields, specInputs: {mtp_head_shortlist: input}};
+  const context = vm.createContext({addLoadCard: () => card, updateTargetSettings() {}, loadKey: () => '/model', parseOptions});
+  vm.runInContext(app.slice(app.indexOf('const inferenceOptions'), app.indexOf('const specLabels')) +
+    app.slice(app.indexOf('function modelLoadRequest('), app.indexOf('function renderLoadCards(')) +
+    app.slice(app.indexOf('function restoreBatchCard('), app.indexOf('function adjustLoadSettings(')), context);
+  for (const id of vm.runInContext('loadFieldIds', context)) fields[id] = {value: ''};
+  const retry = options => {
+    context.restoreBatchCard({model: '/model', target: 'gpu', options});
+    return Array.from(context.modelLoadRequest(card).options);
+  };
+  const q2 = ['--mtp-head-shortlist', '--mtp-head-shortlist-quant', 'q2'];
+  assert.deepEqual(retry(q2), q2);
+  assert.deepEqual(retry(['--mtp-head-shortlist-quant=q2', '--mtp-head-shortlist']), q2);
+  assert.deepEqual(retry(['--no-mtp-head-shortlist']), ['--no-mtp-head-shortlist']);
+});
+
 test('batch retry distinguishes implicit service names sharing the same checkpoint', async () => {
   const app = await readFile(new URL('app.js', assets), 'utf8');
   const context = vm.createContext({});

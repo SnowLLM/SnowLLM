@@ -332,11 +332,14 @@ function restoreBatchCard(item) {
     } else inputs.set('--' + flag, input);
   }
   const extra = [];
+  let shortlistQuant;
   for (let i = 0; i < item.options.length; i++) {
     const arg = item.options[i], equals = arg.indexOf('=');
     if (switches.has(arg)) {
       const [input, value] = switches.get(arg);
-      input.value = value;
+      // A restored path card normally encodes Off as an empty, inherited setting.
+      if (arg === '--no-mtp-head-shortlist') input.options[0].value = 'off';
+      input.value = arg === '--mtp-head-shortlist' && shortlistQuant ? shortlistQuant : value;
       continue;
     }
     const flag = equals < 0 ? arg : arg.slice(0, equals);
@@ -346,6 +349,7 @@ function restoreBatchCard(item) {
     if (input && !input.disabled && value && (equals >= 0 || !value.startsWith('--'))) {
       input.value = value;
       if (input.value === value) {
+        if (flag === '--mtp-head-shortlist-quant') shortlistQuant = value;
         if (servedName) inputs.delete('--served-model-name'); // Keep additional aliases in the extra options.
         if (equals < 0) i++;
         continue;
