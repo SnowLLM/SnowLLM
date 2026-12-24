@@ -74,7 +74,7 @@ class Sampler:
     def reserve_device(self, rows, vocab, *, arena=None):
         self.uniforms = torch.empty(rows,dtype=torch.float32,device="cuda")
         self.arena = arena
-        self._workspace_bytes = sample_workspace_bytes(rows,vocab,min(vocab,ops.SAMPLING_MAX_K))
+        self._workspace_bytes = sample_workspace_bytes(rows,vocab,min(vocab,ops.SAMPLING_MAX_K), reserve=True)
         self.workspace = (None if arena is not None else
                           torch.empty(self._workspace_bytes,dtype=torch.uint8,device='cuda'))
 

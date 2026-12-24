@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import operator
+from .operation import operator, workspace_capacity
 import ctypes
+import os
 from typing import NamedTuple
 import torch
 
 from .._capi import check, lib
 from ._common import Path, WeightArgs, _chk, _chk_rows, _p, _stream, empty_bytes, empty_shaped
 from .gemm import kquant_bytes
+from .trace import tracing
 
 
 @operator
@@ -108,7 +110,8 @@ def qwen4exp_hc_lowrank_act(lo: torch.Tensor, out: torch.Tensor, n_hc: int) -> N
 
 @operator
 def qwen4exp_hc_mix_ws_bytes(T: int, n_hc: int, E: int, lr: int) -> int:
-    return lib.snowllm_qwen4exp_hc_mix_ws_bytes(int(T), int(n_hc), int(E), int(lr))
+    return workspace_capacity('qwen4exp_hc_mix_ws_bytes', int(T),
+                              lib.snowllm_qwen4exp_hc_mix_ws_bytes, int(n_hc), int(E), int(lr))
 
 
 @operator
@@ -216,7 +219,16 @@ class HcActivation(NamedTuple):
     def allocate(cls, arena, rows, hidden, phase):
         storage_rows = ctypes.c_int64()
         path = lib.snowllm_hc_activation_plan(rows, hidden, int(phase), ctypes.byref(storage_rows))
-        return cls(arena.new(storage_rows.value, hidden, dtype=torch.bfloat16), path)
+        size = exact = storage_rows.value
+        if tracing() is not None:
+            def query(m):
+                lib.snowllm_hc_activation_plan(m, hidden, int(phase), ctypes.byref(storage_rows))
+                return storage_rows.value
+
+            key = ('hc_activation', hidden, int(phase), os.getenv('SNOWLLM_HC_PREPARED'))
+            size = workspace_capacity(key, rows, query)
+        storage = arena.new(size, hidden, dtype=torch.bfloat16)
+        return cls(storage if size == exact else storage[:exact], path)
 
 
 class _HcStep(ctypes.Structure):
@@ -251,12 +263,25 @@ def hc_mixed_qkv(activation, w, scale, v, kv, workspace, out, index_w=None, inde
         _p(out),out.shape[0],path,_p(index_w),_p(index_out),_stream()),'hc_mixed_qkv')
 
 
+def _hc_workspace(name, post, fn, *args):
+    if tracing() is None:
+        return fn(ctypes.byref(post), *args)
+
+    def query(rows, *params):
+        post.rows = rows
+        return fn(ctypes.byref(post), *params)
+
+    key = (name, post.count, post.hidden, post.down_n, post.lr, post.fmt, post.up_fmt,
+           post.weight_inject_bf16, tuple(map(bool, post.weights)), os.getenv('SNOWLLM_HC_PREFILL'))
+    return workspace_capacity(key, post.rows, query, *args)
+
+
 @operator
 def hc_combine_mix_workspace_bytes(rows, hc, count, hidden):
     if not hasattr(lib,'snowllm_hc_combine_mix'):
         return qwen4exp_hc_mix_ws_bytes(rows,count,hidden,hc.lr)
     post=_hc_step(hc,rows,count,hidden)
-    return lib.snowllm_hc_combine_mix_workspace_bytes(ctypes.byref(post))
+    return _hc_workspace('hc_combine_mix', post, lib.snowllm_hc_combine_mix_workspace_bytes)
 
 
 @operator
@@ -273,7 +298,7 @@ def hc_output_project_workspace_bytes(rows, hc, count, hidden, prefill, kv_int8)
         return max(attn_output_plan(rows,prefill,kv_int8)[1],
                    hc_combine_mix_workspace_bytes(rows,hc,count,hidden))
     post=_hc_step(hc,rows,count,hidden)
-    return lib.snowllm_hc_output_project_workspace_bytes(ctypes.byref(post),prefill,kv_int8)
+    return _hc_workspace('hc_output', post, lib.snowllm_hc_output_project_workspace_bytes, prefill, kv_int8)
 
 
 @operator
@@ -299,7 +324,8 @@ def hc_linear_step_workspace_bytes(rows, hc, post_hc, count, hidden, mixed, path
     post=_hc_step(post_hc,rows,count,hidden)
     if isinstance(mixed, HcActivation):
         path, mixed = mixed.projection_path, True
-    return lib.snowllm_hc_linear_step_workspace_bytes(ctypes.byref(post),hc.lr,bool(mixed),int(path))
+    return _hc_workspace('hc_linear_step', post, lib.snowllm_hc_linear_step_workspace_bytes,
+                         hc.lr, bool(mixed), int(path))
 
 
 @operator
@@ -324,12 +350,13 @@ def hc_linear_step(streams, hc, lo, mixed, post_hc, post_lo, post_mixed, xn, w,
 
 @operator
 def qwen4exp_hc_qkv_ws_bytes(M: int, lr: int) -> int:
-    return lib.snowllm_qwen4exp_hc_qkv_ws_bytes(int(M), int(lr))
+    return workspace_capacity('qwen4exp_hc_qkv_ws_bytes', int(M),
+                              lib.snowllm_qwen4exp_hc_qkv_ws_bytes, int(lr))
 
 
 @operator
 def qwen4exp_hc_linear_ws_bytes(M: int, lr: int) -> int:
-    return lib.snowllm_qwen4exp_hc_linear_ws_bytes(int(M), int(lr))
+    return workspace_capacity('hc_linear', int(M), lib.snowllm_qwen4exp_hc_linear_ws_bytes, int(lr))
 
 
 @operator

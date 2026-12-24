@@ -143,7 +143,8 @@ class _IndexerSelectStep(ctypes.Structure):
 
 @operator
 def indexer_select_scratch_bytes(rows,stride):
-    return lib.snowllm_indexer_select_scratch_bytes(rows,stride)
+    return workspace_capacity('indexer_select_scratch_bytes', rows,
+                              lib.snowllm_indexer_select_scratch_bytes, stride)
 
 
 @operator

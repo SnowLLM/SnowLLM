@@ -70,8 +70,8 @@ class Qwen4ExpRunner(QwenRunner):
 
     def _alloc_hidden(self, rows: int) -> None:
         self.x = torch.empty(0, self.geo.hidden, dtype=torch.bfloat16, device="cuda")
-        _,prefill_bytes,gather_bytes = self._ple_layout(rows,True)
-        _,decode_bytes,_ = self._ple_layout(min(rows,self.decode_rows),False)
+        _,prefill_bytes,gather_bytes = self._ple_layout(rows, True, reserve=True)
+        _,decode_bytes,_ = self._ple_layout(min(rows, self.decode_rows), False, reserve=True)
         ple_rows = max(rows,max(prefill_bytes,decode_bytes)//(2*self.geo.ple_embed_dim))
         self.ple_emb = torch.zeros(ple_rows, self.geo.ple_embed_dim, dtype=torch.bfloat16,
                                    device="cuda")
@@ -247,8 +247,8 @@ class Qwen4ExpRunner(QwenRunner):
         self._feed_ple(b)
         return super()._prepare_batch(b)
 
-    def _ple_layout(self, rows: int, prefill: bool):
-        return ops.ple_plan(rows,GATHER_CHUNK,prefill=prefill,
+    def _ple_layout(self, rows: int, prefill: bool, *, reserve=False):
+        return ops.ple_plan(rows,GATHER_CHUNK,prefill=prefill,reserve=reserve,
                             speculative=bool(self.num_spec),draft_checkpoint=self.draft_geo is not None)
 
     def _feed_ple(self, b: Batch) -> None:

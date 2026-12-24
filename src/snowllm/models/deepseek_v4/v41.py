@@ -8,7 +8,7 @@ from torch import nn
 
 from ... import ops
 from ...ops import deepseek41 as native
-from ...ops.operation import geometry_cache
+from ...ops.deepseek41 import output_projection_plan
 from ..projection import pack_bf16, pack_kquant, project
 from .compression import mask_stride
 from .layers import Compressor, LMHead, RMSNorm, Rope, VocabEmbedding, _ws
@@ -19,14 +19,6 @@ _INDEX_SCORE_TILE_BYTES = 512 << 20
 
 def index_score_tile_rows(rows, stride_cap):
     return max(1, min(rows, _INDEX_SCORE_TILE_BYTES // (4 * stride_cap)))
-
-
-@geometry_cache
-def output_projection_plan(rows, path, low_capacity):
-    path = native.projection_path(rows, path)
-    need = ops.dsv4_o_proj_scratch_bytes(rows, path, low_capacity)
-    reuse = need < ops.dsv4_o_proj_scratch_bytes(rows, path)
-    return path, need, reuse
 
 
 class Linear(nn.Module):

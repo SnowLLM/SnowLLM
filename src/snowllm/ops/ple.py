@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import operator, geometry_cache
+from .operation import operator, geometry_cache, workspace_capacity
 import ctypes
 
 from .allocation import empty
+from .trace import tracing
 import torch
 
 from .._capi import SnowLLMError, check, lib
@@ -125,7 +126,8 @@ def qwen4exp_qsa_gather(k_cache: torch.Tensor, v_cache: torch.Tensor,
 
 @geometry_cache
 def _qsa_produce_workspace_bytes(batch, width, ratio):
-    return lib.snowllm_qwen4exp_qsa_produce_workspace_bytes(batch, width, ratio)
+    return workspace_capacity('qwen4exp_qsa_produce_workspace_bytes', batch,
+                              lib.snowllm_qwen4exp_qsa_produce_workspace_bytes, width, ratio)
 
 
 @operator
@@ -260,6 +262,32 @@ def qsa_job_descriptors(jobs):
         for at,n,r,first,cu,seq,total,qmap in jobs])
 
 
+def _qsa_workspace(step, jobs):
+    fn = lib.snowllm_qsa_attention_scratch_bytes
+    if tracing() is None:
+        return fn(ctypes.byref(step))
+    probe = _QsaStep.from_buffer_copy(step)
+    a = probe.attention
+    # Prefill scratch depends on the largest job. Decode requires rows == batch * tokens.
+    job_rows = max((j.rows for j in jobs), default=0) if jobs is not None else 0
+    key = ('qsa_attention', step.prefill, step.n_comp, step.heads, step.dim, step.ratio, step.topk,
+           step.kv_format, step.has_compact, step.has_row_map, step.wave, a.page_size, a.gate_stride,
+           bool(a.inputs[9]), a.scale, job_rows, a.batch if step.prefill else a.tokens)
+
+    def query(width):
+        if probe.prefill:
+            probe.rows = width
+        else:
+            a.batch = width
+            probe.rows = width * a.tokens
+        size = fn(ctypes.byref(probe))
+        if size < 0:
+            raise SnowLLMError("the kernel does not support this sparse QSA batch")
+        return size
+
+    return workspace_capacity(key, step.rows if step.prefill else a.batch, query)
+
+
 @operator
 def qsa_attention(ctx, module, q, index_q, pools, out, proj):
     b = ctx.batch
@@ -288,12 +316,33 @@ def qsa_attention(ctx, module, q, index_q, pools, out, proj):
         table.shape[0] if table is not None else 0,table.shape[1] if table is not None else 0,
         module.plan_slots,int(b.is_prefill),ctx.qsa_format,
         int(ck is not None),2 if b.is_prefill and ctx.qsa_job_row is not None else int(ctx.qsa_seq_of_row is not None))
-    need=lib.snowllm_qsa_attention_scratch_bytes(ctypes.byref(step))
+    need = _qsa_workspace(step, jobs)
     if need < 0:
         raise SnowLLMError("the kernel does not support this sparse QSA batch")
     with ctx.arena.frame():
         ws=ctx.arena.flat(need,torch.uint8)
         check(lib.snowllm_qsa_attention(ctypes.byref(step),_p(ws),need,_stream()),'qsa_attention')
+
+
+def _ple_workspace(step):
+    fn = lib.snowllm_ple_step_scratch_bytes
+    if tracing() is None:
+        return fn(ctypes.byref(step))
+    probe = _PleStep.from_buffer_copy(step)
+    uniform = not step.prefill and step.B > 0 and not (step.M % step.B or step.slot_count % step.B)
+    shape = (step.M // step.B, step.slot_count // step.B) if uniform else (step.B, step.slot_count, step.M == step.slot_count)
+    key = ('ple_step', step.C, step.kernel, step.dilation, step.prefill, uniform, shape)
+
+    def query(width):
+        if uniform:
+            probe.B, probe.M, probe.slot_count = width, width * shape[0], width * shape[1]
+        else:
+            probe.M = width
+            if step.slot_count == step.M:
+                probe.slot_count = width
+        return fn(ctypes.byref(probe))
+
+    return workspace_capacity(key, step.B if uniform else step.M, query)
 
 
 @operator
@@ -302,7 +351,7 @@ def ple_step(ctx,x,state,w,hidden,gated,out,dilation):
     step=_PleStep((ctypes.c_void_p*8)(*[_p(t) for t in
         (x,b.state_indices,b.cu_seqlens,ctx.ple_has_state,w,hidden,gated,None)]),_p(state),_p(out),
         b.batch_size,x.shape[0],x.shape[1],w.shape[1],dilation,b.state_indices.numel(),int(b.is_prefill))
-    need=lib.snowllm_ple_step_scratch_bytes(ctypes.byref(step))
+    need = _ple_workspace(step)
     with ctx.arena.frame():
         ws=ctx.arena.flat(need,torch.uint8)
         check(lib.snowllm_ple_step(ctypes.byref(step),_p(ws),need,_stream()),'ple_step')

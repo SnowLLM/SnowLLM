@@ -117,7 +117,8 @@ class QwenResources(ResourceSet):
                 tensor(slabs, (count, g.lin_conv_state, g.lin_conv_dim), torch.bfloat16),
                 tensor(slabs, (count, g.lin_num_v_heads, g.lin_head_k, g.lin_head_v), torch.float32))
             if r.roll_forward or (deferred and a in main):
-                a.retain = tuple(slabs.take(n).span() for n in ops.linear_attn_retain_bytes(self.linear_retain_rows))
+                sizes = ops.linear_attn_retain_bytes(self.linear_retain_rows, reserve=True)
+                a.retain = tuple(slabs.take(n).span() for n in sizes)
         if packed:
             r.linear_table = tensor(slabs, (len(main), 7), torch.int64)
             if deferred:
@@ -146,8 +147,8 @@ class QwenResources(ResourceSet):
                         for n in ops.kv_pool_bytes(width*pages, False, r.block_size))
         table = torch.arange(width*pages, dtype=torch.int32, device='cuda').view(width, pages)
         slots = ops.paged_decode_num_slots(width)
-        plan = tensor(slabs, (ops.paged_decode_plan_elems(width, slots),), torch.int32)
-        ws = slabs.take(ops.paged_decode_workspace_size(slots, 1)).span()
+        plan = tensor(slabs, (ops.paged_decode_plan_elems(width, slots, reserve=True),), torch.int32)
+        ws = slabs.take(ops.paged_decode_workspace_size(slots, 1, reserve=True)).span()
         for _, a in r.full_mods:
             a.compact, a.compact_table, a.plan, a.plan_ws = compact, table, plan, ws
             a.plan_slots = slots
@@ -197,8 +198,9 @@ class QwenResources(ResourceSet):
         r.model.lm_head.arena = r.arena
         r.num_slots = ops.paged_decode_num_slots(r.max_num_seqs)
         r.decode_ws = None
-        r.decode_ws_bytes = ops.paged_decode_workspace_size(r.num_slots,r.attn_q_tokens)
-        r.decode_plan = tensor(slabs, (ops.paged_decode_plan_elems(r.max_num_seqs, r.num_slots),), torch.int32)
+        r.decode_ws_bytes = ops.paged_decode_workspace_size(r.num_slots, r.attn_q_tokens, reserve=True)
+        elems = ops.paged_decode_plan_elems(r.max_num_seqs, r.num_slots, reserve=True)
+        r.decode_plan = tensor(slabs, (elems,), torch.int32)
 
 
 class GlmResources(ResourceSet):

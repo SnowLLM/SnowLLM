@@ -9,6 +9,7 @@ from ._common import KQuantProjWeight, _chk, _chk_rows, _overlaps, _p, _stream, 
 from .allocation import empty
 from .metadata import copy_rows
 from .operation import operator, workspace_capacity
+from .trace import tracing
 
 
 def converted(x, dtype):
@@ -450,7 +451,8 @@ def residual_mix(states, queries, eps, prefill):
         raise SnowLLMError("Inkling residual mixing requires colocated FP32 or BF16 states")
     _chk(states, "Inkling residual states", states.dtype)
     _chk(queries, "Inkling residual queries", torch.float32, heads, width)
-    size = lib.snowllm_inkling_mix_workspace_floats(rows, count, heads, prefill)
+    size = workspace_capacity('inkling_mix_workspace_floats', rows,
+                              lib.snowllm_inkling_mix_workspace_floats, count, heads, prefill)
     if size <= 0:
         raise SnowLLMError("Inkling mixing requires a native coefficient workspace")
     coefficients = empty(size, dtype=torch.float32, device=states.device)
@@ -516,11 +518,15 @@ def expert_plan(ids, experts, hidden, intermediate, prefill, packed=False):
     if query is None or (packed and not hasattr(lib, "snowllm_inkling_grouped_project")):
         return None
     tokens, topk = ids.shape
-    ints = query(tokens, experts, topk, hidden, intermediate, prefill)
+    args = experts, topk, hidden, intermediate, prefill
+    ints = query(tokens, *args)
     if not ints:
         return None
     _chk(ids, "Inkling routed expert IDs", torch.int32, tokens, topk)
-    plan = empty(ints, device=ids.device, dtype=torch.int32)
+    capacity = ints if tracing() is None else workspace_capacity('inkling_bf16_plan', tokens, query, *args)
+    plan = empty(capacity, device=ids.device, dtype=torch.int32)
+    if capacity != ints:
+        plan = plan[:ints]
     if not ids.is_meta:
         check(lib.snowllm_inkling_bf16_sort(_p(ids), _p(plan), tokens, _stream()), "inkling_bf16_sort")
     return plan
@@ -688,6 +694,16 @@ def input_projections(inputs, weights, widths, prefill, compact=None):
     return outputs
 
 
+def _dense_workspace_bytes(rows, n, k, prefill):
+    def query(m):
+        size = lib.snowllm_inkling_dense_workspace_bytes(m, n, k, prefill)
+        if size < 0:
+            raise SnowLLMError(f"unsupported Inkling projection shape {(m, n, k)}")
+        return size
+
+    return workspace_capacity(('inkling_dense', n, k, prefill), rows, query)
+
+
 @operator
 def dense(x, weight, n, k, columns, prefill):
     m = x.size(0)
@@ -697,9 +713,7 @@ def dense(x, weight, n, k, columns, prefill):
         raise SnowLLMError("invalid Inkling packed projection")
     if not hasattr(lib, "snowllm_inkling_dense"):
         raise SnowLLMError("Inkling projections require a SnowLLM-Kernels build with inkling_dense")
-    size = lib.snowllm_inkling_dense_workspace_bytes(m, n, k, prefill)
-    if size < 0:
-        raise SnowLLMError(f"unsupported Inkling projection shape {(m, n, k)}")
+    size = _dense_workspace_bytes(m, n, k, prefill)
     workspace = empty(size, device=x.device, dtype=torch.uint8) if size else None
     out = empty(m, n, device=x.device, dtype=x.dtype)
     if not x.is_meta:
@@ -738,11 +752,13 @@ def attention(q, k, v, relative, sinks, sequences, positions, table, window=0, *
                 or gate.device != q.device or weight.device != q.device):
             raise SnowLLMError("incompatible Inkling attention output projection")
         projected = empty(tokens, 2304, dtype=torch.bfloat16, device=q.device)
-        output_bytes = lib.snowllm_inkling_dense_workspace_bytes(tokens, 2304, 3072, prefill)
+        output_bytes = _dense_workspace_bytes(tokens, 2304, 3072, prefill)
     out = empty(q.shape, dtype=q.dtype, device=q.device)
     split = hasattr(lib, "snowllm_inkling_attention_with_workspace")
-    size = (lib.snowllm_inkling_attention_workspace_bytes(tokens, batch, heads, kv_heads, page_size, width, window)
-            if split and not prefill else 0)
+    size = 0
+    if split and not prefill:
+        size = workspace_capacity('inkling_attention', tokens, lib.snowllm_inkling_attention_workspace_bytes,
+                                  batch, heads, kv_heads, page_size, width, window)
     size = max(size, output_bytes)
     workspace = empty(size, dtype=torch.uint8, device=q.device) if size else None
     if q.is_meta:

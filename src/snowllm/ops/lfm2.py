@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-from .operation import operator
+from .operation import operator, workspace_capacity
 from ._common import _p, _stream, _chk
 from .._capi import SnowLLMError, check, lib
 from .gemm import _PackedProjection as _Projection
@@ -24,7 +24,8 @@ def project_qkv(x, weights, outputs, arena):
             jobs[i] = _Projection(_p(p.dense), 0, _p(out), 0, n, n)
         else:
             jobs[i] = _Projection(_p(p.quant.quant), _p(p.quant.meta), _p(out), p.quant.fmt, n, n)
-    need = lib.snowllm_lfm2_qkv_workspace_bytes(rows, any(p.quant is None for p in weights))
+    need = workspace_capacity('lfm2_qkv_workspace_bytes', rows,
+                              lib.snowllm_lfm2_qkv_workspace_bytes, any(p.quant is None for p in weights))
     with arena.frame():
         ws = arena.workspace(need, "workspace:lfm_qkv")
         check(lib.snowllm_lfm2_qkv_project(_p(x), jobs, rows, _p(ws), need, _stream()), "lfm2_qkv_project")

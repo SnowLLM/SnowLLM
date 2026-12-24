@@ -9,6 +9,7 @@ import torch
 from .._capi import SnowLLMError, check, lib
 from ._common import _chk, _p, _stream
 from .inference import _Weight
+from .trace import tracing
 
 
 def _projection_weight(p):
@@ -33,23 +34,28 @@ def _projection_plan(m,n,k,kind,fmt,output_type):
     return tuple(plan)
 
 
+def _projection_capacity(m,n,k,kind,fmt,dtype,*,reserve=False):
+    output = {torch.bfloat16:0,torch.float32:1}.get(dtype,-1)
+    plan = _projection_plan(m,n,k,kind,fmt,output)
+    if not reserve and tracing() is None:
+        return plan
+    key = ('glm_projection',n,k,kind,fmt,output)
+    need = workspace_capacity(key,m,
+        lambda rows:_projection_plan.__wrapped__(rows,n,k,kind,fmt,output)[2], reserve=reserve)
+    return plan[:2]+(need,plan[3])
+
+
 @operator
 def projection_plan(p,m,dtype):
     w=_projection_weight(p)
-    output = {torch.bfloat16:0,torch.float32:1}.get(dtype,-1)
-    plan = _projection_plan(m,p.n,p.k,w.kind,w.fmt,output)
-    key = ('glm_projection',p.n,p.k,w.kind,w.fmt,output)
-    need = workspace_capacity(key,m,
-        lambda rows:_projection_plan.__wrapped__(rows,p.n,p.k,w.kind,w.fmt,output)[2])
-    return plan[:2]+(need,plan[3])
+    return _projection_capacity(m,p.n,p.k,w.kind,w.fmt,dtype)
 
 
 @operator
 def projection_storage_plan(m,n,k,dtype=torch.bfloat16,*,fmt=None,weight_dtype=None):
     """Plan from storage metadata during memory budgeting, without live weight pointers."""
     kind=2 if fmt is not None else {torch.bfloat16:0,torch.float32:4}.get(weight_dtype,-2)
-    return _projection_plan(m,n,k,kind,0 if fmt is None else fmt,
-                            {torch.bfloat16:0,torch.float32:1}.get(dtype,-1))
+    return _projection_capacity(m,n,k,kind,0 if fmt is None else fmt,dtype,reserve=True)
 
 
 @operator
@@ -99,8 +105,11 @@ def projection_fanout_prepare(x,projections,outputs):
     return jobs,_fanout_capacity(jobs,m,k)
 
 
-def _fanout_capacity(jobs,m,k):
-    key = ('glm_fanout',k,tuple((j.weight.kind,j.weight.fmt,j.n,j.k,j.stride) for j in jobs))
+def _fanout_capacity(jobs, m, k, heads=None):
+    key = ('glm_fanout', k, heads, tuple((j.weight.kind,j.weight.fmt,j.n,j.k,j.stride) for j in jobs))
+    if heads is not None:
+        return workspace_capacity(key, m,
+            lambda rows: lib.snowllm_glm_hc_projection_workspace_bytes(jobs, len(jobs), rows, heads, k))
     return workspace_capacity(key,m,
         lambda rows:lib.snowllm_glm_projection_fanout_workspace_bytes(jobs,len(jobs),rows,k))
 
@@ -122,7 +131,7 @@ def hc_projection_prepare(streams,projections,outputs):
     m,h,k=streams.shape
     _chk(streams,'HC projection streams',torch.bfloat16,m,h,k)
     jobs=_projection_jobs(m,projections,outputs)
-    return jobs,_fanout_capacity(jobs,m,k)
+    return jobs, _fanout_capacity(jobs, m, k, h)
 
 
 @operator
@@ -296,7 +305,8 @@ def sparse_attention(q, kv, index, iq, iw, batch, meta, topk, scale, workspace, 
 @geometry_cache
 @operator
 def sparse_workspace_bytes(m, max_pools, topk):
-    return _sparse_entry("attention_workspace_bytes")(m,max_pools,topk)
+    return workspace_capacity('glm_sparse_attention', m, _sparse_entry("attention_workspace_bytes"),
+                              max_pools, topk)
 
 
 @operator
@@ -360,13 +370,9 @@ def hc_weighted_norm(streams, weights, gamma, out, eps):
                                            m, eps, _stream()), "glm_hc_weighted_norm")
 
 
-@geometry_cache
 @operator
 def hc_norm_proj_workspace_bytes(m):
-    fn = lib.snowllm_glm_hc_norm_proj_workspace_bytes
-    fn.restype = ctypes.c_int64
-    fn.argtypes = [ctypes.c_int]
-    return workspace_capacity(('glm_hc_norm_proj',),m,fn)
+    return workspace_capacity('glm_hc_norm_proj', m, lib.snowllm_glm_hc_norm_proj_workspace_bytes)
 
 
 @operator

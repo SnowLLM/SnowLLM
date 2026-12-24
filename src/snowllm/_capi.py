@@ -1053,6 +1053,8 @@ if hasattr(lib, 'snowllm_mtp_head_q2_bytes'):
         ('snowllm_mtp_head_proxy_q2', c_int, [P, P, c_int, c_int, c_int, S]),
         ('snowllm_mtp_head_q2', c_int, [P]*6+[c_int64]+[c_int]*4+[S]),
     ))
+if hasattr(lib, 'snowllm_glm_hc_norm_proj_workspace_bytes'):
+    _SIGS.append(('snowllm_glm_hc_norm_proj_workspace_bytes', c_int64, [c_int]))
 if hasattr(lib, 'snowllm_mtp_head_proxy_q4'):
     _SIGS.extend((
         ('snowllm_mtp_head_proxy_q4', c_int, [P, P, c_int, c_int, S]),

@@ -21,6 +21,20 @@ reports belong in the private development workspace.
 `test_memory_plan.py` checks allocator interference and alignment, view aliases,
 retained outputs, unannotated uses, scratch scopes and graph replay.
 
+`test_activation_workspace.py` replays the Qwen4 MTP projection allocations for
+7216, 7232 and 8191 rows against an 8192-row plan. It simulates the old kernel's
+partial-tile temporary so the regression stays reproducible with newer kernels.
+It also checks prefix cache reuse across model geometries, independent Gemma
+decode peaks and the lifetime of noncontiguous OCR inputs. Run it together with
+`test_mineru_norm.py` to check the Qwen2-VL layer normalization order. Neither
+test file requires checkpoints.
+
+Use `workspace_capacity` for a scratch allocation shared by multiple widths.
+Include every fixed parameter that affects size in the key or query arguments. For persistent buffers reserved outside
+a trace, pass `reserve=True` at the reservation site. Keep dispatch predicates and
+launch validation tied to the current shape. A change in allocation order or
+tensor type needs a separate plan key.
+
 `test_mixed_gguf.py` checks packed IQ3_S/Q5_0/Q5_1 GEMMs, partial superblocks,
 independent HC formats and FP32 injection against dequantized references.
 `test_full_qkv_decode_lds.py` checks Full QKV IQ3_S/IQ4_XS mixed formats, the optional

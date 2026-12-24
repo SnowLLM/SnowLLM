@@ -9,7 +9,7 @@ from torch.utils._pytree import tree_leaves
 
 from .allocation import add_into, empty, active_arena
 from .miopen import convolution as plan_convolution
-from .operation import operator
+from .operation import operator, workspace_capacity
 from .metadata import index_copy as index_copy
 from .._capi import check, lib
 from ._common import _p, _stream, drying
@@ -225,9 +225,15 @@ def convolution(
             bias = cast(bias, torch.float32)
         bias, scale, shift = (dense(v) if v is not None else None for v in (bias, scale, shift))
         workspace = empty(plan.workspace, dtype=torch.uint8, device=x.device) if plan.workspace else None
-        if out.device.type != "meta" and drying() is None:
-            plan(x, weight, bias, scale, shift, out, workspace)
+        _execute_convolution(plan, x, weight, bias, scale, shift, out, workspace)
     return out
+
+
+# Keep the dense copies live through the convolution's workspace allocation.
+@operator
+def _execute_convolution(plan, x, weight, bias, scale, shift, out, workspace):
+    if out.device.type != "meta" and drying() is None:
+        plan(x, weight, bias, scale, shift, out, workspace)
 
 
 def batch_norm_affine(weight, bias, mean, variance, eps):
@@ -522,11 +528,9 @@ def linear_half(x, weight, bias=None):
     out = empty((*x.shape[:-1], columns), dtype=x.dtype, device=x.device)
     arena = active_arena()
     with arena.frame() if arena is not None else contextlib.nullcontext():
-        workspace = empty(
-            (lib.snowllm_auxiliary_gemm_half_workspace_bytes(rows, columns, contraction),),
-            dtype=torch.uint8,
-            device=x.device,
-        )
+        size = workspace_capacity('auxiliary_gemm_half', rows, lib.snowllm_auxiliary_gemm_half_workspace_bytes,
+                                  columns, contraction)
+        workspace = empty((size,), dtype=torch.uint8, device=x.device)
         check(
             lib.snowllm_auxiliary_gemm_half(
                 _p(x),

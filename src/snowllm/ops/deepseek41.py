@@ -1,14 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from .operation import operator, geometry_cache
+from .operation import operator, geometry_cache, workspace_capacity
 
 import torch
 
 from ._common import Path, _chk, _p, _stream, check, lib, SnowLLMError
+from .trace import tracing
 
 
 def projection_path(rows, path):
     return Path(lib.snowllm_dsv41_projection_path(rows, path))
+
+
+@geometry_cache
+def output_projection_plan(rows, path, low_capacity):
+    path = projection_path(rows, path)
+    query = lib.snowllm_dsv4_o_proj_scratch_bytes
+    need = query(rows, path, low_capacity)
+    reuse = need < query(rows, path, 0)
+    if tracing() is not None:
+        # The low buffer aliases the query tensor and scales with its row count.
+        stride = low_capacity // rows
+
+        def scratch(m):
+            full = query(m, path, 0)
+            shared = query(m, path, m * stride)
+            return shared if (shared < full) == reuse else 0
+
+        need = max(need, workspace_capacity(('dsv41_o_proj', path, stride, reuse), rows, scratch))
+    return path, need, reuse
 
 
 @operator
@@ -17,7 +37,10 @@ def projection(arena, which, x, weight, quant, out, k, path):
     n = out.shape[1]
     _chk(x, "projection input", torch.bfloat16, rows, k)
     _chk(out, "projection output", torch.bfloat16, rows, n)
-    need = lib.snowllm_dsv41_projection_workspace_bytes(which, rows, k, quant is not None, path)
+    packed = quant is not None
+    mode = projection_path(rows, path) if tracing() is not None else path
+    need = workspace_capacity(('dsv41_projection', which, k, packed, mode), rows,
+        lambda m: lib.snowllm_dsv41_projection_workspace_bytes(which, m, k, packed, mode))
     scratch = arena.flat(need, torch.uint8)
     fmt, w, meta = (quant.fmt, quant.quant, quant.meta) if quant is not None else (0, weight, None)
     check(lib.snowllm_dsv41_projection(which, fmt, _p(x), _p(w), _p(meta), _p(out), _p(scratch),
@@ -37,6 +60,8 @@ def dspark_mxfp4(arena, x, router, bias, routed, shared, out):
     need = lib.snowllm_dspark_mxfp4_workspace_bytes(rows)
     if not need:
         raise SnowLLMError(f"unsupported DSpark MXFP4 batch of {rows} rows")
+    if tracing() is not None:
+        need = workspace_capacity('dspark_mxfp4', rows, lib.snowllm_dspark_mxfp4_workspace_bytes)
     scratch = arena.flat(need, torch.uint8)
     args = (x, router, bias, *routed, *shared, out, scratch)
     check(lib.snowllm_dspark_mxfp4(rows, *map(_p, args), need, _stream()), "dspark_mxfp4")
@@ -56,9 +81,14 @@ def hc_init(mix, pre=None):
 
 @geometry_cache
 @operator
-def attention_scratch_bytes(rows, compressed):
+def attention_scratch_bytes(rows, compressed, *, exact=False):
     query = getattr(lib, "snowllm_dsv41_attention_scratch_bytes", None)
-    return query(rows, int(compressed)) if query is not None else 0
+    if query is None:
+        return 0
+    size = query(rows, int(compressed))
+    if exact or not size or tracing() is None:
+        return size
+    return workspace_capacity('dsv41_attention', rows, query, int(compressed))
 
 
 @operator

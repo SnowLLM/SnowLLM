@@ -182,7 +182,7 @@ class InklingRunner(QwenRunner):
         from ..ops.sampling import sample_workspace_bytes
         from .resources import ProbeGroup, plan_activations
         allocation.extra_bytes = sample_workspace_bytes(self.decode_rows, self.geo.vocab_size,
-            min(self.geo.vocab_size,ops.SAMPLING_MAX_K))
+            min(self.geo.vocab_size,ops.SAMPLING_MAX_K), reserve=True)
         probes = self.draft_workspace.probes(self.arena, rows, self.max_num_seqs,
             self.num_spec, self.block_size, self.decode_rows)
         plan_activations(self.arena, [ProbeGroup(probes)])

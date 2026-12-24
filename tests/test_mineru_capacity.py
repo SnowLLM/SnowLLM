@@ -163,7 +163,10 @@ def main():
                 *shape[:-1], shape[-1] * 2, device="cuda", dtype=model.dtype
             )[..., ::2]
             model._native_eager, model._native_graph_cache = False, None
-            expected = model.forward(x)[output_key]
+            expected = model.forward(x.contiguous())[output_key]
+            torch.testing.assert_close(
+                model.forward(x)[output_key], expected, atol=0, rtol=0
+            )
             model._native_eager, model._native_graph_cache = True, cache
             torch.testing.assert_close(
                 model.forward(x)[output_key], expected, atol=0, rtol=0

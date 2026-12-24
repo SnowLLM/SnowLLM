@@ -61,11 +61,8 @@ class DFlashDraft:
         self._scratch = None
         self._sel_ws = None
 
-    def _scratch_bytes(self, m: int) -> int:
-        return d.projections_workspace_bytes(m)
-
-    def scratch(self, m: int) -> torch.Tensor:
-        need = self._scratch_bytes(m)
+    def scratch(self, m: int, *, reserve=False) -> torch.Tensor:
+        need = d.projections_workspace_bytes(m, reserve=reserve)
         arena = active_arena()
         if arena is not None:
             return arena.workspace(need,'workspace:draft-projections')
@@ -93,9 +90,9 @@ class DFlashDraft:
                                   None,kc,vc,slots,self.eps,self.block_size,layer=layer)
 
     def reserve(self, m: int, selector_rows: int = 0) -> None:
-        self.scratch(m)
+        self.scratch(m, reserve=True)
         if self.geo.dflash2 and selector_rows:
-            self._sel_ws = empty(d.select_scratch_bytes(selector_rows), dtype=torch.uint8,
+            self._sel_ws = empty(d.select_scratch_bytes(selector_rows, reserve=True), dtype=torch.uint8,
                                        device="cuda")
 
     def forward(self, noise: torch.Tensor, positions: torch.Tensor, slots: torch.Tensor,

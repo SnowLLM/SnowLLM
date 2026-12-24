@@ -11,7 +11,7 @@ from . import moe
 from ._common import _p, _stream, drying, empty_bytes, host_memory, zero_bytes
 from .inference import _weight, _weights
 from .trace import tracing
-from .operation import operator
+from .operation import operator, workspace_capacity
 from .allocation import activate
 
 
@@ -393,7 +393,7 @@ class CachedExperts:
         return self.gate_up
 
     def workspace_bytes(self, rows):
-        return lib.snowllm_moe_cache_workspace_bytes(rows)
+        return workspace_capacity('moe_cache', rows, lib.snowllm_moe_cache_workspace_bytes)
 
     def _wide(self, needed, hidden, shared_gate, shared_down, out, workspace):
         store = self.store

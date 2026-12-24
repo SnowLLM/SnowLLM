@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import operator, geometry_cache
+from .operation import operator, geometry_cache, workspace_capacity
 import ctypes
 import enum
 from typing import NamedTuple
 
 from .allocation import empty
+from .trace import tracing
 import torch
 
 from .._capi import GEO_QWEN38_FLASH_NEXT, GEO_QWEN4_35B_A3B, SnowLLMError, check, geometry_id, lib
@@ -67,7 +68,13 @@ def _attn_output_plan(geometry: int, m: int, prefill: bool, kv_int8: bool) -> tu
 @operator
 def attn_output_plan(m: int, prefill: bool, kv_int8: bool) -> tuple[int,int]:
     from ._common import geometry_id
-    return _attn_output_plan(geometry_id(),m,prefill,kv_int8)
+    geometry = geometry_id()
+    elements, scratch = _attn_output_plan(geometry, m, prefill, kv_int8)
+    if tracing() is None:
+        return elements, scratch
+    need = workspace_capacity(('attn_output', prefill, kv_int8), m,
+        lambda rows: _attn_output_plan.__wrapped__(geometry, rows, prefill, kv_int8)[1])
+    return elements, need
 
 
 @operator
@@ -128,10 +135,22 @@ class _PagedAttentionStep(ctypes.Structure):
         ('scale',ctypes.c_float),('varlen',ctypes.c_int)]
 
 
+def _paged_capacity(name, query, batch, tokens, varlen, *args):
+    if varlen or tracing() is None:
+        return workspace_capacity(name, batch, query, tokens, *args, int(varlen))
+
+    # Adaptive decode can shorten both the batch and the per-request width.
+    def for_width(width):
+        return workspace_capacity(name, batch, query, width, *args, 0)
+
+    return workspace_capacity((name, batch, args), tokens, for_width)
+
+
 @geometry_cache
 @operator
 def paged_attention_scratch_bytes(batch: int,tokens: int,varlen: bool) -> int:
-    return lib.snowllm_paged_attention_scratch_bytes(batch,tokens,int(varlen))
+    return _paged_capacity('paged_attention', lib.snowllm_paged_attention_scratch_bytes,
+                           batch, tokens, varlen)
 
 
 @geometry_cache
@@ -142,7 +161,7 @@ def paged_attention_varlen(prefill: bool,tokens: int,chunk_decode: bool) -> bool
 
 def paged_attention_uses_prepared(batch, tokens, varlen):
     return hasattr(lib, 'snowllm_paged_attention_prepare') and bool(
-        paged_attention_scratch_bytes(batch,tokens,varlen))
+        lib.snowllm_paged_attention_scratch_bytes(batch, tokens, int(varlen)))
 
 
 @operator
@@ -153,6 +172,9 @@ def paged_attention_prepare(lens, tokens, slots, block_size, varlen, arena):
     size = lib.snowllm_paged_attention_prepared_bytes(batch,tokens,slots,int(varlen))
     if not size:
         return None
+    if tracing() is not None:
+        size = _paged_capacity('paged_attention_prepared', lib.snowllm_paged_attention_prepared_bytes,
+                               batch, tokens, varlen, slots)
     result = arena.flat(size, torch.uint8)
     check(lib.snowllm_paged_attention_prepare(_p(lens),_p(result),batch,tokens,slots,
           block_size,_stream()),'paged_attention_prepare')
@@ -190,7 +212,12 @@ class _Dsv4AttentionStep(ctypes.Structure):
 
 @operator
 def dsv4_attention_scratch_bytes(q_blocks: int,compressed: bool) -> int:
-    return lib.snowllm_dsv4_attention_scratch_bytes(q_blocks,int(compressed))
+    query = lib.snowllm_dsv4_attention_scratch_bytes
+    size = query(q_blocks, int(compressed))
+    # The split and unsplit walks have distinct plan keys.
+    if not size or tracing() is None:
+        return size
+    return workspace_capacity('dsv4_attention', q_blocks, query, int(compressed))
 
 
 @operator
@@ -220,7 +247,8 @@ def dsv4_attention(q,k,out,cu,table,lens,qmap,q_blocks,scale,sinks,window,page,s
 
 @operator
 def dsv4_norm_proj_scratch_bytes(which: Dsv4Proj, M: int, path: Path) -> int:
-    return lib.snowllm_dsv4_norm_proj_scratch_bytes(int(which), M, int(path))
+    return workspace_capacity(('dsv4_norm_proj', int(which), int(path)), M,
+        lambda m: lib.snowllm_dsv4_norm_proj_scratch_bytes(int(which), m, int(path)))
 
 
 @operator
@@ -242,7 +270,8 @@ def dsv4_norm_proj_bf16(which: Dsv4Proj, x: torch.Tensor, gamma: torch.Tensor | 
 
 @operator
 def dsv4_norm_proj_kquant_scratch_bytes(which: Dsv4Proj, M: int, path: Path) -> int:
-    return lib.snowllm_dsv4_norm_proj_kquant_scratch_bytes(int(which), M, int(path))
+    return workspace_capacity(('dsv4_norm_proj_kquant', int(which), int(path)), M,
+        lambda m: lib.snowllm_dsv4_norm_proj_kquant_scratch_bytes(int(which), m, int(path)))
 
 
 @operator
@@ -266,7 +295,8 @@ def dsv4_norm_proj_kquant(which: Dsv4Proj, x: torch.Tensor, gamma: torch.Tensor,
 
 @operator
 def dsv4_attn_fanout_scratch_bytes(M: int, path: Path) -> int:
-    return lib.snowllm_dsv4_attn_fanout_scratch_bytes(M, int(path))
+    return workspace_capacity('dsv4_attn_fanout', M, lib.snowllm_dsv4_attn_fanout_scratch_bytes,
+                              int(path))
 
 
 @operator
@@ -301,7 +331,8 @@ def dsv4_attn_fanout(x: torch.Tensor, gamma: torch.Tensor, eps: float, which: Ds
 
 @operator
 def dsv4_q_proj_scratch_bytes(M: int, path: Path) -> int:
-    return lib.snowllm_dsv4_q_proj_scratch_bytes(M, int(path))
+    return workspace_capacity('dsv4_q_proj_scratch_bytes', M,
+                              lib.snowllm_dsv4_q_proj_scratch_bytes, int(path))
 
 
 @operator
@@ -331,7 +362,8 @@ def dsv4_q_proj_kquant(x: torch.Tensor, gamma: torch.Tensor, eps: float, w: KQua
 
 @operator
 def dsv4_o_proj_scratch_bytes(M: int, path: Path, low_capacity: int = 0) -> int:
-    return lib.snowllm_dsv4_o_proj_scratch_bytes(M, int(path), low_capacity)
+    return workspace_capacity('dsv4_o_proj', M, lib.snowllm_dsv4_o_proj_scratch_bytes,
+                              int(path), low_capacity)
 
 
 @operator
@@ -351,7 +383,7 @@ def dsv4_o_proj(attn_out: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
             if _overlaps(low, value):
                 raise SnowLLMError("output projection low buffer overlaps input or output")
     capacity = 0 if low is None else low.nbytes
-    want = dsv4_o_proj_scratch_bytes(M, path, capacity)
+    want = lib.snowllm_dsv4_o_proj_scratch_bytes(M, int(path), capacity)
     if scratch.numel() < want:
         raise SnowLLMError(f"output projection at M={M} needs {want} scratch bytes")
     if len(ws) != g.num_heads * g.head_size // 4096:
@@ -382,7 +414,8 @@ def dsv4_o_proj(attn_out: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
 
 @operator
 def dsv4_proj_scratch_bytes(which: Dsv4Proj, M: int) -> int:
-    return lib.snowllm_dsv4_proj_scratch_bytes(int(which), M)
+    return workspace_capacity(('dsv4_proj', int(which)), M,
+        lambda m: lib.snowllm_dsv4_proj_scratch_bytes(int(which), m))
 
 
 @operator
@@ -403,7 +436,8 @@ def dsv4_narrow_proj_rows(which: Dsv4Proj) -> int:
 
 @operator
 def dsv4_narrow_proj_partials_bytes(which: Dsv4Proj, M: int) -> int:
-    return lib.snowllm_dsv4_narrow_proj_partials_bytes(int(which), M)
+    return workspace_capacity(('dsv4_narrow', int(which)), M,
+        lambda m: lib.snowllm_dsv4_narrow_proj_partials_bytes(int(which), m))
 
 
 @operator
@@ -519,8 +553,9 @@ paged_decode_plan_elems = _passthru("paged_decode_plan_elems")
 
 
 @operator
-def paged_decode_workspace_size(num_slots: int, q_tokens: int = 1) -> int:
-    return lib.snowllm_paged_decode_workspace_size(num_slots, q_tokens)
+def paged_decode_workspace_size(num_slots: int, q_tokens: int = 1, *, reserve=False) -> int:
+    return workspace_capacity(('paged_decode', num_slots), q_tokens,
+        lambda width: lib.snowllm_paged_decode_workspace_size(num_slots, width), reserve=reserve)
 
 
 def check_qsa_format(fmt: int) -> None:
@@ -1164,7 +1199,8 @@ def dsv4_mla_split_worth(total_num_q_blocks: int) -> bool:
 
 @operator
 def dsv4_mla_split_workspace_bytes(total_num_q_blocks: int) -> int:
-    return lib.snowllm_dsv4_mla_split_workspace_bytes(total_num_q_blocks)
+    return workspace_capacity('dsv4_mla_split_workspace_bytes', total_num_q_blocks,
+                              lib.snowllm_dsv4_mla_split_workspace_bytes)
 
 
 @operator

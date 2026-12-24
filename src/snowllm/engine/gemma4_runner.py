@@ -213,7 +213,7 @@ class Gemma4Runner(QwenRunner):
 
     def _plan_activations(self, rows, allocation):
         vocab = self.geo.vocab_size
-        allocation.extra_bytes = sample_workspace_bytes(self.decode_rows, vocab, min(vocab, ops.SAMPLING_MAX_K))
+        allocation.extra_bytes = sample_workspace_bytes(self.decode_rows, vocab, min(vocab, ops.SAMPLING_MAX_K), reserve=True)
         plan_activations(self.arena, allocation.groups, after=allocation.extra_bytes)
 
     def _ctx(self, batch, key=None):

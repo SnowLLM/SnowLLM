@@ -454,8 +454,8 @@ class BaseRunner:
     def _plan_activations(self, rows, allocation):
         from ..ops.sampling import sample_workspace_bytes
         sampling = sample_workspace_bytes(self.max_num_seqs*self.T,self.geo.vocab_size,
-                                         min(self.geo.vocab_size,ops.SAMPLING_MAX_K))
-        head = ops.lm_head_scratch_bytes(self.max_num_seqs*self.T)
+                                         min(self.geo.vocab_size,ops.SAMPLING_MAX_K), reserve=True)
+        head = ops.lm_head_scratch_bytes(self.max_num_seqs*self.T, reserve=True)
         allocation.extra_bytes = max(allocation.extra_bytes,sampling,head)
         plan_activations(self.arena,allocation.groups,after=allocation.extra_bytes)
         if self.draft_workspace is not None:

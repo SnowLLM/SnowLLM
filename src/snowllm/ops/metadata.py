@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tensor and logical metadata descriptors; Kernels owns execution and staging."""
-from .operation import operator
+from .operation import operator, workspace_capacity
 import ctypes
 import math
 from .allocation import empty
@@ -133,7 +133,15 @@ def _copy_workspace_size(step):
         bound.rows = max(step.rows,step.src_rows,step.dst_rows)
         if not step.src_index:bound.rows = min(bound.rows,step.src_rows)
         if not step.dst_index:bound.rows = min(bound.rows,step.dst_rows)
-        need = lib.snowllm_row_copy_workspace_bytes(ctypes.byref(bound))
+
+        def query(rows):
+            bound.rows = rows
+            return lib.snowllm_row_copy_workspace_bytes(ctypes.byref(bound))
+
+        key = ('row_copy', step.width, step.src_width, step.src_stride, step.dst_stride,
+               step.src_type, step.dst_type, step.index_type, step.fields,
+               bool(step.src_index), bool(step.dst_index))
+        need = workspace_capacity(key, bound.rows, query)
     return need
 
 

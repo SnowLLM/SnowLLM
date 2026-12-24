@@ -65,11 +65,12 @@ class Qwen2VLForConditionalGeneration(nn.Module):
         if b.embeds is not None:
             ops.index_copy(ctx.residual, 0, b.embed_rows, b.embeds)
         ops.rope_cos_sin(b.positions, self.inv_freq, ctx.cos, ctx.sin)
-        for layer in self.layers:
-            layer(ctx)
         ops.rmsnorm_rows(
-            ctx.residual, self.norm, ctx.x, ctx.eps, round_before_weight=True
+            ctx.residual, self.layers[0].operator_norm, ctx.x, ctx.eps, round_before_weight=True
         )
+        for i, layer in enumerate(self.layers):
+            next_norm = self.layers[i + 1].operator_norm if i + 1 < len(self.layers) else self.norm
+            layer(ctx, next_norm)
         ctx.close()
         return ctx.x
 

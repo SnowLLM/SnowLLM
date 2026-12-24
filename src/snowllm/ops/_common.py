@@ -606,10 +606,10 @@ def _proj_shuffle_kquant(blocks: torch.Tensor, fmt: int, n: int, k: int,
 
 def _passthru(sym: str) -> Callable[..., int]:
     fn = getattr(lib, "snowllm_" + sym)
-    if sym.endswith(('_scratch_bytes','_workspace_bytes')):
-        def query(rows,*args):
+    if sym.endswith(('_scratch_bytes', '_workspace_bytes', '_ws_bytes', '_plan_elems')):
+        def query(rows, *args, reserve=False):
             from .operation import workspace_capacity
-            return workspace_capacity((sym,args),rows,lambda width:fn(width,*args))
+            return workspace_capacity(sym, rows, fn, *args, reserve=reserve)
         return query
     return lambda *a: fn(*a)
 

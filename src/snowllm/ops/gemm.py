@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import geometry_cache, operator
+from .operation import geometry_cache, operator, workspace_capacity
 import ctypes
 import torch
 
@@ -27,7 +27,7 @@ def proj_scale_shuffle_fp8(scale_nk: torch.Tensor, n: int, k: int) -> torch.Tens
 
 @operator
 def gemm_bf16_a_ws_bytes(M: int, K: int) -> int:
-    return lib.snowllm_gemm_bf16_a_ws_bytes(int(M), int(K))
+    return workspace_capacity('gemm_bf16_a_ws_bytes', int(M), lib.snowllm_gemm_bf16_a_ws_bytes, int(K))
 
 
 @operator
@@ -61,7 +61,9 @@ mtp_norm_project_available = all(hasattr(lib,n) for n in (
 
 @operator
 def mtp_norm_project_workspace_bytes(rows,n_hc,hidden,*,prefill=False):
-    return lib.snowllm_mtp_norm_project_workspace_bytes(rows,n_hc,hidden,int(prefill))
+    # Older kernels keep a separate normalized input only for partial tiles.
+    return workspace_capacity('mtp_norm_project', rows, lib.snowllm_mtp_norm_project_workspace_bytes,
+                              n_hc, hidden, int(prefill))
 
 
 @operator
@@ -83,16 +85,27 @@ def mtp_norm_project(x,gamma,weight,out,workspace,n_hc,eps,*,prefill=False):
         workspace.nbytes,M,n_hc,E,eps,int(prefill),_stream()),'mtp_norm_project')
 
 
+def _ple_plan(rows, gather_rows, prefill, speculative, draft_checkpoint):
+    plan = (ctypes.c_int64 * 3)()
+    check(lib.snowllm_ple_plan(rows, gather_rows, int(prefill), int(speculative),
+                               int(draft_checkpoint), plan), 'ple_plan')
+    return bool(plan[0]), plan[1], plan[2]
+
+
 @geometry_cache
-def ple_plan(rows, gather_rows=0, *, prefill=False, speculative=False, draft_checkpoint=False):
+def ple_plan(rows, gather_rows=0, *, prefill=False, speculative=False, draft_checkpoint=False,
+             reserve=False):
     if not all(hasattr(lib,n) for n in (
         'snowllm_ple_plan','snowllm_ple_prepared_bytes','snowllm_ple_project_workspace_bytes',
         'snowllm_ple_pack_fp32','snowllm_ple_project')):
         return False,0,0
-    plan=(ctypes.c_int64*3)()
-    check(lib.snowllm_ple_plan(rows,gather_rows,int(prefill),int(speculative),
-                             int(draft_checkpoint),plan),'ple_plan')
-    return bool(plan[0]),plan[1],plan[2]
+    args = gather_rows, prefill, speculative, draft_checkpoint
+    plan = _ple_plan(rows, *args)
+    if not reserve:
+        return plan
+    prepared = workspace_capacity(('ple_prepared', *args), rows, lambda m: _ple_plan(m, *args)[1], reserve=True)
+    gather = workspace_capacity(('ple_gather', *args), rows, lambda m: _ple_plan(m, *args)[2], reserve=True)
+    return plan[0], prepared, gather
 
 
 @operator
@@ -102,7 +115,7 @@ def ple_prepared_bytes(rows):
 
 @operator
 def ple_project_workspace_bytes(rows):
-    return lib.snowllm_ple_project_workspace_bytes(rows)
+    return workspace_capacity('ple_project_workspace_bytes', rows, lib.snowllm_ple_project_workspace_bytes)
 
 
 @operator
@@ -149,7 +162,7 @@ def gemm_kquant_shuffle_b(fmt: int, b_gguf: torch.Tensor, N: int,
 
 @operator
 def gemm_kquant_a_ws_bytes(M: int, K: int) -> int:
-    return lib.snowllm_gemm_kquant_a_ws_bytes(int(M), int(K))
+    return workspace_capacity('gemm_kquant_a_ws_bytes', int(M), lib.snowllm_gemm_kquant_a_ws_bytes, int(K))
 
 
 @operator

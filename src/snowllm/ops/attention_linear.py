@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import operator
+from .operation import operator, workspace_capacity
 import torch
 
 from .._capi import SnowLLMError, check, lib
@@ -65,7 +65,8 @@ def linear_out_proj_shuffle_w_kquant(blocks: torch.Tensor, fmt: int) -> KQuantPr
 
 @operator
 def fused_linear_attn_workspace_bytes(M: int, path: Path = Path.PREFILL) -> int:
-    return lib.snowllm_fused_linear_attn_workspace_bytes(int(M), int(path))
+    return workspace_capacity('fused_linear_attn', int(M), lib.snowllm_fused_linear_attn_workspace_bytes,
+                              int(path))
 
 
 @operator
@@ -151,8 +152,9 @@ def fused_linear_attn(x: torch.Tensor, w: LinearAttnWeights, cu_seqlens: torch.T
 
 
 @operator
-def linear_attn_retain_bytes(M: int) -> tuple[int, int, int]:
-    return tuple(lib.snowllm_linear_attn_retain_bytes(int(M), i) for i in range(3))
+def linear_attn_retain_bytes(M: int, *, reserve=False) -> tuple[int, int, int]:
+    return tuple(workspace_capacity('linear_retain', int(M), lib.snowllm_linear_attn_retain_bytes,
+                                    i, reserve=reserve) for i in range(3))
 
 
 @operator

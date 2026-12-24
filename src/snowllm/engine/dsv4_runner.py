@@ -145,7 +145,7 @@ class Dsv4Runner(GraphRunner):
         return self.resources.outputs.bytes_for(chunk)
 
     def _arena_after(self) -> int:
-        return ops.lm_head_scratch_bytes(self.lm_rows)
+        return ops.lm_head_scratch_bytes(self.lm_rows, reserve=True)
 
     def fixed_bytes(self, chunk: int) -> int:
         tokens = self._cache_blocks()*self.block_size

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import operator, geometry_cache
+from .operation import operator, geometry_cache, workspace_capacity
 import enum
 import ctypes
 from typing import TYPE_CHECKING
 
 from .allocation import empty
+from .trace import tracing
 import torch
 
 from .. import _capi
@@ -78,7 +79,13 @@ def _projection_plan(which: Proj, m: int, kind: int, fmt: int) -> tuple[int,int,
 @operator
 def proj_plan(which: Proj, w, m: int) -> tuple[int,int,int]:
     weight = _weight(w)
-    return _projection_plan(which,m,weight.kind,weight.fmt)
+    args = weight.kind, weight.fmt
+    n, k, exact = _projection_plan(which, m, *args)
+    if tracing() is None:
+        return n, k, exact
+    need = workspace_capacity(('draft_projection', which, *args), m,
+        lambda rows: _projection_plan.__wrapped__(which, rows, *args)[2])
+    return n, k, need
 
 
 @operator
@@ -88,8 +95,9 @@ def proj_workspace_bytes(which: Proj, w, m: int) -> int:
 
 @geometry_cache
 @operator
-def projections_workspace_bytes(m: int) -> int:
-    return lib.snowllm_draft_projections_workspace_bytes(m)
+def projections_workspace_bytes(m: int, *, reserve=False) -> int:
+    return workspace_capacity('draft_projections_workspace_bytes', m,
+                              lib.snowllm_draft_projections_workspace_bytes, reserve=reserve)
 
 
 @operator
@@ -157,8 +165,9 @@ def dyn_conv(h: torch.Tensor, dyn: torch.Tensor, base: torch.Tensor, out: torch.
 
 
 @operator
-def select_scratch_bytes(n: int) -> int:
-    return lib.snowllm_draft_select_scratch_bytes(int(n))
+def select_scratch_bytes(n: int, *, reserve=False) -> int:
+    return workspace_capacity('draft_select', int(n), lib.snowllm_draft_select_scratch_bytes,
+                              reserve=reserve)
 
 
 @operator
@@ -326,15 +335,19 @@ def paged_attn(q: torch.Tensor, seq_lens: torch.Tensor, k_cache: torch.Tensor,
 def paged_attn_plan(seq_lens: torch.Tensor, num_slots: int, block_size: int,
                     uniform: bool = False) -> torch.Tensor:
     num_seqs = seq_lens.shape[0]
-    plan = empty(lib.snowllm_draft_paged_attn_plan_elems(num_seqs, num_slots),
-                       dtype=torch.int32, device="cuda")
+    elems = workspace_capacity('draft_paged_plan', num_seqs, lib.snowllm_draft_paged_attn_plan_elems, num_slots)
+    plan = empty(elems, dtype=torch.int32, device="cuda")
     check(lib.snowllm_draft_paged_attn_plan(_p(seq_lens), _p(plan), num_seqs, num_slots,
                                             block_size, int(uniform), _stream()),
           "draft_paged_attn_plan")
     return plan
 
 
-paged_attn_workspace_size = _passthru("draft_paged_attn_workspace_size")
+def paged_attn_workspace_size(num_slots, q_tokens):
+    return workspace_capacity(('draft_paged_attn', num_slots), q_tokens,
+        lambda width: lib.snowllm_draft_paged_attn_workspace_size(num_slots, width))
+
+
 paged_attn_num_slots = _passthru("draft_paged_attn_num_slots")
 
 
@@ -352,7 +365,8 @@ def gated_delta_rule_advance(qkv: torch.Tensor, b_logit: torch.Tensor, a_logit: 
 
 @geometry_cache
 def _activation_workspace_bytes(m: int,packed: bool,fmt: int) -> int:
-    return lib.snowllm_draft_mlp_activation_workspace_bytes(m,int(packed),fmt)
+    return workspace_capacity('draft_mlp_activation', m, lib.snowllm_draft_mlp_activation_workspace_bytes,
+                              int(packed), fmt)
 
 
 @operator

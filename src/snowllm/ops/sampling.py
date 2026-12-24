@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from .operation import operator, geometry_cache
+from .operation import operator, geometry_cache, workspace_capacity
 from .allocation import empty
 import torch
 
@@ -27,8 +27,9 @@ def uniform_(out, generator):
 
 @geometry_cache
 @operator
-def sample_workspace_bytes(batch, vocab, width):
-    return lib.snowllm_sampling_workspace_bytes(batch,vocab,width)
+def sample_workspace_bytes(batch, vocab, width, *, reserve=False):
+    return workspace_capacity('sampling', batch, lib.snowllm_sampling_workspace_bytes,
+                              vocab, width, reserve=reserve)
 
 
 @operator

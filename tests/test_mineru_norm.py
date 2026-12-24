@@ -1,8 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
+import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
-def main():
+class MinerUNormTests(unittest.TestCase):
+    def test_qwen2_vl_layer_norm_order(self):
+        import torch
+
+        torch.manual_seed(173)
+        with torch.inference_mode():
+            check_layer_norms()
+
+    def test_rounded_rmsnorm(self):
+        check_rounded_rmsnorm()
+
+
+def check_layer_norms():
+    import torch
+    from snowllm import ops
+    from snowllm.models.mineru.qwen2_vl import Layer, Qwen2VLForConditionalGeneration
+
+    def identity(ctx, x, out):
+        out.copy_(x)
+
+    x = torch.randn(3, 896, dtype=torch.bfloat16, device="cuda")
+    weights = torch.randn(5, 896, dtype=x.dtype, device=x.device)
+    layers = [Layer(identity, identity, weights[i], weights[i + 1]) for i in (0, 2)]
+    model = SimpleNamespace(layers=layers, norm=weights[-1], inv_freq=None,
+                            embed_tokens=lambda ids, out: out.copy_(x))
+    ctx = SimpleNamespace(batch=SimpleNamespace(input_ids=None, embeds=None, positions=None),
+                          residual=torch.empty_like(x), x=torch.empty_like(x), blk=torch.empty_like(x),
+                          eps=1e-6, cos=None, sin=None, open=lambda: None, close=lambda: None)
+    with patch.object(ops, "rope_cos_sin"):
+        actual = Qwen2VLForConditionalGeneration.forward(model, ctx)
+    expected = torch.empty_like(x)
+    for weight in weights[:-1]:
+        ops.rmsnorm_rows(x, weight, expected, ctx.eps, round_before_weight=True)
+        x.add_(expected)
+    ops.rmsnorm_rows(x, weights[-1], expected, ctx.eps, round_before_weight=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def check_rounded_rmsnorm():
     import torch
     from snowllm import ops
     from snowllm.ops.trace import dummy_run
@@ -65,4 +105,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main()

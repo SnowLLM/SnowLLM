@@ -10,7 +10,7 @@ from typing import NamedTuple
 import torch
 
 from .. import ops
-from ..ops.deepseek41 import attention_scratch_bytes
+from ..ops.deepseek41 import attention_scratch_bytes, output_projection_plan
 
 PLAN_MAIN = ("main",)
 PLAN_MTP = ("mtp",)
@@ -338,7 +338,6 @@ class Dsv4Walker:
         projection_reuse = False
         path = (ops.Path.PREFILL if b.is_prefill else ops.Path.DECODE) if path is None else path
         if getattr(geo, "v41", False):
-            from ..models.deepseek_v4.v41 import output_projection_plan
             rows = b.input_ids.numel()
             projection, _, projection_reuse = output_projection_plan(rows, path, rows * geo.q_dim * 2)
         if getattr(b, "v41_microbatches", 0):
@@ -350,7 +349,7 @@ class Dsv4Walker:
                 b.split, tuple(sorted(self.tap_at)),
                 b.input_ids.numel() == 1,
                 projection,
-                0 if b.is_prefill else attention_scratch_bytes(b.input_ids.numel(), True),
+                0 if b.is_prefill else attention_scratch_bytes(b.input_ids.numel(), True, exact=True),
                 ops.dsv4_projection_plan(b.input_ids.numel(),self.decode_max_m).path,
                 getattr(b, "v41_microbatches", 0),
                 b.ced_stage,
