@@ -4,7 +4,7 @@ from torch import nn
 
 from ... import ops
 from ..._capi import GEO_MINICPM5_MOE, SnowLLMError, build_geometry
-from ...checkpoint.gguf.source import KQUANT_ID
+from ...checkpoint.gguf.source import KQUANT_ID, pack_routed_expert, routed_formats, routed_staging_bytes
 from ...ops.inkling import sigmoid_gate
 from .. import placement
 from ..embedding import VocabEmbedding
@@ -77,13 +77,16 @@ def _format(rd, name):
 
 def _experts(rd, prefix, suffix, count, device_map, i, group):
     gate, up, down = [prefix + f"ffn_{op}_{suffix}.weight" for op in ("gate", "up", "down")]
-    fmt = _format(rd, gate)
-    if _format(rd, up) != fmt:
-        raise SnowLLMError(f"{prefix}gate and up expert weights must share a format")
+    if suffix == "exps":
+        gf, df = routed_formats(rd, gate, up, down)
+    else:
+        gf, df = ("kquant", _format(rd, gate)), ("kquant", _format(rd, down))
+        if _format(rd, up) != gf[1]:
+            raise SnowLLMError(f"{prefix}gate and up expert weights must share a format")
     with placement.place(device_map, group + ".gate_up", i):
-        gu = ops.moe_kquant_shuffle_gate_up(*rd.transient(gate, up), fmt, count)
+        gu = pack_routed_expert(gf, rd.transient(gate, up), count)
     with placement.place(device_map, group + ".down", i):
-        dw = ops.moe_kquant_shuffle_down(rd.transient(down)[0], _format(rd, down), count)
+        dw = pack_routed_expert(df, rd.transient(down), count, down=True)
     return gu, dw
 
 
@@ -107,8 +110,7 @@ def load_gguf_weights(rd, cfg, want, device_map=None, mtp=False):
         embed = VocabEmbedding(rd.tensor(embed_name))
     with placement.place(device_map, "head"):
         head = LMHead(ops.lm_head_kquant_shuffle_weight(rd.raw("output.weight"), _format(rd, "output.weight")))
-    rd.reserve_transient(max(sum(rd.gguf[f"blk.{i}.ffn_{op}_exps.weight"].nbytes for op in ("gate", "up"))
-                             for i in want if i >= cfg["first_k_dense_replace"]))
+    rd.reserve_transient(routed_staging_bytes(rd, (i for i in want if i >= cfg["first_k_dense_replace"])))
     layers = []
     for i in want:
         p = f"blk.{i}."

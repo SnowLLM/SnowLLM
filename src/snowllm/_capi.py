@@ -1083,6 +1083,8 @@ if hasattr(lib, 'snowllm_dspark_mxfp4'):
         ('snowllm_dspark_mxfp4_workspace_bytes', c_int64, [c_int64]),
         ('snowllm_dspark_mxfp4', c_int, [c_int64] + [P]*11 + [c_int64, S]),
     ])
+if hasattr(lib, 'snowllm_moe_compact_iq_role_bytes'):
+    _SIGS.append(('snowllm_moe_compact_iq_role_bytes', c_int64, [c_int, c_int64, c_int]))
 if hasattr(lib, 'snowllm_moe_compact_iq_bytes'):
     _SIGS.append(('snowllm_moe_compact_iq_bytes', c_int64, [c_int, c_int64]))
 if hasattr(lib, 'snowllm_ple_iq4nl_to_bf16'):

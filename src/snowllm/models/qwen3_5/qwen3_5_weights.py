@@ -319,16 +319,16 @@ def _shared_expert_kquant(w: "Weights",
 def load_moe_kquant(w: "Weights", lp: str, stg: Staging, geo: ModelGeometry,
                     dmap: placement.DeviceMap | None = None,
                     layer: int | None = None) -> FusedMoE:
+    from ...checkpoint.gguf.source import pack_routed_expert
+
     p = lp + "mlp."
     E, I = geo.moe_num_experts, geo.moe_inter
     with placement.place(dmap, "experts.gate_up", layer):
-        gate_blocks, up_blocks = w.blocks(p + "experts.gate_up_proj")
-        gate_up = ops.moe_kquant_shuffle_gate_up(gate_blocks, up_blocks,
-                                                 w.kquant_format(p + "experts.gate_up_proj"), E)
+        key = p + "experts.gate_up_proj"
+        gate_up = pack_routed_expert(w.routed_format(key), w.blocks(key), E)
     with placement.place(dmap, "experts.down", layer):
-        down_blocks, = w.blocks(p + "experts.down_proj")
-        down = ops.moe_kquant_shuffle_down(down_blocks,
-                                           w.kquant_format(p + "experts.down_proj"), E)
+        key = p + "experts.down_proj"
+        down = pack_routed_expert(w.routed_format(key), w.blocks(key), E, down=True)
 
     with placement.place(dmap, "shared", layer):
         shared = _shared_expert_kquant(w, p)

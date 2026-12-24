@@ -207,11 +207,15 @@ KQUANT_FORMATS = {"Q2_K": 2, "Q3_K": 3, "Q4_K": 4, "Q5_K": 5, "Q6_K": 6, "Q8_0":
                   "IQ4_NL": 20, "IQ4_XS": 23, "IQ3_S": 21, "Q5_0": 50, "Q5_1": 51, "Q2_0": 52}
 
 
-def _check_compact_iq(fmt, count, *weights, fused=False):
+def _check_compact_iq(fmt, count, *weights, fused=False, down=False):
     if fmt not in (IQ1_S, IQ2_XS):
         return
-    query = getattr(lib, 'snowllm_moe_compact_iq_bytes', None)
-    size = query(fmt, count) if query else 0
+    role_query = getattr(lib, 'snowllm_moe_compact_iq_role_bytes', None)
+    if role_query:
+        size = role_query(fmt, count, down)
+    else:
+        query = getattr(lib, 'snowllm_moe_compact_iq_bytes', None)
+        size = query(fmt, count) if query else 0
     if not size:
         raise SnowLLMError("IQ1_S and IQ2_XS experts require a compatible SnowLLM-Kernels build and model")
     if any(w.dtype != torch.uint8 or w.numel() != size * (2 if fused else 1) or not w.is_contiguous()
@@ -258,7 +262,7 @@ def moe_lowbit_shuffle_gate_up_split(gate: torch.Tensor, up: torch.Tensor, fmt: 
 @operator
 def moe_lowbit_shuffle_down(down: torch.Tensor, fmt: int,
                             num_experts: int) -> LowBitExpertWeight:
-    _check_compact_iq(fmt, num_experts, down)
+    _check_compact_iq(fmt, num_experts, down, down=True)
     from .disk_moe import packed_buffer
     if fmt == IQ3_S:
         g = build_geometry()

@@ -3,7 +3,7 @@ import torch
 
 from ... import ops, term
 from ..._capi import GEO_LFM25_8B_A1B, SnowLLMError, build_geometry
-from ...checkpoint.gguf.source import KQUANT_ID
+from ...checkpoint.gguf.source import KQUANT_ID, pack_routed_expert, routed_formats, routed_staging_bytes
 from .. import placement
 from ..geometry import ModelGeometry
 from ..projection import pack_bf16, pack_kquant
@@ -118,9 +118,7 @@ def load_gguf_weights(rd,cfg,want,device_map=None,mtp=False):
         fmt=KQUANT_ID.get(rd.gguf[name].quant.name)
         head=LMHead(ops.lm_head_kquant_shuffle_weight(rd.raw(name),fmt) if fmt is not None
                     else ops.lm_head_shuffle_weight(rd.tensor(name)))
-    need=max((sum(rd.gguf[f'blk.{i}.ffn_{n}_exps.weight'].nbytes for n in ('gate','up'))
-              for i in want if i>=cfg['num_dense_layers']),default=0)
-    rd.reserve_transient(need)
+    rd.reserve_transient(routed_staging_bytes(rd, (i for i in want if i >= cfg['num_dense_layers'])))
     for i in want:
         p=f'blk.{i}.'
         with placement.place(device_map,'dense',i):
@@ -135,13 +133,9 @@ def load_gguf_weights(rd,cfg,want,device_map=None,mtp=False):
             router=ops.moe_shuffle_router(rd.tensor(p+'ffn_gate_inp.weight'),rd.tensor(p+'exp_probs_b.bias',torch.float32))
             with placement.place(device_map,'experts',i):
                 names=[p+f'ffn_{n}_exps.weight' for n in ('gate','up','down')]
-                fmts=[KQUANT_ID.get(rd.gguf[n].quant.name) for n in names]
-                if fmts[0]!=fmts[1] or any(f not in (4,6,8) for f in fmts):
-                    raise SnowLLMError(f'{p}: unsupported LFM expert formats {fmts}')
-                gate,up=rd.transient(*names[:2])
-                gu=ops.moe_kquant_shuffle_gate_up(gate,up,fmts[0],g.moe_num_experts)
-                down,=rd.transient(names[2])
-                dw=ops.moe_kquant_shuffle_down(down,fmts[2],g.moe_num_experts)
+                gf, df = routed_formats(rd, *names)
+                gu = pack_routed_expert(gf, rd.transient(*names[:2]), g.moe_num_experts)
+                dw = pack_routed_expert(df, rd.transient(names[2]), g.moe_num_experts, down=True)
                 mlp=FusedMoE(router,gu,dw)
         if isinstance(mlp, FusedMoE):
             mlp.bind_disk(i)

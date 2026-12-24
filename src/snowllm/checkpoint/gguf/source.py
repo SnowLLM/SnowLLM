@@ -34,6 +34,45 @@ from .names import (
 KQUANT_ID = {"Q2_K": 2, "Q3_K": 3, "Q4_K": 4, "Q5_K": 5, "Q6_K": 6, "Q8_0": 8,
              "IQ4_NL": 20, "IQ4_XS": 23, "IQ3_S": 21, "Q5_0": 50, "Q5_1": 51, "Q2_0": 52}
 
+
+def routed_format(names, allowed_k):
+    if len(set(names)) != 1:
+        return None
+    name = names[0]
+    fmt = KQUANT_ID.get(name)
+    if fmt in allowed_k:
+        return "kquant", fmt
+    if name.startswith("IQ") and name in ops.LOWBIT_FORMATS:
+        return "lowbit", ops.LOWBIT_FORMATS[name]
+    return None
+
+
+def routed_formats(rd, gate, up, down):
+    names = [rd.gguf[n].quant.name for n in (gate, up, down)]
+    allowed = (4, 6, 8, 20, 23)
+    gu, dw = routed_format(names[:2], allowed), routed_format(names[2:], allowed)
+    if gu is None or dw is None:
+        raise SnowLLMError(f"{gate}: unsupported or mismatched routed expert formats {names}")
+    return gu, dw
+
+
+def routed_staging_bytes(rd, layers):
+    need = 0
+    for i in layers:
+        gate, up, down = (rd.gguf[f"blk.{i}.ffn_{op}_exps.weight"].nbytes for op in ("gate", "up", "down"))
+        need = max(need, gate + up, down)
+    return need
+
+
+def pack_routed_expert(fmt, blocks, count, *, down=False):
+    kind, code = fmt
+    if kind == "lowbit":
+        shuffle = ops.moe_lowbit_shuffle_down if down else ops.moe_lowbit_shuffle_gate_up_split
+    else:
+        shuffle = ops.moe_kquant_shuffle_down if down else ops.moe_kquant_shuffle_gate_up
+    return shuffle(*blocks, code, count)
+
+
 RESHAPE = {
     "mlp.shared_expert_gate.weight": (1, -1),
     "linear_attn.conv1d.weight": (-1, 1, 4),
@@ -215,7 +254,9 @@ class GGUFWeightSource:
 
     @staticmethod
     def _check_formats(rd: GGUFReader) -> None:
-        formats = {t.quant.name for t in rd.gguf.tensors.values()}
+        formats = {t.quant.name for key, t in rd.gguf.tensors.items()
+                   if not (t.quant.name == "IQ1_S" and key.endswith(
+                       (".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight")))}
         bad = sorted(name for name in formats if not supported(name))
         if bad:
             raise SnowLLMError(
@@ -330,10 +371,14 @@ class GGUFWeightSource:
                 out.append(b)
         return (out[0] if len(out) == 1 else torch.cat(out)), fmt
 
+    def routed_format(self, key: str):
+        names, _ = self._names(key)
+        return routed_format([self._rd(n).gguf[n].quant.name for n in names], self.GEMM_FORMATS)
+
     def kquant_experts(self, layer_prefix: str) -> bool:
         p = layer_prefix + "mlp.experts."
-        return (self.kquant_format(p + "gate_up_proj") is not None
-                and self.kquant_format(p + "down_proj") is not None)
+        return (self.routed_format(p + "gate_up_proj") is not None
+                and self.routed_format(p + "down_proj") is not None)
 
 
     def _names(self, key: str) -> tuple[tuple[str, ...], str]:
