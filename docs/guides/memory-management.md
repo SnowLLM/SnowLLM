@@ -145,6 +145,8 @@ With a compatible SnowLLM-Kernels DLL, the worker checks each new PyTorch device
 
 These checks use current Windows counters. The available space can change before a GPU command runs. If the worker reports HIP 719 or `unspecified launch failure`, restart the affected worker and check the first error in its log. A launch failure alone does not identify which allocation failed.
 
+For details on pool lifetime and retries, see [Windows HIP memory checks](../development/windows-memory).
+
 ### Host allocation mode
 
 If the BIOS reserves only a small amount of GPU memory for an integrated GPU, such as 1–2 GB, use `--host-alloc`. SnowLLM allocates in host memory where possible; computation still runs on the integrated GPU. `--max-host-mem` controls the memory ceiling.

@@ -58,7 +58,9 @@ snowllm MODEL --max-gpu-mem 20GB --max-host-mem 32GB
 | WDDM shared residency 或 available RAM | 减少锁页缓冲或主机卸载量。单独提高 `--max-host-mem` 无法增加 Windows 可映射的空间。 |
 | Windows commit | 检查[分页文件](./windows-pagefile)和其他程序的内存占用。 |
 
-检查使用 Windows 当前的统计值，提交 GPU 命令前可用空间仍可能变化。如果出现 HIP 719 或 `unspecified launch failure`，请重启受影响的工作进程，并检查日志中最先出现的错误。仅凭启动失败无法判定是哪笔分配出了问题。
+检查使用 Windows 当前的统计值，提交 GPU 命令前可用空间仍可能变化。如果出现 HIP 719 或 `unspecified launch failure`，请重启受影响的工作进程，并检查日志中最先出现的错误。仅凭这条报错无法判定是哪笔分配出了问题。
+
+内存池的生命周期和重试条件见 [Windows HIP 内存分配检查](../development/windows-memory)。
 
 ### 主机内存分配模式
 

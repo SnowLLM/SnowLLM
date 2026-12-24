@@ -6,7 +6,7 @@ SnowLLM plans tensor shapes, storage lifetimes, mapped weights, staging buffers 
 
 A 63 MiB tensor can cause PyTorch to request a 64 MiB segment. The same tensor can cost zero additional bytes when a matching block is free. The Windows worker uses PyTorch's native caching allocator with a `MemPool` backed by `snowllm_device_alloc` and `snowllm_device_free`. PyTorch calls the DLL on segment growth and release. Existing blocks remain reusable. The Python planner credits only completely idle segments of the worker's regular pools. Inactive slices of live segments and graph pools cannot fund an arbitrary new allocation.
 
-The DLL owns the callbacks and counters. It never calls Python or PyTorch from an allocator callback. The ABI is additive. With an older DLL, SnowLLM logs a startup warning and retains Python-side checks. The new native checks require a matching Windows DLL. GPU calculation kernels, the public Python wheel format, and the Linux allocator stay unchanged.
+The DLL owns the callbacks and counters. It never calls Python or PyTorch from an allocator callback. The ABI is additive. With an older DLL, SnowLLM logs a startup warning and retains Python-side checks. The new native checks require a matching Windows DLL. The guard does not change GPU computation, the Python wheel format or the Linux allocator.
 
 ## What the checks cover
 
