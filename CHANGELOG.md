@@ -1,6 +1,18 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.13 — 2026-12-24
+
+SnowLLM and Sandbox 0.4.13 include the same fixes as 0.4.13.dev1.
+SnowLLM 和 Sandbox 0.4.13 的修复内容与 0.4.13.dev1 相同。
+
+- Fix Qwen4 MTP requests that could fail when a shorter prompt required more temporary GPU memory than a full prefill chunk. [#17](https://github.com/SnowLLM/SnowLLM/issues/17)
+  修复 Qwen4 启用 MTP 时，较短输入比完整预填充分块需要更多临时显存而导致请求失败的问题。
+- Correct the normalization order in MinerU Qwen2-VL and keep copies of noncontiguous image inputs valid until convolution finishes.
+  修正 MinerU Qwen2-VL 的归一化顺序，并确保非连续图像输入的副本在卷积完成前保持有效。
+- Check PyTorch support for the GPU before loading a model. Fix stalled download progress and missing completion updates in the Web UI.
+  加载模型前检查 PyTorch 是否支持当前 GPU。修复 Web UI 下载进度停滞和完成状态未及时更新的问题。
+
 ## 0.4.13.dev1 — 2026-12-24
 
 - Fix a Qwen4 MTP failure when a shorter prompt needs more workspace than the configured prefill chunk. The planner now accounts for intermediate input lengths across models. [#17](https://github.com/SnowLLM/SnowLLM/issues/17)
