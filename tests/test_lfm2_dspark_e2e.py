@@ -7,6 +7,8 @@ import _harness
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine,SamplingParams
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 def main():
     root=pathlib.Path(os.environ.get('SNOWLLM_LFM_DIR',pathlib.Path.home()/'models/LFM2.5-8B-A1B-Q4_K_M'))

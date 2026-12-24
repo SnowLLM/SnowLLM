@@ -9,6 +9,8 @@ from snowllm.models import placement
 from snowllm.engine.resources import PoolPlan
 from snowllm.engine.runner import BaseRunner, CapacityError
 
+TEST_TAGS = ('hip_shim', 'unit', 'planner')
+
 
 class PlacementTests(unittest.TestCase):
     def test_measured_relocation_preserves_draft_reader_room(self):

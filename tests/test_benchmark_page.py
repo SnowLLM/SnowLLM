@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILDER = runpy.run_path(str(ROOT / "scripts" / "build-benchmarks.py"))

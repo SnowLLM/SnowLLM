@@ -7,6 +7,8 @@ from unittest.mock import patch
 from snowllm.serve import generation as gen
 from snowllm.serve.state import Alias
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class InklingToolProtocolTest(unittest.IsolatedAsyncioTestCase):
     # Negative IDs represent special tokens, ordinary text uses Unicode code points.

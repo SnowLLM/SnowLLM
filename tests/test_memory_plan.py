@@ -11,6 +11,10 @@ from snowllm.ops._common import dry_alloc
 from snowllm.memory_plan import Buffer, allocate, live_peak
 from snowllm.ops.trace import dummy_run, pack
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
 
 def legacy(buffers):
     placed = []
@@ -40,6 +44,7 @@ class MemoryPlanTests(unittest.TestCase):
         ctx.batch.last_row=torch.tensor([0,3,5],device='cuda',dtype=torch.int64)
         torch.testing.assert_close(ctx.arena.execute(('prefill',),6,walk),x[[0,3,5]])
 
+    @tags('hip_shim')
     def test_layout_alignment_interference_and_legacy_bound(self):
         rng = random.Random(740)
         for _ in range(100):
@@ -60,17 +65,20 @@ class MemoryPlanTests(unittest.TestCase):
                         self.assertTrue(offsets[b.key]+b.size<=offsets[c.key]
                                         or offsets[c.key]+c.size<=offsets[b.key])
 
+    @tags('hip_shim')
     def test_empty_and_invalid_inputs(self):
         self.assertEqual(allocate([]),({},0,0))
         with self.assertRaises(ValueError):Buffer(0,1,2,1)
         with self.assertRaises(ValueError):Buffer(0,1,0,1,3)
         with self.assertRaises(ValueError):allocate([Buffer(0,1,0,1)]*2)
 
+    @tags('hip_shim')
     def test_multiple_orders_reach_the_live_bound_on_fragmented_case(self):
         buffers = [Buffer(i,n,a,b,1) for i,n,a,b in (
             (0,3,3,4),(1,3,0,1),(2,1,0,4),(3,6,3,7),(4,6,0,2),(5,7,7,11))]
         self.assertEqual(allocate(buffers)[1],live_peak(buffers))
 
+    @tags('hip_shim')
     def test_workspace_capacity_covers_nonmonotonic_query(self):
         from snowllm.ops.operation import workspace_capacity
         query = lambda rows:8192 if rows==7 else rows*4
@@ -79,6 +87,7 @@ class MemoryPlanTests(unittest.TestCase):
             self.assertEqual(workspace_capacity(('unit-nonmonotonic',),3,query),12)
         self.assertEqual(workspace_capacity(('unit-nonmonotonic',),128,query),512)
 
+    @tags('hip_shim')
     def test_nested_tracing_restores_the_outer_annotation(self):
         with dummy_run(lifetimes='uses') as outer:
             with outer.operation('outer'):
@@ -87,6 +96,7 @@ class MemoryPlanTests(unittest.TestCase):
                 from snowllm.ops.trace import tracing
                 self.assertIs(tracing(),outer)
 
+    @tags('hip_shim')
     def test_view_alias_last_use_and_retained_output(self):
         arena = ops.Arena()
         with dummy_run(lifetimes='uses') as trace, dry_alloc():
@@ -111,6 +121,7 @@ class MemoryPlanTests(unittest.TestCase):
         self.assertIn('metadata.copy_rows',[op['name'] for op in report['operations']])
         self.assertTrue(any(b.get('kind')=='workspace' for b in report['buffers']))
 
+    @tags('hip_shim')
     def test_unmarked_native_calls_are_rejected(self):
         with self.assertRaisesRegex(ops.SnowLLMError,'no operation lifetime annotation'):
             with dummy_run(lifetimes='uses'), dry_alloc():
@@ -118,6 +129,7 @@ class MemoryPlanTests(unittest.TestCase):
                 from snowllm._capi import lib
                 lib.snowllm_tensor_copy(0,0,None,None,None,0,0,0,0)
 
+    @tags('hip_shim')
     def test_native_copy_query_preserves_meta_aliases_and_index_presence(self):
         import ctypes
         from snowllm._capi import lib
@@ -204,6 +216,7 @@ class MemoryPlanTests(unittest.TestCase):
         scratch.fill_(255)
         torch.testing.assert_close(value,torch.full_like(value,7),atol=0,rtol=0)
 
+    @tags('hip_shim')
     def test_retained_nested_outputs_and_cycles(self):
         arena = ops.Arena()
         with dummy_run(lifetimes='uses') as trace, dry_alloc():
@@ -216,6 +229,7 @@ class MemoryPlanTests(unittest.TestCase):
         tag, = trace._tags(x)
         self.assertIn(tag,trace._retained)
 
+    @tags('hip_shim')
     def test_attribute_escape_requires_explicit_retention(self):
         arena = ops.Arena()
         state = SimpleNamespace()
@@ -231,6 +245,7 @@ class MemoryPlanTests(unittest.TestCase):
         retain = True
         self.assertTrue(arena.plan(('escape',),16,forward,lifetimes='uses'))
 
+    @tags('hip_shim')
     def test_unmarked_torch_math_stays_conservative(self):
         arena = ops.Arena()
         with dummy_run(lifetimes='uses') as trace, dry_alloc():
@@ -245,6 +260,7 @@ class MemoryPlanTests(unittest.TestCase):
         self.assertIn(tag,trace.live())
         self.assertEqual(trace.ranges()[tag][1],trace.tick)
 
+    @tags('hip_shim')
     def test_reshape_copy_is_not_treated_as_a_view(self):
         arena = ops.Arena()
         with dummy_run(lifetimes='uses') as trace, dry_alloc():
@@ -256,6 +272,7 @@ class MemoryPlanTests(unittest.TestCase):
         tag, = trace._tags(x)
         self.assertIn(tag,trace._conservative)
 
+    @tags('hip_shim')
     def test_scratch_escape_and_cross_stream_use_are_rejected(self):
         arena = ops.Arena()
         with dummy_run(lifetimes='uses'), dry_alloc():

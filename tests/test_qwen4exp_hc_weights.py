@@ -6,6 +6,8 @@ import torch
 
 from snowllm.models.qwen4exp import qwen4exp_weights as weights
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class HCWeightTests(unittest.TestCase):
     def test_same_type_injection_keeps_original_quantized_bytes(self):

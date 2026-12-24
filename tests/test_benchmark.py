@@ -24,6 +24,8 @@ from snowllm.daemon.manager import DaemonManager
 from snowllm.daemon.worker import configure
 from snowllm.serve.routing import ModelRouting
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class ConfigTests(unittest.TestCase):
     def test_defaults_match_standard_sweep_and_invalid_values_are_rejected(self):

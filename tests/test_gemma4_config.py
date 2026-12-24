@@ -4,6 +4,8 @@ import unittest
 from snowllm.checkpoint.gguf.gemma4 import config
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class Metadata(dict):
     arch = "gemma4"

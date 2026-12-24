@@ -9,6 +9,8 @@ from snowllm.serve.state import Alias
 from snowllm.serve.tool_parser import StreamingToolParser, ToolCall
 from snowllm.serve.tool_stream import ToolFragment
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 TYPES = {"write": {"text": "string", "n": "integer"}}
 TEXT = 'a"\\雪\n<line>🍊'

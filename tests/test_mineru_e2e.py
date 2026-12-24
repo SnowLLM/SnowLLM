@@ -7,6 +7,8 @@ import socket
 import sys
 import tempfile
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 async def main():
     import httpx

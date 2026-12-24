@@ -11,6 +11,8 @@ from snowllm.engine import Engine, SamplingParams
 from snowllm.errors import SnowLLMError
 from snowllm.serve import api, generation, state
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class YarnAliasTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

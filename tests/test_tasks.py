@@ -23,6 +23,8 @@ from snowllm.metrics import RequestTiming
 from snowllm.serve.registry import ModelRegistry
 from snowllm.serve.routing import ModelRouting, track_usage
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 @dataclass
 class Stats:

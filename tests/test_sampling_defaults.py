@@ -14,6 +14,8 @@ from snowllm.serve import api, generation, state
 from snowllm.serve.state import Alias
 from snowllm.serve.protocol import CompletionRequest
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class SamplingDefaultsTests(unittest.TestCase):
     def test_explicit_greedy_checkpoint_and_request_override(self):

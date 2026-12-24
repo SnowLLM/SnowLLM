@@ -9,6 +9,8 @@ from snowllm._capi import lib
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 @unittest.skipUnless(os.getenv("SNOWLLM_GEMMA4_GGUF"), "requires the Gemma 4 26B-A4B IT Q4_K_M GGUF")
 class Gemma4ServingTest(unittest.TestCase):

@@ -15,11 +15,16 @@ from snowllm.models.qwen4exp import mtp_tail
 from snowllm.ops import deepseek41, image
 from snowllm.ops.vq_moe import normalized_supported
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit')
+
 
 class ShapeDispatchTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(184)
 
+    @tags('hip_shim')
     def test_mtp_tail_requires_a_complete_single_request(self):
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
         model = SimpleNamespace(layer=SimpleNamespace(is_full=True, ple=None))
@@ -35,6 +40,7 @@ class ShapeDispatchTests(unittest.TestCase):
             self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
         self.assertEqual(mtp_tail.supported_rows(model, 2, False), 0)
 
+    @tags('hip_shim')
     def test_mtp_suffix_preserves_whole_qsa_jobs(self):
         _capi.select_geometry(_capi.GEO_QWEN4_35B_A3B)
         model = SimpleNamespace(layer=SimpleNamespace(is_full=True, ple=None))
@@ -65,6 +71,7 @@ class ShapeDispatchTests(unittest.TestCase):
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
         self.assertEqual(mtp_tail.suffix_rows(1, False, 0), 0)
 
+    @tags('hip_shim')
     def test_mtp_intermediate_chunk_only_publishes_cache(self):
         _capi.select_geometry(_capi.GEO_QWEN4_35B_A3B)
         layer = SimpleNamespace(is_full=True, ple=None)
@@ -92,6 +99,7 @@ class ShapeDispatchTests(unittest.TestCase):
         with patch.dict(os.environ, {"SNOWLLM_MTP_PREFILL_TAIL": "0"}):
             self.assertFalse(mtp_tail.enabled(model, batch, rows, False))
 
+    @tags('hip_shim')
     def test_hc_activation_uses_one_bf16_buffer(self):
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
         for enabled in (False, True):

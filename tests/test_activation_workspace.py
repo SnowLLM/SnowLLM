@@ -12,7 +12,12 @@ from snowllm.engine.inputs import synthetic_batch
 from snowllm.engine.qwen_runner import QwenRunner
 from snowllm.engine.resources import ActivationProbe, ActivationReservation, ProbeGroup, plan_activations
 
+from _test_tags import tags
 
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
+
+@tags('hip_shim')
 class WorkspaceBoundTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(_capi.select_geometry, _capi.geometry_id())

@@ -13,6 +13,10 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from _test_tags import tags
+
+TEST_TAGS = ('cpu', 'unit')
+
 
 class CLITests(unittest.TestCase):
     def test_webui_generates_missing_keys_and_reuses_them_on_request(self):
@@ -624,6 +628,7 @@ class CLITests(unittest.TestCase):
                 self.assertFalse(options['mtp_prompt_lookup'])
                 self.assertFalse(options['mtp_tool_draft'])
 
+    @tags('hip_shim')
     def test_legacy_positional_dflash_arguments(self):
         from inspect import signature
         from snowllm import cli

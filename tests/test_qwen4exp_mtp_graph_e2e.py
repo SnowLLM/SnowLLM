@@ -16,7 +16,12 @@ from snowllm.engine.qwen4exp_spec import MtpDepth, Qwen4ExpSpecDecoder
 from snowllm.engine.request import Request
 from snowllm.engine.spec_decode import SpecDecoder
 
+from _test_tags import tags
 
+TEST_TAGS = ('gpu', 'unit')
+
+
+@tags('hip_shim')
 class MtpDepthTests(unittest.TestCase):
     def test_adaptive_caps_outside_legacy_range(self):
         self.assertEqual(MtpDepth.extend(1, 1, (), 1., 1), 1)
@@ -387,6 +392,7 @@ class MtpDepthTests(unittest.TestCase):
 MTP_MODEL = os.getenv('SNOWLLM_QWEN4_MTP_MODEL') or os.getenv('SNOWLLM_QWEN38_FLASH_NEXT_MTP_MODEL')
 
 
+@tags('e2e', 'checkpoint', 'slow')
 @unittest.skipUnless(MTP_MODEL, 'set SNOWLLM_QWEN4_MTP_MODEL or SNOWLLM_QWEN38_FLASH_NEXT_MTP_MODEL')
 class Qwen4ExpMtpGraphTests(unittest.TestCase):
     @classmethod

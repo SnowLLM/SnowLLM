@@ -15,6 +15,8 @@ from snowllm.engine.host_io import HostArena, host_view
 from snowllm.engine.resources import Resource, ResourceSet, PoolPlan
 from snowllm.engine.runner import GraphRunner
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 def main():
     ck = _harness.Checks()

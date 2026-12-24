@@ -7,6 +7,8 @@ import unittest
 from snowllm.serve.registry import ModelBackend, ModelRegistry
 from snowllm.workspace import SharedWorkspace
 
+TEST_TAGS = ('cpu', 'unit', 'planner')
+
 
 class Arena:
     def __init__(self, pool, size):

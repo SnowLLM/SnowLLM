@@ -12,6 +12,8 @@ from snowllm.checkpoint.gguf.files import find_gguf
 from snowllm.checkpoint.gguf.qwen4exp import projection_views
 from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 META = {
     'general.architecture': 'qwen4exp',

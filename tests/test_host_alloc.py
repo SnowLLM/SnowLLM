@@ -11,6 +11,8 @@ from snowllm import host_alloc, ops
 from snowllm._platform import gpu_mem_info, hip_runtimes
 from snowllm.engine.graphs import GraphBudget
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class PointerAttributes(ctypes.Structure):
     _fields_ = [('type', ctypes.c_int), ('device', ctypes.c_int),

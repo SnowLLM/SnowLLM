@@ -7,6 +7,8 @@ from snowllm.engine.graphs import GraphBudget
 from snowllm.engine.runner import GraphRunner
 from snowllm.engine.spec_decode import DFlashDecoder
 
+TEST_TAGS = ('hip_shim', 'unit', 'planner')
+
 
 class GraphAdmissionTests(unittest.TestCase):
     def test_draft_estimate_and_actual_capture_are_checked_separately(self):

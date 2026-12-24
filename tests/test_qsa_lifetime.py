@@ -12,6 +12,8 @@ from snowllm._capi import GEO_QWEN38_FLASH_NEXT, GEO_QWEN4_35B_A3B
 from snowllm.ops import attention_full, ple
 from snowllm.ops.trace import dummy_run, pack
 
+TEST_TAGS = ('hip_shim', 'unit', 'planner')
+
 
 class QsaLifetimeTests(unittest.TestCase):
     def test_index_query_remains_live_through_native_workspace(self):

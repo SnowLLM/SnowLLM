@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 from snowllm.serve.generation import ReasoningSplitter, thinking_open
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class ReasoningSplitterTests(unittest.TestCase):
     def test_reasoning_starts_at_the_assistant_prompt(self):

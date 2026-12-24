@@ -11,6 +11,8 @@ from snowllm.engine.qwen4exp_spec import Qwen4ExpSpecDecoder
 from snowllm.engine.request import Request, SamplingParams
 from snowllm.engine.spec_decode import SpecDecoder
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class MtpLookupTests(unittest.TestCase):
     def test_speculation_options_respect_legacy_flags_and_explicit_fixed_depth(self):

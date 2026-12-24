@@ -7,6 +7,10 @@ import torch
 
 from snowllm.ops.inkling import commit_history, draft_gates, draft_mix, draft_scores
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class TestInklingDraft(unittest.TestCase):
     def test_verify_policy_ignores_replaced_drafts(self):
@@ -95,11 +99,13 @@ class TestInklingDraft(unittest.TestCase):
         commit_history(inputs,h,i32([2,0,3]),i32([1,3,2]),4,i32([0,4,7,9]))
         torch.testing.assert_close(h,expected,rtol=0,atol=0)
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF") and os.getenv("SNOWLLM_INKLING_DSPARK"),
                          "set the Inkling target and DSpark draft paths")
     def test_batched_graph_and_prefix_restore(self):
         self._check_batched_restore(8)
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF") and os.getenv("SNOWLLM_INKLING_DSPARK"),
                          "set the Inkling target and DSpark draft paths")
     def test_batched_short_verification(self):

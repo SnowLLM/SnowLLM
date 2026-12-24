@@ -12,6 +12,8 @@ from snowllm.checkpoint import loader
 from snowllm.checkpoint.gguf.dflash import GGUFDraftSource
 from snowllm.engine import Engine, SamplingParams
 
+TEST_TAGS = ('gpu', 'unit', 'checkpoint', 'numerical', 'slow')
+
 
 def norm(x, weight, eps):
     x = x.float()

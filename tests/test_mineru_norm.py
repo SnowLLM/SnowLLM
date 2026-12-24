@@ -3,6 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class MinerUNormTests(unittest.TestCase):
     def test_qwen2_vl_layer_norm_order(self):

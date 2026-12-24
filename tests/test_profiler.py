@@ -13,6 +13,8 @@ from snowllm.engine.async_engine import AsyncEngine
 from snowllm.execution import ExecutionScheduler
 from snowllm.serve.api import app
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class ProfilerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

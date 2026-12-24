@@ -17,6 +17,8 @@ from snowllm.serve import api, generation as gen, state
 from snowllm.serve.state import Alias
 from snowllm.serve.tool_constraints import ToolConstraint
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 def tokenizer():
     vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}

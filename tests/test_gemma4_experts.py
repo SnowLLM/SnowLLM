@@ -14,6 +14,10 @@ from snowllm.ops.gemma4 import pack_expert_weights, post_norm_residual, routed_e
 from snowllm.ops.inkling import normalize_rows
 from snowllm.ops.mlp import geglu
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 @unittest.skipUnless(hasattr(lib, "snowllm_gemma4_pack_expert_weights"), "requires Gemma 4 kernels")
 class Gemma4ExpertsTest(unittest.TestCase):
@@ -42,6 +46,7 @@ class Gemma4ExpertsTest(unittest.TestCase):
                                              weights[3], scale), residual)
             self.assertTrue(torch.equal(residual, expected))
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_GEMMA4_GGUF") and hasattr(lib, "snowllm_gemma4_cached_experts"),
                          "requires the Gemma 4 Q4_K_M GGUF and cached expert kernels")
     def test_evicted_experts_match_resident_projections(self):

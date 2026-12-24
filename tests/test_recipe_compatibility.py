@@ -10,6 +10,8 @@ from snowllm import config
 from snowllm.errors import SnowLLMError
 from snowllm.hub import recipes
 
+TEST_TAGS = ('cpu', 'unit')
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('recipe_builder', ROOT / 'scripts/build-recipes.py')
 builder = importlib.util.module_from_spec(SPEC)

@@ -16,6 +16,8 @@ from snowllm.engine.resources import draft_cache_policy, draft_pool_bytes
 from snowllm.engine.runner import BaseRunner
 from snowllm.engine.spec_decode import DFlashDecoder
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class DraftWindowTests(unittest.TestCase):
     def test_dflash_block_width(self):

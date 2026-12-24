@@ -21,6 +21,8 @@ from snowllm.hub import download
 from snowllm.hub import recipes  # noqa: E402
 from snowllm.errors import SnowLLMError  # noqa: E402
 
+TEST_TAGS = ('cpu', 'unit')
+
 check = _harness.Checks(69)
 
 REPO = "acme/tiny-quants"

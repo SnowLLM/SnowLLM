@@ -12,8 +12,13 @@ from snowllm import ops
 from snowllm.checkpoint.gguf.dequant import CHUNK_BLOCKS, dequantize
 from snowllm.models.qwen4exp.qwen4exp_weights import _shared
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class Qwen38FlashNextQ4FastTests(unittest.TestCase):
+    @tags('checkpoint')
     @unittest.skipUnless(os.environ.get('SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'), 'set SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF')
     def test_checkpoint_moe_long_prefill_matches_generic(self):
         from snowllm.checkpoint.gguf.names import config
@@ -63,6 +68,7 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
             finally:
                 ops.moe_variant_force(-1)
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.environ.get('SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'), 'set SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF')
     def test_checkpoint_moe_graph(self):
         from snowllm.checkpoint.gguf.names import config
@@ -100,6 +106,7 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
                         del graph
                 del moe
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.environ.get('SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'), 'set SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF')
     def test_checkpoint_attention_projection_and_graph(self):
         from snowllm.checkpoint.gguf.names import config
@@ -158,6 +165,7 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
                         self.assertTrue(torch.equal(attn._lo, eager_lo))
                         del graph
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.environ.get('SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'), 'set SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF')
     def test_complete_checkpoint_planning(self):
         from snowllm.checkpoint.gguf.names import config

@@ -12,6 +12,8 @@ import torch
 from snowllm.models.qwen4exp import ple_io
 from snowllm.models.qwen4exp.safetensors import ple_storage, text_config
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class Qwen4Fp8Tests(unittest.TestCase):
     def test_sharded_ple_uses_global_rows_and_checkpoint_hash_constants(self):

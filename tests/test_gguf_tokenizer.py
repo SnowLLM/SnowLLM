@@ -5,6 +5,8 @@ import unittest
 from tokenizers import Tokenizer
 from snowllm.checkpoint.gguf.tokenizer import build, stop_token_ids, tokenizer_json
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class Metadata(dict):
     need = dict.__getitem__

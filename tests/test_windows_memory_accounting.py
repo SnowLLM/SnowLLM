@@ -9,9 +9,14 @@ from unittest.mock import Mock, patch
 import torch
 from snowllm import _platform, host_alloc, capacity
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit')
+
 GIB = 1 << 30
 
 
+@tags('hip_shim')
 class WindowsAccountingTests(unittest.TestCase):
 
     def test_native_capture_keeps_cache_and_ends_on_body_error(self):

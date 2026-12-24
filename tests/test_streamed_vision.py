@@ -15,6 +15,8 @@ from snowllm.models.gated_vision import GatedVisionBlock
 from snowllm.models.vision_layers import VisionLinear
 from snowllm.ops.arena import Arena
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class PackedVisionTests(unittest.TestCase):
     def test_cold_build_warm_reuse_and_stream_order(self):

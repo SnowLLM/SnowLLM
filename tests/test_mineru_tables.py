@@ -2,6 +2,8 @@
 import os
 from pathlib import Path
 
+TEST_TAGS = ('gpu', 'unit', 'checkpoint', 'numerical')
+
 
 def main():
     import numpy as np

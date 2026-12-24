@@ -13,6 +13,8 @@ from snowllm.models.lfm2.weights import load_gguf_weights, load_weights
 from snowllm.engine.lfm2_runner import Lfm2Runner
 from snowllm.engine.inputs import synthetic_batch
 
+TEST_TAGS = ('gpu', 'unit', 'checkpoint', 'numerical', 'slow')
+
 
 def reference(rd, cfg):
     from transformers.models.lfm2_moe.configuration_lfm2_moe import Lfm2MoeConfig

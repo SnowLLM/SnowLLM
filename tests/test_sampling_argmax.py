@@ -5,6 +5,8 @@ import torch
 import _harness
 from snowllm import ops
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def main():
     torch.set_num_threads(4)

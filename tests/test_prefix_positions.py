@@ -10,6 +10,10 @@ from snowllm.engine import Engine, Request, SamplingParams
 from snowllm.engine.block_manager import BlockAllocator, StateSlots
 from snowllm.engine.prefix_cache import BlockPages, NoResidue, PrefixCache, PrefixStore
 
+from _test_tags import tags
+
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class PrefixPositionTests(unittest.TestCase):
     def setUp(self):
@@ -201,6 +205,7 @@ class PrefixPositionTests(unittest.TestCase):
                 e.slots.give_back(r)
                 self.assertEqual(usage(prompt, r)["prompt_tokens_details"]["cached_tokens"], initial)
 
+    @tags('gpu')
     def test_replay_restores_decode_positions_across_the_prompt_boundary(self):
         from snowllm.engine.inputs import prefill_batch
         from snowllm.engine.host_io import SchedulerInputs

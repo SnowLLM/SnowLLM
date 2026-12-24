@@ -13,6 +13,8 @@ from snowllm import _hip_memory, ops
 from snowllm.engine import host_io
 from snowllm.ops import _common
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class MappingTests(unittest.TestCase):
     def test_weight_buffer_tracks_the_gpu_range_and_cpu_owner(self):

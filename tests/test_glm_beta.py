@@ -7,6 +7,8 @@ from snowllm import ops
 from snowllm._capi import GEO_GLM53_FLASH
 from snowllm.models.glm5_next.layers import Projection
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class GlmBetaTests(unittest.TestCase):
     def test_decode_and_verification_preserve_prefill_reduction(self):

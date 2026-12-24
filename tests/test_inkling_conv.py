@@ -6,6 +6,8 @@ import torch
 
 from snowllm.ops.inkling import short_conv
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def reference_conv(x, history, weight, dynamic):
     taps = weight.size(1)

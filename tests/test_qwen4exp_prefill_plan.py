@@ -14,6 +14,10 @@ from snowllm.engine.qwen4exp_runner import Qwen4ExpRunner
 from snowllm.engine.qwen_runner import QwenRunner
 from snowllm.models.qwen4exp.ple import ngram_rows
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
 
 class Qwen4ExpPrefillPlanTest(unittest.TestCase):
     def setUp(self):
@@ -116,6 +120,7 @@ class Qwen4ExpPrefillPlanTest(unittest.TestCase):
         self.assertTrue(self.runner.prefetch_ple)
 
 
+@tags('hip_shim')
 class PleChunkOrderTest(unittest.TestCase):
     def setUp(self):
         self.engine = Engine.__new__(Engine)

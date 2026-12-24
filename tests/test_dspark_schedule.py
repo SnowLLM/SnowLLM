@@ -5,6 +5,8 @@ from pathlib import Path
 import random
 import unittest
 
+TEST_TAGS = ('cpu', 'unit')
+
 spec = importlib.util.spec_from_file_location(
     'dspark_schedule', Path(__file__).parents[1] / 'src/snowllm/engine/dspark_schedule.py')
 schedule = importlib.util.module_from_spec(spec)

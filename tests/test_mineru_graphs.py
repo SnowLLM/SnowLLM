@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from unittest.mock import patch
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 def main():
     import torch

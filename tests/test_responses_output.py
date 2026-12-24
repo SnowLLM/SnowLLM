@@ -11,6 +11,8 @@ from snowllm.serve import api, generation as gen, responses, state
 from snowllm.serve.state import Alias
 from snowllm.serve.protocol import ResponsesRequest
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
     async def test_item_reference_rejected_before_prompt_preparation(self):

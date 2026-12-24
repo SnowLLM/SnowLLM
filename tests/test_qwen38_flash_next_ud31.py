@@ -8,6 +8,8 @@ import torch
 
 from snowllm import ops, _capi
 
+TEST_TAGS = ('gpu', 'unit', 'checkpoint', 'numerical')
+
 
 class Qwen38FlashNextUD31Tests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('SNOWLLM_QWEN38_FLASH_NEXT_UD31_GGUF'),

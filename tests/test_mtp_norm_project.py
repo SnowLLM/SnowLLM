@@ -5,6 +5,8 @@ import torch
 
 from snowllm import _capi, ops
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class MtpNormProjectTests(unittest.TestCase):
     @classmethod

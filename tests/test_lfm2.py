@@ -10,6 +10,8 @@ from snowllm._capi import GEO_LFM25_8B_A1B, lib
 from snowllm.engine.forward_context import i32
 from snowllm.ops.lfm2 import short_conv, rope
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 @unittest.skipUnless(hasattr(lib, 'snowllm_lfm2_short_conv'), 'LFM native kernels are required')
 class Lfm2Tests(unittest.TestCase):

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 SOURCE = Path(__file__).resolve().parents[1] / "src/snowllm/ops/miopen.py"
 

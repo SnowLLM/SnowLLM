@@ -13,6 +13,8 @@ from snowllm.errors import SnowLLMError
 from snowllm.models.deepseek_v4.engram import Tables
 from snowllm.models.deepseek_v4.v41 import _check_iq_layer
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class Metadata(dict):
     arch = "deepseek41"

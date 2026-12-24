@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from email.message import Message
+import importlib.metadata
 import os
 from pathlib import Path
 import sys
@@ -9,6 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from snowllm import _rocm
+
+TEST_TAGS = ('cpu', 'unit')
 
 
 class KpackSearchTests(unittest.TestCase):
@@ -103,7 +106,7 @@ class TorchDeviceTests(unittest.TestCase):
         for ctx in (patch.dict(sys.modules, torch=self.torch),
                     patch.dict(os.environ, SNOWLLM_SANDBOX_CHILD='0'),
                     patch.object(_rocm, '_torch_archives', return_value=self.archives),
-                    patch('importlib.metadata.metadata', return_value=self.wheel)):
+                    patch.object(importlib.metadata, 'metadata', return_value=self.wheel)):
             ctx.start()
             self.addCleanup(ctx.stop)
 

@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 from snowllm import _hip_memory
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class HostMemoryTests(unittest.TestCase):
     def setUp(self):

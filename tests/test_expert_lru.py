@@ -3,6 +3,8 @@ import unittest
 
 from snowllm.expert_lru import cache_config, cache_options, offload_config
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class CacheConfigTests(unittest.TestCase):
     def test_offload_amount_uses_original_budget_and_rounds_up_savings(self):

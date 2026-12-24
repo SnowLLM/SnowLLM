@@ -15,6 +15,8 @@ from snowllm.checkpoint.gguf.source import GGUFWeightSource
 from snowllm.errors import SnowLLMError
 from test_qwen4exp_fused_gguf import checkpoint
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def blocks(rows, k, device='cpu'):
     codes = torch.randint(0, 4, (rows * k // 64, 64), device=device)

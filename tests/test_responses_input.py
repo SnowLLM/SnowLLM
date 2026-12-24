@@ -4,6 +4,8 @@ import unittest
 from snowllm.serve.responses import _input_to_messages
 from snowllm.serve.generation import _developer_as_system
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class ResponsesInputTests(unittest.TestCase):
     def test_minicpm_combines_instructions_and_leading_system_messages(self):

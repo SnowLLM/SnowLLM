@@ -10,6 +10,8 @@ from unittest.mock import patch
 from snowllm.errors import SnowLLMError
 from snowllm.hub import recipes
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class BundledRecipeTests(unittest.TestCase):
     def test_lemonade_gguf_presets_select_the_matching_sidecars(self):

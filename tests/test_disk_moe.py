@@ -13,6 +13,10 @@ from snowllm.errors import SnowLLMError
 from snowllm.models.deepseek_v4.v41_cache import V41ExpertCache
 from snowllm.ops.disk_moe import Catalog, Layout, Plane, Records, Store, building
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit')
+
 
 class DiskExpertTests(unittest.TestCase):
     def setUp(self):
@@ -398,6 +402,7 @@ class DiskExpertTests(unittest.TestCase):
                         self.assertEqual(data[at:at+16].tolist(), [32*row + expert]*16)
             store.check_graph()
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv('SNOWLLM_MINICPM_MOE_GGUF') and hasattr(lib, 'snowllm_moe_disk_batch'),
                          'requires a MiniCPM-V GGUF and the native batch scheduler')
     def test_minicpm_readiness_across_waves_and_graph_replays(self):
@@ -502,6 +507,7 @@ class DiskExpertTests(unittest.TestCase):
                     graph.replay()
                     compare(v, y)
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv('SNOWLLM_QWEN38_MOE_GGUF') and hasattr(lib, 'snowllm_moe_disk_batch_down'),
                          'requires a mixed-quant Qwen3.8 Flash Next GGUF and whole-batch kernels')
     def test_mixed_expert_formats_prefill_and_decode(self):
@@ -609,6 +615,7 @@ class DiskExpertTests(unittest.TestCase):
             self.assertTrue(expect.count_nonzero())
             self.assertTrue(torch.equal(expect, run(cache, cached, x[1:])))
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv('SNOWLLM_INKLING_GGUF') and hasattr(lib, 'snowllm_disk_proxy_submit'),
                          'requires an Inkling GGUF and the native disk proxy')
     def test_checkpoint_projections_across_slot_evictions(self):

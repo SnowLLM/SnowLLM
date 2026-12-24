@@ -10,6 +10,8 @@ from snowllm.models.qwen4exp.processing import Qwen4ImageProcessor
 from snowllm.serve.protocol import ChatRequest, ResponsesRequest
 from snowllm.serve.tool_parser import qwen4_tool_frames, ToolCall
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class Metadata(dict):
     need = dict.__getitem__

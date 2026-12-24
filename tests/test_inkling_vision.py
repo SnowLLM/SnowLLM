@@ -8,6 +8,8 @@ from PIL import Image
 
 from snowllm.models.inkling2.processing import patches, prepare
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class InklingVisionTest(unittest.TestCase):
     def test_alpha_and_partial_patches(self):

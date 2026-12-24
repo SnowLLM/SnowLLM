@@ -9,6 +9,8 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class FakeEngine:
     def __init__(self):

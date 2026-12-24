@@ -10,6 +10,8 @@ from snowllm.engine import Engine, SamplingParams
 
 import _harness
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 CKPT = _harness.checkpoint(sys.argv[1] if len(sys.argv) > 1 else _harness.BF16)
 
 PROMPTS = [

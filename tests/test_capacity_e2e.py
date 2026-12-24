@@ -11,6 +11,8 @@ from snowllm import capacity, host_alloc, cli
 from snowllm.checkpoint import loader
 from snowllm.engine import SamplingParams
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'planner', 'slow')
+
 
 def main():
     torch.set_num_threads(4)

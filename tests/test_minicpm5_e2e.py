@@ -3,6 +3,8 @@ import argparse
 import os
 from pathlib import Path
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 def main():
     import _harness

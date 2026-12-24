@@ -10,6 +10,10 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
 
+from _test_tags import tags
+
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class NativeComputeOnly(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -46,6 +50,7 @@ class InklingServingTest(unittest.TestCase):
                     self.assertTrue((ring[:, :, i] == -1).all())
             residue.drop(0)
 
+    @tags('gpu', 'e2e', 'checkpoint', 'slow')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF"), "set SNOWLLM_INKLING_GGUF to the Inkling GGUF")
     def test_batch_and_restore(self):
         root = Path(os.environ["SNOWLLM_INKLING_GGUF"]).parent

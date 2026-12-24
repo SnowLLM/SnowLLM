@@ -11,6 +11,8 @@ from snowllm import _capi, _platform
 from snowllm.engine import runner
 from snowllm.ops import _common
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class WindowsMemoryErrorTests(unittest.TestCase):
     def test_host_preflight_reserves_cpu_and_gpu_commit_before_releasing_guard(self):

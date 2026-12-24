@@ -20,6 +20,8 @@ from packaging.version import Version
 
 from snowllm import updates
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 NOTES = "# Changelog\n\n- Example release notes / 示例更新说明。"
 SUMMARY = "v99.0.0: Example release notes / 示例更新说明。"

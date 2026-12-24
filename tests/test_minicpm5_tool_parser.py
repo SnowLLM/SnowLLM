@@ -3,6 +3,8 @@ import unittest
 
 from snowllm.serve.tool_parser import StreamingToolParser, ToolCall
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class MiniCPM5ToolParserTests(unittest.TestCase):
     def parse(self, chunks):

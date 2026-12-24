@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import contextlib
 import io
 import json
 import tempfile
@@ -9,6 +10,8 @@ from unittest.mock import patch
 
 
 from snowllm.benchmark import context as bench, file_edit
+
+TEST_TAGS = ('cpu', 'unit')
 
 
 class ConcurrentInitializationTests(unittest.TestCase):
@@ -52,9 +55,11 @@ class Tokenizer:
 class InputLengthTests(unittest.TestCase):
     def setUp(self):
         self.tokenizer = Tokenizer()
-        self.enterContext(patch.object(bench, '_corpus_cache', {}))
-        self.enterContext(patch.object(bench, '_tokenizer', return_value=self.tokenizer))
-        self.enterContext(patch.object(bench, '_corpus', return_value=(
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(bench, '_corpus_cache', {}))
+        stack.enter_context(patch.object(bench, '_tokenizer', return_value=self.tokenizer))
+        stack.enter_context(patch.object(bench, '_corpus', return_value=(
             'The padding corpus contains different passages. ' * 4000,
             ['First passage.', 'Another passage with a different length.'])))
 

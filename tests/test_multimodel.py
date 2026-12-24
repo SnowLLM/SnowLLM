@@ -15,6 +15,10 @@ from snowllm.serve.registry import ModelBackend, ModelRegistry
 from snowllm.serve.routing import ModelRouting
 from snowllm.serve.state import serving
 
+from _test_tags import tags
+
+TEST_TAGS = ('cpu', 'unit')
+
 
 @dataclass
 class Stats:
@@ -588,6 +592,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({r.id: r.status for r in self.registry.records.values()},
                          {'base': 'ready', 'helper': 'ready', 'other': 'failed'})
 
+    @tags('hip_shim')
     async def test_advertised_alias_routes_past_a_failed_load_record(self):
         from fastapi import FastAPI
         from unittest.mock import patch

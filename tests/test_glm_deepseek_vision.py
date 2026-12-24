@@ -7,6 +7,8 @@ import torch
 from snowllm.models.deepseek_v4.vision import DeepSeekV41Vision
 from snowllm.models.glm5_next.vision import Glm5NextVision
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class VisionBudgetTest(unittest.TestCase):
     def test_workspace_reserves_reader_and_keeps_output_views_live(self):

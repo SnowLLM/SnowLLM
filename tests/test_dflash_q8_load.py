@@ -10,8 +10,13 @@ import torch
 from snowllm.checkpoint.gguf.dflash import DictDraftSource, OnLoadQ8DraftSource, prepare_draft_source
 from snowllm.models.geometry import DFlashGeometry
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit')
+
 
 class DFlashQ8LoadTests(unittest.TestCase):
+    @tags('hip_shim')
     def test_flash_next_default_and_bf16_override(self):
         source = DictDraftSource({})
         dspark = DFlashGeometry(
@@ -30,6 +35,7 @@ class DFlashQ8LoadTests(unittest.TestCase):
             for geo in (dspark, dflash2):
                 self.assertIs(prepare_draft_source(source, geo), source)
 
+    @tags('hip_shim')
     def test_load_plan_reserves_gguf_reader_only_while_loading(self):
         from snowllm.checkpoint.gguf.dflash import GGUFDraftSource
         from snowllm.engine import plan_draft

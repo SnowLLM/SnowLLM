@@ -13,6 +13,8 @@ from snowllm.models.projection import pack_kquant
 from snowllm.ops.attention_full import paged_ring_window
 from snowllm.ops.gemma4_attention import attention, layout, make_plan, supports_verify
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 @unittest.skipUnless(hasattr(lib, "snowllm_gemma4_attention_layout"), "requires Gemma 4 kernels")
 class Gemma4AttentionTest(unittest.TestCase):

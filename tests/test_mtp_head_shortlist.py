@@ -9,6 +9,8 @@ from snowllm import ops
 from snowllm._capi import SnowLLMError, lib
 from snowllm.ops.moe import KQuantExpertWeight
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class DraftHeadTests(unittest.TestCase):
     def test_proxy_uses_requested_vocabulary(self):

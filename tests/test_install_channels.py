@@ -11,6 +11,8 @@ import threading
 import unittest
 import zipfile
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = (ROOT / "install.sh").read_text()

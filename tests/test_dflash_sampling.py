@@ -11,6 +11,8 @@ from snowllm.engine.sampler import Sampler
 from snowllm.engine.request import Request, SamplingParams
 from snowllm.models.geometry import DFlashGeometry
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def geometry():
     for i in range(_capi.draft_count()):

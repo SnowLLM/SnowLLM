@@ -13,6 +13,8 @@ import _harness
 from anthropic import AsyncAnthropic, BadRequestError, InternalServerError  # noqa: E402
 from anthropic.types import Message  # noqa: E402
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 # The SDK switched transports in 1.x; test against the installed version.
 try:
     from anthropic._base_client import httpx2 as httpx

@@ -5,6 +5,8 @@ import torch
 from snowllm import _capi, ops
 from snowllm.checkpoint.gguf.dequant import dequantize
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def quantized_weight(fmt, rows):
     name, block, size = {6: ('Q6_K', 256, 210), 21: ('IQ3_S', 256, 110), 23: ('IQ4_XS', 256, 136),

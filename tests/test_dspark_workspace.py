@@ -15,6 +15,8 @@ from snowllm.models.projection import pack_bf16
 from snowllm.engine import DraftPlan, Engine
 from snowllm.engine.resources import ResourceSet
 
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
 
 class DSparkWorkspaceTests(unittest.TestCase):
     def test_driver_warmup_and_automatic_placement_precede_weight_address_capture(self):

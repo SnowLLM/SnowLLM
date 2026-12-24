@@ -9,6 +9,8 @@ from snowllm import cli
 from snowllm.engine import SamplingParams
 from test_lfm2_dspark_reference import cache_rows
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'numerical', 'slow')
+
 
 @torch.no_grad()
 def main():

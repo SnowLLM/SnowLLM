@@ -6,6 +6,8 @@ import torch
 from snowllm import ops
 from snowllm.ops import image
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class SharedModelOpsTests(unittest.TestCase):
     def test_index_copy_replay_keeps_unselected_embeddings(self):

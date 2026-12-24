@@ -13,6 +13,8 @@ from snowllm.memory_report import MemoryReport
 from snowllm.models import placement
 from snowllm.ops._common import DryLoad, _host_buffer_size
 
+TEST_TAGS = ('hip_shim', 'unit', 'planner')
+
 
 class DryLoadTests(unittest.TestCase):
     def test_disk_load_trace_excludes_cache_host_and_aliases(self):

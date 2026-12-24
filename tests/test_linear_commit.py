@@ -6,6 +6,8 @@ import torch
 
 from snowllm import _capi, ops
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def i32(values):
     return torch.tensor(values, dtype=torch.int32, device="cuda")

@@ -12,6 +12,8 @@ from snowllm.engine.request import Request, SamplingParams
 from snowllm.serve import api, generation as gen, state
 from snowllm.serve.state import Alias
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class CompletionStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_cancellation_is_reported_by_all_generation_routes(self):

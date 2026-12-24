@@ -13,6 +13,8 @@ from snowllm.daemon.api import create_app, create_inference_app
 from snowllm.daemon.manager import DaemonManager
 from snowllm.metrics import prometheus
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class ManagementTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

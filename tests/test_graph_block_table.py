@@ -9,6 +9,8 @@ from snowllm.engine.block_manager import TableMirror
 from snowllm.engine.graphs import GraphBlockTable, GraphInputs
 from snowllm.engine.host_io import HostArena, SchedulerInputs
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class GraphBlockTableTests(unittest.TestCase):
     def test_shared_rows_and_alternate_inputs(self):

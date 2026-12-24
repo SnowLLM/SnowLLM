@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from snowllm.checkpoint.gguf import GGUF
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class VQLayoutTests(unittest.TestCase):
     def test_cached_validation_across_shards(self):

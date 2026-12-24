@@ -8,6 +8,8 @@ import torch
 from snowllm.engine.qwen_runner import QwenRunner
 from snowllm.engine.qwen4exp_runner import Qwen4ExpRunner
 
+TEST_TAGS = ('hip_shim', 'unit', 'planner')
+
 
 class AttentionCapacityTests(unittest.TestCase):
     def test_work_uses_active_requests_with_capacity_sized_buffers(self):

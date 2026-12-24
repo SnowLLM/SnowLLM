@@ -9,6 +9,8 @@ import httpx
 
 import _harness
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 CKPT = _harness.checkpoint()
 
 from openai import AsyncOpenAI  # noqa: E402

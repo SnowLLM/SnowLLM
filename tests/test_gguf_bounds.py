@@ -8,6 +8,8 @@ from unittest.mock import patch
 from snowllm.checkpoint import gguf
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 def string(value):
     return pack('<Q', len(value)) + value

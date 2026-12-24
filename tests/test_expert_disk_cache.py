@@ -13,6 +13,8 @@ from snowllm.checkpoint import _cache_io
 from snowllm.checkpoint.expert_cache import ExpertDiskCache, IQDiskCache
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 def publish_in_process(roots, expert):
     cache = ExpertDiskCache(roots)

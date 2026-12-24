@@ -7,6 +7,8 @@ import _harness
 from test_dflash_sampling import geometry
 from snowllm import ops
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def main():
     torch.set_num_threads(4)

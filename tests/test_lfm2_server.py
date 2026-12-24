@@ -17,6 +17,8 @@ from snowllm.engine import SamplingParams
 from snowllm.serve.api import app
 from snowllm.serve.state import install, serving
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 WEATHER = {"name": "get_weather", "description": "Look up current weather in a city.",
            "parameters": {"type": "object", "required": ["city"],

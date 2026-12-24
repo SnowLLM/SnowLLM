@@ -14,6 +14,8 @@ import numpy as np
 from snowllm.models.qwen4exp import ple_io
 from snowllm.models.qwen4exp.ple import PleTable
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class PleRowIOTests(unittest.TestCase):
     def test_dense_iq4_gather_uses_the_same_bf16_values_from_host_and_device_rows(self):

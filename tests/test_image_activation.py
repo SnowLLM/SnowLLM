@@ -5,6 +5,8 @@ import torch
 
 from snowllm.ops.image import activation
 
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
 
 class ImageActivationTests(unittest.TestCase):
     def test_strided_channel_parameters(self):

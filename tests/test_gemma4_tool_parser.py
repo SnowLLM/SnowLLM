@@ -6,6 +6,10 @@ import unittest
 
 from snowllm.serve.tool_parser import GEMMA_CLOSE, GEMMA_OPEN, StreamingToolParser, ToolCall, parse_tool_calls
 
+from _test_tags import tags
+
+TEST_TAGS = ('cpu', 'unit')
+
 
 class Gemma4ToolParserTests(unittest.TestCase):
     def test_literals_parallel_calls_and_stream_boundaries(self):
@@ -45,6 +49,7 @@ class Gemma4ToolParserTests(unittest.TestCase):
         self.assertEqual(parser.push(GEMMA_OPEN + "call:y{}" + GEMMA_CLOSE), ("", [ToolCall("y", {})]))
         self.assertEqual(parse_tool_calls("answer <|tool_c", {}), ("answer <|tool_c", []))
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_GEMMA4_GGUF"), "requires the Gemma 4 GGUF tokenizer")
     def test_gguf_template_chat_and_responses_roundtrip(self):
         from snowllm.checkpoint.gguf import GGUF

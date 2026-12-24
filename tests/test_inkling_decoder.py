@@ -10,6 +10,10 @@ from snowllm.checkpoint.gguf.dequant import dequantize
 from snowllm.checkpoint.tokenizer import load_tokenizer
 from snowllm.models.inkling2 import InklingTextModel
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class InklingDecoderTest(unittest.TestCase):
     def test_qkv_input_norm_strides(self):
@@ -41,6 +45,7 @@ class InklingDecoderTest(unittest.TestCase):
                 expected = dense(inputs[sources[j]], *weights[j], False)
                 torch.testing.assert_close(result, expected.float() if j == 5 else expected, atol=0, rtol=0)
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF"), "set SNOWLLM_INKLING_GGUF to the Inkling GGUF")
     def test_packed_q8_matches_expanded_weights(self):
         from snowllm.checkpoint.gguf.source import GGUFReader
@@ -99,6 +104,7 @@ class InklingDecoderTest(unittest.TestCase):
         expected = torch.nn.functional.rms_norm(x, (2304,), weight, 1e-5).bfloat16()
         torch.testing.assert_close(normalize_rows(x, 1e-5, weight), expected, atol=0, rtol=0)
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF"), "set SNOWLLM_INKLING_GGUF to the Inkling GGUF")
     def test_chunked_prefill_and_greedy_decode(self):
         path = Path(os.environ["SNOWLLM_INKLING_GGUF"])

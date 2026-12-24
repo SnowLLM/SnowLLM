@@ -8,6 +8,8 @@ from snowllm import capacity
 from snowllm.capacity import MemoryBudget, largest_fitting, memory_bytes
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('cpu', 'unit', 'planner')
+
 
 class CapacityTests(unittest.TestCase):
     def test_host_budgets_are_independent_of_gpu_util(self):

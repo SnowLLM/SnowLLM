@@ -18,6 +18,8 @@ from snowllm.checkpoint.reader import FileReader, RowTable
 from snowllm.errors import SnowLLMError
 from snowllm.models.deepseek_v4.engram import EngramWorkspace, Table, Tables
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class EngramIOTests(unittest.TestCase):
     def setUp(self):

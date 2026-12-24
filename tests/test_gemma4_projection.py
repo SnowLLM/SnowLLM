@@ -18,6 +18,8 @@ from snowllm.ops.inkling import packed_logits
 from snowllm.ops.moe import topk_scaled
 from test_qwen4exp_fused_gguf import checkpoint
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class Gemma4RouterWeightTest(unittest.TestCase):
     def setUp(self):

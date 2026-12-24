@@ -11,6 +11,8 @@ from snowllm.models.gemma4.vision import Gemma4Vision, image_lookahead
 from snowllm.serve.responses import _input_to_messages
 from snowllm.serve.generation import _split_images
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class Gemma4VisionTest(unittest.TestCase):
     def test_responses_keeps_image_order_delimiters_and_embedding_rows(self):

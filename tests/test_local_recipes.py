@@ -16,6 +16,8 @@ from snowllm.daemon.manager import DaemonManager
 from snowllm.errors import SnowLLMError
 from snowllm.hub import creator_cli, local_recipes, recipes
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class LocalRecipeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -27,9 +29,11 @@ class LocalRecipeTests(unittest.IsolatedAsyncioTestCase):
         self.model.mkdir()
         self.file = self.model / 'model.gguf'
         self.file.touch()
-        self.enterContext(patch.dict(os.environ, SNOWLLM_CONFIG=str(self.config),
-                                     SNOWLLM_MODELS=str(self.root), SNOWLLM_MODEL_DIRS='',
-                                     SNOWLLM_RECIPES_URL=str(self.root / 'offline')))
+        env = patch.dict(os.environ, SNOWLLM_CONFIG=str(self.config),
+                         SNOWLLM_MODELS=str(self.root), SNOWLLM_MODEL_DIRS='',
+                         SNOWLLM_RECIPES_URL=str(self.root / 'offline'))
+        env.start()
+        self.addCleanup(env.stop)
         self.store = local_recipes.Store()
 
     def run_cli(self, *args):

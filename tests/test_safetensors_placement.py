@@ -18,6 +18,8 @@ from snowllm.checkpoint import loader
 from snowllm.checkpoint.reader import Reader
 from snowllm.models import placement
 
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
 
 class Observe(TorchDispatchMode):
     def __init__(self):

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def main():
     import torch

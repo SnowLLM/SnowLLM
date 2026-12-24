@@ -7,6 +7,8 @@ import _harness
 from snowllm import cli
 from snowllm.engine import SamplingParams
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 def main():
     root = _harness.checkpoint("LFM2.5-8B-A1B-Q4_K_M", env="SNOWLLM_LFM_DIR")

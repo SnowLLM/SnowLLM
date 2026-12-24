@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 import unittest
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('public_bundle', ROOT / 'scripts/check-public-bundle.py')

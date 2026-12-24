@@ -11,6 +11,8 @@ from snowllm import ops
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 def main():
     root = pathlib.Path(os.environ.get("SNOWLLM_GLM_DIR", pathlib.Path.home()/"models/UD-IQ2_XXS"))

@@ -14,8 +14,13 @@ from snowllm.engine.request import Request, SamplingParams
 from snowllm.engine.sampler import Sampler
 from snowllm.engine.spec_decode import DFlashDecoder, SpecDecoder, spec_capture_shapes
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit')
+
 
 class SpecTerminalTests(unittest.TestCase):
+    @tags('hip_shim')
     def test_batched_spec_graph_depth(self):
         from snowllm.engine.gemma4_spec import Gemma4SpecDecoder
         from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder
@@ -46,6 +51,7 @@ class SpecTerminalTests(unittest.TestCase):
                              [depth + 1, depth + 1 if depth <= 7 else 1])
             self.assertEqual(decoder.verify_rows(2), depth + 1)
 
+    @tags('hip_shim')
     def test_draft_capture_depth_counts_only_proposed_tokens(self):
         decoder = object.__new__(DFlashDecoder)
         decoder.runner = SimpleNamespace(max_num_seqs=2)
@@ -64,6 +70,7 @@ class SpecTerminalTests(unittest.TestCase):
             self.assertEqual((2, False, depth) in shapes, depth == 7)
             self.assertIn((2, False, depth), decoder._draft_shapes())
 
+    @tags('hip_shim')
     def test_qwen_state_only_mtp_skips_vocab_projection(self):
         from snowllm.engine.qwen_runner import QwenRunner
 
@@ -86,6 +93,7 @@ class SpecTerminalTests(unittest.TestCase):
                     runner.model.lm_head.assert_not_called()
                     self.assertIsNone(logits)
 
+    @tags('hip_shim')
     def test_sampled_qwen_draft_uses_full_head_even_with_q2(self):
         from snowllm.engine.qwen_runner import QwenRunner
 

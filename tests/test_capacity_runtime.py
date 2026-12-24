@@ -13,6 +13,8 @@ from snowllm.checkpoint import loader
 from snowllm.models import placement
 from snowllm.memory_report import MemoryReport
 
+TEST_TAGS = ('hip_shim', 'unit', 'planner')
+
 
 def main():
     ck = _harness.Checks()

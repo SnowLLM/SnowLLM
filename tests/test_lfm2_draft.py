@@ -10,6 +10,8 @@ from snowllm.errors import SnowLLMError
 from snowllm.models.geometry import DFlashGeometry
 from snowllm.models.qwen3_5.dflash_draft import NeoXSource
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class LfmDraftTests(unittest.TestCase):
     def geometry(self, **overrides):

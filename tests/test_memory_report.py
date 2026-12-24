@@ -6,6 +6,8 @@ import unittest
 from snowllm import memory_report
 from snowllm.capacity import memory_shortage
 
+TEST_TAGS = ('cpu', 'unit', 'planner')
+
 
 class MemoryReportTests(unittest.TestCase):
     def test_success_failure_and_early_failure_print_with_planner_prefix(self):

@@ -10,6 +10,8 @@ import _harness
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 def main():
     path = os.environ.get('SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF')

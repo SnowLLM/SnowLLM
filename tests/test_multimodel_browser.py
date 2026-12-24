@@ -7,6 +7,8 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 from snowllm.daemon.manager import DaemonManager
 
+TEST_TAGS = ('cpu', 'e2e', 'slow', 'browser')
+
 
 async def main():
     import os

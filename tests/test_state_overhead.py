@@ -12,6 +12,8 @@ from snowllm.models.glm5_next.layers import LinearAttention, SparseAttention
 from snowllm.models.qwen3_5.layers import GatedDeltaNet
 from snowllm.models.deepseek_v4.pools import CarryGroup
 
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
 
 class StateOverheadTests(unittest.TestCase):
     def test_qwen_trunk_uses_only_request_slots_and_draft_keeps_its_sink(self):

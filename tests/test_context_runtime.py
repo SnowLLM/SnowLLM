@@ -15,6 +15,8 @@ from snowllm.engine.dsv4_runner import Dsv4Runner
 from snowllm.engine.resources import ResourceSet
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('gpu', 'unit', 'planner')
+
 
 class TinyRunner(QwenRunner):
     def _configure(self):

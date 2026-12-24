@@ -19,6 +19,8 @@ from snowllm.ngram import banned_ngram_tokens
 from snowllm.serve.state import _REQUEST_STATE
 from snowllm.serve.routing import ModelRouting
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class MinerURecipeTests(unittest.TestCase):
     def test_preimported_table_factories_are_patched_and_restored(self):

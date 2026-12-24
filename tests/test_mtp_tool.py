@@ -4,6 +4,10 @@ import os
 from pathlib import Path
 import unittest
 
+from _test_tags import tags
+
+TEST_TAGS = ('cpu', 'unit')
+
 path = Path(__file__).resolve().parents[1] / 'src/snowllm/engine/mtp_tool.py'
 spec = importlib.util.spec_from_file_location('mtp_tool', path)
 module = importlib.util.module_from_spec(spec)
@@ -179,6 +183,7 @@ class ToolDraftTests(unittest.TestCase):
         self.assertIsNone(MtpToolFormat.from_tools(self.tok,[bad]))
 
 
+@tags('checkpoint')
 @unittest.skipUnless(os.environ.get('SNOWLLM_TOOL_TEST_MODEL'), 'set SNOWLLM_TOOL_TEST_MODEL to a local Qwen tokenizer')
 class RealTokenizerTest(unittest.TestCase):
     def test_rendered_calls_and_merged_boundaries(self):

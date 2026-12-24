@@ -9,6 +9,8 @@ from snowllm import ops
 from snowllm.engine.forward_context import ForwardContext, Qwen4ExpContext
 from snowllm.models.qwen4exp.qwen4exp import Qwen4ExpModel
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 class TapContext(Qwen4ExpContext):
     def open(self):

@@ -5,6 +5,8 @@ import torch
 
 from snowllm.ops.inkling import attention
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def reference(q, k, v, bias, sinks, sequences, positions, table, window):
     _, heads, dim = q.shape

@@ -3,6 +3,8 @@ import re
 import subprocess
 import unittest
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TARGETS = {"gfx1103": "110003", "gfx1150": "110500", "gfx1151": "110501",

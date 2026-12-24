@@ -22,6 +22,9 @@ from snowllm.daemon.logging import PollingAccessFilter
 from snowllm.updates import Release
 
 # Real CPU child: proves readiness checks and process teardown without a GPU.
+
+TEST_TAGS = ('cpu', 'unit')
+
 WORKER = '''
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import sys

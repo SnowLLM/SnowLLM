@@ -10,6 +10,8 @@ from snowllm.checkpoint.tokenizer.deepseek_v41 import DeepSeekV41Tokenizer
 from snowllm.serve.thinking import thinking_capabilities
 from snowllm.serve.tool_parser import parse_tool_calls, StreamingToolParser
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 class V41ProcessingTests(unittest.TestCase):
     def tokenizer(self):

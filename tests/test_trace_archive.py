@@ -8,6 +8,8 @@ from unittest.mock import Mock, patch
 
 from snowllm.trace_archive import archive_trace, export_profile
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class TraceArchiveTests(unittest.TestCase):
     def test_export_produces_one_json_member_and_no_loose_json(self):

@@ -10,6 +10,10 @@ from snowllm.checkpoint.gguf.inkling2 import config
 from snowllm.checkpoint.gguf.source import GGUFReader
 from snowllm.models.inkling2.experts import InklingMoE
 
+from _test_tags import tags
+
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def dense_expert(projection, expert, gguf, name):
     if projection.meta is not None:
@@ -219,10 +223,12 @@ class InklingExpertsTest(unittest.TestCase):
         self.assertTrue(torch.equal(combine(gu, weights, True),
                                     (gu.float() * weights[..., None]).sum(1).bfloat16()))
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF"), "set SNOWLLM_INKLING_GGUF to the model file")
     def test_grouped_prefill(self):
         self.check_grouped_projections((769, 2049), prefill=True)
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF"), "set SNOWLLM_INKLING_GGUF to the model file")
     def test_grouped_verification(self):
         self.check_grouped_projections((1, 2, 3, 4, 5, 8), prefill=False)
@@ -251,6 +257,7 @@ class InklingExpertsTest(unittest.TestCase):
                         actual = proj(x, ids, prefill, plan)
                         self.assertTrue(torch.equal(actual, expected))
 
+    @tags('checkpoint')
     @unittest.skipUnless(os.getenv("SNOWLLM_INKLING_GGUF"), "set SNOWLLM_INKLING_GGUF to the model file")
     def test_real_experts(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())

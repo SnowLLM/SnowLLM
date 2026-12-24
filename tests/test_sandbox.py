@@ -18,6 +18,8 @@ import unittest
 import venv
 import zipfile
 
+TEST_TAGS = ('cpu', 'e2e', 'slow', 'sandbox')
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = """
 import ctypes, getpass, http.server, json, os, socket, ssl, sys, threading

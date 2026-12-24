@@ -6,6 +6,8 @@ from pathlib import Path
 
 import httpx
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 async def main():
     from snowllm.cli import build

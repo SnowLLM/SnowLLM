@@ -11,6 +11,8 @@ import _harness
 from snowllm import cli
 from snowllm.engine import SamplingParams
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
+
 
 def main():
     if len(sys.argv) == 1:

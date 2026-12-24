@@ -13,6 +13,8 @@ from snowllm.serve.protocol import ChatRequest, MessagesRequest, ResponsesReques
 from snowllm.serve.state import Alias
 from snowllm.serve.thinking import thinking_capabilities
 
+TEST_TAGS = ('hip_shim', 'unit')
+
 
 DISABLED = [
     {"enable_thinking": False}, {"thinking": False}, {"thinking": {"type": "disabled"}},

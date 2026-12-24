@@ -10,6 +10,8 @@ from snowllm.engine.sampler import Sampler
 from snowllm.engine.request import SamplingParams
 from snowllm.errors import SnowLLMError
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class RuntimeBufferTests(unittest.TestCase):
     def select_geometry(self, geometry):

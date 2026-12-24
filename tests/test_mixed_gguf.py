@@ -11,6 +11,8 @@ from snowllm import _capi, ops
 from snowllm.checkpoint.gguf.dequant import dequantize
 from snowllm.models.qwen4exp.layers import Dense, HcUp, KQuantDense
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 FORMATS = ((21, 'IQ3_S', 256, 110), (50, 'Q5_0', 32, 22), (51, 'Q5_1', 32, 24),
            (20, 'IQ4_NL', 32, 18), (23, 'IQ4_XS', 256, 136), (8, 'Q8_0', 32, 34))

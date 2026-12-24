@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
+TEST_TAGS = ('gpu', 'unit', 'checkpoint', 'numerical')
+
 
 def main():
     import torch

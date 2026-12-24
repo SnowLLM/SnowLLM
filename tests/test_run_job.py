@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+TEST_TAGS = ('cpu', 'unit', 'slow')
+
 ROOT = Path(__file__).resolve().parents[1]
 JOB = ROOT / 'scripts/run-job.py'
 WORKER = '''import json, os, pathlib, signal, subprocess, sys, time

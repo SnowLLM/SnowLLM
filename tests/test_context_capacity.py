@@ -5,6 +5,10 @@ from types import SimpleNamespace
 from snowllm.context import ContextCapacity
 from snowllm.errors import SnowLLMError
 
+from _test_tags import tags
+
+TEST_TAGS = ('cpu', 'unit', 'planner')
+
 
 class ContextCapacityTests(unittest.TestCase):
     def test_two_million_tokens_are_shared_with_one_million_per_request(self):
@@ -51,6 +55,7 @@ class ContextCapacityTests(unittest.TestCase):
         model.multimodal_type = 'minicpmv4_7'
         self.assertEqual(ContextCapacity.for_model(model, 131072).per_request, 65536)
 
+    @tags('hip_shim')
     def test_engine_rejects_empty_prompts_and_nonpositive_generation_budgets_before_queueing(self):
         from collections import deque
         from snowllm.engine import Engine, SamplingParams
@@ -66,6 +71,7 @@ class ContextCapacityTests(unittest.TestCase):
                     engine.add(prompt, SamplingParams(max_new_tokens=limit), queue=queue)
         self.assertEqual(list(engine.waiting), [valid])
 
+    @tags('hip_shim')
     def test_unsupported_rope_factor_is_rejected_before_other_requests_are_scheduled(self):
         from collections import deque
         from snowllm.engine import Engine, SamplingParams

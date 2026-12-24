@@ -3,6 +3,7 @@
 #
 # Usage: scripts/run-tests.sh [pattern...]   (default: all of them)
 #
+# Use --tag, --exclude, --list or --untagged for tag-based selection (see --help).
 # A pattern is any substring of a test's name: `run-tests.sh glm5_next cache_storage`.
 #
 # Tests listed in a suite below share ONE process and ONE checkpoint load; SNOWLLM_TIMEOUT then
@@ -17,6 +18,12 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python}"
+
+for arg in "$@"; do
+    case "$arg" in
+        --*|-h) exec "$PYTHON" "$ROOT/tests/_test_tags.py" "$@" ;;
+    esac
+done
 
 suite_of() {
     case "$1" in

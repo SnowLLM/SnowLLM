@@ -16,6 +16,8 @@ from snowllm.models.deepseek_v4.compression import Compression
 from snowllm.models.deepseek_v4.engram import Tables
 from snowllm.models.deepseek_v4.pools import create_cache
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class DeepSeek41CacheTests(unittest.TestCase):
     def test_compression_inputs_follow_chunk_and_verify_shapes(self):

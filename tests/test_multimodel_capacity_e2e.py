@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import httpx
 
+TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'planner', 'slow')
+
 
 async def main():
     import torch

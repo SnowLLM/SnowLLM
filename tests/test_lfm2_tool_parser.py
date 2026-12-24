@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 from snowllm.serve.tool_parser import ToolCall, parse_tool_calls, StreamingToolParser
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 OPEN, CLOSE = "<|tool_call_start|>", "<|tool_call_end|>"
 

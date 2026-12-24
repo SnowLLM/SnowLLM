@@ -10,6 +10,8 @@ from snowllm.engine.request import Request, SamplingParams
 from snowllm.engine.spec_decode import DFlashDecoder
 from snowllm.models.deepseek_v4 import deepseek4_weights
 
+TEST_TAGS = ('gpu', 'unit')
+
 
 class DeepSeekRuntimeTests(unittest.TestCase):
     @classmethod

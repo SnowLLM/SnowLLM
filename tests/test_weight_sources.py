@@ -9,6 +9,8 @@ from snowllm.errors import SnowLLMError
 from snowllm.hub import recipes
 from snowllm.hub.weight_sources import inspect_hub, inspect_local
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class WeightSourceTests(unittest.TestCase):
     def inspect(self, files, config=None, index=None):

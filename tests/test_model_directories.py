@@ -19,6 +19,8 @@ from snowllm.daemon.api import create_app
 from snowllm.daemon.manager import DaemonManager
 from snowllm.daemon.worker import LoadModel, model_sources
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 def example_recipe():
     return recipes.Recipe(dict(id='example', dir='Example', model='Example', precision='BF16',

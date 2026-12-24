@@ -7,6 +7,8 @@ import torch
 
 from snowllm import _capi, ops
 
+TEST_TAGS = ('gpu', 'unit', 'numerical')
+
 
 def quantized(fmt, n, k):
     block, size = {8: (32, 34), 23: (256, 136), 50: (32, 22)}[fmt]

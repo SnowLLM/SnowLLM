@@ -2,12 +2,115 @@
 
 The retained suite covers CLI and packaging, API protocols, memory budgets,
 resource lifetimes, speculative scheduling, model loading and Engram I/O.
-`test_benchmark_page.py` remains the
-website CI check; the two `.mjs` files run with `node --test`.
+`test_benchmark_page.py` remains the website CI check. Run the `.mjs` files
+separately with `node --test`.
 
 Run Python scripts through `scripts/run-tests.sh`. On the shared GPU machine,
 wrap that runner with `"$HOME/withgpu/withgpu"` and select the matching native
 library using `SNOWLLM_LIB`.
+
+### Select Python tests by tag
+
+```sh
+scripts/run-tests.sh --untagged
+scripts/run-tests.sh --list --tag planner
+scripts/run-tests.sh --tag cpu --exclude checkpoint --exclude sandbox --exclude browser
+scripts/run-tests.sh --tag hip_shim
+scripts/run-tests.sh --tag hip_shim --tag e2e test_issue17
+"$HOME/withgpu/withgpu" scripts/run-tests.sh --tag gpu --exclude checkpoint
+```
+
+Each `--tag` is required. Each `--exclude` removes matching cases. Optional
+name substrings match any of the supplied strings. With no flags, the shell
+runner retains its original filename and suite behavior. On Windows use
+`python tests/_test_tags.py --tag sandbox` for the sandbox job.
+
+| Tag | Meaning |
+| --- | --- |
+| `cpu` | Runs without ROCm. Check additional requirements below. |
+| `hip_shim` | Linux CPU with ROCm PyTorch and the isolated HIP shim. |
+| `gpu` | Run on a real GPU with the native library. |
+| `unit`, `e2e` | Unit or end-to-end test. |
+| `planner` | Planning, capacity or workspace regression. Can span all three environments. |
+| `checkpoint`, `browser`, `sandbox` | Requires a local model, browser setup or the sandbox job, respectively. |
+| `numerical`, `slow` | Numerical comparisons or long-running cases. |
+
+CI checks the inventory before installing test dependencies. It runs the CPU
+selection above, the full shim group and a separate sandbox job. Use
+`--tag planner --exclude gpu` with the shim dependencies for CPU and simulated
+planning tests. Use `--list` to preview the selection without importing tests.
+
+Add a literal `TEST_TAGS` tuple to each `tests/test_*.py` file. Give every case
+one environment and one test kind. A standalone script counts as one case.
+For unittest files, decorate classes or methods to override the environment
+or kind. Other labels accumulate. Keep imports usable in every selected
+environment. For example, defer GPU-only imports to the GPU method.
+
+```python
+import unittest
+from _test_tags import tags
+
+TEST_TAGS = ('cpu', 'unit', 'planner')
+
+class PlanTests(unittest.TestCase):
+    @tags('hip_shim')
+    def test_native_plan(self):
+        ...
+```
+
+`--untagged` fails on missing, conflicting or unknown tags. A query with no
+matches also fails. POSIX tagged runs apply `SNOWLLM_TIMEOUT` per module and
+once for the selected shim group.
+
+### CPU checks with the HIP shim
+
+Run `python tests/hip_shim/run.py` on Linux x86-64 with bubblewrap, unprivileged
+user namespaces, g++, binutils and the packages from the `hip-shim` job in
+[`checks.yml`](../.github/workflows/checks.yml). Use the shared machine's
+`withgpu` wrapper there too. The runner builds a temporary HIP library and
+mounts it inside a private namespace with GPU devices hidden. ROCm PyTorch
+provides the device tensor backend. No GPU or model checkpoint is required.
+
+The suite uses the kernel wheel's host dispatch and planning functions. The
+shim reports gfx1151, 20 WGPs and 2 MiB L2. Device allocations reserve
+inaccessible virtual addresses. Unsupported HIP calls abort the process.
+
+- `suite.py` uses a 64 MiB device budget and checks each expected kernel
+  submission. Its synthetic runner exercises batching, chunking and retirement.
+- `model_requests.py` runs in a separate process with 96 GiB of virtual device
+  memory and a reported host total of 32 GiB. It expands the checked-in
+  `recipes-v3` presets, creates local installation receipts and starts the
+  production CLI, tokenizer, loader, planner, model runners and async engine.
+  The GGUF files have full tensor shapes and quantization, a synthetic BPE
+  vocabulary and sparse payloads. The tests skip weight I/O and device math.
+  They inject greedy tokens and verification results at the HIP boundary.
+
+The model cases cover Qwen3.8 Flash Next IQ4 and Q3 with a separate MTP head,
+Qwen3.8 27B with integrated MTP, and Qwen4 35B A3B with and without MTP.
+The NVFP4 case applies the CLI options from [issue #17](https://github.com/SnowLLM/SnowLLM/issues/17)
+and checks both 7216-row MTP projections against the 8192-row plan.
+Each preset serves an in-process HTTP completion and a longer streaming
+completion with prefix reuse. Qwen4 also serves a chat request. Vision
+weights and processors load at startup. Requests contain text only.
+
+Model mode accepts launches from SnowLLM and ROCm PyTorch, runs callbacks
+synchronously and tracks graph capture and replay calls. GPU tests remain
+necessary for numerical output, stream ordering, graph execution, memory
+usage and performance. Ignore loader throughput and memory logs from the shim.
+
+Run individual cases with
+`python tests/hip_shim/run.py __main__.ControlFlow.test_chunked_request` or
+`python tests/hip_shim/run.py --models ModelRequests.test_issue17`.
+Use `--models` alone for all recipe cases.
+
+To refresh a layout, run
+`PYTHONPATH=src python tests/hip_shim/checkpoint.py FIRST_SHARD.gguf`
+and save the JSON to the corresponding variant file in this directory.
+Use the separate Flash Next MTP file for `flash-mtp.json` and the Qwen4
+BF16 projector for `mmproj.json`. The other projectors share its layout
+with the output width set to the target model's hidden size.
+
+### GPU and checkpoint tests
 
 `test_engine_e2e.py`, `test_glm5_next_e2e.py` and `test_deepseek41_cache_e2e.py` require their local checkpoints.
 The V4.1 cache test covers ordinary decoding, native DSpark and adaptive DSpark; `SNOWLLM_TEST_DSV41`

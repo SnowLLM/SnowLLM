@@ -11,6 +11,8 @@ from snowllm import _platform, metrics
 from snowllm.daemon import windows_metrics as win
 from snowllm.daemon.host_metrics import ResourceHistory
 
+TEST_TAGS = ('cpu', 'unit')
+
 
 class SensorFailures(TestCase):
     def test_invalid_linux_sensor_preserves_device(self):
