@@ -316,7 +316,8 @@ class Qwen4ExpDecoderLayer(DecoderLayerBase):
         if activation is None:
             activation = ops.HcActivation(a.new(M, hc.hidden), ctx.path)
         # After attention reads its input, the post-attention mixer reuses the same storage for MoE.
-        mixed = activation.storage[:M]
+        mixed = (self.mlp.hc_input(activation, M) if selected is None and ctx.batch.is_prefill
+                 else activation.storage[:M])
         if lowrank is None:
             lowrank = a.new(M*max(hc.down.n,self.mlp_hc.down.n))
         lo = lowrank[:M*hc.down.n].view(M,hc.down.n)

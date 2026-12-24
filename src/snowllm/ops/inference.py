@@ -5,6 +5,7 @@ import ctypes
 import torch
 from .._capi import check, lib, SnowLLMError
 from ._common import _chk, _p, _stream
+from .hyper import HcActivation
 
 
 class _Weight(ctypes.Structure):
@@ -57,9 +58,24 @@ def inference_moe_workspace_bytes(rows: int) -> int:
         lambda width:lib.snowllm_inference_moe_workspace_bytes(width,0))
 
 
+def hc_moe_input(activation, rows, gate, down, shared_gate, shared_down, gate_scale, down_scale):
+    storage = activation.storage[:rows]
+    if not (hasattr(lib, 'snowllm_hc_moe_activation_plan') and hasattr(lib, 'snowllm_inference_hc_moe')):
+        return storage
+    weights = _weights((gate, gate_scale), (down, down_scale), (shared_gate, None), (shared_down, None))
+    path = lib.snowllm_hc_moe_activation_plan(weights, rows, activation.projection_path)
+    return HcActivation(storage, path)
+
+
 @operator
 def inference_moe(x,router,gate,down,shared_gate,shared_down,out,scratch,gate_scale=None,
                   down_scale=None,*,token_ids=None,tid2eid=None):
+    activation = x if isinstance(x, HcActivation) else None
+    if activation is not None:
+        if tid2eid is not None or token_ids is not None:
+            raise SnowLLMError('HC MoE does not support hashed routing')
+        x = activation.storage
+        _chk(x, 'prepared MoE input', torch.bfloat16, *out.shape)
     _io(x,out)
     if tid2eid is not None:
         _chk(token_ids,'token IDs',torch.int64,x.shape[0])
@@ -72,6 +88,11 @@ def inference_moe(x,router,gate,down,shared_gate,shared_down,out,scratch,gate_sc
     capacity=0 if scratch is None else scratch.nbytes
     if capacity<need:
         raise SnowLLMError(f'MoE needs {need} scratch bytes')
+    if activation is not None:
+        check(lib.snowllm_inference_hc_moe(weights, _p(x), _p(router), _p(out), _p(scratch),
+                                           capacity, x.shape[0], activation.projection_path, _stream()),
+              'inference_hc_moe')
+        return
     check(lib.snowllm_inference_moe(weights,_p(x),_p(router),_p(token_ids),_p(tid2eid),
         _p(out),_p(scratch),capacity,x.shape[0],0,_stream()),'inference_moe')
 

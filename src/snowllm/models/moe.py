@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from torch import nn
 
-from ..ops.inference import inference_moe, inference_moe_norm, inference_moe_workspace_bytes
+from ..ops.inference import hc_moe_input, inference_moe, inference_moe_norm, inference_moe_workspace_bytes
 
 
 class ResidentMoE:
@@ -39,6 +39,12 @@ class StandardMoE(nn.Module):
     @property
     def down(self):
         return self.backend.down
+
+    def hc_input(self, activation, rows):
+        if self.cache is not None:
+            return activation.storage[:rows]
+        return hc_moe_input(activation, rows, self.gate_up, self.down, self.shared_gate_up,
+                            self.shared_down, self.backend.gate_scale, self.backend.down_scale)
 
     def bind_disk(self, layer):
         from ..ops.disk_moe import bind_standard

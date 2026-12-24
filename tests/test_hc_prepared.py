@@ -17,6 +17,32 @@ def quantized(fmt, n, k):
     return raw.flatten()
 
 
+class HcMoeInputTests(unittest.TestCase):
+    def test_moe_consumes_the_native_plan_in_place(self):
+        from snowllm.models.moe import StandardMoE
+        from snowllm.ops import inference
+
+        storage = torch.empty((32, 64), device='cuda', dtype=torch.bfloat16)
+        activation = ops.HcActivation(storage, 17)
+        moe = StandardMoE(storage, storage, storage, None, None)
+        out = torch.empty_like(storage[:13])
+        with patch.object(inference, 'lib') as native:
+            native.snowllm_hc_moe_activation_plan.return_value = 29
+            native.snowllm_inference_hc_moe.return_value = 0
+            with patch.object(inference, 'inference_moe_workspace_bytes', return_value=0):
+                x = moe.hc_input(activation, 13)
+                moe.backend.forward(x, storage, None, None, out, None)
+            self.assertEqual(native.snowllm_hc_moe_activation_plan.call_args.args[1:], (13, 17))
+            args = native.snowllm_inference_hc_moe.call_args.args
+            self.assertEqual(args[1], storage.data_ptr())
+            self.assertEqual(args[6:8], (13, 29))
+            native.snowllm_inference_moe.assert_not_called()
+        with patch.object(inference, 'lib', object()):
+            x = moe.hc_input(activation, 13)
+            self.assertEqual(x.shape, out.shape)
+            self.assertEqual(x.data_ptr(), storage.data_ptr())
+
+
 class HcPreparedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
