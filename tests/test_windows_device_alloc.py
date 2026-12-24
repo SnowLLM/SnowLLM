@@ -56,6 +56,32 @@ class GuardTests(unittest.TestCase):
             device_alloc.configure(capacity.MemoryBudget())
         self.assertIsNone(device_alloc.graph_pool())
 
+    def test_mapped_workspace_rolls_back_on_failure_and_reserves_once_on_retry(self):
+        from snowllm import _capi
+        adapter = SimpleNamespace(pointer=1, uma=True, dedicated=8 << 30, shared=4 << 30,
+                                  desc=SimpleNamespace(luid=bytes(8)))
+        lib = Mock()
+        lib.snowllm_device_workspace_bytes.return_value = 12345
+        lib.snowllm_prepare_device_workspace.side_effect = [0, 1]
+        lib.snowllm_take_memory_failure.return_value = 0
+        with patch.multiple(_platform, WINDOWS=True, _windows_adapter=lambda _: adapter,
+                            _com=lambda *_: None, _segment_query=lambda: None), \
+             patch.object(torch.version, 'hip', 'test'), patch.object(torch.cuda, 'current_device', return_value=0), \
+             patch.object(_capi, 'lib', lib), patch.object(device_alloc, '_guard', None), \
+             patch.object(capacity, 'reserve_host') as reserve, patch.object(capacity, 'release_host') as release:
+            limits = capacity.MemoryBudget()
+            with self.assertRaisesRegex(SnowLLMError, 'device workspace'):
+                device_alloc.configure(limits, host=True)
+            self.assertIsNone(device_alloc._guard)
+            reserve.assert_called_once_with(12345, mapped=True)
+            release.assert_called_once_with(12345, mapped=True)
+            reserve.reset_mock()
+            device_alloc.configure(limits, host=True)
+            device_alloc.configure(limits, host=True)
+            reserve.assert_called_once_with(12345, mapped=True)
+            release.assert_called_once_with(12345, mapped=True)
+            self.assertEqual(lib.snowllm_prepare_device_workspace.call_count, 2)
+
     def test_only_whole_idle_segments_of_reclaimable_pools(self):
         def segment(pool_id, active, device=0):
             return dict(device=device, segment_pool_id=(0, pool_id), total_size=64, active_size=active)

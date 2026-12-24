@@ -315,6 +315,8 @@ class WorkspaceBoundTests(unittest.TestCase):
             ('inkling', 'expert_linear', 'inkling_bf16_plan_ints'),
             ('inkling', 'kquant_expert_linear', 'inkling_bf16_plan_ints'),
             ('gemm', 'ple_prepared_bytes', 'ple_prepared_bytes'),
+            # Windows reserves a fixed workspace once per worker, independent of batch shape.
+            ('device_alloc', 'configure', 'device_workspace_bytes'),
             # Host readv storage is a fixed-size Range array indexed by the read count.
             ('reader', 'readv_host', 'file_reader_readv_workspace_bytes'),
             ('reader', 'row_workspace_bytes', 'file_reader_readv_workspace_bytes'),
