@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.13.dev1 — 2026-12-24
+
+- Fix a Qwen4 MTP failure when a shorter prompt needs more workspace than the configured prefill chunk. The planner now accounts for intermediate input lengths across models. [#17](https://github.com/SnowLLM/SnowLLM/issues/17)
+  修复 Qwen4 启用 MTP 后，较短输入所需临时显存超过预填充分块预算时请求失败的问题。各模型的显存规划现在会考虑中间长度的需求。
+- Fix the normalization order in MinerU Qwen2-VL and keep noncontiguous image inputs available throughout convolution.
+  修复 MinerU Qwen2-VL 的归一化顺序，并确保非连续图像输入的副本在卷积完成前保持有效。
+- Detect incompatible PyTorch GPU builds before model loading. Keep download progress and completion status up to date in the Web UI.
+  加载模型前检查 PyTorch 是否支持当前 GPU 架构。修复 Web UI 下载进度和完成状态可能停止更新的问题。
+
 ## 0.4.12 — 2026-12-23
 
 - Qwen3.8 Flash Next now supports experimental INT8 and NVFP4 KV caches. Qwen4-35B-A3B gains INT8 alongside NVFP4. Both models default to BF16. Keep BF16 when accuracy is the priority. [#14](https://github.com/SnowLLM/SnowLLM/issues/14)
