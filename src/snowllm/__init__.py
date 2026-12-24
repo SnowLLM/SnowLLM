@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+import os
 from pathlib import Path
+import sys
 
 
 # Editable installs and source checkouts use the same module names as the merged wheel.
@@ -16,6 +18,10 @@ _include_common(__path__)
 from ._version import __version__
 from .errors import SnowLLMError
 from ._rocm import configure_kpack_search as _configure_kpack_search
+
+if sys.platform == "win32":
+    # Set this before the first HIP query, which may precede _capi (ROCm/rocm-systems#12571).
+    os.environ.setdefault("PAL_DISABLE_SDMA", "1")
 
 _configure_kpack_search()
 

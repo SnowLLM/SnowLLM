@@ -12,12 +12,6 @@ from ._platform import HIP_RUNTIME_GLOBS, WINDOWS, WINDOWS_PAGEFILE_HINT, hip_ru
 from ._rocm import profiler_requested
 from .errors import SnowLLMError
 
-if sys.platform == "win32":
-    # PAL can race SDMA copies with preceding kernels, including PyTorch kernels.
-    # https://github.com/ROCm/rocm-systems/issues/12571
-    # https://github.com/ROCm/rocm-systems/pull/12952
-    os.environ.setdefault("PAL_DISABLE_SDMA", "1")
-
 _PROFILER_ENV = ("SNOWLLM_TRACE", "SNOWLLM_TORCH_PROFILER_DIR", "HSA_TOOLS_LIB", "ROCP_TOOL_LIBRARIES",
                  "ROCPROFILER_REGISTER_LIBRARY", "ROCPROF_KERNEL_TRACE")
 # ROCr can spin at idle after rocprofiler registers its queue signals.
