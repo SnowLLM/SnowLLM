@@ -130,6 +130,21 @@ During model loading, SnowLLM calculates requirements from the model, context le
 
 </details>
 
+### Windows GPU memory checks
+
+On Windows, SnowLLM sets `GPU_RESOURCE_CACHE_SIZE=0` before HIP starts, unless the variable is already set. PyTorch continues to cache tensors. Disabling the second cache in PAL lets Windows reclaim more of the memory that PyTorch releases. Start a fresh process after changing this setting.
+
+With a compatible SnowLLM-Kernels DLL, the worker checks each new PyTorch device segment and native pinned allocation. The log identifies the request size and the limit that blocked it.
+
+| Reported limit | What to do |
+| --- | --- |
+| GPU segment budget | Automatic placement can move eligible weights to host memory or disk within your limits. For a fixed layout, reduce the workload or adjust the layout. |
+| DXGI budget or WDDM residency | Close other GPU applications. On integrated GPUs, moving weights to host memory can still consume the same Windows budget. |
+| WDDM shared residency or available RAM | Reduce pinned buffers or host offload. Increasing `--max-host-mem` alone cannot increase the amount Windows can map. |
+| Windows commit | Check [the page file](./windows-pagefile) and other applications' memory use. |
+
+These checks use current Windows counters. The available space can change before a GPU command runs. If the worker reports HIP 719 or `unspecified launch failure`, restart the affected worker and check the first error in its log. A launch failure alone does not identify which allocation failed.
+
 ### Host allocation mode
 
 If the BIOS reserves only a small amount of GPU memory for an integrated GPU, such as 1–2 GB, use `--host-alloc`. SnowLLM allocates in host memory where possible; computation still runs on the integrated GPU. `--max-host-mem` controls the memory ceiling.

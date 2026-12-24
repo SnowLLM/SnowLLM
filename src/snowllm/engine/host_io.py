@@ -11,6 +11,7 @@ import torch
 
 from .._capi import SnowLLMError
 from .._hip_memory import device_pointer
+from .._platform import pinned_tensor_bytes
 
 
 class _DLTensorPrefix(ctypes.Structure):
@@ -48,14 +49,14 @@ def pinned_tensor(shape, dtype):
     if (dry := ops.drying()) is not None:
         return dry.meta(shape, dtype, host=True, host_padding=False)
     from ..capacity import reserve_host, release_host
-    nbytes = math.prod(shape)*torch.empty((),dtype=dtype).element_size()
-    reserve_host(nbytes)
+    nbytes = pinned_tensor_bytes(math.prod(shape) * dtype.itemsize)
+    reserve_host(nbytes, mapped=True)
     try:
         tensor = torch.empty(shape,dtype=dtype,pin_memory=True)
     except BaseException:
-        release_host(nbytes)
+        release_host(nbytes, mapped=True)
         raise
-    weakref.finalize(tensor.untyped_storage(),release_host,nbytes)
+    weakref.finalize(tensor.untyped_storage(), release_host, nbytes, mapped=True)
     return tensor
 
 

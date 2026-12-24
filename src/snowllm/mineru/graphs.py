@@ -4,7 +4,7 @@ import gc
 
 import torch
 
-from .. import ops
+from .. import device_alloc, ops
 from .._platform import device_memory_snapshot, release_device_cache
 from ..engine.graphs import CapturedGraph, GraphInputs, GraphBudget, capture_graph
 
@@ -97,15 +97,18 @@ class GraphCache:
             del arena, static, static_out
             return self.fallback(key, values, out)
         graph = torch.cuda.CUDAGraph()
-        pool = self.pools.setdefault(function, torch.cuda.graph_pool_handle())
+        if function not in self.pools:
+            self.pools[function] = device_alloc.graph_pool() or torch.cuda.graph_pool_handle()
+        pool = self.pools[function]
         try:
-            with capture_graph(graph, pool=pool, preserve_cache=True):
+            with capture_graph(graph, pool=getattr(pool, "id", pool), preserve_cache=True):
                 function(*static, static_out, arena=arena, admit=False)
             fits = device_memory_snapshot().in_use <= self.limit()
-        except torch.OutOfMemoryError:
+        except (torch.OutOfMemoryError, device_alloc.SegmentError) as exc:
+            device_alloc.check_optional_failure(exc)
             fits = False
         if not fits:
-            del graph, arena, static, static_out
+            del graph, arena, static, static_out, pool
             self.release_pool(function)
             return self.fallback(key, values, out)
         self.budget.charge()
@@ -146,6 +149,7 @@ class GraphCache:
     def release_pool(self, function):
         if not any(key[0] == function for key in self.cases):
             self.pools.pop(function, None)
+            device_alloc.release_graph_pools()
 
     def admit(self, required):
         if required <= device_memory_snapshot().allowance(self.limit()):
@@ -171,6 +175,7 @@ class GraphCache:
         self.cases.clear()
         self.unsupported.clear()
         self.pools.clear()
+        device_alloc.release_graph_pools()
         self.eager_shapes.clear()
         for model in self.eager_models:
             arena = getattr(model, '_eager_arena', None)

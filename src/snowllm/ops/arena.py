@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 
 import torch
 
+from .. import device_alloc
 from .._capi import SnowLLMError
 from ._common import dry_alloc
 from .trace import Planner, PlanMismatch, dummy_run, own, pack, tracing
@@ -198,10 +199,10 @@ class Arena:
             from ..host_alloc import enabled
             self.shared_workspace.allocation = 'host' if enabled() else self.shared_workspace.target.upper()
             self.shared_workspace.bind(self, self.required_bytes,
-                lambda size: torch.empty(size, dtype=torch.uint8, device='cuda'))
+                lambda size: device_alloc.allocate(torch.empty, size, dtype=torch.uint8, device='cuda'))
             return self.required_bytes
         if self.buf is None:
-            self.buf = torch.empty(max(self.high, planned), dtype=torch.uint8, device="cuda")
+            self.buf = device_alloc.allocate(torch.empty, max(self.high, planned), dtype=torch.uint8, device="cuda")
         return self.buf.numel()
 
     def release(self) -> None:
@@ -233,7 +234,7 @@ class CapacityArena(Arena):
         if n > self.scratch_bytes:
             if self._admit is not None:
                 self._admit(n)
-            self.scratch = torch.empty(n, dtype=torch.uint8, device='cuda')
+            self.scratch = device_alloc.allocate(torch.empty, n, dtype=torch.uint8, device='cuda')
             self.scratch_bytes = n
         return self.scratch[:n]
 
@@ -317,10 +318,10 @@ class CapacityArena(Arena):
         if admit is not None and (grow or scratch):
             admit((required if grow else 0) + (self.workspace_required if scratch else 0))
         if grow:
-            self.buf = torch.empty(required, dtype=torch.uint8, device='cuda')
+            self.buf = device_alloc.allocate(torch.empty, required, dtype=torch.uint8, device='cuda')
             self.required_bytes = required
         if scratch:
-            self.scratch = torch.empty(self.workspace_required, dtype=torch.uint8, device='cuda')
+            self.scratch = device_alloc.allocate(torch.empty, self.workspace_required, dtype=torch.uint8, device='cuda')
             self.scratch_bytes = self.workspace_required
         self._admit = admit
         self.planner.plans = {key: plan}

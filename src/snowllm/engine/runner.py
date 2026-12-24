@@ -14,7 +14,7 @@ import torch
 from ..errors import CapacityError
 from ..defaults import DEFAULT_GPU_UTIL, DEFAULT_MAX_NUM_SEQS, MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK
 
-from .. import ops, term
+from .. import device_alloc, ops, term
 from .._capi import SnowLLMError
 from .._platform import gpu_mem_info, prepare_gpu_commit, release_device_cache, retain_device_cache
 from ..ops._common import dry_alloc
@@ -152,7 +152,7 @@ class BaseRunner:
             self.shared_workspace = current_workspace()
         self.model.runtime_resources = self.resources
         self.resources.add(lambda slabs: self,
-            [(self, ('graphs', 'last_hidden', 'inputs', 'prefill_inputs', 'history_inputs', '_pool'))],
+            [(self, ('graphs', 'last_hidden', 'inputs', 'prefill_inputs', 'history_inputs', '_pool', '_graph_allocator_pool'))],
             dispose=lambda r: r.arena.release() if r.arena is not None else None).allocate()
         self.slabs = self.model.kv_slabs = self.resources
         self._allow = self._allowance()
@@ -565,7 +565,8 @@ class GraphRunner(BaseRunner):
         self.budget = GraphBudget()
         self.last_hidden = None
         self._pool = None
-        self._host_graph_pool = None
+        self._graph_allocator_pool = None
+        device_alloc.release_graph_pools()
         self._said_miss = False
 
     # Arena tracing relies on view ownership, which inference_mode disables.
@@ -668,8 +669,11 @@ class GraphRunner(BaseRunner):
                 break
             each = max(0, self.budget._in_use() - was)
             self.graphs.clear()
+            self.last_hidden = None
             self._pool = None
+            self._graph_allocator_pool = None
             gc.collect()
+            device_alloc.release_graph_pools()
         print(f"{term.stamp(time.strftime('%H:%M:%S'))}   a decode graph costs "
               f"{each >> 20} MiB, {len(shapes)} of them to capture", flush=True)
         self._init_graphs()
@@ -697,7 +701,8 @@ class GraphRunner(BaseRunner):
                     self.graphs[case.key] = CapturedGraph(
                         graph, case.inputs, out, None if case.draft else self.last_hidden)
                     captured = True
-        except torch.OutOfMemoryError:
+        except (torch.OutOfMemoryError, device_alloc.SegmentError) as exc:
+            device_alloc.check_optional_failure(exc)
             self.budget.full = True
             release_device_cache()
         finally:
@@ -721,7 +726,8 @@ class GraphRunner(BaseRunner):
                 return graph, out
             print(f'{term.stamp()} discarding {label}: measured usage exceeds graph budget', flush=True)
             del graph, out
-        except torch.OutOfMemoryError:
+        except (torch.OutOfMemoryError, device_alloc.SegmentError) as exc:
+            device_alloc.check_optional_failure(exc)
             self.budget.full = True
         self.last_hidden = previous_hidden
         release_device_cache()
@@ -734,8 +740,8 @@ class GraphRunner(BaseRunner):
     def _graph_pool(self) -> object:
         if self._pool is None:
             from ..host_alloc import graph_pool
-            self._host_graph_pool = graph_pool()
-            self._pool = (self._host_graph_pool.id if self._host_graph_pool is not None
+            self._graph_allocator_pool = graph_pool() or device_alloc.graph_pool()
+            self._pool = (self._graph_allocator_pool.id if self._graph_allocator_pool is not None
                           else torch.cuda.graph_pool_handle())
         return self._pool
 

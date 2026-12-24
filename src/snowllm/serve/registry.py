@@ -10,7 +10,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from collections.abc import Callable
 
-from ..errors import NPU_UNAVAILABLE
+from ..errors import NPU_UNAVAILABLE, is_fatal_gpu_error
 from ..execution import ExecutionScheduler
 from ..loading import LoadBatch, match_model_name, model_name_key
 from ..targets import TARGETS, Target, normalize_target, resolve_target
@@ -544,12 +544,16 @@ class ModelRegistry:
 
             free, total = device_mem_info()
             self.runtime_overhead = max(0, total - free - torch.cuda.memory_reserved())
+        from ..ops._common import capture_host_mappings, release_unused_host_mappings
         previous_budget = capacity.budget
         rng = torch.random.get_rng_state()
         gpu_rng = torch.cuda.get_rng_state()
         state = None
+        fatal = False
         try:
-            state = cli.build_prepared(args, path, recipe, scheduler=self.scheduler)
+            with capture_host_mappings() as mappings:
+                state = cli.build_prepared(args, path, recipe, scheduler=self.scheduler)
+            state.engine._host_mappings = mappings
             state.engine.process_config = config
             budget = state.engine.engine.runner.budget
             state.engine.memory.update(
@@ -557,29 +561,37 @@ class ModelRegistry:
             )
             return state
         except BaseException as exc:
-            if state is not None:
-                self._dispose(state)
             # Exception frame locals must not retain a failed builder's weights.
             error, seen = exc, set()
             while error is not None and id(error) not in seen:
                 seen.add(id(error))
+                fatal = fatal or is_fatal_gpu_error(str(error))
                 traceback.clear_frames(error.__traceback__)
                 error = error.__cause__ or error.__context__
+            if state is not None and not fatal:
+                self._dispose(state)
             raise
         finally:
             torch.random.set_rng_state(rng)
-            torch.cuda.set_rng_state(gpu_rng)
-            if self.process_config is not None:
-                capacity.configure(previous_budget)
-            gc.collect()
-            release_device_cache()
+            if not fatal:
+                torch.cuda.set_rng_state(gpu_rng)
+                if self.process_config is not None:
+                    capacity.configure(previous_budget)
+                gc.collect()
+                release_unused_host_mappings(mappings)
+                if state is None:
+                    from .. import device_alloc
+                    device_alloc.trim()
+                else:
+                    release_device_cache()
 
     @staticmethod
     def _dispose(state):
         import torch
-        from .._platform import release_device_cache
+        from .. import device_alloc
 
         engine = state.engine.engine
+        mappings = getattr(state.engine, '_host_mappings', None)
         torch.cuda.current_stream().synchronize()
         if getattr(state.engine, 'mineru', None) is not None:
             state.engine.mineru.close()
@@ -593,7 +605,10 @@ class ModelRegistry:
         for name in ('model', 'processor', 'tokenizer'):
             object.__setattr__(state, name, None)
         gc.collect()
-        release_device_cache()
+        if mappings:
+            from ..ops._common import release_unused_host_mappings
+            release_unused_host_mappings(mappings)
+        device_alloc.trim()
 
     async def _release(self, record):
         state = record.state

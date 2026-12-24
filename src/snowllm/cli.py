@@ -95,49 +95,54 @@ def _log_mtp_tip(engine) -> None:
 
 def _start_with_placement_retry(load, start, kv):
     import gc
-    from ._platform import release_device_cache
-    from .errors import CapacityError
-    from .ops._common import capture_host_mappings, release_unused_host_mappings
-
-    from .models.placement import host_budget
     import torch
 
-    if not kv.get('memory_auto') or not (kv.get('host_offload_allowed') or kv.get('max_disk_bytes')):
-        model = load()
-        return model, start(model)
+    from . import device_alloc
+    from .errors import CapacityError, is_fatal_gpu_error
+    from .models.placement import LoadPlacement
+    from .ops._common import capture_host_mappings, release_unused_host_mappings
+
+    automatic = (kv.get('memory_auto') and not kv.get('fixed_weight_map')
+                 and (kv.get('host_offload_allowed') or kv.get('max_disk_bytes')))
     while True:
-        with capture_host_mappings() as mappings:
-            model = load()
+        device_alloc.clear_rejection()
+        model = None
+        attempt = LoadPlacement()
+        with capture_host_mappings(reuse=True) as mappings:
+            if automatic:
+                kv['_load_placement'] = attempt
             try:
+                model = load()
                 return model, start(model)
             except (CapacityError, torch.OutOfMemoryError) as exc:
-                required = (exc.gpu_shortfall if isinstance(exc, CapacityError)
-                            else getattr(exc, 'requested_device_bytes', 0))
-                if required <= 0:
+                if is_fatal_gpu_error(str(exc)):
                     raise
-                store = getattr(model, 'moe_offload_plan', None)
-                saved = store.disk_saved_bytes if store else 0
-                host = 0
-                # Automatic disk placement has already exhausted the initial host plan.
-                if not saved and kv.get('host_offload_allowed') and getattr(model, '_automatic_placement', False):
-                    host = min(model.device_map.host_bytes + required, host_budget(model))
-                if host > max(kv.get('minimum_host_savings', 0), getattr(model, '_initial_host_bytes', 0)):
-                    kv['minimum_host_savings'] = host
-                    _log(f'replanning initial host placement for {host} bytes after GPU allocation pressure')
-                else:
-                    target = saved + required
-                    if (not getattr(model, 'config', {}).get('num_experts_per_tok')
-                            or target > (kv.get('max_disk_bytes') or 0)
-                            or target <= kv.get('minimum_disk_savings', 0)):
-                        raise
-                    kv['minimum_disk_savings'] = target
-                    _log(f'replanning disk offload for at least {target} bytes of savings')
+                rejection = device_alloc.take_rejection() if isinstance(exc, torch.OutOfMemoryError) else None
+                error = rejection or exc
+                required = 0
+                if isinstance(error, CapacityError):
+                    required = error.gpu_shortfall
+                elif not device_alloc.routing():
+                    required = getattr(exc, 'requested_device_bytes', 0)
+                retry = automatic and required > 0 and attempt.next_target(model, kv, required)
+                if not retry:
+                    if rejection is not None:
+                        raise rejection from exc
+                    raise
+                tier, target = retry
+                kv[f'minimum_{tier}_savings'] = target
+                _log(f'replanning {tier} placement for {target} bytes after GPU allocation pressure')
+                del error, rejection
+            finally:
+                if automatic:
+                    del kv['_load_placement']
+        store = getattr(model, 'moe_offload_plan', None)
         if store is not None:
             store.close()
         del model, store
         gc.collect()
         release_unused_host_mappings(mappings)
-        release_device_cache()
+        device_alloc.trim()
 
 
 @startup_report
@@ -183,10 +188,12 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
         moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode)
     memory_auto = (not host_alloc and device_map in ('', 'auto') and host_offload is None
                    and offload_ratio is None and not moe_cache_experts)
-    from . import host_alloc as allocation
+    from . import device_alloc, host_alloc as allocation
+    device_alloc.check_mode(host_alloc)
     configure(limits)
     if host_alloc:
         allocation.enable()
+    device_alloc.configure(limits, host=host_alloc)
     from .engine.async_engine import AsyncEngine
     from .engine import Engine
     from .engine.dspark_decode import DEFAULT_DSPARK_P_MIN
@@ -254,7 +261,6 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                            mtp_head_shortlist_quant=mtp_head_shortlist_quant)
 
     def start(model):
-        nonlocal num_spec
         dt = time.time() - t0
         gib = read_bytes() / (1 << 30)
         _log(f"loaded in {dt:.1f}s"
@@ -283,21 +289,21 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                 _log('MoE prepacked cache: ' + ', '.join(map(str, disk_cache.directories)) +
                      '; records are built on first use and striped across directories')
 
+        effective_num_spec = num_spec
         if dflash:
             if num_spec:
                 _log(f"--num-spec {num_spec} ignored: --dflash proposes a whole block "
                      f"in one forward instead of a chain of {num_spec}")
-            num_spec = 0
+            effective_num_spec = 0
         elif num_spec and model.mtp is None:
             _log(f"--num-spec {num_spec} ignored: {root.name} carries no MTP head "
                  f"(scripts/make-mtp-gguf.py builds one for a GGUF), decoding plainly")
-            num_spec = 0
-            kv['num_spec'] = 0
+            effective_num_spec = 0
 
         t1 = time.time()
         engine = Engine(model, num_kv_blocks=num_kv_blocks, max_num_seqs=max_num_seqs,
                 max_model_len=max_model_len, stop_token_ids=eos, seed=seed,
-                enforce_eager=enforce_eager, num_spec=num_spec, kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
+                enforce_eager=enforce_eager, num_spec=effective_num_spec, kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
                 mtp_window=mtp_window, mtp_sinks=mtp_sinks, mtp_adaptive=mtp_adaptive,
                 mtp_prompt_lookup=mtp_prompt_lookup, mtp_tool_draft=mtp_tool_draft,
                 dflash_path=dflash, dflash_block=dflash_block,
@@ -328,7 +334,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
             raise memory_shortage(total-free-limits.gpu_limit(total))
         return engine, free, total, t1
 
-    model, (engine, free, total, t1) = _start_with_placement_retry(load, start, kv)
+    model, (engine, free, total, t1) = device_alloc.run(_start_with_placement_retry, load, start, kv)
     store = getattr(model, 'moe_offload_plan', None)
     report = memory_report()
     if report is not None and report.values:
@@ -781,7 +787,9 @@ def build_prepared(a, model, recipe, scheduler=None):
                               max_gpu_mem_gib=a.max_gpu_mem_gib)
     try:
         if recipe and getattr(recipe, 'runtime', 'llm') == 'mineru':
-            mineru = MinerURuntime(model, limits, enforce_eager=a.enforce_eager)
+            from . import device_alloc
+            device_alloc.configure(limits)
+            mineru = device_alloc.run(MinerURuntime, model, limits, enforce_eager=a.enforce_eager)
         state = _build_prepared(a, model, recipe, scheduler)
         if mineru is not None:
             mineru.bind(state)

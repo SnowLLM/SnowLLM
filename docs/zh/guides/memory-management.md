@@ -45,6 +45,21 @@ snowllm MODEL --max-gpu-mem 20GB --max-host-mem 32GB
 - **预算不足**：有可用显存时提高 `--max-gpu-mem`。主机上限限制权重卸载时，才提高 `--max-host-mem`。
 - **原生 Windows 分配失败**：检查 [UMA 和分页文件](./windows-pagefile)。
 
+### Windows GPU 内存检查
+
+在 Windows 上，如果用户未设置 `GPU_RESOURCE_CACHE_SIZE`，SnowLLM 会在 HIP 启动前将它设为 `0`。PyTorch 仍会复用缓存。关闭 PAL 的第二层缓存后，Windows 可以回收更多 PyTorch 已释放的内存。修改环境变量后请重启进程。
+
+使用支持内存检查的 SnowLLM-Kernels DLL 时，工作进程会检查 PyTorch 新申请的设备内存段和原生锁页内存，日志会给出申请大小和触发的限制。
+
+| 日志中的限制 | 建议 |
+| --- | --- |
+| GPU segment budget | 自动放置可在用户给定的主机或磁盘预算内迁移权重。使用固定布局时，请减小负载或调整布局。 |
+| DXGI budget 或 WDDM residency | 关闭其他占用 GPU 的应用。在核显上，把权重移到主机内存后仍可能占用同一份 Windows 预算。 |
+| WDDM shared residency 或 available RAM | 减少锁页缓冲或主机卸载量。单独提高 `--max-host-mem` 无法增加 Windows 可映射的空间。 |
+| Windows commit | 检查[分页文件](./windows-pagefile)和其他程序的内存占用。 |
+
+检查使用 Windows 当前的统计值，提交 GPU 命令前可用空间仍可能变化。如果出现 HIP 719 或 `unspecified launch failure`，请重启受影响的工作进程，并检查日志中最先出现的错误。仅凭启动失败无法判定是哪笔分配出了问题。
+
 ### 主机内存分配模式
 
 核显只预留少量显存时，可用 `--host-alloc` 从主机内存分配，计算仍由 GPU 执行。用 `--max-host-mem` 限制用量。

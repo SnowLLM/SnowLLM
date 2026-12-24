@@ -11,10 +11,10 @@ import os
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 
-from .. import _capi
-from .. import _hip_memory
+from .. import _capi, _hip_memory, device_alloc
 from .._capi import SnowLLMError, check, lib
-from .._platform import WINDOWS, WINDOWS_PAGEFILE_HINT, prepare_gpu_commit, prepare_host_commit
+from .._platform import (WINDOWS, WINDOWS_PAGEFILE_HINT, pinned_tensor_bytes,
+                         prepare_gpu_commit, prepare_host_commit)
 
 try:
     import torch
@@ -171,7 +171,10 @@ _mapping_attempt = contextvars.ContextVar('mapping_attempt', default=None)
 
 
 @contextlib.contextmanager
-def capture_host_mappings():
+def capture_host_mappings(*, reuse=False):
+    if reuse and (parent := _mapping_attempt.get()) is not None:
+        yield parent
+        return
     owned = []
     token = _mapping_attempt.set(owned)
     try:
@@ -182,13 +185,19 @@ def capture_host_mappings():
 
 @contextlib.contextmanager
 def mapped_weights():
+    from ..errors import is_fatal_gpu_error
     parent = _mapping_attempt.get()
     with capture_host_mappings() as owned:
+        fatal = False
         try:
             with host_memory():
                 yield
+        except BaseException as exc:
+            fatal = is_fatal_gpu_error(str(exc))
+            raise
         finally:
-            release_unused_host_mappings(owned)
+            if not fatal:
+                release_unused_host_mappings(owned)
             if parent is not None:
                 parent.extend(owned)
 
@@ -247,6 +256,8 @@ class _THPBuffer:
 
 
 def _host_buffer_size(n: int) -> int:
+    if WINDOWS:
+        return -(-(n + HOST_ALIGN) // mmap.PAGESIZE) * mmap.PAGESIZE
     return ((n + HOST_HUGE_PAGE - 1) // HOST_HUGE_PAGE * HOST_HUGE_PAGE
             if os.environ.get('SNOWLLM_HOST_PAGES', 'default') == 'thp' and n >= HOST_HUGE_PAGE
             else n + HOST_ALIGN)
@@ -343,7 +354,7 @@ class DryLoad:
 
     def _account(self, tag: int, n: int, host: bool, sign: int) -> None:
         if host:
-            reserved = _host_buffer_size(n) if self._host_padding.get(tag, True) else n
+            reserved = _host_buffer_size(n) if self._host_padding.get(tag, True) else pinned_tensor_bytes(n)
             self._host += sign * n
             self._pinned_host += sign * reserved
             if tag in self._placements:
@@ -393,7 +404,7 @@ class DryLoad:
         if host and self.placement is not None:
             if tag not in self._placements:
                 self._mapped_host += (_host_buffer_size(storage.nbytes())
-                                     if self._host_padding[tag] else storage.nbytes())
+                                     if self._host_padding[tag] else pinned_tensor_bytes(storage.nbytes()))
             self._placements[tag] = self.placement
         return t
 
@@ -505,7 +516,7 @@ def _device_bytes(allocate: Callable, n: int) -> torch.Tensor:
     if torch.version.hip:
         prepare_gpu_commit(n)
     try:
-        return _observe(allocate(int(n), dtype=torch.uint8, device="cuda"))
+        return _observe(device_alloc.allocate(allocate, int(n), dtype=torch.uint8, device="cuda"))
     except torch.OutOfMemoryError as exc:
         if WINDOWS:
             error = torch.OutOfMemoryError(f"{exc}\n{WINDOWS_PAGEFILE_HINT}")

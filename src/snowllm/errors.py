@@ -13,6 +13,14 @@ class CapacityError(SnowLLMError):
         self.gpu_shortfall = gpu_shortfall
 
 
+def is_fatal_gpu_error(message):
+    text = message.casefold()
+    return any(part in text for part in (
+        'illegal memory', 'device-side assert', 'device lost', 'hiperrorillegaladdress',
+        'hiperrorassert', 'memory access fault', 'hiperrorlaunchfailure',
+        'unspecified launch failure', 'hip status 719', 'hip error 719', 'hip error: 719'))
+
+
 def is_capacity_error(message):
     text = message.casefold()
     return any(part in text for part in (

@@ -5,6 +5,8 @@ import contextlib
 import functools
 from concurrent.futures import ThreadPoolExecutor
 
+from . import device_alloc
+from .errors import is_fatal_gpu_error
 from .targets import normalize_target
 from .workspace import SharedWorkspace
 
@@ -72,20 +74,12 @@ class ExecutionScheduler:
                 if context is not None and hasattr(context, 'scope')
                 else contextlib.nullcontext()
             ):
+                if self.target == 'gpu':
+                    return device_alloc.run(function)
                 return function()
         except Exception as exc:
             message = f'{type(exc).__name__}: {exc}'
-            if any(
-                word in message.lower()
-                for word in (
-                    'illegal memory',
-                    'device-side assert',
-                    'device lost',
-                    'hiperrorillegaladdress',
-                    'hiperrorassert',
-                    'memory access fault',
-                )
-            ):
+            if is_fatal_gpu_error(message):
                 self.failed = message
             raise
 
