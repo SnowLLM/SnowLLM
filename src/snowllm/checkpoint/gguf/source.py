@@ -6,7 +6,7 @@ from collections.abc import Callable, KeysView
 
 import torch
 
-from ... import ops
+from ... import device_alloc, ops
 from ..._capi import SnowLLMError, check, lib
 from ..._platform import release_device_cache
 from ..reader import FileReader, TensorMapping, note_bytes
@@ -160,7 +160,7 @@ class GGUFReader(FileReader):
         if dry is not None and out is None:
             return dry.meta((t.nbytes,), torch.uint8)
         if out is None:
-            buf = torch.empty(t.nbytes, dtype=torch.uint8, device="cuda")
+            buf = device_alloc.allocate(torch.empty, t.nbytes, dtype=torch.uint8, device="cuda")
         elif out.numel() != t.nbytes or out.dtype is not torch.uint8:
             raise SnowLLMError(f"{name}: destination is {out.numel()} {out.dtype} bytes, "
                                f"want {t.nbytes} uint8")
@@ -183,7 +183,7 @@ class GGUFReader(FileReader):
 
     def reserve_transient(self, nbytes: int) -> None:
         self._slab = None if nbytes <= 0 else \
-            torch.empty(int(nbytes), dtype=torch.uint8, device="cuda")
+            device_alloc.allocate(torch.empty, int(nbytes), dtype=torch.uint8, device="cuda")
 
     def transient(self, *names: str) -> list[torch.Tensor]:
         if self._slab is None:

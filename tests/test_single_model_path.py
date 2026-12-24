@@ -162,6 +162,23 @@ class SingleModelPathTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await engine.close()
 
+    async def test_standalone_stops_after_launch_failure(self):
+        module = async_engine_class()
+        native = FakeEngine()
+        native.step = Mock(side_effect=RuntimeError("hip status 719: unspecified launch failure"))
+        engine = module.AsyncEngine(native)
+        try:
+            with patch.object(module.traceback, "print_exc", Mock()):
+                engine.start()
+                request = engine.submit([1], SimpleNamespace())
+                self.assertEqual([token async for token in engine.stream(request)], [])
+            self.assertEqual(request.finish_reason, "error")
+            with self.assertRaisesRegex(RuntimeError, "719"):
+                engine.submit([2], SimpleNamespace())
+            native.step.assert_called_once()
+        finally:
+            await engine.close()
+
     async def test_standalone_keeps_serving_after_a_failed_step(self):
         module = async_engine_class()
         native = FakeEngine()

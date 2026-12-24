@@ -5,6 +5,7 @@ from pathlib import Path
 import torch
 
 from .._capi import SnowLLMError, check, lib
+from .._platform import pinned_tensor_bytes
 from ..expert_lru import ExpertLRU, cache_config, offload_config
 from ..checkpoint.expert_cache import ExpertDiskCache, align
 from . import moe
@@ -212,16 +213,16 @@ class ExpertStore:
         self.io_destinations = (ctypes.c_void_p * count)()
         striped = self.disk_cache is not None and len(self.disk_cache.directories) > 1
         reader_config = (16, 512 << 10, 24) if striped else (8, 4 << 20, 12)
-        self.host_staging_bytes = (host_packed + (self.rows * self.all + self.experts + 1) * 4 +
-                                   reader_config[1] * reader_config[2])
+        nbytes = (pinned_tensor_bytes(host_packed) + pinned_tensor_bytes(self.rows * self.all * 4)
+                  + pinned_tensor_bytes((self.experts + 1) * 4))
+        self.host_staging_bytes = nbytes + reader_config[1] * reader_config[2]
         if drying() is None:
             import weakref
             from ..capacity import check_host, reserve_host, release_host
             from ._common import host_pinned_bytes
             check_host(self.host_staging_bytes, host_pinned_bytes())
-            nbytes = self.host_staging_bytes - reader_config[1] * reader_config[2]
-            reserve_host(nbytes)
-            self._host_reservation = weakref.finalize(self, release_host, nbytes)
+            reserve_host(nbytes, mapped=True)
+            self._host_reservation = weakref.finalize(self, release_host, nbytes, mapped=True)
         self.host_ids = torch.empty(self.rows, self.all, dtype=torch.int32,
                                     pin_memory=drying() is None)
         self.host_map = torch.empty(self.experts + 1, dtype=torch.int32,

@@ -3,6 +3,7 @@
 
 import ctypes
 import functools
+import mmap
 import os
 import pathlib
 import sys
@@ -67,8 +68,9 @@ def worker_startupinfo():
 def prepare_gpu_commit(nbytes: int) -> None:
     if not WINDOWS or nbytes <= 0:
         return
+    from . import device_alloc
     from .host_alloc import enabled
-    if enabled():
+    if enabled() or device_alloc.routing():
         return
     _prepare_commit(nbytes, 'GPU')
 
@@ -148,10 +150,11 @@ class _VideoMemoryInfo(ctypes.Structure):
 
 
 class _WindowsAdapter:
-    def __init__(self, pointer, dedicated, shared, uma):
-        self.pointer, self.dedicated, self.shared, self.uma = pointer, dedicated, shared, uma
+    def __init__(self, pointer, desc, uma):
+        self.pointer, self.desc, self.uma = pointer, desc, uma
+        self.dedicated, self.shared = int(desc.dedicated), int(desc.shared)
         budget, _ = self.memory_info()
-        self.mapping_limit = max(0, min(shared, budget - dedicated)) if uma else None
+        self.mapping_limit = max(0, min(self.shared, budget - self.dedicated)) if uma else None
         self._release = weakref.finalize(self, _com(pointer, 2, ctypes.c_ulong), pointer)
 
     def memory_info(self):
@@ -224,8 +227,7 @@ def _windows_adapter(device: int):
                                              ctypes.sizeof(architecture)))
             finally:
                 _com(native, 2, ctypes.c_ulong)(native)
-            return _WindowsAdapter(adapter, int(desc.dedicated), int(desc.shared),
-                                   bool(architecture.uma))
+            return _WindowsAdapter(adapter, desc, bool(architecture.uma))
         except BaseException:
             _com(adapter, 2, ctypes.c_ulong)(adapter)
             raise
@@ -244,7 +246,7 @@ def _mapped_host_bytes() -> int:
     capacity = sys.modules.get('snowllm.capacity')
     return (getattr(common, '_host_pinned', 0)
             + (allocation.allocated_bytes() if allocation is not None else 0)
-            + getattr(capacity, '_host_reserved', 0))
+            + getattr(capacity, '_host_reserved', 0) - getattr(capacity, '_host_pageable', 0))
 
 
 @dataclass(frozen=True)
@@ -285,14 +287,19 @@ def _windows_device_mem_info(device, reserved, reusable=0):
     return memory.legacy_info(budget.gpu_limit(memory.total))
 
 
-def _windows_host_mapping_limit(device):
+def _windows_host_mapping_limit(device, mapped=None):
     adapter = _windows_adapter(device)
     if not adapter.uma:
         return None
     budget, usage = adapter.memory_info()
     # Charge the changing OS budget against actual usage within the initial shared window.
-    device_used = max(0, usage - _mapped_host_bytes())
-    return max(0, min(adapter.mapping_limit, budget - device_used))
+    if mapped is None:
+        mapped = _mapped_host_bytes()
+    device_used = max(0, usage - mapped)
+    limit = max(0, min(adapter.mapping_limit, budget - device_used))
+    segments = windows_segment_room(device)
+    # Adapter-wide residency already includes this process's existing mappings.
+    return limit if segments is None else min(limit, mapped + segments[1])
 
 
 def host_mapping_room():
@@ -301,8 +308,16 @@ def host_mapping_room():
     import torch
     if not torch.version.hip:
         return None
-    limit = _windows_host_mapping_limit(torch.cuda.current_device())
-    return None if limit is None else max(0, limit - _mapped_host_bytes())
+    mapped = _mapped_host_bytes()
+    limit = _windows_host_mapping_limit(torch.cuda.current_device(), mapped)
+    return None if limit is None else max(0, limit - mapped)
+
+
+def pinned_tensor_bytes(nbytes):
+    if not WINDOWS or not nbytes:
+        return nbytes
+    # Torch's CachingHostAllocator requests a power of two on a cache miss.
+    return max(mmap.PAGESIZE, 1 << (int(nbytes) - 1).bit_length())
 
 
 def retain_device_cache():
@@ -326,16 +341,25 @@ def release_device_cache():
     torch.cuda.empty_cache()
 
 
+def _torch_memory(device):
+    import torch
+    from . import device_alloc, host_alloc
+    if host_alloc.enabled():
+        return 0, 0
+    reserved = torch.cuda.memory_reserved(device)
+    reusable = device_alloc.reclaimable(device)
+    if reusable is None:
+        reusable = max(0, reserved - torch.cuda.memory_allocated(device))
+    return reserved, reusable
+
+
 def device_memory_snapshot():
     import torch
-    from . import host_alloc
     if not WINDOWS or not torch.version.hip:
         free, total = torch.cuda.mem_get_info()
         return DeviceMemory(total, total-free, 0, total, total-free)
     device = torch.cuda.current_device()
-    reserved = 0 if host_alloc.enabled() else torch.cuda.memory_reserved(device)
-    reusable = 0 if host_alloc.enabled() else max(0, reserved - torch.cuda.memory_allocated(device))
-    return _windows_memory(device, reserved, reusable)
+    return _windows_memory(device, *_torch_memory(device))
 
 
 def gpu_mem_info() -> tuple[int, int]:
@@ -348,12 +372,8 @@ def gpu_mem_info() -> tuple[int, int]:
 def device_mem_info() -> tuple[int, int]:
     import torch
     if WINDOWS and torch.version.hip:
-        from . import host_alloc
         device = torch.cuda.current_device()
-        # Torch reservations bound lagging DXGI usage; host-alloc uses separate host pools.
-        reserved = 0 if host_alloc.enabled() else torch.cuda.memory_reserved(device)
-        reusable = 0 if host_alloc.enabled() else max(0, reserved - torch.cuda.memory_allocated(device))
-        return _windows_device_mem_info(device, reserved, reusable)
+        return _windows_device_mem_info(device, *_torch_memory(device))
     return torch.cuda.mem_get_info()
 
 
@@ -397,6 +417,32 @@ def _adapter_memory(desc, query):
     if desc.dedicated and dedicated <= desc.dedicated:
         memory.update(memory_used_bytes=dedicated, memory_total_bytes=desc.dedicated)
     return memory
+
+
+@functools.cache
+def _segment_query():
+    try:
+        return ctypes.WinDLL("gdi32").D3DKMTQueryStatistics
+    except (AttributeError, OSError):
+        return None
+
+
+def windows_segment_room(device):
+    if not WINDOWS:
+        return None
+    adapter = _windows_adapter(device)
+    query = _segment_query()
+    if query is None or not hasattr(adapter, 'desc'):
+        return None
+    try:
+        memory = _adapter_memory(adapter.desc, query)
+    except OSError:
+        return None
+    if memory is None:
+        return None
+    dedicated = (adapter.dedicated - memory['memory_used_bytes']
+                 if 'memory_used_bytes' in memory else None)
+    return dedicated, max(0, adapter.shared - memory['shared_memory_used_bytes'])
 
 
 class _OpenAdapter(ctypes.Structure):

@@ -736,6 +736,12 @@ _SIGS += [
 ]
 _SIGS += [sig for sig in (
     # Allocator callbacks accept stream pointers but are not kernel launches.
+    ("snowllm_configure_memory_guard", c_int, [P]),
+    ("snowllm_take_memory_failure", c_int, [P]),
+    ("snowllm_device_workspace_bytes", c_int64, []),
+    ("snowllm_prepare_device_workspace", c_int, [c_int]),
+    ("snowllm_device_alloc", P, [c_int64, c_int, P]),
+    ("snowllm_device_free", None, [P, c_int64, c_int, P]),
     ("snowllm_host_alloc", P, [c_int64, c_int, P]),
     ("snowllm_host_free", None, [P, c_int64, c_int, P]),
     ("snowllm_host_allocated_bytes", c_int64, []),

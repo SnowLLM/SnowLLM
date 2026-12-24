@@ -22,6 +22,8 @@ from ._rocm import configure_kpack_search as _configure_kpack_search
 if sys.platform == "win32":
     # Set this before the first HIP query, which may precede _capi (ROCm/rocm-systems#12571).
     os.environ.setdefault("PAL_DISABLE_SDMA", "1")
+    # Let PyTorch manage reusable segments without a second cache in PAL.
+    os.environ.setdefault("GPU_RESOURCE_CACHE_SIZE", "0")
 
 _configure_kpack_search()
 

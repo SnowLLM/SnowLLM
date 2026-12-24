@@ -8,12 +8,14 @@ from dataclasses import dataclass
 import torch
 
 from ... import ops
+from ..._platform import pinned_tensor_bytes
 from ...capacity import host_room
+from ...errors import CapacityError
 
 
 _ACTIVE = ContextVar('gguf_weight_reads', default=None)
 ALIGN = 4096  # Align file offsets, read lengths and buffer addresses to 4 KiB for direct I/O.
-WINDOW = 64 << 20  # Two 64 MiB windows cap pinned read-ahead at 128 MiB plus alignment padding.
+WINDOW = 64 << 20  # Logical read window, before alignment and pinned allocator rounding.
 
 
 @dataclass
@@ -168,11 +170,13 @@ class WeightReads:
             groups, pieces = layout(self.requests)
             if groups:
                 bank_size = max(g.size for g in groups)
-                required = min(len(groups), 2) * (bank_size + ALIGN - 1)
+                required = min(len(groups), 2) * pinned_tensor_bytes(bank_size + ALIGN - 1)
                 if required <= host_room(ops.host_pinned_bytes()):
                     try:
                         self.reader = SequentialReads(self.requests, groups, pieces, bank_size)
-                    except (MemoryError, torch.OutOfMemoryError):
+                    except (MemoryError, torch.OutOfMemoryError, CapacityError) as exc:
+                        from ... import device_alloc
+                        device_alloc.check_optional_failure(exc)
                         self.reader = None
         token = _ACTIVE.set(self)
         try:

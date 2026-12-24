@@ -397,7 +397,7 @@ class GatedVisionTower:
         peak = max(self.preprocessing_bytes(im, w, h*w*self.patch_size**2*3)
                    for im, (h, w) in zip(images, grids))
         try:
-            check_host(peak, ops.host_pinned_bytes())
+            check_host(peak, ops.host_pinned_bytes(), mapped=False)
         except SnowLLMError as exc:
             raise ValueError(str(exc)) from exc
         batch = []

@@ -18,7 +18,9 @@ import torch
 
 from . import single_safetensors
 from .. import ops, term
+from .. import device_alloc
 from .._capi import SnowLLMError, check, lib
+from .._platform import WINDOWS
 
 PROGRESS_EVERY = 2.0
 _seen = 0
@@ -127,12 +129,16 @@ class FileReader:
             raise SnowLLMError('file reader needs a positive queue, 4096-aligned chunks and more buffers than the queue')
         self._r, self._io_bytes = None, 0
         self._host_only = host_only
-        reserve_host(chunk_bytes * num_buffers)
+        reserve_host(chunk_bytes * num_buffers, mapped=not host_only)
         self._io_bytes = chunk_bytes * num_buffers
         try:
+            if WINDOWS and not host_only:
+                device_alloc.clear_rejection()
             create = lib.snowllm_file_reader_create_host if host_only else lib.snowllm_file_reader_create
             self._r = create(queue_depth, chunk_bytes, num_buffers)
             if not self._r:
+                if WINDOWS and not host_only and (rejection := device_alloc.take_rejection()) is not None:
+                    raise rejection
                 raise SnowLLMError('cannot create asynchronous file reader (Linux: io_uring_setup or native AIO, Windows: IOCP)')
         except BaseException:
             self.close()
@@ -145,7 +151,7 @@ class FileReader:
         if getattr(self, '_io_bytes', 0):
             from ..capacity import release_host
             nbytes, self._io_bytes = self._io_bytes, 0
-            release_host(nbytes)
+            release_host(nbytes, mapped=not self._host_only)
 
     def __del__(self):
         self.close()
@@ -380,7 +386,7 @@ class Reader(FileReader):
                 return out
             return dry.meta(shape, dtype)
         if out is None:
-            out = torch.empty(shape, dtype=dtype, device="cuda")
+            out = device_alloc.allocate(torch.empty, shape, dtype=dtype, device="cuda")
         check(
             lib.snowllm_file_reader_read(
                 self._r, s.path.encode(), offset, nbytes, out.data_ptr(),
@@ -421,7 +427,7 @@ class Reader(FileReader):
         lo = min(v[2] for v in specs.values())
         hi = max(v[2] + v[3] for v in specs.values())
 
-        buf = torch.empty(hi - lo, dtype=torch.uint8, device="cuda")
+        buf = device_alloc.allocate(torch.empty, hi - lo, dtype=torch.uint8, device="cuda")
         if ops.drying() is None:
             check(
                 lib.snowllm_file_reader_read(

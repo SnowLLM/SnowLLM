@@ -15,6 +15,7 @@ import torch
 
 from .. import _hip_memory
 from .._capi import SnowLLMError, check, lib
+from .._platform import pinned_tensor_bytes
 from ..checkpoint import _cache_io
 from ..checkpoint.expert_cache import ALIGN as IQ_HEADER, IQDiskCache, expert_cache_directories
 from ..capacity import release_host, reserve_host
@@ -368,9 +369,12 @@ class Store:
             self.batch_rows = min(self.batch_rows, batch_limit)
             self.route_rows = max(self.max_capacity // topk, self.batch_rows)
             self.stage_count = max(2, self.graph_width)
-            self.host_staging_bytes = self.stage_count * self.record_bytes + 4 * (
-                self.route_rows * self.ids_per_row + (self.experts + 1) * (1 + bool(self.batch_rows) + bool(self.overflow_bytes)) +
-                (self.graph_width + 1 if self.graph_native else 0))
+            maps = 1 + bool(self.batch_rows) + bool(self.overflow_bytes)
+            self.host_staging_bytes = (
+                pinned_tensor_bytes(self.stage_count * self.record_bytes)
+                + pinned_tensor_bytes(self.route_rows * self.ids_per_row * 4)
+                + maps * pinned_tensor_bytes((self.experts + 1) * 4)
+                + (pinned_tensor_bytes((self.graph_width + 1) * 4) if self.graph_native else 0))
         self.dry = drying() is not None
         self.lock = threading.Lock()
         self.resources = contextlib.ExitStack()
@@ -398,8 +402,8 @@ class Store:
     def _open(self):
         if not hasattr(lib, 'snowllm_disk_proxy_create'):
             raise SnowLLMError('disk offload requires SnowLLM-Kernels with the native disk proxy')
-        reserve_host(self.host_staging_bytes)
-        self.resources.callback(release_host, self.host_staging_bytes)
+        reserve_host(self.host_staging_bytes, mapped=True)
+        self.resources.callback(release_host, self.host_staging_bytes, mapped=True)
         self.ids = torch.empty(self.route_rows * self.ids_per_row, dtype=torch.int32, pin_memory=True)
         self.mapping = torch.empty(self.experts + 1, dtype=torch.int32, pin_memory=True)
         self.hit_map = torch.empty_like(self.mapping, pin_memory=True) if self.batch_rows else None

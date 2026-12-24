@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 from .. import ops
 from ..weight_map import GROUPS, LAYERED, PROJECTIONS, WeightMap
 from .._capi import SnowLLMError
-from .._platform import release_device_cache
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -105,6 +104,37 @@ def host_budget(model) -> int:
     return max(have, auto_budget() + have - getattr(model, '_placement_host_reserve', 0))
 
 
+@dataclasses.dataclass
+class LoadPlacement:
+    host: int = 0
+    host_limit: int = 0
+    max_host: int | None = None
+    disk: int = 0
+    experts: bool = False
+
+    def next_target(self, model, kv, required: int) -> tuple[str, int] | None:
+        initial = self.host
+        if model is not None:
+            store = getattr(model, 'moe_offload_plan', None)
+            self.disk = store.disk_saved_bytes if store else 0
+            self.experts = bool(getattr(model, 'config', {}).get('num_experts_per_tok'))
+            if not self.disk and kv.get('host_offload_allowed') and getattr(model, '_automatic_placement', False):
+                initial = model._initial_host_bytes
+                self.host = model.device_map.host_bytes
+                self.host_limit = host_budget(model)
+        # A disk plan has already exhausted the initial host placement.
+        if not self.disk and kv.get('host_offload_allowed'):
+            target = min(self.host + required, self.host_limit)
+            if self.max_host is not None:
+                target = min(target, self.max_host)
+            if kv.get('minimum_host_savings', 0) <= initial < target:
+                return 'host', target
+        target = self.disk + required
+        if (self.experts and kv.get('minimum_disk_savings', 0) <= self.disk
+                and target <= (kv.get('max_disk_bytes') or 0)):
+            return 'disk', target
+
+
 def ensure_room(model, shortage: int, *, budget: int | None = None) -> bool:
     if shortage <= 0 or not getattr(model, '_automatic_placement', False):
         return False
@@ -131,8 +161,8 @@ def ensure_room(model, shortage: int, *, budget: int | None = None) -> bool:
     _move_weights(model, sources)
     del sources
     model.device_map = revised
-    from .. import term
-    release_device_cache()
+    from .. import device_alloc, term
+    device_alloc.trim()
     print(f'{term.stamp()} measured placement adjustment: {revised.describe()}', flush=True)
     return True
 

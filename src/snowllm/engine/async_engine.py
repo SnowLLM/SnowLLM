@@ -8,7 +8,8 @@ import traceback
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 
-from .. import term
+from .. import device_alloc, term
+from ..errors import is_fatal_gpu_error
 from ..execution import ModelExecutionContext
 from ..host_alloc import enter_thread
 from . import Engine, EngineStats, Request, SamplingParams
@@ -123,7 +124,7 @@ class AsyncEngine:
 
     async def call(self, function):
         if self.scheduler is None:
-            return await asyncio.get_running_loop().run_in_executor(self._worker, function)
+            return await asyncio.get_running_loop().run_in_executor(self._worker, device_alloc.run, function)
         return await self.scheduler.run(function, context=self.context)
 
     @property
@@ -197,7 +198,6 @@ class AsyncEngine:
         self._aborts.clear()
 
     async def _run(self) -> None:
-        loop = asyncio.get_running_loop()
         while True:
             self._apply()
             if not self.engine.waiting and not self.engine.running:
@@ -206,7 +206,7 @@ class AsyncEngine:
                 continue
             try:
                 if self.scheduler is None:
-                    await loop.run_in_executor(self._worker, self.engine.step)
+                    await self.call(self.engine.step)
                 else:
                     queued = time.monotonic()
                     requests = tuple(r for r in self._live if not r.done)
@@ -232,7 +232,7 @@ class AsyncEngine:
                 raise
             except Exception as exc:
                 traceback.print_exc()
-                if self.scheduler is None:
+                if self.scheduler is None and not is_fatal_gpu_error(str(exc)):
                     self._fail_all()
                     continue
                 self.error = f"{type(exc).__name__}: {exc}"

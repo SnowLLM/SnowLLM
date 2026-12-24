@@ -639,6 +639,9 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
     if enabled() or kv or dmap.host_bytes or dmap.disk_savings:
         from .._platform import gpu_mem_info
         from ..capacity import check_host
+        attempt = (kv or {}).get('_load_placement')
+        if not memory_auto or kv.get('fixed_weight_map'):
+            attempt = None
         with ops.dry_load() as planned:
             probe = build(dmap)
             peak = planned.peak_device
@@ -652,15 +655,27 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
                 raise SnowLLMError(f'expert placement needs {store.disk_weight_bytes} bytes on disk, '
                                    f'over --max-disk-offload {disk_limit}')
             from ..memory_report import current
-            if kv and (current() is not None or 'aux_host_peak' not in kv):
+            report = current()
+            if kv and (report is not None or (attempt is not None and automatic)):
                 frozen = ('experts', 'experts.gate_up', 'experts.down') if store is not None else ()
-                if current() is not None:
-                    current().max_host_offload = placement.max_host_bytes(dmap, eligibility, frozen=frozen)
+                limit = placement.max_host_bytes(dmap, eligibility, frozen=frozen)
+                if report is not None:
+                    report.max_host_offload = limit
+            if kv and (report is not None or 'aux_host_peak' not in kv):
                 from ..engine import carve_out_need
                 carve_out_need(probe, cfg, kv, 0, planned.device, load_peak=peak,
                                host_weights=planned.host)
         del probe
-        check_host(host + _host_reserve(kv), ops.host_pinned_bytes())
+        host += _host_reserve(kv)
+        check_host(host, ops.host_pinned_bytes())
+        if attempt is not None:
+            # Preserve only the scalar plan if materializing the weights fails midway.
+            attempt.disk = store.disk_saved_bytes if store is not None else 0
+            attempt.experts = bool(cfg.get('num_experts_per_tok'))
+            if automatic and not attempt.disk:
+                attempt.host = dmap.host_bytes
+                attempt.max_host = limit
+                attempt.host_limit = attempt.host + max(0, placement.auto_budget() - host)
         free, physical = gpu_mem_info()
         room = (free if enabled() else
                 int(physical * float((kv or {}).get('util', 1.))) - (physical-free))

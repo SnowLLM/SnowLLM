@@ -617,11 +617,9 @@ class Engine:
             raise
 
     def invalidate_graphs(self):
-        self.runner._init_graphs()
-        self.runner._host_graph_pool = None
-        self.runner.last_hidden = None
         if self.dflash is not None and hasattr(self.dflash, 'graphs'):
             self.dflash.graphs.clear()
+        self.runner._init_graphs()
         self.graph_sizes = []
         self._graphs_dirty = self._capture_enabled
 

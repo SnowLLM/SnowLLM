@@ -74,7 +74,8 @@ def capture_graph(graph, *, pool, preserve_cache=False):
         return
     # Lazy captures reuse the public path to avoid per-shape full GC and cache flushing.
     torch.cuda.synchronize()
-    with torch.cuda.stream(_capture_stream(torch.cuda.current_device())):
+    from .. import device_alloc
+    with device_alloc.suspend(), torch.cuda.stream(_capture_stream(torch.cuda.current_device())):
         graph.capture_begin(pool=pool)
         try:
             yield
