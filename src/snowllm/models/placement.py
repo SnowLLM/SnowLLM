@@ -126,7 +126,10 @@ class LoadPlacement:
                 self.host_limit = host_budget(model)
         # A disk plan has already exhausted the initial host placement.
         if not self.disk and kv.get('host_offload_allowed'):
-            target = min(self.host + required, self.host_limit)
+            from .. import device_alloc
+            # Moved weights can still occupy their original segments until we reload.
+            base = initial if device_alloc.routing() else self.host
+            target = min(max(self.host, base + required), self.host_limit)
             if self.max_host is not None:
                 target = min(target, self.max_host)
             if kv.get('minimum_host_savings', 0) <= initial < target:
@@ -164,7 +167,9 @@ def ensure_room(model, shortage: int, *, budget: int | None = None) -> bool:
     del sources
     model.device_map = revised
     from .. import device_alloc, term
-    device_alloc.trim()
+    # Replacing the active pool strands freed weight blocks in segments with live neighbors.
+    if not device_alloc.routing():
+        device_alloc.trim()
     print(f'{term.stamp()} measured placement adjustment: {revised.describe()}', flush=True)
     return True
 

@@ -4,7 +4,11 @@ SnowLLM plans tensor shapes, storage lifetimes, mapped weights, staging buffers 
 
 ## Which layer knows the allocation size?
 
-A 63 MiB tensor can cause PyTorch to request a 64 MiB segment. The same tensor can cost zero additional bytes when a matching block is free. The Windows worker uses PyTorch's native caching allocator with a `MemPool` backed by `snowllm_device_alloc` and `snowllm_device_free`. PyTorch calls the DLL on segment growth and release. Existing blocks remain reusable. The Python planner credits only completely idle segments of the worker's regular pools. Inactive slices of live segments and graph pools cannot fund an arbitrary new allocation.
+A 63 MiB tensor can cause PyTorch to request a 64 MiB segment. The same tensor can cost zero additional bytes when a matching block is free. The Windows worker uses PyTorch's native caching allocator with a `MemPool` backed by `snowllm_device_alloc` and `snowllm_device_free`. PyTorch calls the DLL on segment growth and release.
+
+Only fully idle segments in regular worker pools count as generally reclaimable. When weights move to the host, the worker keeps the current pool so other tensors can reuse blocks in segments that still hold live weights. The KV planner matches each slab to a contiguous inactive block in the same pool, device, stream and size class. With PyTorch's default rounding and splitting rules, one block can supply several slabs. The planner credits only the matching slab bytes in partially occupied segments. Fully idle segments count once, and graph pools stay separate.
+
+PyTorch may place a later slab in the unused tail of a newly allocated segment. The planner models that choice without counting the tail as pre-existing capacity. When equal-sized blocks could come from either an idle or a partially occupied segment, it counts only the reuse guaranteed in either order.
 
 The DLL owns the callbacks and counters. It never calls Python or PyTorch from an allocator callback. The ABI is additive. With an older DLL, SnowLLM logs a startup warning and retains Python-side checks. The new native checks require a matching Windows DLL. The guard does not change GPU computation, the Python wheel format or the Linux allocator.
 
@@ -30,10 +34,12 @@ Mapped weights also appear as `cuda` tensors. `ops.host_mapped(t)` recognizes Sn
 
 A worker task borrows one pool. Serial tasks can reuse the same pool across threads. Concurrent tasks need distinct pools. Graph capture suspends ordinary routing and uses an independent pool whose owner lives with the graphs. On Windows PyTorch 2.12, destroying a pool during another recording can abort the process. Graph owners queue their pools for release at a safe boundary.
 
+After many pool changes, querying a single pool can crash PyTorch 2.12. For device and mapped host pools, SnowLLM takes a snapshot without traces and filters the segments by pool ID in Python.
+
 The DLL returns a null pointer with a thread-local failure record. The worker consumes that record when PyTorch raises OOM. When fully idle segments can cover a rejected device-budget request, an explicit tensor factory may retry once after synchronization and pool release. Live tensors keep their backing allocations. Cache release, placement changes, and retries happen outside the native callback and graph capture.
 
-If an automatic load or startup still has a known GPU shortfall, the planner saves only the realized placement totals. It drops partial weights, releases expired mappings and trims idle segments before reloading. A retry must advance an eligible host or disk target within the configured ceilings. Explicit layouts remain fixed. Shared-memory, commit, and unidentified HIP failures do not justify further host offload. HIP 719 stops the affected executor.
+If an in-place adjustment leaves blocks too small for the KV slabs, automatic placement can reload with the adjusted host target. Loading those weights directly into host memory avoids leaving gaps in live device segments. Before reloading, the worker drops partial weights, releases expired mappings and trims idle segments. Each retry must advance the initial host or disk target within the configured ceilings. Explicit layouts remain fixed. Shared-memory, commit, and unidentified HIP failures do not justify further host offload. HIP 719 stops the affected executor.
 
 ## Validation
 
-Use the HIP shim tests for budget arithmetic, mapping lifetime, fixed layouts and retry progress. Run `NativeGuardTests` in `tests/test_windows_device_alloc.py` in a fresh Windows HIP process with `SNOWLLM_NATIVE_MEMORY_TEST=1`. It uses a small process budget to exercise rejection, reuse, eviction, worker handoff, graph replay and teardown without exhausting system memory.
+Use the HIP shim tests for budget arithmetic, mapping lifetime, fixed layouts and retry progress. Run `NativeGuardTests` in `tests/test_windows_device_alloc.py` in a fresh Windows HIP process with `SNOWLLM_NATIVE_MEMORY_TEST=1`. The tests verify weight and KV contents after migration and exercise rejection, reuse, eviction, worker handoff, graph replay and teardown under a small process budget.

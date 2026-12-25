@@ -208,10 +208,12 @@ class RemainingBudgetTests(unittest.TestCase):
         from snowllm.ops import _common
         unit = 1 << 30
         for reserved, cached in ((8*unit, 0), (10*unit, 2*unit)):
-            pool = SimpleNamespace(snapshot=lambda **kw: [dict(total_size=reserved, active_size=reserved-cached)])
+            pool = SimpleNamespace(id=(0, 1))
+            segment = dict(segment_pool_id=pool.id, total_size=reserved, active_size=reserved-cached)
             with self.subTest(reserved=reserved, cached=cached), \
                  patch.object(host_alloc, 'allocated_bytes', return_value=reserved), \
                  patch.object(host_alloc, '_pool', pool), \
+                 patch.object(torch.cuda, 'memory_snapshot', return_value=[segment]), \
                  patch.object(host_alloc, '_threads', SimpleNamespace()), \
                  patch.object(_common, '_host_pinned', 0), \
                  patch.object(capacity, 'budget', capacity.MemoryBudget(max_host_mem_gib=12)), \

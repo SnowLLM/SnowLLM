@@ -135,6 +135,38 @@ def routing():
     return getattr(_local, 'route', None) is not None
 
 
+def slab_pool_id():
+    route = getattr(_local, 'route', None)
+    if route is None or route.active is None:
+        return None
+    import torch
+    # Slab matching models the native allocator's default rounding and splitting rules.
+    settings = getattr(torch._C, '_accelerator_getAllocatorSettings', None)
+    if settings is None:
+        return None
+    config = settings()
+    custom = ('max_split_size_mb', 'roundup_power2_divisions', 'large_segment_size_mb', 'expandable_segments')
+    if not isinstance(config, str) or any(key in config for key in custom):
+        return None
+    return route.pool.id
+
+
+def slab_segment_size(size):
+    # PyTorch native get_allocation_size with the default AllocatorConfig.
+    if size <= 1 << 20:
+        return 2 << 20
+    if size < 10 << 20:
+        return 20 << 20
+    align = 2 << 20
+    return (size + align - 1) // align * align
+
+
+def pool_segments(pool_id):
+    import torch
+    # Passing a pool ID to PyTorch 2.12's snapshot can crash after many pool rotations.
+    return (s for s in torch.cuda.memory_snapshot(include_traces=False) if s['segment_pool_id'] == pool_id)
+
+
 def allocate(factory, *args, **kwargs):
     if _allocator is None or not routing():
         return factory(*args, **kwargs)

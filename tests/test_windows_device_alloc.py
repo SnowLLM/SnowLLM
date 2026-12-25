@@ -90,6 +90,105 @@ class GuardTests(unittest.TestCase):
              patch.object(torch.cuda, 'memory_snapshot', return_value=segments):
             self.assertEqual(device_alloc.reclaimable(0), 64)
 
+    def test_slab_segment_size_matches_native_pool_boundaries(self):
+        for size in (MIB, MIB + 512, 10 * MIB - 512, 10 * MIB, 10 * MIB + 512):
+            with self.subTest(size=size):
+                pool = torch.cuda.MemPool()
+                with torch.cuda.use_mem_pool(pool):
+                    tensor = torch.empty(size, dtype=torch.uint8, device='cuda')
+                    segment, = device_alloc.pool_segments(pool.id)
+                    self.assertEqual(segment['total_size'], device_alloc.slab_segment_size(size))
+                    del tensor
+
+    @contextlib.contextmanager
+    def _shared_experts(self, free=0):
+        from snowllm import ops
+        from snowllm.engine.runner import BaseRunner
+        from snowllm.models import placement
+
+        size = 8 * MIB
+        dmap = placement.DeviceMap(frozenset(), {'experts': 2 * size},
+                                   per_layer={'experts': {0: size, 1: size}})
+        model = SimpleNamespace(_automatic_placement=True, _initial_host_bytes=0, device_map=dmap, weights=[])
+        runner = object.__new__(BaseRunner)
+        runner.model, runner.ctx_cap = model, 1
+        runner._allowance = lambda: free + device_alloc.reclaimable(0)
+
+        def move(model, sources):
+            for i, weight in enumerate(model.weights):
+                if weight is not None and weight.untyped_storage()._cdata in sources:
+                    model.weights[i] = None
+
+        with patch.multiple(device_alloc, _allocator=object(), _new_pool=torch.cuda.MemPool,
+                            _idle=[], _retired=[]), patch.object(_platform, 'WINDOWS', True), \
+             patch.object(placement, 'host_budget', return_value=3 * size), \
+             patch.object(placement, '_move_weights', move), device_alloc.scope():
+            with placement.capture_allocations() as allocations:
+                for i in range(2):
+                    with placement.place(dmap, 'experts', i):
+                        model.weights.append(ops.empty_bytes(size))
+            model._placement_allocations = allocations
+            try:
+                yield runner
+            finally:
+                model.weights.clear()
+
+    def test_moved_expert_leaves_a_reusable_kv_block_in_the_active_pool(self):
+        from snowllm import ops
+        from snowllm.engine.resources import PoolPlan
+
+        size = 8 * MIB
+        plan = PoolPlan(lambda n: size, minimum=1, slab_sizes=lambda n: (size,))
+        with self._shared_experts() as runner:
+            ptr = runner.model.weights[0].data_ptr()
+            pool = device_alloc.slab_pool_id()
+            self.assertIsNotNone(pool)
+            for config in ('max_split_size_mb:32', 'roundup_power2_divisions:4', 'large_segment_size_mb:40',
+                           'expandable_segments:True'):
+                with patch.object(torch._C, '_accelerator_getAllocatorSettings', return_value=config):
+                    self.assertIsNone(device_alloc.slab_pool_id())
+            with device_alloc.suspend():
+                self.assertIsNone(device_alloc.slab_pool_id())
+            self.assertEqual(runner._pool_capacity(plan), (1, 0))
+            self.assertEqual(runner.model.device_map.host_bytes, size)
+            self.assertTrue(runner.model.weights[1].is_cuda)
+            self.assertEqual(device_alloc.slab_pool_id(), pool)
+            self.assertEqual(device_alloc.reclaimable(0), 0)
+            self.assertEqual(ops.empty_bytes(size).data_ptr(), ptr)
+
+    def test_noncontiguous_blocks_trigger_reload_at_adjusted_host_target(self):
+        from snowllm.engine.resources import PoolPlan
+        from snowllm.models.placement import LoadPlacement
+
+        # An 8 MiB hole and a 4 MiB tail in a 20 MiB segment cannot hold a 12 MiB slab.
+        plan = PoolPlan(lambda n: 12 * MIB, minimum=1, slab_sizes=lambda n: (12 * MIB,))
+        with self._shared_experts(free=4 * MIB) as runner:
+            with self.assertRaises(CapacityError) as error:
+                runner._pool_capacity(plan)
+            model = runner.model
+            self.assertEqual(model.device_map.host_bytes, 8 * MIB)
+            missing = error.exception.gpu_shortfall
+            self.assertEqual(missing, 8 * MIB)
+            kv = dict(host_offload_allowed=True)
+            self.assertEqual(LoadPlacement().next_target(model, kv, missing), ('host', 8 * MIB))
+            self.assertEqual(LoadPlacement().next_target(model, kv, 12 * MIB), ('host', 12 * MIB))
+            model._initial_host_bytes = kv['minimum_host_savings'] = 8 * MIB
+            self.assertEqual(LoadPlacement().next_target(model, kv, missing), ('host', 16 * MIB))
+
+    def test_contiguous_expert_block_can_supply_multiple_kv_slabs(self):
+        from snowllm import ops
+        from snowllm.engine.resources import PoolPlan
+
+        slab = 4 * MIB
+        plan = PoolPlan(lambda n: 3 * slab, minimum=1, slab_sizes=lambda n: (slab,) * 3)
+        with self._shared_experts() as runner:
+            ptr = runner.model.weights[0].data_ptr()
+            self.assertEqual(runner._pool_capacity(plan), (1, 0))
+            self.assertEqual(runner.model.device_map.host_bytes, 8 * MIB)
+            kv = [ops.empty_bytes(slab) for _ in range(3)]
+            self.assertEqual({t.data_ptr() for t in kv}, {ptr, ptr + slab, ptr + 4 * slab})
+            del kv
+
     def test_reclaim_only_on_preflight_shortfall_and_outside_capture(self):
         with patch.multiple(device_alloc, _allocator=object(), routing=lambda: True, reclaimable=lambda _: 32), \
              patch.object(torch.cuda, 'current_device', return_value=0), \
@@ -139,6 +238,52 @@ class GuardTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == 'win32' and os.environ.get('SNOWLLM_NATIVE_MEMORY_TEST') == '1',
                      'requires a fresh Windows HIP process and the allocation guard DLL')
 class NativeGuardTests(unittest.TestCase):
+    def test_migrated_weight_storage_can_back_multiple_kv_slabs(self):
+        from snowllm import _capi, ops
+        from snowllm.engine.resources import PoolPlan
+        from snowllm.engine.runner import BaseRunner
+        from snowllm.models import placement
+        from snowllm.ops._common import capture_host_mappings, release_unused_host_mappings
+
+        size = 8 * MIB
+        workspace = _capi.lib.snowllm_device_workspace_bytes()
+        limits = capacity.MemoryBudget(max_gpu_mem_gib=(workspace + 20 * MIB) / (1 << 30),
+                                       max_host_mem_gib=32 / 1024)
+        device_alloc.configure(limits)
+        self.addCleanup(device_alloc.trim)
+        dmap = placement.DeviceMap(frozenset(), {'experts': 2 * size}, per_layer={'experts': {0: size, 1: size}})
+        model = torch.nn.Module()
+        model._automatic_placement, model.device_map, model.weights = True, dmap, []
+        runner = object.__new__(BaseRunner)
+        runner.model, runner.ctx_cap = model, 1
+        runner._allowance = lambda: device_alloc.reclaimable(0)
+        plan = PoolPlan(lambda n: 12 * MIB, minimum=1, slab_sizes=lambda n: (4 * MIB,) * 3)
+        pinned = ops.host_pinned_bytes()
+        with patch.object(capacity, 'budget', limits), capture_host_mappings() as mappings, \
+             device_alloc.scope(), torch.inference_mode():
+            with placement.capture_allocations() as allocations:
+                for i in range(2):
+                    with placement.place(dmap, 'experts', i):
+                        model.weights.append(ops.empty_bytes(size).fill_(29 + i))
+            model._placement_allocations = allocations
+            ptr = model.weights[0].data_ptr()
+            self.assertEqual(runner._pool_capacity(plan), (1, 0))
+            self.assertEqual(model.device_map.host_bytes, size)
+            self.assertTrue(ops.host_mapped(model.weights[0]))
+            self.assertFalse(ops.host_mapped(model.weights[1]))
+            slabs = [ops.empty_bytes(4 * MIB).fill_(11 + i) for i in range(3)]
+            self.assertEqual({t.data_ptr() for t in slabs}, {ptr, ptr + 4 * MIB, ptr + 16 * MIB})
+            for i in range(3):
+                self.assertTrue(slabs[i].cpu().eq(11 + i).all().item())
+            for i in range(2):
+                self.assertTrue(model.weights[i].cpu().eq(29 + i).all().item())
+            del slabs
+            model.weights.clear()
+            gc.collect()
+            release_unused_host_mappings(mappings)
+            self.assertEqual(ops.host_pinned_bytes(), pinned)
+            self.assertEqual(device_alloc.reclaimable(0), 20 * MIB)
+
     def test_growth_reuse_trim_and_capture(self):
         from snowllm import _capi, ops
         from snowllm.engine.graphs import capture_graph
@@ -183,7 +328,7 @@ class NativeGuardTests(unittest.TestCase):
                 torch.cuda.synchronize()
                 self.assertEqual(y[0].item(), value + 2)
             self.assertTrue(any(s['address'] <= y.data_ptr() < s['address'] + s['total_size']
-                                for s in torch.cuda.memory_snapshot(owner.id, include_traces=False)))
+                                for s in device_alloc.pool_segments(owner.id)))
             del graph, owner, x, y
             device_alloc.release_graph_pools()
             device_alloc.trim()

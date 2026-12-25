@@ -3,8 +3,8 @@
 
 ## 0.4.14.dev1 — 2026-12-24
 
-- Check Windows GPU and host memory budgets before allocating new memory. Automatic placement can retry within the configured limits. After a HIP 719 launch failure, restart the affected worker. The original 128 GB setup still needs a full-model retest. [#14](https://github.com/SnowLLM/SnowLLM/issues/14)
-  Windows 在申请新内存前检查 GPU 和主机内存预算，自动放置可在配置上限内重新规划。如果出现 HIP 719，请重启受影响的工作进程。原报障的 128 GB 配置仍需完整模型复测。
+- Check Windows GPU and host memory budgets before allocating new memory. Automatic placement can retry within the configured limits. After a HIP 719 launch failure, restart the affected worker. In the [#14 retest](https://github.com/SnowLLM/SnowLLM/issues/14#issuecomment-8064242347) with a fixed 128 GiB page file, all 28 loads and 120 requests succeeded. Flash-Next offloaded 3.9 GiB more expert weights than in 0.4.13. Automatic page file sizing remains untested with this build.
+  Windows 在申请新内存前检查 GPU 和主机内存预算，自动放置可在配置上限内重新规划。如果出现 HIP 719，请重启受影响的工作进程。[#14 复测](https://github.com/SnowLLM/SnowLLM/issues/14#issuecomment-8064242347)固定使用 128 GiB 页文件，28 次加载和 120 次请求均成功。Flash-Next 比 0.4.13 多卸载了 3.9 GiB 专家权重。此版本尚未复测自动管理页文件的配置。
 - Optimize prompt processing for Qwen4 and Qwen3.8 Flash Next. Extend prefill improvements to Qwen3.6 and Qwen3.8 dense models and speed up quantized decoding on supported gfx11 GPUs.
   优化 Qwen4 和 Qwen3.8 Flash Next 的预填充，将部分优化推广到 Qwen3.6 和 Qwen3.8 稠密模型，并加速支持的 gfx11 GPU 上的量化解码。
 - Support IQ-quantized GGUF routed experts in Qwen3.5, MiniCPM5 and LFM2 models. This build requires SnowLLM-Kernels 0.4.5.dev5 on Linux and Windows.

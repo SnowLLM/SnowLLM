@@ -94,13 +94,67 @@ class WindowsAccountingTests(unittest.TestCase):
                 runner._persistent_capacity(10)
         self.assertEqual(caught.exception.gpu_shortfall, 8)
 
+    def test_guarded_slab_matching_only_credits_unused_bytes_in_split_blocks(self):
+        from snowllm.engine.runner import _reusable_slab_bytes
+
+        pool = (0, 7)
+
+        def segment(size, *, active=1, owner=pool, device=0, stream=3, state='inactive'):
+            return dict(device=device, stream=stream, segment_pool_id=owner, active_size=active,
+                        segment_type='large', blocks=[dict(size=size, state=state)])
+
+        slab = 144 << 20
+        segments = [segment(slab, active=0), segment(2 * slab), segment(slab, owner=(0, 8)),
+                    segment(slab, owner=(0, 0)), segment(slab, owner=(1, 0)), segment(slab, device=1),
+                    segment(slab, stream=4), segment(slab, state='active_awaiting_free')]
+        # The first slab takes the exact fit, which was already in the general allowance.
+        self.assertEqual(_reusable_slab_bytes([slab], segments, 0, 3, pool), 0)
+        self.assertEqual(_reusable_slab_bytes([slab] * 8, segments, 0, 3, pool), 2 * slab)
+        self.assertEqual(_reusable_slab_bytes([1 << 20], segments, 0, 3, pool), 0)
+        self.assertEqual(_reusable_slab_bytes([3 * slab], segments, 0, 3, pool), 0)
+        self.assertEqual(_reusable_slab_bytes([slab // 2] * 2, segments, 0, 3, pool), 0)
+        self.assertEqual(_reusable_slab_bytes([slab + 1, slab - 1], segments[1:], 0, 3, pool), slab + 1)
+
+    def test_new_segment_tails_compete_with_freed_weights_for_later_slabs(self):
+        from snowllm.engine.runner import _reusable_slab_bytes
+
+        mib, pool = 1 << 20, (0, 7)
+        segment = dict(device=0, stream=3, segment_pool_id=pool, active_size=1, segment_type='large',
+                       blocks=[dict(size=5 * mib, state='inactive')])
+        # 7 + 9 MiB leaves a tighter fit than the old 5 MiB hole.
+        sizes = [7 * mib, 9 * mib, 4 * mib]
+        self.assertEqual(_reusable_slab_bytes(sizes, [segment], 0, 3, pool), 0)
+        self.assertEqual(_reusable_slab_bytes(sizes + [5 * mib], [segment], 0, 3, pool), 5 * mib)
+
+    def test_equal_sized_idle_and_split_blocks_only_credit_guaranteed_reuse(self):
+        from snowllm.engine.runner import _reusable_slab_bytes
+
+        mib, pool = 1 << 20, (0, 7)
+        segments = [dict(device=0, stream=3, segment_pool_id=pool, active_size=live, segment_type='large',
+                         blocks=[dict(size=10 * mib, state='inactive')]) for live in (0, 1)]
+        for order in (segments, segments[::-1]):
+            sizes = [3 * mib, 10 * mib]
+            self.assertEqual(_reusable_slab_bytes(sizes, order, 0, 3, pool), 3 * mib)
+            self.assertEqual(_reusable_slab_bytes(sizes + [7 * mib], order, 0, 3, pool), 10 * mib)
+
+    def test_host_cache_only_counts_the_current_threads_pool_after_many_rotations(self):
+        pool = SimpleNamespace(id=(0, 258))
+        segments = [dict(segment_pool_id=owner, total_size=100, active_size=60)
+                    for owner in ((0, 0), (0, 257), pool.id, (1, 0))]
+        with patch.object(host_alloc._threads, 'pool', pool, create=True), \
+             patch.object(torch.cuda, 'memory_snapshot', return_value=segments) as snapshot, \
+             patch.object(capacity, 'host_room', return_value=1000):
+            self.assertEqual(host_alloc.memory_info()[0], 1040)
+        snapshot.assert_called_once_with(include_traces=False)
+
     def test_pool_does_not_credit_windows_reusable_cache_twice(self):
         from snowllm.engine.runner import BaseRunner, CapacityError
         from snowllm.engine.resources import PoolPlan
         runner = object.__new__(BaseRunner)
         runner.model, runner.ctx_cap = SimpleNamespace(), 160
         runner._allowance = lambda: 100
-        plan = PoolPlan(lambda n: n * 16, minimum=10, requested=10, future_bytes=20)
+        plan = PoolPlan(lambda n: n * 16, minimum=10, requested=10, future_bytes=20,
+                        slab_sizes=lambda n: (160,))
         with patch('snowllm.engine.runner.release_device_cache'), \
              patch('snowllm.engine.runner.retain_device_cache', return_value=True), \
              patch.object(host_alloc, 'enabled', return_value=False), \

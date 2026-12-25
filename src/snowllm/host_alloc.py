@@ -104,9 +104,9 @@ def allocated_bytes():
 
 def memory_info():
     from ._platform import host_total
-    from . import capacity, ops
+    from . import capacity, device_alloc, ops
     pool = getattr(_threads, 'pool', _pool)
-    cached = sum(s['total_size'] - s['active_size'] for s in pool.snapshot(include_traces=False))
+    cached = sum(s['total_size'] - s['active_size'] for s in device_alloc.pool_segments(pool.id))
     total = host_total()
     limit = capacity.budget.host_limit(total)
     if limit is not None:

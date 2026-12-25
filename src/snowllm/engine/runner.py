@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from bisect import bisect_left
+from bisect import bisect_left, insort
+from collections import Counter, defaultdict
 import contextlib
 import gc
 import time
@@ -43,24 +44,56 @@ class ForwardResult(NamedTuple):
     hidden: torch.Tensor
 
 
-def _reusable_slab_bytes(sizes, segments, device, stream):
+def _idle_slab_bytes(idle, hits):
+    # Snapshots omit the tie-break order. Bound how much each already-counted idle block could supply.
+    longest = {}
+    starts = defaultdict(list)
+    for kind, span, tail, size in reversed(hits):
+        key = kind, span
+        cost = size + longest.get((kind, tail), 0)
+        longest[key] = max(cost, longest.get(key, 0))
+        if key in idle:
+            starts[key].append(cost)
+    return sum(sum(sorted(starts[key], reverse=True)[:count]) for key, count in idle.items())
+
+
+def _reusable_slab_bytes(sizes, segments, device, stream, pool_id=None):
     blocks = {'small': [], 'large': []}
+    idle = Counter()
     for segment in segments:
         if (segment['device'] == device and segment['stream'] == stream
-                and segment.get('segment_pool_id', (0, 0)) == (0, 0)):
-            blocks[segment['segment_type']].extend(
-                b['size'] for b in segment['blocks'] if b['state'] == 'inactive')
+                and segment.get('segment_pool_id', (0, 0)) == (pool_id or (0, 0))):
+            kind = segment['segment_type']
+            for block in segment['blocks']:
+                if block['state'] == 'inactive':
+                    blocks[kind].append((block['size'], False))
+                    if pool_id is not None and not segment['active_size']:
+                        idle[kind, block['size']] += 1
     for pool in blocks.values():
         pool.sort()
+    hits = []
     used = 0
     for size in sizes:
         # PyTorch's native caching allocator keeps requests up to 1 MiB in a separate pool.
-        pool = blocks['small' if size <= 1 << 20 else 'large']
-        idx = bisect_left(pool, size)
+        kind = 'small' if size <= 1 << 20 else 'large'
+        pool = blocks[kind]
+        # The guarded pool rounds allocations to 512 bytes before splitting a block.
+        rounded = (size + 511) // 512 * 512 if pool_id is not None else size
+        idx = bisect_left(pool, (rounded,))
         if idx < len(pool):
-            pool.pop(idx)
+            span, fresh = pool.pop(idx)
+        elif pool_id is not None:
+            # Tails of new segments can win a later best-fit search without saving any growth.
+            span, fresh = device_alloc.slab_segment_size(rounded), True
+        else:
+            continue
+        if not fresh:
             used += size
-    return used
+            if idle:
+                hits.append((kind, span, span - rounded, size))
+        if pool_id is not None and span > rounded:
+            insort(pool, (span - rounded, fresh))
+    return max(0, used - _idle_slab_bytes(idle, hits)) if idle else used
 
 
 class BaseRunner:
@@ -310,15 +343,20 @@ class BaseRunner:
             room = self._allowance()
             if room >= pool_bytes + plan.future_bytes + max(plan.snapshot_floor, prefix_budget):
                 return room
-            if plan.slab_sizes is not None and not enabled() and not retain_device_cache():
-                room += _reusable_slab_bytes(plan.slab_sizes(floor), torch.cuda.memory_snapshot(),
-                                             torch.cuda.current_device(), torch.cuda.current_stream().cuda_stream)
-            return room
+            if plan.slab_sizes is None or enabled():
+                return room
+            pool_id = device_alloc.slab_pool_id()
+            if pool_id is None and retain_device_cache():
+                return room
+            segments = device_alloc.pool_segments(pool_id) if pool_id is not None else torch.cuda.memory_snapshot()
+            return room + _reusable_slab_bytes(plan.slab_sizes(floor), segments, torch.cuda.current_device(),
+                                                torch.cuda.current_stream().cuda_stream, pool_id)
 
-        while True:
+        room = allowance()
+        while required > room and ensure_room(self.model, required - room):
             room = allowance()
-            shortage = required - room
-            if shortage <= 0 or not ensure_room(self.model, shortage):
+            # Only a host plan can reload with the adjusted placement to avoid fragmented slabs.
+            if device_alloc.routing() and not getattr(self.model, 'moe_offload_plan', None):
                 break
         try:
             units, snapshots = plan.choose(room, prefix_budget)
