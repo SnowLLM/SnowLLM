@@ -4,6 +4,8 @@ For WSL2, start with [GPU access in WSL2](#wsl2). The page file and BIOS setting
 
 ## Page file {#page-file}
 
+At model startup, SnowLLM compares the combined current size of all Windows page files with installed RAM, including memory reserved for UMA. If the total is smaller, SnowLLM prints the current size, the recommended size and a link to this section, then continues loading.
+
 <span id="choose-the-size"></span>
 
 Set the page file's initial and maximum sizes to the installed physical RAM capacity: `32768` MB for 32 GiB, or `131072` MB for 128 GiB.

@@ -37,8 +37,18 @@ class MemoryReport:
     max_host_offload: int | None = None
     weight_lower_bound: tuple[int, int, int] | None = None
 
-    def available(self, gpu, host):
+    def available(self, gpu, host, *, pagefile=None):
         print(f'[planner] available GPU={size(gpu)}, host={size(host)}', flush=True)
+        if pagefile is not None:
+            current, installed = pagefile
+            if current < installed:
+                from ._platform import WINDOWS_PAGEFILE_GUIDE
+                actual, target = size(current), size(installed)
+                if actual == target:
+                    actual, target = (f'{n >> 10} KiB' for n in pagefile)
+                print(f'[planner] WARNING: Windows page file is {actual}. '
+                      f'SnowLLM recommends {target} to match installed RAM. '
+                      f'See {WINDOWS_PAGEFILE_GUIDE}', flush=True)
 
     def ready(self, *, weights, host_weights, workspace, snapshot_count, device_used):
         v = self.values

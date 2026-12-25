@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
+import ctypes
 import io
+import mmap
 import unittest
+from unittest.mock import Mock, patch
 
-from snowllm import memory_report
+from snowllm import _platform, memory_report
 from snowllm.capacity import memory_shortage
 
 TEST_TAGS = ('cpu', 'unit', 'planner')
@@ -96,6 +99,84 @@ class MemoryReportTests(unittest.TestCase):
             start()
         self.assertEqual(output.getvalue().splitlines()[:2],
                          ['[planner] available GPU=90.000 GiB, host=20.000 GiB', 'planning'])
+
+    def test_windows_pagefile_counts_all_drives_and_uses_installed_ram(self):
+        def installed(kib):
+            kib._obj.value = 128 << 20
+            return True
+
+        def enumerate_files(callback, context):
+            for pages in (100, 200):
+                entry = _platform._PageFileInfo(TotalSize=pages, TotalInUse=5, PeakUsage=19)
+                self.assertTrue(callback(context, ctypes.pointer(entry), None))
+            return True
+
+        kernel = Mock()
+        kernel.GetPhysicallyInstalledSystemMemory.side_effect = installed
+        kernel.K32EnumPageFilesW.side_effect = enumerate_files
+        with patch.multiple(_platform, WINDOWS=True, K32=kernel, host_total=lambda: 64 << 30):
+            self.assertEqual(_platform.windows_pagefile_info(), (300*mmap.PAGESIZE, 128 << 30))
+            kernel.K32EnumPageFilesW.side_effect = None
+            kernel.K32EnumPageFilesW.return_value = True
+            self.assertEqual(_platform.windows_pagefile_info(), (0, 128 << 30))
+            kernel.K32EnumPageFilesW.return_value = False
+            self.assertIsNone(_platform.windows_pagefile_info())
+            kernel.K32EnumPageFilesW.side_effect = AttributeError
+            self.assertIsNone(_platform.windows_pagefile_info())
+            kernel.GetPhysicallyInstalledSystemMemory.side_effect = OSError
+            self.assertIsNone(_platform.windows_pagefile_info())
+        kernel.reset_mock()
+        with patch.multiple(_platform, WINDOWS=False, K32=kernel):
+            self.assertIsNone(_platform.windows_pagefile_info())
+        self.assertFalse(kernel.mock_calls)
+
+    def test_partial_pagefile_query_does_not_report_a_shortfall(self):
+        def installed(kib):
+            kib._obj.value = 128 << 20
+            return True
+
+        def partial(callback, context):
+            callback(context, ctypes.pointer(_platform._PageFileInfo(TotalSize=100)), None)
+            return False
+
+        kernel = Mock()
+        kernel.GetPhysicallyInstalledSystemMemory.side_effect = installed
+        kernel.K32EnumPageFilesW.side_effect = partial
+        with patch.multiple(_platform, WINDOWS=True, K32=kernel):
+            self.assertIsNone(_platform.windows_pagefile_info())
+            with patch.object(_platform, '_PageFileCallback', side_effect=MemoryError):
+                self.assertIsNone(_platform.windows_pagefile_info())
+            kernel.GetPhysicallyInstalledSystemMemory.side_effect = None
+            for result in (True, False):
+                kernel.GetPhysicallyInstalledSystemMemory.return_value = result
+                self.assertIsNone(_platform.windows_pagefile_info())
+            kernel.K32EnumPageFilesW.assert_called_once()
+
+    def test_only_small_or_disabled_pagefile_prints_the_setup_link(self):
+        guide = 'https://snowllm.dev/docs/guides/windows-pagefile#page-file'
+        for gib in (0, 33, 96, 128, 160, None):
+            pagefile = None if gib is None else (gib << 30, 128 << 30)
+            output = io.StringIO()
+            with self.subTest(gib=gib), contextlib.redirect_stdout(output):
+                memory_report.MemoryReport().available(64 << 30, 20 << 30, pagefile=pagefile)
+                text = output.getvalue()
+                if gib is not None and gib < 128:
+                    self.assertIn(f'Windows page file is {memory_report.size(gib << 30)}', text)
+                    self.assertIn('128.000 GiB', text)
+                    self.assertEqual(text.count(guide), 1)
+                    self.assertEqual(len(text.splitlines()), 2)
+                    self.assertTrue(text.splitlines()[1].endswith(guide))
+                else:
+                    self.assertEqual(text.splitlines(), ['[planner] available GPU=64.000 GiB, host=20.000 GiB'])
+
+    def test_one_page_short_has_distinct_sizes_in_the_warning(self):
+        installed = 128 << 30
+        current = installed - 4096
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            memory_report.MemoryReport().available(0, 0, pagefile=(current, installed))
+        warning = output.getvalue().splitlines()[1]
+        self.assertIn(f'{current >> 10} KiB', warning)
+        self.assertIn(f'{installed >> 10} KiB', warning)
 
     def test_constraint_hints_only_offer_applicable_offload(self):
         gpu = str(memory_shortage(61500000))

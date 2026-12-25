@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import contextlib
 import ctypes
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -104,7 +106,12 @@ class ModelRequests(unittest.TestCase):
         self.run_model('qwen3.8-flash-next', 'iq4-mtp-adaptive', 7)
 
     def test_flash_q3(self):
-        self.run_model('qwen3.8-flash-next', 'q3-mtp-adaptive', 7)
+        with patch.object(_platform, 'windows_pagefile_info', return_value=(33 << 30, 128 << 30)), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.run_model('qwen3.8-flash-next', 'q3-mtp-adaptive', 7)
+        text = output.getvalue()
+        self.assertEqual(text.count(_platform.WINDOWS_PAGEFILE_GUIDE), 1)
+        self.assertLess(text.index(_platform.WINDOWS_PAGEFILE_GUIDE), text.index('measuring model weights'))
 
     def test_dense(self):
         self.run_model('qwen3.8-27b', 'ud-q4-k-xl-mtp', 2)

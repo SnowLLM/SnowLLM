@@ -14,12 +14,13 @@ from dataclasses import dataclass
 from .host_memory import WINDOWS, _meminfo, _status_ex, host_total
 
 __all__ = ["WINDOWS", "HIP_RUNTIME_GLOBS", "host_available", "host_total", "hip_runtimes",
-           "gpu_mem_info", "prepare_gpu_commit", "WINDOWS_PAGEFILE_HINT"]
+           "gpu_mem_info", "prepare_gpu_commit", "windows_pagefile_info", "WINDOWS_PAGEFILE_HINT"]
 
+WINDOWS_PAGEFILE_GUIDE = "https://snowllm.dev/docs/guides/windows-pagefile#page-file"
 WINDOWS_PAGEFILE_HINT = (
     "On Windows, SnowLLM recommends setting the page file's Initial size and Maximum size "
     "to the physical RAM capacity. Restart Windows after changing it. "
-    "See https://snowllm.dev/docs/guides/windows-pagefile."
+    f"See {WINDOWS_PAGEFILE_GUIDE}"
 )
 
 HIP_RUNTIME_GLOBS = ((("_rocm_sdk_core", "bin/amdhip64*.dll"), ("torch", "lib/amdhip64*.dll"))
@@ -40,6 +41,15 @@ class _PerformanceInfo(ctypes.Structure):
     )] + [(n, ctypes.c_ulong) for n in ("HandleCount", "ProcessCount", "ThreadCount")]
 
 
+class _PageFileInfo(ctypes.Structure):
+    _fields_ = [('cb', ctypes.c_uint32), ('Reserved', ctypes.c_uint32),
+                ('TotalSize', ctypes.c_size_t), ('TotalInUse', ctypes.c_size_t), ('PeakUsage', ctypes.c_size_t)]
+
+
+_PageFileCallback = getattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE)(
+    ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_PageFileInfo), ctypes.c_wchar_p)
+
+
 def _kernel32():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.K32GetPerformanceInfo.argtypes = [ctypes.POINTER(_PerformanceInfo), ctypes.c_ulong]
@@ -55,6 +65,30 @@ def _kernel32():
 
 K32 = _kernel32() if WINDOWS else None
 CURRENT_PROCESS = ctypes.c_void_p(-1)
+
+
+def windows_pagefile_info() -> tuple[int, int] | None:
+    if not WINDOWS or K32 is None:
+        return None
+    pages = 0
+
+    def count(_, entry, _filename):
+        nonlocal pages
+        pages += entry.contents.TotalSize
+        return 1
+
+    try:
+        # Windows can reserve part of installed RAM for UMA before reporting host_total().
+        kib = ctypes.c_ulonglong()
+        if not K32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kib)) or not kib.value:
+            return None
+        # ullTotalPageFile includes RAM, so count the current files across all drives.
+        enumerate_files = K32.K32EnumPageFilesW
+        enumerate_files.argtypes = [_PageFileCallback, ctypes.c_void_p]
+        if enumerate_files(_PageFileCallback(count), None):
+            return pages * mmap.PAGESIZE, kib.value << 10
+    except (AttributeError, OSError, MemoryError):
+        return None
 
 
 def worker_startupinfo():

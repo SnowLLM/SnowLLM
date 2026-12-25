@@ -203,7 +203,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     from .checkpoint import loader
     from ._capi import SnowLLMError
     from . import ops
-    from ._platform import device_mem_info
+    from ._platform import device_mem_info, windows_pagefile_info
     free, physical = device_mem_info()
     gpu_memory_utilization = 1. if host_alloc else limits.gpu_utilization(physical)
     limits.host_limit(host_total())
@@ -211,7 +211,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     report = memory_report()
     if report is not None:
         gpu_room = max(0, min(free, limits.gpu_limit(physical) - (physical-free)))
-        report.available(gpu_room, host_room(ops.host_pinned_bytes()))
+        report.available(gpu_room, host_room(ops.host_pinned_bytes()), pagefile=windows_pagefile_info())
     if host_alloc:
         _log('host allocation: hipHostMalloc-backed tensors; weights, KV and workspace use system RAM')
     if prefix_memory_ratio is None:
