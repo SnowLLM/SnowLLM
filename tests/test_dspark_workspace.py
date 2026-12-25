@@ -142,7 +142,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
              patch.object(ops, 'host_pinned_bytes', return_value=30):
             with self.assertRaisesRegex(SnowLLMError, 'needs 100 bytes, but only 90'):
                 Engine(None, draft_plan=plan)
-        available.assert_called_once_with(30)
+        available.assert_called_once_with(30, minimum=100, pageable=0)
 
     def test_draft_host_plan_tracks_allocation_lifetimes_and_reader_buffers(self):
         from snowllm.ops._common import _host_buffer_size
@@ -161,6 +161,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
             plan = weight_plan(reader, geo)
         self.assertEqual(plan.device_bytes, 0)
         self.assertEqual(plan.host_bytes, 4096)
+        self.assertEqual(plan.pinned_bytes, _host_buffer_size(plan.host_bytes))
         self.assertEqual(plan.host_load_peak_bytes,
                          _host_buffer_size(8192) + _host_buffer_size(plan.host_bytes) + reader._io_bytes)
         self.assertEqual(plan.workspace.draft.weight.numel(), 4096)

@@ -260,7 +260,9 @@ class BaseRunner:
         return NoResidue()
 
     def _allowance(self, util: float | None = None) -> int:
-        free, total = gpu_mem_info()
+        model = getattr(self, 'model', None)
+        pending = getattr(model, '_placement_host_reserve', 0) - getattr(model, '_placement_pageable', 0)
+        free, total = gpu_mem_info(host_change=max(0, pending))
         return (int(total * (self.gpu_util if util is None else util)) - (total - free)
                 - self.reserve_bytes - self.vision_bytes)
 

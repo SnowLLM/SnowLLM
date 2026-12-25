@@ -20,7 +20,7 @@ def suggest_context(r, plan, fits, maximum):
         pass
 
 
-def record_memory(r, kv, *, weights, host_weights, load_peak, room):
+def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=None):
     from ..memory_report import current
     report = current()
     if report is None:
@@ -75,7 +75,7 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room):
         snapshot_each=snapshot_each, cache_snapshot_each=cache_snapshot_each, fixed_workspace=fixed_workspace,
         other=other, snapshots=snapshot_bytes, snapshot_count=snapshots, workspace=workspace,
         total=weights + resident + cache + linear + other + snapshot_bytes + workspace + vision,
-        load_peak=load_peak, load_room=room, room=room)
+        load_peak=load_peak, load_room=room if load_room is None else load_room, room=room)
     capacity = getattr(r, 'context_capacity', None)
     if capacity is not None:
         report.values['per_request'] = capacity.per_request
@@ -125,9 +125,13 @@ def auxiliary_bytes(r, kv):
                            window=kv.get('mtp_window', 0), sinks=kv.get('mtp_sinks', 64))
         # The draft reader closes before decoder buffers become resident.
         visual = getattr(r.model, 'visual', None)
-        vision_host = (visual.workspace_host_bytes(context, r.max_num_seqs)
-                       if r.vision_bytes and hasattr(visual, 'workspace_host_bytes') else 0)
+        vision_host = vision_mapped = 0
+        if r.vision_bytes and hasattr(visual, 'plan_workspace'):
+            workspace = visual.plan_workspace(context, r.max_num_seqs)
+            vision_host, vision_mapped = workspace.host_bytes, workspace.mapped_bytes
         draft_load = before_draft + int(kv.get('host_taken') or 0)
-        inference = dry.pinned_host + vision_host + int(kv.get('draft_host_weight_bytes') or 0)
-        kv['aux_host_peak'] = getattr(r, 'support_host_bytes', 0) + max(draft_load, inference)
+        inference = dry.pinned_host + int(kv.get('draft_pinned_bytes', kv.get('draft_host_weight_bytes')) or 0)
+        support = getattr(r, 'support_host_bytes', 0)
+        kv['aux_host_peak'] = support + max(draft_load, inference + vision_host)
+        kv['aux_mapped_peak'] = support + max(draft_load, inference + vision_mapped)
         return dry.device + getattr(r, 'vision_bytes', 0)

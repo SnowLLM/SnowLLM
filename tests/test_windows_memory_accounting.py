@@ -109,37 +109,40 @@ class WindowsAccountingTests(unittest.TestCase):
             with self.assertRaises(CapacityError):
                 runner._pool_capacity(plan)
 
-    def test_uma_host_window_obeys_both_descriptor_and_os_budget(self):
-        adapter = SimpleNamespace(dedicated=96 * GIB, shared=16 * GIB,
-                                  mapping_limit=15 * GIB, uma=True,
-                                  memory_info=Mock(return_value=(111 * GIB, 100 * GIB)))
-        with patch.object(_platform, '_windows_adapter', return_value=adapter), \
-             patch.object(_platform, '_mapped_host_bytes', return_value=0):
-            self.assertEqual(_platform._windows_host_mapping_limit(0), 11 * GIB)
-            adapter.memory_info.return_value = (120 * GIB, 100 * GIB)
-            self.assertEqual(_platform._windows_host_mapping_limit(0), 15 * GIB)
-            adapter.memory_info.return_value = (90 * GIB, 80 * GIB)
-            self.assertEqual(_platform._windows_host_mapping_limit(0), 10 * GIB)
+    def test_uma_budget_prioritizes_required_host_then_device_then_offload(self):
+        for budget, limit, device, host in ((90, 64, 64, 24), (80, 64, 64, 16),
+                                            (64, 64, 63, 1), (63, 64, 62, 1),
+                                            (63, 60, 60, 3), (63, 32, 32, 24)):
+            with self.subTest(budget=budget, limit=limit):
+                memory = _platform.DeviceMemory(64, 0, 0, budget, 0, mapped=0)
+                self.assertEqual(memory.allowance(limit, host_change=1), device)
+                self.assertEqual(min(24, memory.host_allowance(limit, 1)), host)
+                self.assertLessEqual(host + device, budget)
 
-    def test_host_mapping_limit_charges_dynamic_budget_against_actual_usage(self):
-        adapter = SimpleNamespace(dedicated=96 * GIB, mapping_limit=15 * GIB, uma=True,
-                                  memory_info=Mock(return_value=(110 * GIB, 106 * GIB)))
-        with patch.object(_platform, '_windows_adapter', return_value=adapter), \
-             patch.object(_platform, '_mapped_host_bytes', return_value=14 * GIB):
-            self.assertEqual(_platform._windows_host_mapping_limit(0), 15 * GIB)
+    def test_uma_device_cache_cannot_also_back_new_mappings(self):
+        memory = _platform.DeviceMemory(64, 40, 8, 63, 42, mapped=2)
+        self.assertEqual(memory.host_allowance(60, 0), 1)
+        self.assertEqual(memory.allowance(60, host_change=1), 28)
+        self.assertEqual(memory.host_allowance(32, 0), 21)
+        self.assertEqual(memory.host_allowance(60, 22), 21)
+        self.assertEqual(memory.allowance(60, host_change=3), 26)
+        self.assertEqual(memory.allowance(60, host_change=22), -1)
+
+    def test_uma_reader_release_only_credits_existing_mappings(self):
+        memory = _platform.DeviceMemory(64, 8, 0, 60, 10, mapped=2)
+        self.assertEqual(memory.allowance(64, host_change=-1), 51)
+        self.assertEqual(memory.allowance(64, host_change=-5), 52)
+        self.assertEqual(memory.allowance(48, host_change=-2), 40)
+        discrete = _platform.DeviceMemory(64, 8, 0, 60, 8)
+        self.assertEqual(discrete.allowance(64, host_change=3), 52)
 
     def test_host_window_does_not_change_linux_or_discrete_gpu(self):
         with patch.object(_platform, 'WINDOWS', False):
             self.assertIsNone(_platform.host_mapping_room())
-        with patch.object(_platform, '_windows_adapter', return_value=SimpleNamespace(uma=False)):
-            self.assertIsNone(_platform._windows_host_mapping_limit(0))
-
-    def test_host_window_counts_existing_mappings_once(self):
         with patch.object(_platform, 'WINDOWS', True), patch.object(torch.version, 'hip', 'test'), \
              patch.object(torch.cuda, 'current_device', return_value=0), \
-             patch.object(_platform, '_windows_host_mapping_limit', return_value=15 * GIB), \
-             patch.object(_platform, '_mapped_host_bytes', return_value=14 * GIB):
-            self.assertEqual(_platform.host_mapping_room(), GIB)
+             patch.object(_platform, '_windows_adapter', return_value=SimpleNamespace(uma=False)):
+            self.assertIsNone(_platform.host_mapping_room())
 
     def test_planner_cannot_use_ram_beyond_the_gpu_mapping_window(self):
         with patch.object(_platform, 'host_available', return_value=20 * GIB), \
@@ -215,7 +218,7 @@ class WindowsAccountingTests(unittest.TestCase):
              patch.object(_platform, '_windows_device_mem_info', return_value=(8, 9)) as query:
             self.assertEqual(_platform.device_mem_info(), (8, 9))
         reserved.assert_called_once_with(2)
-        query.assert_called_once_with(2, 7, 4)
+        query.assert_called_once_with(2, 7, 4, host_change=0)
 
     def test_host_allocator_is_not_counted_as_a_device_reservation(self):
         with patch.object(_platform, 'WINDOWS', True), \
@@ -225,7 +228,7 @@ class WindowsAccountingTests(unittest.TestCase):
              patch.object(torch.cuda, 'memory_reserved', side_effect=AssertionError()), \
              patch.object(_platform, '_windows_device_mem_info', return_value=(8, 9)) as query:
             self.assertEqual(_platform.device_mem_info(), (8, 9))
-        query.assert_called_once_with(0, 0, 0)
+        query.assert_called_once_with(0, 0, 0, host_change=0)
 
     def test_linux_and_non_hip_behavior_is_unchanged(self):
         for windows, hip in ((False, 'test'), (True, None)):

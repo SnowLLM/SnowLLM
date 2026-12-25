@@ -10,7 +10,7 @@ import torch
 
 from .. import ops
 from .._capi import SnowLLMError
-from .._platform import gpu_mem_info, release_device_cache
+from .._platform import gpu_memory_snapshot, release_device_cache
 from ..context import validate_rope_factor
 from ..defaults import DEFAULT_GPU_UTIL, DEFAULT_MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK
 from ..models.gemma4.model import Gemma4Geometry
@@ -219,11 +219,12 @@ class DraftPlan:
     workspace: DraftWorkspace | None = None
     host_load_peak_bytes: int = 0
     host_bytes: int = 0
+    pinned_bytes: int = 0
 
     @classmethod
     def from_load(cls, geo, allocation, workspace, reader_bytes):
         return cls(geo, device_bytes=allocation.device, load_peak_bytes=allocation.peak_device,
-                   workspace=workspace, host_bytes=allocation.host,
+                   workspace=workspace, host_bytes=allocation.host, pinned_bytes=allocation.pinned_host,
                    host_load_peak_bytes=allocation.peak_host + reader_bytes)
 
     def check_host_capacity(self) -> None:
@@ -365,12 +366,18 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     chunk = kv.get('chunk', 'auto')
     if chunk != 'auto':
         chunk = min(int(chunk), capacity.per_request)
-    free, total = gpu_mem_info()
+    loaded = kv.get("loaded_weight_bytes") is not None
+    credit = int(kv.get("loaded_weight_bytes") or 0)
+    memory = gpu_memory_snapshot()
+    limit = int(memory.total * float(kv.get("util") or DEFAULT_GPU_UTIL))
+    layout = None if loaded else ops.drying()
+    store = None if loaded else getattr(model, 'moe_offload_plan', None)
+    stage = getattr(store, 'host_staging_bytes', 0)
+    host_load = stage + getattr(layout, 'peak_host', 0)
+    host_resident = stage + getattr(layout, 'pinned_host', 0)
     resident = int(kv.get("draft_resident", kv.get("reserve")) or 0)
-    available = int(total * float(kv.get("util") or DEFAULT_GPU_UTIL)) - (total - free)
-    if kv.get("loaded_weight_bytes") is None:
-        available -= kv.get("allocator_overhead", 0)
-    room = available - resident + int(kv.get("loaded_weight_bytes") or 0)
+    overhead = 0 if loaded else kv.get("allocator_overhead", 0)
+    load_room = memory.allowance(limit, host_change=host_load) + credit - overhead
     r = _runner_for(model)(
         model, kv.get('blocks'), ops.kv_blocks_for(capacity.per_request, ops.KV_BLOCK_SIZES[0]), max(1, int(kv.get("slots") or 1)),
         max_prefill_tokens=chunk, num_spec=num_spec, batch_prefill=kv.get("batch_prefill", False),
@@ -380,9 +387,12 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
         mtp_window=kv.get("mtp_window", 0), mtp_sinks=kv.get("mtp_sinks", 64),
         prefix_memory_ratio=float(kv.get("prefix_ratio") or 0.0), plan_activations=True,
         draft_workspace=kv.get("draft_workspace"), context_capacity=capacity)
-    loading = 0 if kv.get("loaded_weight_bytes") is not None else max(0, load_peak - available)
+    loading = 0 if loaded else max(0, load_peak - load_room)
     from .capacity import auxiliary_bytes
     aux = auxiliary_bytes(r, kv)
+    # Main readers close before inference. Persistent mappings survive both phases.
+    change = host_resident + kv.get('aux_mapped_peak', 0) - kv.get('reader_bytes', 0)
+    room = memory.allowance(limit, host_change=change) + credit - overhead - resident
     got = loading
     for rows in r.candidates():
         got = max(loading, weights + r.minimum_bytes(rows) + r.act_bytes_for(rows) + aux - room)
@@ -390,7 +400,7 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
             break
     from .capacity import record_memory
     record_memory(r, kv, weights=weights, host_weights=host_weights, load_peak=load_peak,
-                  room=room + resident)
+                  room=room + resident, load_room=load_room)
     if got > budget:
         from .capacity import suggest_context
         plan=r._pool_plan(0)
@@ -534,6 +544,7 @@ class Engine:
                 # The physical allocation now accounts for the prior capacity deduction.
                 self.runner.vision_bytes = 0
             model._placement_host_reserve = 0
+            model._placement_pageable = 0
             if mtp_prompt_lookup:
                 self._prompt_lookups = self.spec.lookups if self._adaptive_sources else {}
 

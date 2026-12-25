@@ -24,8 +24,11 @@ class VisionBudgetTest(unittest.TestCase):
             tower.encode = Mock(return_value=4096)
             before = capacity._host_reserved
             amount = tower.workspace_host_bytes(32, 1)
+            plan = tower.plan_workspace(32, 1)
             self.assertEqual(before, capacity._host_reserved)
             ws = tower.reserve_workspace(32, 1)
+            self.assertEqual(plan.mapped_bytes, ws.reader._io_bytes)
+            self.assertGreater(amount, plan.mapped_bytes)
             self.assertEqual(before+amount, capacity._host_reserved)
             h = w = tower.merge*2
             if cls is not Glm5NextVision:

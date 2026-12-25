@@ -293,6 +293,8 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
         shard_cache = 6 if fp8 else 0
     from .. import ops
     with Reader(root, shard_cache=shard_cache) as rd:
+        if kv:
+            kv = dict(kv, reader_bytes=rd._io_bytes)
         if raw.get("model_type") == "qwen4_moe":
             from ..models.qwen4exp.safetensors import text_config
             cfg = text_config(rd, cfg, quant)
@@ -343,6 +345,8 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
 
         model = _place_model(build, cfg, kv, device_map, host_offload, moe_cache_experts,
                              moe_cache_mode, disk_offload)
+    if kv:
+        _set_host_reserve(model, kv, loaded=True)
     release_device_cache()
     return model
 
@@ -420,13 +424,30 @@ def dry_need(build: "Callable[[], TargetModel]", cfg: dict, kv: dict | None,
                               host_weights=d.host)
 
 
-def _host_reserve(kv, *, loaded=False):
+def _host_reserve(kv, *, loaded=False, mapped=False):
     if not kv:
         return 0
     peak = int(kv.get('aux_host_peak', kv.get('host_taken')) or 0)
+    if mapped:
+        peak = kv.get('aux_mapped_peak', peak)
     if loaded:
         return peak
-    return max(0, peak + kv.get('engram_bytes', 0) - kv.get('reader_bytes', 0))
+    # Readers are already charged and close before the runtime buffers are allocated.
+    engram = 0 if mapped else kv.get('engram_bytes', 0)
+    return max(0, peak + engram - kv.get('reader_bytes', 0))
+
+
+def _set_host_reserve(model, kv, *, loaded=False):
+    total = _host_reserve(kv, loaded=loaded)
+    model._placement_host_reserve = total
+    model._placement_pageable = total - _host_reserve(kv, loaded=loaded, mapped=True)
+
+
+def _offload_budget(kv, *, transient=0):
+    from ..models import placement
+    total = max(transient, _host_reserve(kv))
+    pageable = total - max(transient, _host_reserve(kv, mapped=True))
+    return max(0, placement.auto_budget(minimum=total, pageable=pageable) - total)
 
 
 def _check_weight_capacity(total, kv, movable):
@@ -435,11 +456,9 @@ def _check_weight_capacity(total, kv, movable):
     from .._platform import gpu_mem_info
     from ..defaults import DEFAULT_GPU_UTIL
     from ..memory_report import current, size
-    from ..models import placement
     free, physical = gpu_mem_info()
     gpu = max(0, int(physical * float(kv.get('util') or DEFAULT_GPU_UTIL)) - (physical-free))
-    host = (min(movable, max(0, placement.auto_budget() - _host_reserve(kv)))
-            if kv.get('host_offload_allowed', False) else 0)
+    host = min(movable, _offload_budget(kv)) if kv.get('host_offload_allowed', False) else 0
     weights = total + int(kv.get('draft_weight_bytes', kv.get('draft_resident')) or 0)
     missing = weights - gpu - host
     if missing <= 0:
@@ -465,7 +484,7 @@ def _device_map(spec: str, cfg: dict, kv: dict | None,
     if not spec and host_offload is None:
         return None
     from ..models import placement
-    budget = max(0, placement.auto_budget() - _host_reserve(kv) - host_reserve)
+    budget = max(0, _offload_budget(kv) - host_reserve)
     if host_offload is not None:
         planner = placement.plan_moe if disk_candidates is not None else placement.plan
         dmap = placement.check_budget(planner(sizes, budget, host_offload, per_layer), budget)
@@ -489,7 +508,7 @@ def _device_map(spec: str, cfg: dict, kv: dict | None,
     need = 0
     if spec in ('auto', 'all'):
         need = dry_need(build, cfg, kv, budget)
-        budget = max(0, placement.auto_budget() - _host_reserve(kv) - host_reserve)
+        budget = max(0, _offload_budget(kv) - host_reserve)
     dmap = (placement.plan_moe(sizes, budget, need, per_layer)
             if disk_candidates is not None and spec == 'auto' else
             placement.parse(spec, sizes, budget=budget, need=need, per_layer=per_layer,
@@ -533,7 +552,7 @@ def _disk_allocator_overhead(layout, store, kv):
 
 def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(), disk_candidates=None):
     from .. import ops
-    from ..capacity import check_host, memory_shortage
+    from ..capacity import memory_shortage
     from ..models import placement
     kv.pop('allocator_overhead', None)
     eligible, by = dict(sizes), {g: dict(v) for g, v in per_layer.items()}
@@ -552,6 +571,8 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
     print('[planner] planning KV cache and workspace', flush=True)
     needed = max(dry_need(lambda: build(empty, offload=None), cfg, kv, 0),
                  kv.get('minimum_host_savings', 0))
+    if _host_reserve(kv):
+        _check_host_plan(kv, 0)
     fixed = kv.get('fixed_weight_map')
     disk_floor = kv.get('minimum_disk_savings', 0)
     if needed <= 0 and not fixed and not disk_floor:
@@ -562,7 +583,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
     disk_limit = kv.get('max_disk_bytes')
     reserve, target = 0, 0
     for _ in range(8):
-        host_room = max(0, placement.auto_budget() - _host_reserve(kv))
+        host_room = _offload_budget(kv)
         host_budget = max(0, host_room - reserve) if allow_host else 0
         planner = (placement.plan_moe if cfg.get('model_type') == 'deepseek_v4' or
                    (disk_limit and cfg.get('num_experts_per_tok')) else placement.plan)
@@ -582,7 +603,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
         remaining = dry_need(placed_build, cfg, kv, 0)
         if dmap.host_bytes:
             if fixed and dmap.host_bytes + padding > host_room:
-                check_host(dmap.host_bytes + padding + _host_reserve(kv), ops.host_pinned_bytes())
+                _check_host_plan(kv, dmap.host_bytes + padding)
             if not fixed and dmap.host_bytes + padding > host_room and padding > reserve:
                 reserve = padding
                 continue
@@ -613,7 +634,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
         if not fixed and dmap.host_bytes + padding + stage > host_room and allow_host and padding + stage > reserve:
             reserve = padding + stage
             continue
-        check_host(dmap.host_bytes + padding + stage + _host_reserve(kv), ops.host_pinned_bytes())
+        _check_host_plan(kv, dmap.host_bytes + padding, stage)
         if layout.device_events is not None:
             kv['allocator_overhead'] = _disk_allocator_overhead(layout, store, kv)
         del probe
@@ -628,6 +649,14 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
     raise memory_shortage(max(needed, target))
 
 
+def _check_host_plan(kv, weights, staging=0, *, transient=0):
+    from .. import ops
+    from ..capacity import check_host
+    reserve = staging + max(transient, _host_reserve(kv))
+    mapped = staging + max(transient, _host_reserve(kv, mapped=True))
+    check_host(weights + reserve, ops.host_pinned_bytes(), minimum=reserve, pageable=reserve - mapped)
+
+
 def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibility=None):
     from .. import ops
     from ..host_alloc import enabled
@@ -638,16 +667,15 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
                   and bool(kv) and kv.get('offload_ratio') is None))
     if enabled() or kv or dmap.host_bytes or dmap.disk_savings:
         from .._platform import gpu_mem_info
-        from ..capacity import check_host
         attempt = (kv or {}).get('_load_placement')
         if not memory_auto or kv.get('fixed_weight_map'):
             attempt = None
         with ops.dry_load() as planned:
             probe = build(dmap)
             peak = planned.peak_device
-            host = planned.host + planned.mapped_host_bytes - sum(planned.placed_bytes().values())
+            host, mapped, host_peak = planned.pinned_host, planned.mapped_host_bytes, planned.peak_host
             store = getattr(probe, 'moe_offload_plan', None)
-            host += getattr(store, 'host_staging_bytes', 0)
+            staging = getattr(store, 'host_staging_bytes', 0)
             if getattr(store, 'iq_cache', None) is not None:
                 store.iq_cache.check_space()
             disk_limit = (kv or {}).get('max_disk_bytes')
@@ -666,8 +694,8 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
                 carve_out_need(probe, cfg, kv, 0, planned.device, load_peak=peak,
                                host_weights=planned.host)
         del probe
-        host += _host_reserve(kv)
-        check_host(host, ops.host_pinned_bytes())
+        transient = host_peak - host
+        _check_host_plan(kv, mapped, staging + host - mapped, transient=transient)
         if attempt is not None:
             # Preserve only the scalar plan if materializing the weights fails midway.
             attempt.disk = store.disk_saved_bytes if store is not None else 0
@@ -675,8 +703,9 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
             if automatic and not attempt.disk:
                 attempt.host = dmap.host_bytes
                 attempt.max_host = limit
-                attempt.host_limit = attempt.host + max(0, placement.auto_budget() - host)
-        free, physical = gpu_mem_info()
+                remaining = _offload_budget(kv, transient=transient) - host - staging
+                attempt.host_limit = attempt.host + max(0, remaining)
+        free, physical = gpu_mem_info(host_change=host_peak + staging)
         room = (free if enabled() else
                 int(physical * float((kv or {}).get('util', 1.))) - (physical-free))
         if peak > room:
@@ -697,7 +726,7 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
         model._placement_allocations = tuple(allocations)
         plan = getattr(model, 'moe_offload_plan', None)
         # Allocated I/O staging is already reflected in MemAvailable.
-        model._placement_host_reserve = _host_reserve(kv)
+        _set_host_reserve(model, kv)
         if plan is not None:
             model._placement_frozen_groups = ('experts', 'experts.gate_up', 'experts.down')
         release_device_cache()
@@ -907,7 +936,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                     stage = probe.moe_offload_plan.host_staging_bytes
                     planned_device = planned.device
                 del probe
-                budget = max(0, placement.auto_budget() - _host_reserve(kv) - stage)
+                budget = max(0, _offload_budget(kv) - stage)
                 if dmap.host_bytes > budget:
                     if device_map in ('auto', 'all') or host_offload is not None:
                         dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
@@ -926,7 +955,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
     if engram is not None:
         engram.workspace.allocate()
     if kv:
-        model._placement_host_reserve = _host_reserve(kv, loaded=True)
+        _set_host_reserve(model, kv, loaded=True)
     release_device_cache()
     return model
 

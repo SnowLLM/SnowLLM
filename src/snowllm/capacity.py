@@ -30,19 +30,22 @@ def _host_ram_room(used):
     return max(0, room)
 
 
-def host_room(used=0):
+def host_room(used=0, *, minimum=0, pageable=0):
     from ._platform import host_mapping_room
     room = _host_ram_room(used)
-    mapped_room = host_mapping_room()
-    return room if mapped_room is None else min(room, mapped_room)
+    mapped_room = host_mapping_room(minimum=minimum - pageable)
+    return room if mapped_room is None else min(room, mapped_room + pageable)
 
 
-def check_host(nbytes, used=0, *, mapped=True):
-    room = host_room(used) if mapped else _host_ram_room(used)
+def check_host(nbytes, used=0, *, mapped=True, minimum=None, pageable=0):
+    if minimum is None:
+        minimum = nbytes
+    room = host_room(used, minimum=minimum, pageable=pageable) if mapped else _host_ram_room(used)
     if nbytes > room:
         from ._platform import WINDOWS
-        if WINDOWS and mapped and room < _host_ram_room(used):
-            raise CapacityError(f'host mapping needs {nbytes} bytes, but only {room} bytes remain '
+        if WINDOWS and mapped and pageable <= room < _host_ram_room(used):
+            raise CapacityError(f'host mapping needs {nbytes - pageable} bytes, '
+                                f'but only {room - pageable} bytes remain '
                                 'within the Windows shared GPU memory budget. Reduce host offload '
                                 'or close other GPU applications.')
         if not budget.host_offload_enabled:

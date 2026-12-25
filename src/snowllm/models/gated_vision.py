@@ -63,6 +63,7 @@ class VisionWorkspace:
     def __init__(self, tower, context, slots, *, measure):
         from ..checkpoint.reader import FileReader, host_buffer
         self.host_bytes = 0
+        self.mapped_bytes = 0
         self.reader = None
         self.context = context
         self.limit = 0
@@ -88,7 +89,8 @@ class VisionWorkspace:
         self.boundaries = host(tower.max_images+1, torch.int32)
         if tower.streamed:
             depth, chunk, count = self.reader_shape
-            self.host_bytes += chunk * count
+            self.mapped_bytes = chunk * count
+            self.host_bytes += self.mapped_bytes
             if not measure:
                 self.reader = FileReader(depth, chunk, count)
         if measure:
@@ -157,8 +159,11 @@ class GatedVisionTower:
     workspace = None
     rope_dim = 64
 
+    def plan_workspace(self, context, slots):
+        return VisionWorkspace(self, context, slots, measure=True)
+
     def workspace_host_bytes(self, context, slots):
-        return VisionWorkspace(self, context, slots, measure=True).host_bytes
+        return self.plan_workspace(context, slots).host_bytes
 
     def reserve_workspace(self, context, slots):
         self.workspace = VisionWorkspace(self, context, slots, measure=False)

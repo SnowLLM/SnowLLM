@@ -158,6 +158,28 @@ class SafetensorsPlacementTests(unittest.TestCase):
                     loader.load(self.root, mtp=False, vision=False, kv=kv)
                 read.assert_not_called()
 
+    def test_reader_and_runtime_reservations_do_not_overlap(self):
+        self.checkpoint()
+        kv = dict(memory_auto=True, host_offload_allowed=True, util=1., ctx=128)
+        capacity.configure(capacity.MemoryBudget(max_host_mem_gib=1/16))
+
+        def need(model, cfg, options, *args, **kwargs):
+            reader = capacity._host_reserved - self.reserved
+            self.assertEqual(options['reader_bytes'], reader)
+            self.assertEqual(reader, 48 << 20)
+            options.update(aux_host_peak=56 << 20, aux_mapped_peak=40 << 20)
+            self.assertEqual(loader._host_reserve(options), 8 << 20)
+            self.assertEqual(loader._host_reserve(options, mapped=True), 0)
+            return 0
+
+        with self.backend(), patch('snowllm.engine.carve_out_need', side_effect=need) as plan:
+            model = loader.load(self.root, mtp=False, vision=False, kv=kv)
+        self.assertTrue(plan.called)
+        self.assertEqual(capacity._host_reserved, self.reserved)
+        self.assertEqual(model._placement_host_reserve, 56 << 20)
+        self.assertEqual(model._placement_pageable, 16 << 20)
+        self.assertNotIn('reader_bytes', kv)
+
     def test_reader_cache_has_the_same_dry_and_actual_peak(self):
         self.checkpoint(True)
         for cache in (0, 2):

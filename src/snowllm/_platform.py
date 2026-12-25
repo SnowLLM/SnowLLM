@@ -153,8 +153,6 @@ class _WindowsAdapter:
     def __init__(self, pointer, desc, uma):
         self.pointer, self.desc, self.uma = pointer, desc, uma
         self.dedicated, self.shared = int(desc.dedicated), int(desc.shared)
-        budget, _ = self.memory_info()
-        self.mapping_limit = max(0, min(self.shared, budget - self.dedicated)) if uma else None
         self._release = weakref.finalize(self, _com(pointer, 2, ctypes.c_ulong), pointer)
 
     def memory_info(self):
@@ -256,20 +254,36 @@ class DeviceMemory:
     reusable: int
     os_budget: int
     os_usage: int
+    mapped: int | None = None
+
+    @classmethod
+    def from_info(cls, free, total):
+        return cls(total, total - free, 0, total, total - free)
 
     @property
     def in_use(self):
         return max(0, self.resident - self.reusable)
 
-    def allowance(self, limit):
+    def allowance(self, limit, *, host_change=0):
         # Cache reuse needs no new OS backing; host mappings still count against os_usage.
         if self.resident > self.total or self.os_usage > self.os_budget:
             return -max(self.resident - self.total, self.os_usage - self.os_budget)
-        return min(limit - self.in_use, self.os_budget - self.os_usage + self.reusable)
+        room = self.os_budget - self.os_usage
+        if self.mapped is not None:
+            room -= max(-self.mapped, host_change)
+            if room < 0:
+                return room
+        return min(limit - self.in_use, room + self.reusable)
 
-    def legacy_info(self, limit):
+    def host_allowance(self, limit, minimum):
+        # Only new device backing competes with host mappings for the remaining budget.
+        growth = max(0, self.allowance(limit, host_change=minimum) - self.reusable)
+        return max(0, self.os_budget - self.os_usage - growth)
+
+    def legacy_info(self, limit, *, host_change=0):
         # Preserve limit-(total-free) without charging the unused GPU fraction to the OS budget.
-        return max(0, min(self.total, self.total - limit + self.allowance(limit))), self.total
+        allowance = self.allowance(limit, host_change=host_change)
+        return max(0, min(self.total, self.total - limit + allowance)), self.total
 
 
 def _windows_memory(device, reserved, reusable=0):
@@ -278,39 +292,35 @@ def _windows_memory(device, reserved, reusable=0):
     mapped = _mapped_host_bytes() if adapter.uma else 0
     resident = max(0, usage - mapped, reserved)
     return DeviceMemory(adapter.dedicated, resident,
-                        max(0, min(reusable, reserved)), budget, max(usage, resident + mapped))
+                        max(0, min(reusable, reserved)), budget, max(usage, resident + mapped),
+                        mapped if adapter.uma else None)
 
 
-def _windows_device_mem_info(device, reserved, reusable=0):
+def _windows_device_mem_info(device, reserved, reusable=0, *, host_change=0):
     from .capacity import budget
     memory = _windows_memory(device, reserved, reusable)
-    return memory.legacy_info(budget.gpu_limit(memory.total))
+    return memory.legacy_info(budget.gpu_limit(memory.total), host_change=host_change)
 
 
-def _windows_host_mapping_limit(device, mapped=None):
-    adapter = _windows_adapter(device)
-    if not adapter.uma:
-        return None
-    budget, usage = adapter.memory_info()
-    # Charge the changing OS budget against actual usage within the initial shared window.
-    if mapped is None:
-        mapped = _mapped_host_bytes()
-    device_used = max(0, usage - mapped)
-    limit = max(0, min(adapter.mapping_limit, budget - device_used))
-    segments = windows_segment_room(device)
-    # Adapter-wide residency already includes this process's existing mappings.
-    return limit if segments is None else min(limit, mapped + segments[1])
-
-
-def host_mapping_room():
+def host_mapping_room(*, minimum=0):
     if not WINDOWS:
         return None
     import torch
     if not torch.version.hip:
         return None
-    mapped = _mapped_host_bytes()
-    limit = _windows_host_mapping_limit(torch.cuda.current_device(), mapped)
-    return None if limit is None else max(0, limit - mapped)
+    from . import host_alloc
+    from .capacity import budget
+    device = torch.cuda.current_device()
+    adapter = _windows_adapter(device)
+    if not adapter.uma:
+        return None
+    host = host_alloc.enabled()
+    memory = _windows_memory(device, 0 if host else torch.cuda.memory_reserved(device))
+    limit = 0 if host else budget.gpu_limit(memory.total)
+    room = min(adapter.shared - memory.mapped, memory.host_allowance(limit, minimum))
+    segments = windows_segment_room(device)
+    # Adapter-wide residency already includes this process's existing mappings.
+    return max(0, room if segments is None else min(room, segments[1]))
 
 
 def pinned_tensor_bytes(nbytes):
@@ -356,24 +366,30 @@ def _torch_memory(device):
 def device_memory_snapshot():
     import torch
     if not WINDOWS or not torch.version.hip:
-        free, total = torch.cuda.mem_get_info()
-        return DeviceMemory(total, total-free, 0, total, total-free)
+        return DeviceMemory.from_info(*torch.cuda.mem_get_info())
     device = torch.cuda.current_device()
     return _windows_memory(device, *_torch_memory(device))
 
 
-def gpu_mem_info() -> tuple[int, int]:
+def gpu_memory_snapshot():
+    from . import host_alloc
+    if host_alloc.enabled():
+        return DeviceMemory.from_info(*host_alloc.memory_info())
+    return device_memory_snapshot()
+
+
+def gpu_mem_info(*, host_change=0) -> tuple[int, int]:
     from . import host_alloc
     if host_alloc.enabled():
         return host_alloc.memory_info()
-    return device_mem_info()
+    return device_mem_info(host_change=host_change)
 
 
-def device_mem_info() -> tuple[int, int]:
+def device_mem_info(*, host_change=0) -> tuple[int, int]:
     import torch
     if WINDOWS and torch.version.hip:
         device = torch.cuda.current_device()
-        return _windows_device_mem_info(device, *_torch_memory(device))
+        return _windows_device_mem_info(device, *_torch_memory(device), host_change=host_change)
     return torch.cuda.mem_get_info()
 
 

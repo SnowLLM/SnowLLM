@@ -101,7 +101,9 @@ def _move_weights(model, sources):
 
 def host_budget(model) -> int:
     have = model.device_map.host_bytes
-    return max(have, auto_budget() + have - getattr(model, '_placement_host_reserve', 0))
+    reserve = getattr(model, '_placement_host_reserve', 0)
+    pageable = getattr(model, '_placement_pageable', 0)
+    return have + max(0, auto_budget(minimum=reserve, pageable=pageable) - reserve)
 
 
 @dataclasses.dataclass
@@ -222,9 +224,9 @@ def cost_of(group: str, nbytes: int) -> float:
     return y0 + (y0 - py) * (gib - x0) / (x0 - px)
 
 
-def auto_budget() -> int:
+def auto_budget(*, minimum=0, pageable=0) -> int:
     from ..capacity import host_room
-    return host_room(ops.host_pinned_bytes())
+    return host_room(ops.host_pinned_bytes(), minimum=minimum, pageable=pageable)
 
 
 @dataclasses.dataclass(frozen=True)

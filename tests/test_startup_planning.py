@@ -253,6 +253,7 @@ class RemainingBudgetTests(unittest.TestCase):
 
     def test_runtime_and_loading_plans_do_not_reset_or_double_deduct_the_budget(self):
         import snowllm.engine as engine
+        from snowllm._platform import DeviceMemory
         from types import SimpleNamespace
         unit = 1 << 30
         model = SimpleNamespace(config={'max_position_embeddings': 1024})
@@ -266,7 +267,7 @@ class RemainingBudgetTests(unittest.TestCase):
                     used += 2*unit
                     kv['loaded_weight_bytes'] = 2*unit
                 with self.subTest(total=total, loaded=loaded), \
-                     patch.object(engine, 'gpu_mem_info', return_value=(total-used, total)), \
+                     patch.object(engine, 'gpu_memory_snapshot', return_value=DeviceMemory.from_info(total-used, total)), \
                      patch.object(engine, '_runner_for', return_value=lambda *a, **kw: runner), \
                      patch('snowllm.engine.capacity.auxiliary_bytes', return_value=0), \
                      patch('snowllm.engine.capacity.record_memory') as record:

@@ -237,6 +237,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
               chunk=prefill_chunk, batch_prefill=batch_prefill, reserve=draft.load_peak_bytes,
               dsv41_expert_cache_ratio=dsv41_expert_cache_ratio,
               draft_weight_bytes=draft.device_bytes, draft_host_weight_bytes=draft.host_bytes,
+              draft_pinned_bytes=draft.pinned_bytes,
               taps=draft.geo.tap_layers if dflash else (), draft_geo=draft.geo,
               draft_workspace=draft.workspace,
               prefix_ratio=prefix_memory_ratio, kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
