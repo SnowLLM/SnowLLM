@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.4.14.dev2 — 2026-12-25
+
+- On Windows systems with unified memory, reserve space for checkpoint readers before allocating GPU memory. This prevents a low initial memory budget from blocking model loading after more memory becomes available. [#18](https://github.com/SnowLLM/SnowLLM/issues/18)
+  Windows 统一内存设备在分配显存前先为模型读取缓冲区留出空间，避免初始预算偏低导致可用内存恢复后仍无法加载模型。
+- Reuse GPU memory freed by weight offload for the KV cache on Windows. This reduces unnecessary expert offload for long contexts. [#14](https://github.com/SnowLLM/SnowLLM/issues/14)
+  Windows 上将权重迁到主机后，KV 缓存可复用腾出的显存，减少长上下文下不必要的专家权重卸载。
+- Fix a crash when checking memory usage after repeated PyTorch memory pool changes.
+  修复多次更换 PyTorch 内存池后查询内存用量时可能出现的崩溃。
+
 ## 0.4.14.dev1 — 2026-12-24
 
 - Check Windows GPU and host memory budgets before allocating new memory. Automatic placement can retry within the configured limits. After a HIP 719 launch failure, restart the affected worker. In the [#14 retest](https://github.com/SnowLLM/SnowLLM/issues/14#issuecomment-8064242347) with a fixed 128 GiB page file, all 28 loads and 120 requests succeeded. Flash-Next offloaded 3.9 GiB more expert weights than in 0.4.13. Automatic page file sizing remains untested with this build.
