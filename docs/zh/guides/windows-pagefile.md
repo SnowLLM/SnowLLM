@@ -11,8 +11,6 @@ BIOS 会按 UMA 设置从物理内存中静态预留一部分作为 GPU 专用�
 
 ## 分页文件 {#page-file}
 
-在 Windows 上启动模型时，如果所有磁盘上当前生效的分页文件总大小低于整机安装的物理内存，SnowLLM 会打印当前大小、建议值和本节链接，然后继续加载。建议值包含 BIOS 为 UMA 预留的内存。
-
 <span id="choose-the-size"></span>如果推理因系统提交额度不足而失败，可将分页文件的初始大小和最大值都设为物理内存容量。32&nbsp;GB 填 `32768`&nbsp;MB，128&nbsp;GB 填 `131072`&nbsp;MB。
 
 <div id="configure-windows-11"></div>
