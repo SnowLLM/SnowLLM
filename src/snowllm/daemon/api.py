@@ -583,6 +583,8 @@ async def forward(manager: DaemonManager, path: str, request: Request, *, strip_
 
     async def chunks():
         nonlocal completed
+        length = response.headers.get('content-length') if task and events is None else None
+        remaining = int(length) if length and length.isdecimal() else None
         iterator = response.aiter_bytes() if decoded else response.aiter_raw()
         try:
             while True:
@@ -596,6 +598,13 @@ async def forward(manager: DaemonManager, path: str, request: Request, *, strip_
                 if events is not None:
                     events.feed(chunk)
                 yield chunk
+                # The client can disconnect after send() completes but before upstream EOF.
+                # Count only bytes or terminal events we actually forwarded.
+                if events is not None:
+                    completed = events.finished
+                elif remaining is not None:
+                    remaining -= len(chunk)
+                    completed = remaining == 0
         except asyncio.CancelledError:
             if not cancelled.is_set():
                 raise

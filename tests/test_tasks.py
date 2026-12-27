@@ -536,6 +536,52 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn('private reply', json.dumps(row))
                     self.assertEqual(self.manager.active, 0)
 
+    async def test_disconnect_after_delivered_response_does_not_cancel_inference(self):
+        # A client can close after receiving Content-Length bytes or a terminal event,
+        # while the proxy is still waiting for the upstream iterator to end.
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield payload
+                await asyncio.Event().wait()
+
+        await self.manager.client.aclose()
+        self.manager.state, self.manager.backend = 'ready', 'http://worker'
+        endpoint = create_inference_app(self.manager).routes[-1].endpoint
+        scope = dict(type='http', method='POST', path='/v1/chat/completions', headers=[],
+                     query_string=b'', asgi={'spec_version': '2.3'})
+        sse = {'content-type': 'text/event-stream'}
+        cases = [
+            ({'content-length': '2'}, b'{}', 200, 'completed'),
+            ({'content-length': '3'}, b'{}', 200, 'cancelled'),
+            ({'content-length': '2'}, b'{}', 400, 'failed'),
+            (sse, b'data: [DONE]\n\n', 200, 'completed'),
+            (sse, b'data: {"delta":"[DONE]"}\n\n', 200, 'cancelled'),
+            (sse, b'data: {"error":"bad"}\n\ndata: [DONE]\n\n', 200, 'failed'),
+        ]
+        for headers, payload, status, expected in cases:
+            with self.subTest(headers=headers, payload=payload, status=status):
+                disconnected = asyncio.Event()
+                upstream = httpx.Response(status, stream=Stream(), headers=headers)
+                self.manager.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: upstream))
+
+                async def receive():
+                    await disconnected.wait()
+                    return {'type': 'http.disconnect'}
+
+                async def send(message):
+                    if message.get('body') == payload:
+                        disconnected.set()
+
+                async def incoming():
+                    return {'type': 'http.request', 'body': b'{}', 'more_body': False}
+
+                async with self.manager.client:
+                    response = await endpoint('v1/chat/completions', Request(scope, incoming))
+                    await asyncio.wait_for(response(scope, receive, send), 2)
+                self.assertTrue(upstream.is_closed)
+                self.assertEqual(self.manager.active, 0)
+                self.assertEqual(self.manager.task_snapshot()[-1]['state'], expected)
+
     async def test_stream_cancellation_closes_upstream_and_finishes_task(self):
         entered, closed = asyncio.Event(), asyncio.Event()
 

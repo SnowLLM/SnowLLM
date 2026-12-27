@@ -130,7 +130,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(message or 'exited with code 2', status['error'])
                 self.assertNotIn('\x1b', status['error'])
                 logs = (await client.get('/daemon/logs')).json()['text']
-                self.assertIn(message, logs)
+                self.assertIn(message, logs.replace('\r\n', '\n'))
         with patch.object(self.manager, 'spawn', side_effect=self.spawn):
             await self.manager.switch('retry', [])
             await self.manager.task
@@ -862,7 +862,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.task
             self.assertIsNone(self.manager.download.poll())
             self.assertEqual(self.manager.status()["download"]["recipe"], "recipe")
-            self.assertEqual(self.manager.read_log(download=True), "current download\n")
+            self.assertEqual(self.manager.read_log(download=True).replace('\r\n', '\n'), "current download\n")
             await self.manager.close()
             self.assertIsNotNone(self.children[-1].poll())
 
@@ -889,7 +889,7 @@ class TerminalTests(unittest.TestCase):
             browser.write_text(f'#!{sys.executable}\nimport sys, urllib.request\nfrom pathlib import Path\n'
                                f'Path({str(marker)!r}).write_text(str(urllib.request.urlopen(sys.argv[1]).status))\n')
             browser.chmod(0o755)
-            env["BROWSER"] = str(browser)
+            env["BROWSER"] = f'"{sys.executable}" "{browser}" %s' if os.name == "nt" else str(browser)
             with (Path(tmp) / "daemon.log").open("wb") as output:
                 proc = subprocess.Popen([*command, "webui", "--port", inference_port, "--admin-port", port,
                                          "--config", str(config)],
@@ -934,7 +934,7 @@ class TerminalTests(unittest.TestCase):
                         break
                     time.sleep(.01)
                 self.assertEqual(marker.read_text(), "200", "browser opens only after the UI is ready")
-                directory = str(Path(tmp) / "model storage")
+                directory = str((Path(tmp) / "model storage").resolve())
                 result = json.loads(cli("webui", "config", "--port", port, "--models-dir", directory))
                 self.assertEqual(result["models_dir"], directory)
                 self.assertEqual(json.loads(config.read_text())["models_dir"], directory)
