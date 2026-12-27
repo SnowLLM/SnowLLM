@@ -205,10 +205,16 @@ failed allocations, partial batch failures and memory accounting without hardwar
 `test_unified_startup.py` uses the HIP shim to check each model's private GPU block,
 workspace reuse across runners and the release of oversized loading scratch.
 `node --test tests/test_webui.mjs`
-checks the frontend helpers. The optional CPU-only `test_multimodel_browser.py` uses
+checks the frontend helpers, including streamed code blocks and syntax profiles. The optional CPU-only `test_multimodel_browser.py` uses
 Playwright/Chromium with GPU acceleration disabled to check background sessions,
 model selection, batch loading, target persistence, once-per-startup advice and targeted cancellation;
 `SNOWLLM_TEST_BROWSER` selects Chromium.
+
+To verify the WebUI highlighting data against the pinned SciTE and GitHub Primer archives,
+run `python scripts/update-webui-syntax.py --check` with network access. For an upgrade, review
+the upstream archives and licenses, update their URLs and SHA-256 values in the script, then
+run it without `--check`. Review the generated `syntax.json`, `syntax.css` and `syntax-LICENSE.txt`
+together. The updater reads data without running upstream code. Tests and builds use local files.
 
 `test_multimodel_e2e.py` loads LFM and Qwen together, checks shared workspace addresses and growth,
 compares independent and interleaved generation, and checks targeted unloading. Run it through withgpu.

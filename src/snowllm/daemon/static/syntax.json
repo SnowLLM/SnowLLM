@@ -1,0 +1,194 @@
+[
+  {
+    "name": "Python",
+    "aliases": [
+      "py",
+      "python",
+      "python3",
+      "py3"
+    ],
+    "keywords": "False None True and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield",
+    "quotes": "'\"",
+    "line": "#",
+    "multiline": [
+      "'''",
+      "\"\"\""
+    ]
+  },
+  {
+    "name": "C / C++",
+    "aliases": [
+      "c",
+      "h",
+      "cpp",
+      "c++",
+      "cxx",
+      "cc",
+      "hpp"
+    ],
+    "keywords": "alignas alignof and and_eq asm audit auto axiom bitand bitor bool break case catch char char16_t char32_t char8_t class co_await co_return co_yield compl concept const const_cast consteval constexpr continue decltype default delete do double dynamic_cast else enum explicit export extern false final float for friend goto if import inline int long module mutable namespace new noexcept not not_eq nullptr operator or or_eq override private protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ]
+  },
+  {
+    "name": "HIP / CUDA",
+    "aliases": [
+      "hip",
+      "hipcpp",
+      "cuda",
+      "cu"
+    ],
+    "keywords": "__constant__ __device__ __forceinline__ __global__ __host__ __restrict__ __shared__ alignas alignof and and_eq asm audit auto axiom bitand bitor bool break case catch char char16_t char32_t char8_t class co_await co_return co_yield compl concept const const_cast consteval constexpr continue decltype default delete do double dynamic_cast else enum explicit export extern false final float for friend goto if import inline int long module mutable namespace new noexcept not not_eq nullptr operator or or_eq override private protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ]
+  },
+  {
+    "name": "C#",
+    "aliases": [
+      "csharp",
+      "cs",
+      "c#"
+    ],
+    "keywords": "abstract as ascending base bool break by byte case catch char checked class const continue decimal default delegate descending do double else enum equals event explicit extern false finally fixed float for foreach from goto group if implicit in int interface internal into is join let lock long namespace new null object on operator orderby out override params private protected public readonly ref return sbyte sealed select short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using var virtual void volatile where while",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ]
+  },
+  {
+    "name": "Java",
+    "aliases": [
+      "java"
+    ],
+    "keywords": "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try var void volatile while",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ]
+  },
+  {
+    "name": "Go",
+    "aliases": [
+      "go",
+      "golang"
+    ],
+    "keywords": "bool break byte case chan complex128 complex64 const continue default defer else fallthrough false float32 float64 for func go goto if import int int16 int32 int64 int8 interface len map nil package range return select string struct switch true type uint uint16 uint32 uint64 uint8 uintptr var",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ],
+    "multiline": [
+      "`"
+    ]
+  },
+  {
+    "name": "JavaScript",
+    "aliases": [
+      "js",
+      "javascript",
+      "jsx",
+      "mjs"
+    ],
+    "keywords": "as async await break case catch class const continue debugger default delete do else export extends false finally for from function get if import in instanceof let new null of return set static super switch this throw true try typeof var void while with yield",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ],
+    "multiline": [
+      "`"
+    ]
+  },
+  {
+    "name": "TypeScript",
+    "aliases": [
+      "ts",
+      "typescript",
+      "tsx"
+    ],
+    "keywords": "any as async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let never new null number of readonly return set static string super switch this throw true try type typeof unknown var void while with yield",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ],
+    "multiline": [
+      "`"
+    ]
+  },
+  {
+    "name": "Rust",
+    "aliases": [
+      "rust",
+      "rs"
+    ],
+    "keywords": "Self alignof as async await be bool box break char const continue crate do dyn else enum extern f32 f64 false fn for i16 i32 i64 i8 if impl in int isize let loop match mod move mut offsetof once priv proc pub pure ref return self sizeof static str struct super trait true type typeof u16 u32 u64 u8 uint unsafe unsized use usize virtual where while yield",
+    "quotes": "'\"",
+    "line": "//",
+    "block": [
+      "/*",
+      "*/"
+    ]
+  },
+  {
+    "name": "Bash",
+    "aliases": [
+      "bash",
+      "sh",
+      "shell",
+      "zsh"
+    ],
+    "keywords": "alias ar asa awk banner basename bash bc bdiff break bunzip2 bzip2 cal calendar case cat cc cd chgrp chmod chown chroot cksum clear cmp col comm compress continue cp cpio crypt csplit ctags cut date dc dd declare deroff dev df diff diff3 dir dircmp dircolors dirname dirs do done du echo ed egrep elif else env esac eval ex exec exit expand export expr factor false fc fgrep fi file find fmt fold for function functions getconf getopt getopts grep gres groups hash head help history hostid iconv id if in install integer jobs join kill lc let line link ln local logname look ls m4 mail mailx make man md5sum mkdir mkfifo mknod more mt mv newgrp nice nl nm nohup ntps od pack paste patch pathchk pax pcat perl pg pinky popd pr print printenv printf ps ptx pushd pwd read readlink readonly red return rev rm rmdir sed select seq set sh sha1sum shift shred size sleep sort spell split start stat stop strings strip stty su sum suspend sync tac tail tar tee test then time times touch tr trap true tsort tty type typeset ulimit umask unalias uname uncompress unexpand uniq unlink unpack unset until users uudecode uuencode vdir vi vim vpax wait wc whence which while who whoami wpaste wstart xargs yes zcat",
+    "quotes": "'\"",
+    "line": "#"
+  },
+  {
+    "name": "JSON",
+    "aliases": [
+      "json"
+    ],
+    "keywords": "false null true",
+    "quotes": "\""
+  },
+  {
+    "name": "YAML",
+    "aliases": [
+      "yaml",
+      "yml"
+    ],
+    "keywords": "false no null true yes",
+    "quotes": "'\"",
+    "line": "#",
+    "caseInsensitive": true
+  },
+  {
+    "name": "SQL",
+    "aliases": [
+      "sql"
+    ],
+    "keywords": "absolute action add admin after aggregate alias all allocate alter and any are array as asc assertion at authorization before begin binary bit blob body boolean both breadth by call cascade cascaded case cast catalog char character check class clob close collate collation column commit completion connect connection constraint constraints constructor continue corresponding create cross cube current current_date current_path current_role current_time current_timestamp current_user cursor cycle data date datetime day deallocate dec decimal declare default deferrable deferred delete depth deref desc describe descriptor destroy destructor deterministic diagnostics dictionary disconnect distinct domain double drop dynamic each else end equals escape every except exception exec execute exists exit external false fetch first float for foreign found free from full function general get global go goto grant group grouping having host hour identity if ignore immediate in indicator initialize initially inner inout input insert int integer intersect interval into is isolation iterate join key language large last lateral leading left less level like limit local localtime localtimestamp locator map match merge minute modifies modify module month names national natural nchar nclob new next no none not null numeric object of off offset old on only open operation option or order ordinality out outer output package pad parameter parameters partial path postfix precision prefix preorder prepare preserve primary prior privileges procedure public read reads real recursive ref references referencing relative restrict result return returning returns revoke right role rollback rollup routine row rows savepoint schema scope scroll search second section select sequence session session_user set sets size smallint some space specific specifictype sql sqlexception sqlstate sqlwarning start state statement static structure system_user table temporary terminate than then time timestamp timezone_hour timezone_minute to trailing transaction translation treat trigger true under union unique unknown unnest update usage user using value values varchar variable varying view when whenever where with without work write year zone",
+    "quotes": "'\"",
+    "line": "--",
+    "block": [
+      "/*",
+      "*/"
+    ],
+    "caseInsensitive": true
+  }
+]

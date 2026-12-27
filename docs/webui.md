@@ -36,6 +36,8 @@ snowllm unload
 - **Chat:** each browser-local session keeps its model, draft and sampling settings. Switch, export or delete conversations in the sidebar. In smaller windows, open **History** in the chat header. Replies keep generating when you switch sessions and can be stopped individually. Retry from the last message after a failure or interruption. Regeneration keeps the previous answer until a replacement finishes. Use the **Thinking** dropdown below the message input to choose a mode supported by the model. Open **Settings** in the chat header for sampling and response metrics.
 - **Language:** English and Simplified Chinese follow the browser language; select manually in Settings.
 
+Chat highlights fenced code in model replies once the closing fence arrives. Use a language tag such as `python`, `cpp`, `hip`, `js`, `bash` or `sql`. The palette follows the system color scheme. Blocks without a recognized tag and very large blocks stay in plain text. **Copy code** copies the code without the label or formatting. All highlighting assets ship with SnowLLM.
+
 In **Settings → Disk offload**, enter a directory on the server or use **Browse**. The next model load writes expert files under `experts/` and packed vision weights under `vision/`. Clear the field to restore the defaults. Existing files stay in their original location. V4.1 reads its Engram tables from the model directory. Use **Settings → Developer settings → MoE expert cache directories** to place expert files on multiple SSDs. Separate paths with a colon on Linux or a semicolon on Windows. Save, then unload all models and reload to apply. A `SNOWLLM_MOE_CACHE_DIRS` value set when starting the Web UI takes precedence. The disk budget and vision placement are selected in the load dialog.
 
 Qwen3.8 Flash Next presets labeled **UD3 legacy** use the original UD3 weights. Automatic recommendations use UD3.1.
@@ -55,6 +57,25 @@ Deletion requires confirmation. Loaded models, their drafters and symlinks are p
 In **Models**, select **Create recipe** to add weights from the server or Hugging Face. See [Custom models](./guides/custom-models) for both examples. You can also choose **Copy recipe** on a model card or **Import JSON**. Switch the source to **Local recipes** to edit, export or delete a copy. A copy stays independent of catalogue updates and shares the existing weights.
 
 In **Load model**, adjust the settings and select **Save as preset**. For a read-only recipe, choose a local recipe ID and a preset ID in one step. For a local recipe, enter a new preset ID or choose **Update selected preset**. The optional display name can contain spaces. **Save in browser** only remembers the load form in this browser. [Manage the same recipes from the CLI](./reference/cli#local-recipes).
+
+## Conversation tools {#chat-tools}
+
+Choose **Tools** below the chat input to enable tools for the current conversation. New conversations start with tools off. The model decides when to request a tool. Review the function name and arguments before choosing **Allow once** or **Decline**. Each reply can use up to two calls.
+
+Both tools run locally in your browser without contacting external sites or requiring an API key.
+
+- **Current time** (`get_current_time`) returns the date, time, UTC offset and time zone of the device running the browser. Try “Use the time tool to tell me my local time.”
+- **Calculator** (`calculate`) accepts a named operation and one or two numbers. Try “Use the calculator to find the percentage increase from 80 to 100.” Look for `percent_change` with `a=80` and `b=100` before approving. The result is 25, meaning 25%.
+
+| Arguments | Supported operations |
+| --- | --- |
+| `a` | `abs`, `sign`, `round`, `trunc`, `floor`, `ceil`, `sqrt`, `cbrt`, `exp`, `ln`, `log2`, `log10` |
+| `a` | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `to_radians`, `to_degrees` |
+| `a` and `b` | `add`, `subtract`, `multiply`, `divide`, `remainder`, `power`, `min`, `max`, `hypot`, `atan2`, `log_base`, `percent_of`, `percent_change` |
+
+Trigonometric functions use radians. `log_base` uses base `b`, and `percent_of` calculates `a%` of `b`. The calculator does not evaluate expressions or code. JavaScript double-precision numbers are subject to rounding. Division by zero, non-real results and absolute input or output values above 9,007,199,254,740,991 return errors.
+
+Expand a call to inspect its arguments and result. The browser saves both with the conversation and includes them in exports. The model receives tool results during the current reply. Subsequent turns use the conversation text. Timing and throughput cover the final generation only.
 
 ## Monitoring
 

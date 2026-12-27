@@ -5,8 +5,9 @@
   <meta name="color-scheme" content="light"><meta name="theme-color" content="#101820">
   <title>SnowLLM</title>
   <link rel="icon" href="/ui/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/ui/style.css?v=17">
-  <script type="module" src="/ui/app.js?v=31"></script>
+  <link rel="stylesheet" href="/ui/syntax.css">
+  <link rel="stylesheet" href="/ui/style.css?v=19">
+  <script type="module" src="/ui/app.js?v=34"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -212,6 +213,7 @@
             <label class="sr-only" for="chat-input" data-i18n="Message">Message</label>
             <textarea id="chat-input" rows="2" placeholder="Message your local model…" data-i18n-placeholder="Message your local model…" required></textarea>
             <div class="composer-footer">
+              <button id="open-tools" type="button" class="button chat-tool" aria-haspopup="dialog"><span data-i18n="Tools">Tools</span><span id="tool-count" hidden></span></button>
               <select id="thinking-level" class="thinking-select" aria-label="Thinking level" data-i18n-aria-label="Thinking level" hidden></select>
               <div class="chat-status">
                 <span id="chat-status" role="status"></span>
@@ -245,6 +247,20 @@
             <button id="cancel-chat-delete" class="button secondary" autofocus data-i18n="Cancel">Cancel</button>
             <button id="confirm-chat-delete" class="button secondary danger" data-i18n="Delete">Delete</button>
           </div>
+        </form>
+      </dialog>
+      <dialog id="tool-dialog" class="chat-dialog" aria-labelledby="tool-title">
+        <form method="dialog">
+          <div class="dialog-heading">
+            <h2 id="tool-title" data-i18n="Conversation tools">Conversation tools</h2>
+            <button class="button chat-tool icon-button" data-icon="close" aria-label="Close" data-i18n-aria-label="Close"></button>
+          </div>
+          <label><input type="checkbox" value="get_current_time"><span data-i18n="Current time">Current time</span></label>
+          <p data-i18n="Get the date, time and time zone from this device.">Get the date, time and time zone from this device.</p>
+          <label><input type="checkbox" value="calculate"><span data-i18n="Calculator">Calculator</span></label>
+          <p data-i18n="Calculate percentages, powers, roots, logarithms, trigonometry and more.">Calculate percentages, powers, roots, logarithms, trigonometry and more.</p>
+          <p data-i18n="Both tools run in your browser after approval. The model receives the result. Calls are saved with this conversation.">Both tools run in your browser after approval. The model receives the result. Calls are saved with this conversation.</p>
+          <div class="dialog-footer"><button class="button chat-new" data-i18n="Done">Done</button></div>
         </form>
       </dialog>
       <dialog id="chat-settings-dialog" class="chat-dialog" aria-labelledby="chat-settings-title">

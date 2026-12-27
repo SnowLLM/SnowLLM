@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { t, translatePage, language, setLanguage } from './i18n.js';
-import { parseOptions, readEvents } from './stream.js?v=2';
+import { parseOptions } from './stream.js?v=2';
+import { chatTurn } from './chat-tools.js?v=2';
 import { thinkingProfile, thinkingParameters } from './thinking.js?v=3';
 import { createResourceCharts } from './resource-charts.js';
 import { renderLogs } from './logs.js';
@@ -10,7 +11,7 @@ import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
 import { createTaskUI, renderDownloadProgress } from './tasks.js?v=4';
 import { recipeCreator } from './creator.js?v=7';
-import { renderMarkdown } from './markdown.js';
+import { renderMarkdown } from './markdown.js?v=2';
 
 const $ = (id) => document.getElementById(id);
 const samplingFields = document.querySelectorAll('.chat-sampling-fields input[name]');
@@ -458,6 +459,19 @@ function placeChatHistory() {
 function newSessionId() {
   return crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-');
 }
+const toolOptions = [...document.querySelectorAll('#tool-dialog input')];
+function selectedTools() {
+  return toolOptions.filter(option => option.checked).map(option => option.value);
+}
+function showToolCount() {
+  const count = selectedTools().length;
+  $('tool-count').hidden = !count;
+  $('tool-count').textContent = count;
+}
+function restoreTools(item) {
+  for (const option of toolOptions) option.checked = Array.isArray(item?.tools) && item.tools.includes(option.value);
+  showToolCount();
+}
 function selectSession(id) {
   const item = sessions.find(item => item.id === id);
   sessionId = item?.id || newSessionId();
@@ -466,12 +480,14 @@ function selectSession(id) {
   $('chat-input').value = chatDrafts.get(sessionId) || '';
   $('system-prompt').value = item?.system || '';
   restoreChatSampling(item);
+  restoreTools(item);
   $('max-tokens').value = item?.maxTokens ?? $('max-tokens').defaultValue;
   preferredThinkingLevel = item?.thinkingLevel || '';
   updateThinkingLevels(); renderChatModels(); renderConversation(); saveConversation(); controls();
 }
 function newSession() {
   saveConversation();
+  restoreTools();
   sessionId = newSessionId(); conversation = []; currentChatModel = status?.default_model || status?.model || null;
   $('chat-input').value = '';
   $('max-tokens').value = $('max-tokens').defaultValue;
@@ -677,6 +693,7 @@ function syncChatControls() {
   $('chat-model').disabled = running;
   $('thinking-level').disabled = running || $('thinking-level').length < 2;
   $('delete-chat').disabled = running;
+  $('open-tools').disabled = running;
   $('export-chat').disabled = !conversation.length;
   const statusText = t(blocked || 'Enter to send · Shift+Enter for a new line');
   if ($('chat-status').textContent !== statusText) $('chat-status').textContent = statusText;
@@ -1737,6 +1754,7 @@ function saveConversation() {
     messages: conversation.slice(-100), model: currentChatModel, system: $('system-prompt').value,
     thinkingLevel: preferredThinkingLevel, maxTokens: $('max-tokens').value};
   for (const input of samplingFields) item[input.name] = input.value;
+  item.tools = selectedTools();
   const index = sessions.findIndex(session => session.id === sessionId);
   if (index >= 0) sessions[index] = item; else sessions.push(item);
   sessions = sessions.filter((item, index) => activeChats.has(item.id) || index >= sessions.length - 50);
@@ -1774,6 +1792,18 @@ function chatTokenSummary(message) {
   return t('{0} output tokens · Total time {1} s · Prefill {2} · Decode {3}',
     metrics.completion_tokens, seconds.toFixed(1), tokenRate(metrics.prefill_tok_s), tokenRate(metrics.decode_tok_s));
 }
+function toolCard(run) {
+  const card = element('details', 'tool-card');
+  if (!run.error && !run.result) card.dataset.pending = 'true';
+  const title = run.name === 'get_current_time' ? t('Current time') :
+    run.name === 'calculate' ? t('Calculator') : run.name;
+  const state = run.error ? t('Not completed') : run.result ? t('Completed') : t('Running…');
+  const summary = element('summary', '', title + ' · ' + state);
+  card.append(summary, element('code', '', run.name), element('pre', '', JSON.stringify(run.args, null, 2)));
+  if (run.result) card.append(element('pre', '', JSON.stringify(run.result, null, 2)));
+  if (run.error) card.append(element('div', 'message-error', t(run.error)));
+  return card;
+}
 function messageNode(message, attempt = false) {
   const root = element('article', `message ${message.role}`);
   const role = element('div', message.role === 'user' ? 'sr-only' : 'message-role', message.role === 'user' ? t('YOU') : 'SnowLLM');
@@ -1783,9 +1813,48 @@ function messageNode(message, attempt = false) {
   const result = element('div', 'message-result');
   if (message.role === 'assistant') result.setAttribute('role', 'status');
   const actions = element('div', 'message-actions');
-  root.append(role, reasoning, content, result, actions);
+  const tools = element('div', 'tool-runs');
+  root.append(role, reasoning, tools, content, result, actions);
+  let renderedRuns = 0;
+  function approve(run, signal) {
+    const follow = root.isConnected && chatAtBottom($('messages'));
+    update();
+    const card = tools.lastElementChild;
+    card.open = true;
+    card.querySelector('summary').textContent = t('Allow this tool call?');
+    const buttons = element('div', 'tool-buttons');
+    const allow = element('button', 'button chat-new', t('Allow once'));
+    const decline = element('button', 'button secondary', t('Decline'));
+    allow.type = decline.type = 'button';
+    buttons.append(decline, allow);
+    card.append(buttons);
+    if (follow) $('messages').scrollTop = $('messages').scrollHeight;
+    return new Promise(resolve => {
+      function finish(allowed) {
+        signal.removeEventListener('abort', stop);
+        buttons.remove();
+        card.open = false;
+        card.querySelector('summary').textContent = t('Running…');
+        resolve(allowed);
+      }
+      function stop() { run.error = 'Generation stopped.'; finish(false); }
+      signal.addEventListener('abort', stop, {once: true});
+      allow.onclick = () => finish(true);
+      decline.onclick = () => finish(false);
+    });
+  }
   let renderedContent, renderedReasoning;
   function update() {
+    const runs = message.runs || [];
+    const current = runs[renderedRuns - 1];
+    if (current && (current.result || current.error) && tools.lastElementChild.dataset.pending) {
+      tools.lastElementChild.replaceWith(toolCard(current));
+    }
+    while (renderedRuns < runs.length) {
+      const run = runs[renderedRuns++];
+      if (run.preamble) tools.append(element('p', '', run.preamble));
+      tools.append(toolCard(run));
+    }
     if (renderedContent !== message.content) {
       if (message.role === 'user') content.textContent = message.content;
       else renderMarkdown(content, message.content, code => copyButton('code-copy', 'Copy code', code));
@@ -1801,7 +1870,10 @@ function messageNode(message, attempt = false) {
     const status = chatResultText(message);
     if (status) result.append(element('p', message.outcome === 'length' ? 'message-notice' : 'message-error', status));
     const summary = chatTokenSummary(message);
-    if (summary) result.append(element('div', 'chat-token-line', summary));
+    if (summary) {
+      const text = message.runs?.length ? t('Final generation · {0}', summary) : summary;
+      result.append(element('div', 'chat-token-line', text));
+    }
     if (message.role === 'assistant' && message.content) {
       actions.prepend(copyButton('answer-copy', 'Copy answer', message.content));
     }
@@ -1812,7 +1884,7 @@ function messageNode(message, attempt = false) {
   }
   update();
   if (attempt) markAttempt();
-  return { root, update, renderResult, markAttempt };
+  return { root, update, renderResult, markAttempt, approve };
 }
 function chatAtBottom(list) {
   // scrollTop can be fractional while the height measurements are rounded.
@@ -1885,7 +1957,6 @@ async function sendMessage(retrying = false) {
   saveConversation();
   syncChatControls();
   if (!retrying) $('chat-input').focus({preventScroll: true});
-  const started = performance.now(); let firstToken = null, usage = null, finishReason = null;
   const messages = conversation.slice(0, replyIndex).filter(message => message.role === 'user' || message.content)
     .map(({ role, content }) => ({ role, content }));
   if ($('system-prompt').value.trim()) messages.unshift({ role: 'system', content: $('system-prompt').value.trim() });
@@ -1893,39 +1964,16 @@ async function sendMessage(retrying = false) {
   let frame = null;
   try {
     Object.assign(payload, thinkingParameters($('thinking-level').value, selectedAlias()?.thinking));
-    const response = await fetch('/daemon/inference/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal });
-    if (response.status === 499) { assistant.outcome = 'stopped'; return; }
-    if (!response.ok) { let detail = t("Generation failed ({0})", response.status); try { const data = await response.json(); detail = data.detail || data.error?.message || detail; } catch {} throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail)); }
-    const completed = await readEvents(response.body, (chunk) => {
-      if (chunk.error) throw new Error(chunk.error.message || t("Generation failed."));
-      if (chunk.usage) usage = chunk.usage;
-      const choice = chunk.choices?.[0], delta = choice?.delta || {};
-      if (choice?.finish_reason) finishReason = choice.finish_reason;
-      if (!delta.content && !delta.reasoning_content) return;
-      if (firstToken === null) firstToken = performance.now();
-      assistant.content += delta.content || ''; assistant.reasoning += delta.reasoning_content || '';
-      if (frame === null) {
-        frame = requestAnimationFrame(() => {
-          frame = null;
-          const follow = node.root.isConnected && chatAtBottom(list);
-          node.update();
-          if (follow) list.scrollTop = list.scrollHeight;
-        });
-      }
-    });
-    if (!completed) assistant.outcome = 'interrupted';
-    else if (finishReason === 'length') assistant.outcome = 'length';
-    else if (!assistant.content.trim()) {
-      assistant.outcome = 'failed';
-      assistant.error = 'The model returned no answer.';
-    }
-    assistant.metrics = { ttft_seconds: firstToken === null ? null : (firstToken - started) / 1000 };
-    if (usage) {
-      const timing = usage.timings || {};
-      Object.assign(assistant.metrics, { prompt_tokens: usage.prompt_tokens, completion_tokens: usage.completion_tokens,
-        total_seconds: (performance.now() - started) / 1000,
-        prefill_tok_s: timing.prefill_tok_s, decode_tok_s: timing.decode_tok_s });
-    }
+    const update = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const follow = node.root.isConnected && chatAtBottom(list);
+        node.update();
+        if (follow) list.scrollTop = list.scrollHeight;
+      });
+    };
+    await chatTurn(payload, assistant, {enabled: selectedTools(), signal: controller.signal, update, approve: node.approve});
   } catch (error) {
     if (controller.signal.aborted) assistant.outcome = 'stopped';
     else if (error instanceof TypeError) assistant.outcome = 'interrupted';
@@ -1934,6 +1982,8 @@ async function sendMessage(retrying = false) {
       if (error.message !== t('Generation failed.')) assistant.error = error.message;
     }
   } finally {
+    const lastRun = assistant.runs?.at(-1);
+    if (lastRun && !lastRun.error && !lastRun.result) lastRun.error = 'Generation stopped.';
     if (frame !== null) cancelAnimationFrame(frame);
     const visible = sessionId === runningSession;
     const follow = visible && chatAtBottom(list);
@@ -2323,6 +2373,8 @@ $('chat-session').addEventListener('click', (event) => {
   selectSession(next);
 });
 $('chat-model').addEventListener('change', () => { const next = $('chat-model').value; if (conversation.length) newSession(); currentChatModel = next; renderChatModels(); updateThinkingLevels(); saveConversation(); controls(); });
+$('open-tools').addEventListener('click', () => $('tool-dialog').showModal());
+for (const option of toolOptions) option.addEventListener('change', () => { showToolCount(); saveConversation(); });
 $('open-chat-settings').addEventListener('click', () => $('chat-settings-dialog').showModal());
 function deleteCurrentChat() {
   saveChatDraft('');
@@ -2348,7 +2400,8 @@ $('confirm-chat-delete').addEventListener('click', () => {
 $('export-chat').addEventListener('click', () => {
   const text = conversation.flatMap(message => message.retry ? [message, message.retry] : [message]).map(message => {
     const role = message.role === 'user' ? 'User' : 'SnowLLM';
-    return [role, message.reasoning && `[Thinking]\n${message.reasoning}`, message.content, chatResultText(message)]
+    return [role, message.reasoning && `[Thinking]\n${message.reasoning}`,
+      ...(message.runs || []).map(run => `[${run.name}]\n${JSON.stringify(run, null, 2)}`), message.content, chatResultText(message)]
       .filter(Boolean).join('\n\n');
   }).join('\n\n---\n\n');
   const url = URL.createObjectURL(new Blob([text], {type: 'text/plain;charset=utf-8'}));

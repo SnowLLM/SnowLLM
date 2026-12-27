@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { highlightCode } from './syntax.js';
+
+const completedBlocks = new WeakMap();
 const inline = /\\([\\`*\[\]|])|`([^`\n]+)`|\*\*([^*\n]+)\*\*|(?<!!)\[([^\]\n]+)\]\(([^\s()]*(?:\([^\s()]*\)[^\s()]*)*)\)/g;
 const fenceStart = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const headingStart = /^ {0,3}#{1,6}[ \t]+(.*)$/;
@@ -105,7 +108,28 @@ function appendList(parent, lines, index) {
   return index;
 }
 
+function codeBlock(text, alias, closed, codeButton) {
+  const block = document.createElement('div');
+  block.className = 'code-block';
+  const bar = document.createElement('div');
+  bar.className = 'code-toolbar';
+  const label = document.createElement('span');
+  label.textContent = alias;
+  bar.append(label);
+  if (codeButton) bar.append(codeButton(text));
+  const pre = document.createElement('pre');
+  const code = document.createElement('code');
+  code.textContent = text;
+  pre.append(code);
+  block.append(bar, pre);
+  if (closed) highlightCode(code, label, text, alias);
+  return block;
+}
+
 export function renderMarkdown(container, text, codeButton) {
+  // Reuse completed fences while subsequent tokens stream into the same message.
+  const previous = completedBlocks.get(container) || [];
+  const blocks = [];
   const fragment = document.createDocumentFragment();
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   let paragraph = [];
@@ -130,15 +154,13 @@ export function renderMarkdown(container, text, codeButton) {
       const start = i;
       while (i < lines.length && !close.test(lines[i])) i++;
       const text = lines.slice(start, i).join('\n') + (i < lines.length && i > start ? '\n' : '');
+      const closed = i < lines.length;
       i++;
-      const block = document.createElement('div');
-      block.className = 'code-block';
-      const pre = document.createElement('pre');
-      const code = document.createElement('code');
-      code.textContent = text;
-      pre.append(code);
-      if (codeButton) block.append(codeButton(text));
-      block.append(pre);
+      const alias = fence[2].match(/^\s*([\w.+#-]{1,32})(?=\s|$)/)?.[1] || '';
+      const prior = previous[blocks.length];
+      const block = closed && prior?.alias === alias && prior.text === text
+        ? prior.block : codeBlock(text, alias, closed, codeButton);
+      if (closed) blocks.push({alias, text, block});
       fragment.append(block);
     } else if (heading) {
       flushParagraph();
@@ -155,5 +177,6 @@ export function renderMarkdown(container, text, codeButton) {
     else paragraph.push(line);
   }
   flushParagraph();
+  completedBlocks.set(container, blocks);
   container.replaceChildren(fragment);
 }

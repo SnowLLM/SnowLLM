@@ -29,7 +29,7 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 
 Qwen4 的自适应 MTP 预设最多验证 31 个复制草稿 token，预测头逐个生成的草稿最多 7 个。需要降低快照显存占用时，可试 `--num-spec 7`。其他推测配置见[性能调优](../guides/performance#speculative-decoding)。
 
-Qwen4 支持在 `POST /v1/chat/completions` 的 `tools` 字段声明函数。默认 `tool_choice="auto"`，模型发起调用时，结果位于 `choices[0].message.tool_calls`。也可用 `"none"` 禁用工具。强制调用和严格模式见[工具调用](../integrations/http-api#tool-calling)。关闭 MTP 时仍可调用工具。内置 WebUI 聊天页的请求不附带工具定义。
+Qwen4 支持在 `POST /v1/chat/completions` 的 `tools` 字段声明函数。默认 `tool_choice="auto"`，模型发起调用时，结果位于 `choices[0].message.tool_calls`。也可用 `"none"` 禁用工具。强制调用和严格模式见[工具调用](../integrations/http-api#tool-calling)。关闭 MTP 时仍可调用工具。WebUI 默认不发送工具定义，可按会话启用[对话工具](../webui#chat-tools)。
 
 ### 视觉头与内存 {#vision-heads-and-memory}
 

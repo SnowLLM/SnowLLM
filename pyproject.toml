@@ -58,6 +58,6 @@ build_py = "snowllm._build.BundleRecipes"
 
 [tool.setuptools.package-data]
 "snowllm.checkpoint.tokenizer" = ["LICENSE-DeepSeek.txt"]
-"snowllm.daemon" = ["static/*.html", "static/*.css", "static/*.js", "static/*.svg", "static/locales/*.json"]
+"snowllm.daemon" = ["static/*.html", "static/*.css", "static/*.js", "static/*.svg", "static/syntax.json", "static/syntax-LICENSE.txt", "static/locales/*.json"]
 
 "snowllm.benchmark" = ["data/*.txt"]

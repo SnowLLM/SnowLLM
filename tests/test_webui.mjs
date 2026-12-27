@@ -1056,3 +1056,258 @@ test('MTP screening offers three modes on Qwen4 GGUF and preserves the legacy Q4
   assert.equal(render().options.length, 2);
   assert.equal(render({model_id: 'glm-5.3-flash'}), undefined);
 });
+
+const syntax = await readFile(new URL('syntax.js', assets), 'utf8');
+const profiles = JSON.parse(await readFile(new URL('syntax.json', assets), 'utf8'));
+const markdown = await readFile(new URL('markdown.js', assets), 'utf8');
+
+function chatRenderer(data = profiles) {
+  class Element {
+    children = [];
+    constructor(tag) { this.tag = tag; }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node.tag === 'fragment') this.children.push(...node.children);
+        else this.children.push(node);
+      }
+    }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    set textContent(text) { this.children = [text]; }
+    get textContent() { return this.children.map(node => node.textContent ?? node).join(''); }
+  }
+  const requests = [];
+  const context = vm.createContext({
+    document: {createElement: tag => new Element(tag), createDocumentFragment: () => new Element('fragment')},
+    fetch: async url => { requests.push(url); return {ok: Boolean(data), json: async () => data}; },
+  });
+  vm.runInContext(syntax.replace('export async', 'async'), context);
+  vm.runInContext(markdown.replace(/^import .*;$/m, '').replace('export function', 'function'), context);
+  const container = new Element('div');
+  return {
+    requests,
+    async render(text) {
+      context.renderMarkdown(container, text, source => ({tag: 'button', source}));
+      await new Promise(resolve => setImmediate(resolve));
+      const block = container.children[0];
+      const [bar, pre] = block.children;
+      const code = pre.children[0];
+      const tokens = code.children.filter(node => node.tag).map(node => [node.className, node.textContent]);
+      return {block, code, tokens, label: bar.children[0].textContent, copy: bar.children[1].source};
+    },
+  };
+}
+
+test('closed fences retain source and copy text across streamed Markdown updates', async () => {
+  const {render, requests} = chatRenderer();
+  const code = 'def hello():\n    return "<img src=x>" # 你好\n';
+  const start = '````Py title\n' + code;
+  assert.deepEqual((await render(start + '```')).tokens, []);
+  assert.deepEqual(requests, []);
+  const result = await render(start + '````');
+  assert.equal(result.label, 'Python');
+  assert.equal(result.copy, code);
+  assert.equal(result.code.textContent, code);
+  assert.deepEqual(result.tokens, [
+    ['syntax-keyword', 'def'], ['syntax-entity', 'hello'], ['syntax-keyword', 'return'],
+    ['syntax-string', '"<img src=x>"'], ['syntax-comment', '# 你好'],
+  ]);
+  assert.equal((await render(start + '````\nMore text')).block, result.block);
+  const changed = await render('~~~HIP\n__global__ void k() { /* x */ return 0xff; }\n~~~');
+  assert.notEqual(changed.block, result.block);
+  assert.equal(changed.tokens[0][1], '__global__');
+  assert.deepEqual(changed.tokens.slice(-3), [
+    ['syntax-comment', '/* x */'], ['syntax-keyword', 'return'], ['syntax-constant', '0xff'],
+  ]);
+  assert.deepEqual(requests, ['/ui/syntax.json']);
+});
+
+test('syntax profiles use distinct aliases and highlight without rewriting source', async () => {
+  const {render} = chatRenderer();
+  const seen = new Set();
+  for (const profile of profiles) {
+    for (const alias of profile.aliases) {
+      assert.ok(!seen.has(alias));
+      seen.add(alias);
+      const word = profile.keywords.split(' ')[0];
+      const result = await render('~~~' + alias + '\n' + word + '\n~~~');
+      assert.equal(result.label, profile.name);
+      assert.equal(result.tokens[0][1], word);
+    }
+  }
+  const sql = await render('~~~sql\nSELECT 1.25e-3 -- From\n~~~');
+  assert.deepEqual(sql.tokens, [
+    ['syntax-keyword', 'SELECT'], ['syntax-constant', '1.25e-3'], ['syntax-comment', '-- From'],
+  ]);
+  const literal = '"""a\n# b\n"""';
+  assert.deepEqual((await render('~~~py\n' + literal + '\n~~~')).tokens, [['syntax-string', literal]]);
+});
+
+test('syntax falls back to text for missing, unknown, oversized or dense input', async () => {
+  const {render, requests} = chatRenderer();
+  for (const [alias, code] of [['', 'return'], ['../../x', 'return'], ['__proto__', 'return'],
+      ['none', '<script>'], ['js', '1 '.repeat(2049)], ['py', 'if ' + 'x'.repeat(65536)]]) {
+    const result = await render('~~~' + alias + '\n' + code + '\n~~~');
+    assert.deepEqual(result.tokens, []);
+    assert.equal(result.code.textContent, code + '\n');
+    assert.equal(result.copy, result.code.textContent);
+  }
+  assert.deepEqual(requests, ['/ui/syntax.json']);
+  for (const data of [null, [{...profiles[0], line: '.*'}]]) {
+    const plain = await chatRenderer(data).render('~~~py\nreturn\n~~~');
+    assert.deepEqual(plain.tokens, []);
+    assert.equal(plain.code.textContent, 'return\n');
+  }
+});
+
+const toolSource = (await readFile(new URL('chat-tools.js', assets), 'utf8'))
+  .replace(/^import .*;$/gm, '').replace('export async function', 'async function');
+
+function toolEvents(name, args, finish = 'tool_calls', done = true) {
+  const delta = fn => ({delta: {tool_calls: [{index: 0, function: fn}]}});
+  const choices = [{delta: {tool_calls: [{index: 0, id: 'call_a', type: 'function', function: {name, arguments: ''}}]}},
+    delta({arguments: args.slice(0, 4)}), delta({arguments: args.slice(4)}), {delta: {}, finish_reason: finish}];
+  return choices.map(choice => 'data: ' + JSON.stringify({choices: [choice]}) + '\n\n').join('') +
+    (done ? 'data: [DONE]\n\n' : '');
+}
+
+function chatFixture(events, approve = async () => true, clock = Date) {
+  const requests = [], assistant = {content: '', reasoning: ''};
+  const controller = new AbortController();
+  const fetch = async (url, {body}) => {
+    assert.equal(url, '/daemon/inference/chat/completions');
+    requests.push(JSON.parse(body));
+    assert.ok(events.length, 'unexpected extra turn');
+    return new Response(events.shift());
+  };
+  const context = vm.createContext({fetch, performance, readEvents, Date: clock, t: key => key});
+  vm.runInContext(toolSource, context);
+  const run = enabled => context.chatTurn({messages: [{role: 'user', content: 'test'}]}, assistant,
+    {enabled, update() {}, approve, signal: controller.signal});
+  return {requests, run, controller, assistant};
+}
+
+const finalText = 'data: {"choices":[{"delta":{"content":"Answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+
+test('disabled tools preserve plain chat and enabled calls require complete stream arguments', async () => {
+  const plain = chatFixture([finalText]);
+  await plain.run([]);
+  assert.deepEqual(Object.keys(plain.requests[0]), ['messages']);
+  const args = {operation: 'multiply', a: 123, b: 456};
+  const chat = chatFixture([toolEvents('calculate', JSON.stringify(args)), finalText]);
+  await chat.run(['calculate']);
+  assert.equal(chat.requests[0].parallel_tool_calls, false);
+  assert.deepEqual(chat.requests[0].tools.map(t => t.function.name), ['calculate']);
+  const schema = chat.requests[0].tools[0].function.parameters;
+  assert.deepEqual(schema.required, ['operation', 'a']);
+  assert.equal(schema.additionalProperties, false);
+  const [, call, result] = chat.requests[1].messages;
+  assert.equal(call.tool_calls[0].id, result.tool_call_id);
+  assert.equal(call.role, 'assistant');
+  assert.equal(result.role, 'tool');
+  assert.deepEqual(JSON.parse(call.tool_calls[0].function.arguments), args);
+  assert.deepEqual(JSON.parse(result.content), {result: 56088});
+  assert.equal(chat.assistant.content, 'Answer');
+});
+
+test('truncated, interrupted, invalid and disabled calls never execute', async () => {
+  for (const [finish, done, outcome] of [['length', true, 'length'], ['tool_calls', false, 'interrupted']]) {
+    const chat = chatFixture([toolEvents('get_current_time', '{}', finish, done)]);
+    await chat.run(['get_current_time']);
+    assert.equal(chat.assistant.runs, undefined);
+    assert.equal(chat.assistant.outcome, outcome);
+  }
+  for (const stream of [toolEvents('get_current_time', '{'), toolEvents('calculate', '{}'),
+    toolEvents('get_current_time', '{"extra":1}'), toolEvents('get_current_time', '{}', 'stop')]) {
+    const chat = chatFixture([stream]);
+    await assert.rejects(chat.run(['get_current_time']), /tool call/);
+    assert.equal(chat.assistant.runs, undefined);
+  }
+});
+
+test('tool approval, cancellation and round limits are enforced per reply', async () => {
+  const call = toolEvents('get_current_time', '{}');
+  const refused = chatFixture([call, finalText], async () => false);
+  await refused.run(['get_current_time']);
+  assert.equal(refused.assistant.runs[0].result, undefined);
+  assert.equal(refused.requests[1].tool_choice, 'none');
+  assert.match(refused.requests[1].messages.at(-1).content, /declined/);
+  const stopped = chatFixture([call], async () => { stopped.controller.abort(); return true; });
+  await assert.rejects(stopped.run(['get_current_time']), {name: 'AbortError'});
+  assert.equal(stopped.assistant.runs[0].result, undefined);
+  const twice = chatFixture([call, call.replace('call_a', 'call_b'), finalText]);
+  await twice.run(['get_current_time']);
+  assert.equal(twice.assistant.runs.length, 2);
+  assert.equal(twice.requests[2].tool_choice, 'none');
+  assert.equal(twice.assistant.content, 'Answer');
+});
+
+test('current time reflects the browser clock at approval with a signed local offset', async () => {
+  let approved = false;
+  class Clock extends Date {
+    constructor(value) {
+      assert.ok(approved);
+      super(value ?? '2026-12-31T22:01:02Z');
+    }
+    getTimezoneOffset() { return -345; }
+  }
+  const chat = chatFixture([toolEvents('get_current_time', '{}'), finalText], async () => approved = true, Clock);
+  await chat.run(['get_current_time']);
+  const result = JSON.parse(chat.requests[1].messages.at(-1).content);
+  assert.equal(result.datetime, '2027-01-01T03:46:02+05:45');
+  assert.equal(result.timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+});
+
+test('every advertised operation accepts the documented operands and returns a numeric result', async () => {
+  const cases = [
+    ['add', [-2, 2], 0], ['subtract', [5, 9], -4], ['multiply', [-4, 2.5], -10], ['divide', [2, 8], 0.25],
+    ['remainder', [-7, 3], -1], ['power', [2, 10], 1024], ['min', [-5, 1], -5], ['max', [-5, 1], 1],
+    ['hypot', [3, 4], 5], ['atan2', [1, 0], Math.PI / 2], ['log_base', [27, 3], 3],
+    ['percent_of', [15, 80], 12], ['percent_change', [80, 60], -25],
+    ['abs', [-3], 3], ['sign', [-7], -1], ['round', [-2.5], -2], ['trunc', [-1.9], -1],
+    ['floor', [-1.2], -2], ['ceil', [1.2], 2], ['sqrt', [9], 3], ['cbrt', [-8], -2],
+    ['exp', [1], Math.E], ['ln', [Math.E], 1], ['log2', [16], 4], ['log10', [1000], 3],
+    ['sin', [Math.PI / 2], 1], ['cos', [Math.PI], -1], ['tan', [Math.PI / 4], 1],
+    ['asin', [1], Math.PI / 2], ['acos', [0], Math.PI / 2], ['atan', [1], Math.PI / 4],
+    ['sinh', [Math.LN2], 0.75], ['cosh', [Math.LN2], 1.25], ['tanh', [Math.LN2], 0.6],
+    ['asinh', [0.75], Math.LN2], ['acosh', [1.25], Math.LN2], ['atanh', [0.6], Math.LN2],
+    ['to_radians', [90], Math.PI / 2], ['to_degrees', [Math.PI], 180],
+  ];
+  const schema = chatFixture([finalText]);
+  await schema.run(['calculate']);
+  const operations = schema.requests[0].tools[0].function.parameters.properties.operation.enum;
+  assert.deepEqual([...operations].sort(), cases.map(([name]) => name).sort());
+  for (const [operation, [a, b], expected] of cases) {
+    const chat = chatFixture([toolEvents('calculate', JSON.stringify({operation, a, b})), finalText]);
+    await chat.run(['calculate']);
+    const {result} = JSON.parse(chat.requests[1].messages.at(-1).content);
+    assert.equal(typeof result, 'number', operation);
+    assert.ok(Math.abs(result - expected) < 1e-12, operation);
+  }
+});
+
+test('calculator reports invalid domains, zero divisors and unsafe numbers without retrying', async () => {
+  const zero = 'Cannot divide by zero.', domain = 'This operation has no real result.';
+  const range = 'Number outside the supported range.';
+  for (const [operation, a, b, error] of [
+    ['divide', 1, 0, zero], ['remainder', 1, 0, zero], ['percent_change', 0, 1, zero],
+    ['sqrt', -1, undefined, domain], ['log_base', 1, 1, domain], ['log_base', 1, 0, domain],
+    ['asin', 2, undefined, domain], ['power', -1, 0.5, domain], ['power', 2, 1024, range],
+    ['multiply', Number.MAX_SAFE_INTEGER, 2, range], ['multiply', 2 ** 53, 0, range],
+  ]) {
+    const chat = chatFixture([toolEvents('calculate', JSON.stringify({operation, a, b})), finalText]);
+    await chat.run(['calculate']);
+    assert.deepEqual(JSON.parse(chat.requests[1].messages.at(-1).content), {error});
+    assert.equal(chat.requests[1].tool_choice, 'none');
+  }
+});
+
+test('calculator rejects unsupported operations, extra fields, code and non-numeric operands before approval', async () => {
+  for (const args of ['{"operation":"constructor","a":1,"b":2}', '{"operation":"add","a":1,"b":2,"x":0}',
+    '{"operation":"sqrt","a":2,"b":1}', '{"operation":"divide","a":2}', '{"operation":"sqrt","a":null}',
+    '{"operation":"random","a":1}', '{"operation":"add","a":1,"b":false}',
+    '{"operation":"divide","a":"1 + 2","b":3}', '{"operation":"add","a":1e500,"b":3}', '{}']) {
+    const chat = chatFixture([toolEvents('calculate', args)], () => assert.fail('unexpected approval'));
+    await assert.rejects(chat.run(['calculate']), /Invalid tool call/);
+    assert.equal(chat.assistant.runs, undefined);
+  }
+});

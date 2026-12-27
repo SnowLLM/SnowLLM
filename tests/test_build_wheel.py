@@ -278,6 +278,9 @@ class BundledRecipeWheelTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     wheel, = wheels.glob('snowllm-*.whl')
                     with zipfile.ZipFile(wheel) as archive:
+                        for asset in ('syntax.js', 'syntax.css', 'syntax.json', 'syntax-LICENSE.txt'):
+                            path = f'snowllm/daemon/static/{asset}'
+                            self.assertEqual(archive.read(path), (source / 'src' / path).read_bytes())
                         common = source / 'src/snowllm_common'
                         for path in common.rglob('*.py'):
                             name = path.relative_to(common).as_posix()

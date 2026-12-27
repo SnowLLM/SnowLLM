@@ -25,7 +25,7 @@ The list follows the bundled v3 recipes. Expand **Presets** for recipe IDs. **Bu
 | LFM2.5-8B-A1B | Thinking must stay enabled. Requests that disable it return HTTP 400. |
 | MinerU | `mineru-vlm` serves the VLM alone; `mineru` serves the full bundle. See [MinerU integration](../integrations/mineru). |
 
-For Qwen4, send function definitions in `tools` on `POST /v1/chat/completions`. With `tool_choice="auto"`, a model-generated call appears in `choices[0].message.tool_calls`. Qwen4 also accepts `"none"`. See [Tool calling](../integrations/http-api#tool-calling) for forced calls and strict mode. Tool calling works with speculation disabled. The built-in WebUI chat sends no tool definitions.
+For Qwen4, send function definitions in `tools` on `POST /v1/chat/completions`. With `tool_choice="auto"`, a model-generated call appears in `choices[0].message.tool_calls`. Qwen4 also accepts `"none"`. See [Tool calling](../integrations/http-api#tool-calling) for forced calls and strict mode. Tool calling works with speculation disabled. By default the WebUI sends no tool definitions. Enable [conversation tools](../webui#chat-tools) per chat.
 
 Gemma 4 uses the tokenizer and chat template embedded in the GGUF. Its thinking control is a switch. Set `reasoning_effort` or `thinking_level` to `none` to disable it. Values from `minimal` through `max` enable the same thought channel. Chat returns that channel in `reasoning_content`. Chat and Responses expose Gemma function calls as structured output, including streaming calls and tool results in subsequent turns.
 

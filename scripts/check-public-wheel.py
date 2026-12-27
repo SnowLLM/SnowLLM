@@ -42,6 +42,7 @@ def check(wheel, root=None):
                            name.startswith('snowllm/hub/bundle/') and name.endswith('.json') or
                            name.startswith('snowllm/daemon/static/') and path.suffix in {
                                '.html', '.css', '.js', '.svg', '.json'} or
+                           name == 'snowllm/daemon/static/syntax-LICENSE.txt' or
                            name == 'snowllm/checkpoint/tokenizer/LICENSE-DeepSeek.txt' or
                            name == 'snowllm/benchmark/data/pg19_context_bench.txt')
                 if any(part in {'internal', 'experiments', 'scratchpad', '__pycache__', '.git',
