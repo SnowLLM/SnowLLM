@@ -100,11 +100,19 @@ class SafetensorsPlacementTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def backend(self, room=16 << 20):
+        from snowllm._platform import DeviceMemory
+        from snowllm.engine.startup import RuntimeBudget
+        memory = DeviceMemory.from_info(room, room)
+
         def need(model, cfg, kv, budget, weights, **kwargs):
+            # The real runner records these fixed costs during the first pass.
+            kwargs['load_plan'].runtime_spec = RuntimeBudget(
+                self.runtime, arena=0, resident=0, external=0, driver=0, graph=0, disk=False)
             return max(0, weights + self.runtime - room)
         mod = SimpleNamespace(validate_config=lambda cfg: None)
         with patch.object(loader.models, 'resolve', return_value=(mod, load_weights)), \
              patch('snowllm.engine.carve_out_need', side_effect=need), \
+             patch('snowllm.engine.gpu_memory_snapshot', return_value=memory), \
              patch('snowllm._platform.gpu_mem_info', return_value=(room, room)):
             yield
 
@@ -141,7 +149,7 @@ class SafetensorsPlacementTests(unittest.TestCase):
                 with self.backend(self.runtime + total - 4096), \
                      patch.object(loader, '_plan_load', wraps=loader._plan_load) as plan:
                     mapped = loader.load(self.root, mtp=False, vision=False, kv=kv)
-                self.assertEqual(plan.call_count, 2)
+                self.assertEqual(plan.call_count, 1)
                 self.assertGreaterEqual(mapped.device_map.host_bytes, 4096)
                 self.assertLess(mapped.device_map.host_bytes, total)
                 self.assertTrue(mapped._automatic_placement)

@@ -109,11 +109,11 @@ def _start_with_placement_retry(load, start, kv):
 
     automatic = (kv.get('memory_auto') and not kv.get('fixed_weight_map')
                  and (kv.get('host_offload_allowed') or kv.get('max_disk_bytes')))
-    layouts = {}
+    layouts, weight_plans = {}, {}
     while True:
         device_alloc.clear_rejection()
         model = None
-        attempt = LoadPlacement(layouts=layouts)
+        attempt = LoadPlacement(layouts=layouts, weight_plans=weight_plans)
         with capture_host_mappings(reuse=True) as mappings:
             if automatic:
                 kv['_load_placement'] = attempt
@@ -138,7 +138,8 @@ def _start_with_placement_retry(load, start, kv):
                     required = exc.placement_shortfall
                 elif not device_alloc.routing():
                     required = getattr(exc, 'requested_device_bytes', 0)
-                retry = automatic and required > 0 and attempt.next_target(model, kv, required)
+                retry = (automatic and not attempt.weights_started and required > 0
+                         and attempt.next_target(model, kv, required))
                 if not retry:
                     if rejection is not None:
                         raise rejection from exc

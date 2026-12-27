@@ -343,7 +343,6 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     if chunk != 'auto':
         chunk = min(int(chunk), capacity.per_request)
     loaded = kv.get("loaded_weight_bytes") is not None
-    credit = int(kv.get("loaded_weight_bytes") or 0)
     layout = None if loaded else ops.drying()
     store = None if loaded else getattr(model, 'moe_offload_plan', None)
     layouts = None if loaded else kv.get('_activation_layouts')
@@ -376,8 +375,6 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
         from .startup import preload_operators
         preload_operators(r, layout)
     memory = gpu_memory_snapshot()
-    limit = int(memory.total * float(kv.get("util") or DEFAULT_GPU_UTIL))
-    load_room = memory.allowance(limit, host_change=host_load) + credit
     if layouts is not None and (planned := getattr(model, '_activation_layout', None)) is not None:
         # Retain offsets only. Loading buffers are bound later by _load_placed.
         layouts[disk] = planned
@@ -389,52 +386,36 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     if disk:
         # Disk staging and its transfer stream are live while weights load.
         driver += transfer
-        load_room -= driver
-    from ..workspace import current_workspace
-    shared = current_workspace()
-    arena = getattr(r, 'arena_bytes', 0)
-    existing = arena if shared is not None and shared.nbytes >= arena else 0
-    if layout is None and load_plan is not None and (scratch := load_plan.weights.scratch_bytes):
-        # A larger arena may need to wait for the readers and their mappings to close.
-        for size in (arena, scratch):
-            if size < scratch:
-                continue
-            growth = 0 if shared is not None and shared.nbytes >= size else size
-            if weights + growth <= load_room:
-                load_plan.workspace_bytes = size
-                load_peak = weights + growth
-                break
-    loading = 0 if loaded else max(0, load_peak - load_room)
-    # Main readers close before inference. Persistent mappings survive both phases.
-    change = host_resident + kv.get('aux_mapped_peak', 0) - kv.get('reader_bytes', 0)
-    room = memory.allowance(limit, host_change=change) + credit + existing - resident - driver
+    from .startup import RuntimeBudget, plan_startup
+    prepare = None
+    external = 0
+    if layout is not None:
+        assert load_plan is not None
+        # Unreserved vision storage still needs room at inference.
+        external = aux - sum(auxiliary)
+
+        def prepare(plan, load_room, available, shared_bytes):
+            return plan_startup(r, plan, kv, layout, start, auxiliary, load_room, available, shared_bytes)
+
     rows = r.max_prefill_tokens
     runtime = r.minimum_bytes(rows) + r.act_bytes_for(rows) + aux
-    got = max(loading, weights + runtime - room)
-    if load_plan is not None:
-        load_plan.runtime_bytes = runtime + resident - existing
-    startup, external = None, 0
-    if layout is not None:
-        from .startup import plan_startup
-        assert load_plan is not None
-        # Streamed vision weights without a reserved workspace still need room at inference.
-        external = aux - sum(auxiliary)
-        available = room + resident - external - existing
-        startup = plan_startup(r, load_plan, kv, layout, start, auxiliary, load_room, available,
-                               shared.nbytes if shared is not None else 0)
-        load_plan.startup = startup
-        load_plan.workspace_bytes = startup.workspace
-        load_peak = startup.load_peak
-        loading = max(0, load_peak - load_room)
-        got = max(loading, startup.runtime_peak - available)
+    graph = kv.get('graph_estimate', 0) if layout is not None else 0
+    costs = RuntimeBudget(runtime, getattr(r, 'arena_bytes', 0), resident, external, driver, graph, disk)
+    got, load_peak, load_room, logical_room = costs.fit(
+        memory, kv, load_plan, weights, load_peak, host_load, host_resident, prepare=prepare)
     from .capacity import record_memory
     record_memory(r, kv, weights=weights, host_weights=host_weights, load_peak=load_peak,
-                  room=room + resident, load_room=load_room, aux=aux)
+                  room=logical_room, load_room=load_room, aux=aux)
     from ..memory_report import current
-    if (report := current()) is not None:
-        if startup is not None:
-            report.startup_layout(startup, external)
-        report.values['startup_driver_bytes'] = driver
+    report = current()
+    if load_plan is not None:
+        load_plan.runtime_spec = costs
+        if report is not None:
+            load_plan.report_base = (weights, host_weights, dict(report.values))
+    if report is not None:
+        costs.report(report, load_plan.startup if layout is not None else None)
+    room = logical_room - resident
+    loading = 0 if loaded else max(0, load_peak - load_room)
     if got > budget:
         from .capacity import suggest_context
         plan=r._pool_plan(0)
@@ -673,7 +654,7 @@ class Engine:
             from .. import host_alloc
             allocated = host_alloc.allocated_bytes if host_alloc.enabled() else st.cuda.memory_allocated
             before = allocated()
-            self.graph_sizes = self.runner.capture(self._capture_shapes)
+            self.graph_sizes = self.runner.capture(self._capture_shapes, require_targets=True)
             if self.dflash is not None:
                 self.dflash.capture(self.runner)
             from .graphs import GraphBlockTable
@@ -718,10 +699,10 @@ class Engine:
         borrowed = buf[:size] if buf is not None and 0 < size <= buf.numel() else None
         workspace = borrowed
         if startup and size and borrowed is None:
-            from .. import device_alloc
-            with st.core.device_storage(None):
-                workspace = st.empty(size, dtype=st.uint8, device='cuda')
-            device_alloc.ensure_resident(workspace, stage='before draft weight loading')
+            workspace, startup.draft_workspace = startup.draft_workspace, None
+            if workspace is None or workspace.nbytes != size:
+                from ..ops.trace import PlanMismatch
+                raise PlanMismatch('draft scratch differs from startup reservation')
         try:
             with weights.materialize(workspace=workspace, buffer=buffer):
                 yield

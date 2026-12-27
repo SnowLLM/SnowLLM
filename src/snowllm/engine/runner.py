@@ -591,12 +591,21 @@ class Runner:
                              f"what does, at this many requests x (num_spec + 1) state slots.")
 
     def _freeze_arena(self, extra: int = 0) -> int:
+        startup = getattr(getattr(self, 'model', None), '_startup_storage', None)
+
         def check(buffer):
-            device_alloc.ensure_resident(buffer, stage='during activation workspace setup')
+            if startup is None or buffer is not startup.shared_buffer:
+                device_alloc.ensure_resident(buffer, stage='during activation workspace setup')
 
         a = self.arena
         assert a is not None
         a.shared_workspace = getattr(self, 'shared_workspace', None)
+        if startup is not None and a.shared_workspace is not None:
+            required = max(a.required_bytes, a.bytes_after(extra))
+            if required > a.shared_workspace.nbytes:
+                from ..ops.trace import PlanMismatch
+                raise PlanMismatch(f'activation workspace needs {required} bytes, '
+                                   f'reserved {a.shared_workspace.nbytes}')
         n = a.freeze(a.bytes_after(extra), validate=check if ops.drying() is None else None)
         if self.plan_activations:
             a.planner.buf = a.buf
@@ -731,16 +740,26 @@ class Runner:
             self.last_hidden = record.hidden
         return output
 
-    def capture(self, shapes: Sequence[DecodeShape]) -> list[int]:
+    def capture(self, shapes: Sequence[DecodeShape], *, require_targets=False) -> list[int]:
         if not self.graphs_enabled:
             return []
         self._arm()
         got = set()
+        drafts = []
         for shape in shapes:
             if self.budget.full:
                 break
-            if self._capture_shape(shape):
+            if self._capture_shape(shape, defer_drafts=drafts):
                 got.add(shape.B)
+        if require_targets and shapes and (self.budget.full or not got):
+            raise SnowLLMError(
+                f'decode graph capture incomplete ({len(self.graphs)} captured). '
+                'Free GPU memory, offload more weights, or explicitly select --enforce-eager.')
+        # Draft capture shares the budget but can fall back to eager execution.
+        for shape in drafts:
+            if self.budget.full:
+                break
+            self._capture_shape(shape, drafts_only=True)
         self._report()
         return sorted(got)
 
@@ -782,12 +801,18 @@ class Runner:
         if proposer is not None:
             yield from proposer.graph_cases(shape)
 
-    def _capture_shape(self, shape):
+    def _capture_shape(self, shape, *, defer_drafts=None, drafts_only=False):
         eager, draft = self.n_eager_forwards, self.n_draft_eager
         captured = False
         try:
             with contextlib.closing(self._graph_cases(shape)) as cases:
                 for case in cases:
+                    if case.draft and defer_drafts is not None:
+                        if not defer_drafts or defer_drafts[-1] != shape:
+                            defer_drafts.append(shape)
+                        continue
+                    if drafts_only and not case.draft:
+                        continue
                     if case.key in self.graphs:
                         captured = True
                         continue

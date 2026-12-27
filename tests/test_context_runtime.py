@@ -226,8 +226,10 @@ class ContextRuntimeTests(unittest.TestCase):
             loader._place_model(build, {}, dict(kv, minimum_host_savings=64), 'auto', None, 0, 'all', None)
         self.assertEqual(load.call_args.args[3].host_bytes, 64)
         self.assertEqual(load.call_args.kwargs['planned'].weights.device, 0)
-        self.assertEqual(builds, [True, True])
+        self.assertEqual(builds, [True])
         self.assertEqual(probes, [(16, True)])
+        from snowllm.ops._common import _host_buffer_size
+        self.assertEqual(load.call_args.kwargs['planned'].mapped, _host_buffer_size(64))
 
     def start(self, target, total):
         with patch('snowllm.engine.Runner', TinyRunner):

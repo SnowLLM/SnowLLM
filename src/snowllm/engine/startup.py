@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import contextlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 import weakref
 
@@ -101,7 +102,6 @@ class StartupLayout:
     draft_scratch: int = 0
     minimum: StartupLayout | None = None
     shared_bytes: int = 0
-    defer_workspace: bool = False
 
     def __post_init__(self) -> None:
         self.slots: defaultdict[int, list[int]] = defaultdict(list)
@@ -117,18 +117,16 @@ class StartupLayout:
         self.scratch_offset: int = self.weights + (-self.weights % ALIGN)
         tail = self.size - self.scratch_offset
         self.borrow_tail: bool = 0 < self.scratch <= tail
-        self.load_extra: int = 0
-        if not self.borrow_tail and self.scratch > self.shared_bytes:
-            self.load_extra = self.scratch if self.defer_workspace else max(self.workspace, self.scratch)
-        self.load_peak: int = self.size + self.load_extra
-        self.draft_extra: int = self.draft_scratch if self.draft_scratch > max(self.shared_bytes, self.workspace) else 0
-        self.runtime_peak: int = self.size + self.growth + self.draft_extra
-
-    def fit_load(self, room: int) -> StartupLayout:
-        # Reader mappings may leave room for scratch only until the weights finish loading.
-        if self.load_peak > room and self.load_extra > self.scratch:
-            return replace(self, defer_workspace=True)
-        return self
+        # The shared activation arena must exist before any checkpoint reads.
+        # Target and draft packing are sequential, so a single extra buffer
+        # suffices even when neither temporary fits in the shared arena.
+        available = max(self.shared_bytes, self.workspace)
+        self.target_extra = self.scratch if not self.borrow_tail and self.scratch > available else 0
+        self.packing = max(self.target_extra, self.draft_scratch if self.draft_scratch > available else 0)
+        self.draft_extra = self.packing if self.draft_scratch > available else 0
+        self.load_extra = self.growth + self.packing
+        self.load_peak = self.size + self.load_extra
+        self.runtime_peak = self.size + self.growth + self.draft_extra
 
     def _append(self, n: int, alignment: int) -> int:
         if n:
@@ -136,6 +134,60 @@ class StartupLayout:
         offset = self.size
         self.size += n
         return offset
+
+
+@dataclass(frozen=True)
+class RuntimeBudget:
+    runtime: int
+    arena: int
+    resident: int
+    external: int
+    driver: int
+    graph: int
+    disk: bool
+
+    def fit(self, memory, kv, plan, weights, load_peak, host_peak, host_resident, *, prepare=None):
+        from ..defaults import DEFAULT_GPU_UTIL
+        from ..workspace import current_workspace
+        shared = current_workspace()
+        shared_bytes = shared.nbytes if shared is not None else 0
+        existing = self.arena if shared_bytes >= self.arena else 0
+        loaded = kv.get('loaded_weight_bytes') is not None
+        credit = int(kv.get('loaded_weight_bytes') or 0)
+        limit = int(memory.total * float(kv.get('util') or DEFAULT_GPU_UTIL))
+        load_room = memory.allowance(limit, host_change=host_peak) + credit
+        if self.disk:
+            load_room -= self.driver
+        # The main reader closes before inference. Persistent mappings remain.
+        change = host_resident + kv.get('aux_mapped_peak', 0) - kv.get('reader_bytes', 0)
+        room = memory.allowance(limit, host_change=change) + credit - self.driver - self.graph
+        if plan is not None:
+            plan.runtime_bytes = self.runtime + self.resident - existing
+        if prepare is not None:
+            layout = prepare(plan, load_room, room - self.external, shared_bytes)
+            plan.startup = layout
+            plan.workspace_bytes = layout.workspace
+            load_peak = layout.load_peak
+            shortage = layout.runtime_peak + self.external - room
+        else:
+            if plan is not None and (scratch := plan.weights.scratch_bytes):
+                # Borrow an existing arena or reserve new scratch during loading only.
+                plan.workspace_bytes = 0
+                for size in (self.arena, scratch):
+                    growth = 0 if shared_bytes >= size else size
+                    if size >= scratch and weights + growth <= load_room:
+                        plan.workspace_bytes = size
+                        load_peak = weights + growth
+                        break
+            shortage = weights + self.runtime + self.resident - existing - room
+        loading = 0 if loaded else max(0, load_peak - load_room)
+        return max(loading, shortage), load_peak, load_room, room + existing
+
+    def report(self, report, startup):
+        if startup is not None:
+            report.startup_layout(startup, self.external)
+        report.values['startup_driver_bytes'] = self.driver
+        report.values['graph_reserve_bytes'] = self.graph
 
 
 def plan_startup(r: Runner, plan: _LoadPlan, kv: Mapping[str, Any], dry: DryLoad,
@@ -150,7 +202,7 @@ def plan_startup(r: Runner, plan: _LoadPlan, kv: Mapping[str, Any], dry: DryLoad
     fixed = dry.device_sizes(start, exclude=r.arena.buf) + tuple(auxiliary)
     minimum = pools.minimum_snapshots if pools.checkpoint_bytes else 0
 
-    def layout(count: int) -> StartupLayout:
+    def pool_sizes(count):
         with dry_alloc() as cache:
             r.prefix_slots = count
             r._allocate_pools(units)
@@ -159,23 +211,49 @@ def plan_startup(r: Runner, plan: _LoadPlan, kv: Mapping[str, Any], dry: DryLoad
                 _draft = allocate_draft_pool(r.draft_geo, r.draft_blocks, r.block_size, r.resources.cache.slabs,
                                              sliding_pools=local)
             sizes = cache.device_sizes()
-        return StartupLayout(plan.weights.device, kv.get('draft_resident', 0), r.arena_bytes,
-                             units, count, fixed + sizes, plan.weights.scratch_bytes,
-                             kv.get('draft_scratch_bytes', 0), shared_bytes=shared_bytes).fit_load(load_room)
+        return sizes
 
-    result = layout(minimum)
-    room -= kv.get('graph_estimate', 0)
-    if pools.checkpoint_bytes and result.runtime_peak < room:
-        budget = min(r._prefix_budget(pools), pools.snapshot_floor + room - result.runtime_peak)
-        count = budget // pools.checkpoint_bytes
-        while count > minimum:
-            candidate = layout(count)
-            shortage = max(candidate.runtime_peak - room, candidate.load_peak - load_room)
-            if shortage <= 0:
-                candidate.minimum = result
-                return candidate
-            count -= max(1, shortage // pools.checkpoint_bytes)
-    return result
+    # Weight offsets can change without changing any activation or KV shapes.
+    # Keep size tuples, never an allocated pool. An unseen optional prefix
+    # count needs only the pool metadata, not another model or forward trace.
+    checkpoint = pools.checkpoint_bytes
+    prefix_budget = r._prefix_budget(pools) if checkpoint else 0
+    floor = pools.snapshot_floor
+    arena = r.arena_bytes
+    draft = kv.get('draft_resident', 0)
+    draft_scratch = kv.get('draft_scratch_bytes', 0)
+    recorded = {minimum: pool_sizes(minimum)}
+    optional = pool_sizes if checkpoint and prefix_budget >= floor + checkpoint else None
+
+    def cached_sizes(count):
+        if count not in recorded:
+            from .. import ops
+            assert optional is not None
+            with contextlib.nullcontext() if ops.drying() is not None else ops.dry_load():
+                recorded[count] = optional(count)
+        return recorded[count]
+
+    def fit(plan, load_room, room, shared_bytes):
+        def layout(count):
+            return StartupLayout(plan.weights.device, draft, arena,
+                                 units, count, fixed + cached_sizes(count), plan.weights.scratch_bytes,
+                                 draft_scratch, shared_bytes=shared_bytes)
+
+        result = layout(minimum)
+        if checkpoint and result.runtime_peak < room:
+            budget = min(prefix_budget, floor + room - result.runtime_peak)
+            count = budget // checkpoint
+            while count > minimum:
+                candidate = layout(count)
+                shortage = max(candidate.runtime_peak - room, candidate.load_peak - load_room)
+                if shortage <= 0:
+                    candidate.minimum = result
+                    return candidate
+                count -= max(1, shortage // checkpoint)
+        return result
+
+    plan.fit_startup = fit
+    return fit(plan, load_room, room, shared_bytes)
 
 
 def reserve_startup(layout: StartupLayout, room: int, *, host_change: int, util: float) -> StartupStorage:
@@ -188,7 +266,6 @@ def reserve_startup(layout: StartupLayout, room: int, *, host_change: int, util:
         return memory.allowance(int(memory.total * util), host_change=host_change)
 
     while True:
-        layout = layout.fit_load(room)
         if layout.load_peak <= room:
             try:
                 storage = StartupStorage(layout)
@@ -201,7 +278,6 @@ def reserve_startup(layout: StartupLayout, room: int, *, host_change: int, util:
                 device_alloc.check_optional_failure(exc)
             else:
                 free = remaining()
-                storage.layout = layout = layout.fit_load(layout.size + free)
                 after = free - layout.load_extra
                 if after >= 0:
                     return storage
@@ -221,24 +297,31 @@ class StartupStorage:
         self.buffer: st.Tensor = st.empty(layout.size, dtype=st.uint8, device='cuda')
         self.slots: dict[int, list[int]] = {n: offsets.copy() for n, offsets in layout.slots.items()}
 
+        self.draft_workspace = None
+        self.shared_buffer = None
+
     def weight_scratch(self, shared: SharedWorkspace) -> st.Tensor | None:
         from .. import device_alloc
         from ..snow import storage
 
-        def check(scratch: st.Tensor | None) -> None:
-            device_alloc.ensure_resident(self.buffer, scratch, stage='before weight loading')
-
         layout = self.layout
-        if not layout.scratch or layout.borrow_tail:
+        packing = storage.buffer(layout.packing) if layout.packing else None
+
+        def check(arena):
+            device_alloc.ensure_resident(self.buffer, packing, arena, stage='before weight loading')
+
+        # Validate before publishing a new arena to any already running model.
+        if layout.workspace or shared.buffer is not None:
+            self.shared_buffer = shared.reserve(layout.workspace, storage.buffer, validate=check)
+        else:
             check(None)
+        if layout.draft_extra:
+            self.draft_workspace = packing[:layout.draft_scratch]
+        if not layout.scratch or layout.borrow_tail:
             return self.region(layout.scratch_offset, layout.scratch)
-        if layout.defer_workspace or layout.load_extra > layout.workspace:
-            scratch = storage.buffer(layout.scratch)
-            check(scratch)
-            return scratch
-        workspace = shared.reserve(max(layout.load_extra, layout.scratch), storage.buffer, validate=check)
-        assert workspace is not None
-        return workspace[:layout.scratch]
+        if layout.target_extra:
+            return packing[:layout.scratch]
+        return self.shared_buffer[:layout.scratch]
 
     def seal(self) -> None:
         unused = sum(n * len(slots) for n, slots in self.slots.items())

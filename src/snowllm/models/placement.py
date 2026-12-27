@@ -128,6 +128,8 @@ class LoadPlacement:
     disk: int = 0
     experts: bool = False
     layouts: dict = dataclasses.field(default_factory=dict, repr=False)
+    weight_plans: dict = dataclasses.field(default_factory=dict, repr=False)
+    weights_started: bool = False
 
     def next_target(self, model: PlacedModel | None, kv: dict, required: int) -> tuple[str, int] | None:
         initial = self.host
@@ -194,7 +196,10 @@ def place(dmap: "DeviceMap | None", group: str,
           layer: int | None = None) -> "Iterator[None]":
     global _scope
     previous_scope, _scope = _scope, (group, layer)
-    host = dmap is not None and dmap.on_host(group, layer)
+    # Scope still identifies the allocation. The storage plan owns the device,
+    # even when an individual layer omitted its device_map.
+    from ..ops._common import _weight_provider
+    host = _weight_provider.get() is None and dmap is not None and dmap.on_host(group, layer)
     dry = ops.drying()
     previous = None if dry is None else dry.placement
     if dry is not None:

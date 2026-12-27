@@ -252,8 +252,10 @@ def load_decoder_layer(w: Weights, i: int, stg: Staging, geo: Qwen4ExpGeometry,
 MTP_PREFIX = "mtp.layers.0."
 
 
-def load_mtp(w: Weights, stg: Staging, geo: Qwen4ExpGeometry, at: int) -> Qwen4ExpMTP:
-    layer = load_decoder_layer(w, at, stg, geo, lp=MTP_PREFIX, is_full=True)
+def load_mtp(w: Weights, stg: Staging, geo: Qwen4ExpGeometry, at: int,
+             dmap: placement.DeviceMap | None = None) -> Qwen4ExpMTP:
+    # The planner accounts for this decoder at the index after the main layers.
+    layer = load_decoder_layer(w, at, stg, geo, dmap=dmap, lp=MTP_PREFIX, is_full=True)
     ops.synchronize()
     E = geo.hidden
     if w.has("mtp.fc.weight"):
@@ -281,7 +283,7 @@ def load_weights(w: Weights, cfg: dict, want: range, fp8: bool, with_mtp: bool,
         raise SnowLLMError("Qwen4 FP8 needs SnowLLM-Kernels with BF16 shared-expert support")
     geo = Qwen4ExpGeometry.from_config(cfg)
     stg = Staging(geo, kquant=not fp8, split_fp8=fp8)
-    mtp = (load_mtp(w, stg, geo, len(geo.layer_types))
+    mtp = (load_mtp(w, stg, geo, len(geo.layer_types), device_map)
            if with_mtp and (fp8 or w.has("mtp.fc.weight")) else None)
     # Pack the vocabulary matrices while the decoder's weight slots are still free.
     lm_head = load_lm_head(w, device_map, geo=geo, mtp=mtp, shortlist=mtp_head_shortlist,

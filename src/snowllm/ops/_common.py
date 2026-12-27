@@ -165,6 +165,16 @@ HOST_ALIGN = 1 << 16
 HOST_HUGE_PAGE = 2 << 20
 _host_pinned = 0
 _allocation_observer = None
+_weight_provider = contextvars.ContextVar('weight_provider', default=None)
+
+
+@contextlib.contextmanager
+def weight_provider(provider):
+    token = _weight_provider.set(provider)
+    try:
+        yield
+    finally:
+        _weight_provider.reset(token)
 
 
 @contextlib.contextmanager
@@ -418,9 +428,15 @@ class DryLoad:
         if id(t) not in self._tag:
             self._tag[id(t)] = tag
             self._aliases[tag].add(id(t))
+            if self.weight_trace is not None:
+                self.weight_trace.aliases[tag].append(
+                    (t.storage_offset(), tuple(t.shape), tuple(t.stride()), t.dtype))
             self._refs.append(weakref.ref(t, functools.partial(self._died, tag, id(t))))
         if host and self.weight_trace is not None:
             self.weight_trace.host.add(tag)
+            self.weight_trace.padded[tag] = host_padding
+            if self.placement is not None:
+                self.weight_trace.mapped.add(tag)
         if host and self.placement is not None:
             if tag not in self._placements:
                 self._mapped_host += (_host_buffer_size(storage.nbytes())
@@ -533,6 +549,8 @@ def zero_bytes(n: int) -> st.Tensor:
         return arena.workspace(int(n)).zero_()
     if _dry is not None:
         return _dry.meta((int(n),), st.uint8, _host_alloc, movable=True)
+    if n and (provide := _weight_provider.get()) is not None:
+        return _observe(provide(int(n), _host_alloc).zero_())
     if _host_alloc:
         return _observe(_pinned(st.zeros, n))
     return _device_bytes(st.zeros, n)
@@ -545,6 +563,8 @@ def empty_bytes(n: int) -> st.Tensor:
         return arena.workspace(int(n))
     if _dry is not None:
         return _dry.meta((int(n),), st.uint8, _host_alloc, movable=True)
+    if n and (provide := _weight_provider.get()) is not None:
+        return _observe(provide(int(n), _host_alloc))
     if _host_alloc:
         return _observe(_pinned(st.empty, n))
     return _device_bytes(st.empty, n)

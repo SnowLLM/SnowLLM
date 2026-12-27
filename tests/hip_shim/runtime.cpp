@@ -69,6 +69,7 @@ static hipStream_t capturing;
 static unsigned long long capture_id;
 static size_t first_launch;
 static size_t used;
+static size_t registrations;
 static auto &allocations() {
     static auto *a = new std::map<void *, size_t>;
     return *a;
@@ -116,6 +117,10 @@ hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t e, unsigned flags) {
     return hipEventSynchronize(e);
 }
 hipError_t hipDeviceSynchronize() {
+    // Mapped weight teardown synchronizes before unregistering the backing pages.
+    std::lock_guard<std::mutex> lock(guard);
+    if (registrations)
+        return hipSuccess;
     return hipStreamSynchronize(nullptr);
 }
 hipError_t hipStreamSynchronize(hipStream_t stream) {
@@ -294,9 +299,13 @@ extern "C" hipError_t hipDevicePrimaryCtxGetState(hipDevice_t dev, unsigned *fla
     return hipSuccess;
 }
 
-// Mapped scheduler messages are real CPU storage. Device allocations stay inaccessible.
+// Registered weights belong to the caller. Only hipHostMalloc transfers ownership to HIP.
+struct HostRange {
+    size_t bytes;
+    bool registered;
+};
 static auto &pinned() {
-    static auto *a = new std::map<void *, size_t>;
+    static auto *a = new std::map<void *, HostRange>;
     return *a;
 }
 static bool contains(const void *p, size_t bytes = 1) {
@@ -304,20 +313,38 @@ static bool contains(const void *p, size_t bytes = 1) {
     if (it == pinned().begin())
         return false;
     --it;
-    return bytes <= it->second && uintptr_t(p) - uintptr_t(it->first) <= it->second - bytes;
+    return bytes <= it->second.bytes && uintptr_t(p) - uintptr_t(it->first) <= it->second.bytes - bytes;
 }
 extern "C" {
+hipError_t hipHostRegister(void *p, size_t size, unsigned) {
+    std::lock_guard<std::mutex> lock(guard);
+    if (!p || !size || !pinned().emplace(p, HostRange{size, true}).second)
+        return hipErrorInvalidValue;
+    ++registrations;
+    return hipSuccess;
+}
+hipError_t hipHostUnregister(void *p) {
+    std::lock_guard<std::mutex> lock(guard);
+    auto it = pinned().find(p);
+    if (it == pinned().end() || !it->second.registered)
+        return hipErrorInvalidValue;
+    pinned().erase(it);
+    --registrations;
+    return hipSuccess;
+}
 hipError_t hipHostMalloc(void **ptr, size_t size, unsigned) {
     std::lock_guard<std::mutex> lock(guard);
     if (size > limit || posix_memalign(ptr, 4096, size))
         return hipErrorOutOfMemory;
-    pinned().emplace(*ptr, size);
+    pinned().emplace(*ptr, HostRange{size, false});
     return hipSuccess;
 }
 hipError_t hipHostFree(void *p) {
     std::lock_guard<std::mutex> lock(guard);
-    if (!pinned().erase(p))
+    auto it = pinned().find(p);
+    if (it == pinned().end() || it->second.registered)
         std::abort();
+    pinned().erase(it);
     std::free(p);
     return hipSuccess;
 }

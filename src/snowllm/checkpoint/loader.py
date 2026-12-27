@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from ..models.placement import DeviceMap
     from ..models.vision import VisionModel
     from ..engine.resources import ActivationLayout
-    from ..engine.startup import StartupLayout
+    from ..engine.startup import RuntimeBudget, StartupLayout
     from .weight_pool import WeightPlan
 
 
@@ -354,13 +354,35 @@ def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, ta
     requested = bool(count or target or (kv or {}).get('max_disk_bytes') or (explicit and explicit.disk_experts))
     automatic = _automatic_placement(kv, device_map, host_offload)
     memory_auto = (kv or {}).get('memory_auto')
-    gpu_first = memory_auto or (device_map in ('', 'none', 'off', 'device', 'auto')
-                                and host_offload is None and (kv or {}).get('offload_ratio') is None)
     initial = None
-    if gpu_first and not requested and not enabled():
-        print('[planner] measuring model weights and planning KV cache and workspace', flush=True)
+    # A disk limit alone does not change storage structure. Record the
+    # catalog alongside the ordinary trace, then retrace only an actual Store.
+    reusable = not (count or target or (explicit and explicit.disk_experts) or enabled())
+    if reusable:
         empty = placement.DeviceMap(frozenset(), {})
-        initial = _plan_load(lambda: materialize(empty), cfg, kv, automatic, measure=True)
+        # A LoadPlacement spans retries of this model only. A new load, a
+        # different structural config or disk caching cannot inherit its trace.
+        cache = getattr((kv or {}).get('_load_placement'), 'weight_plans', {})
+        options = kv or {}
+        shape_keys = ('ctx', 'slots', 'chunk', 'blocks', 'num_spec', 'max_images', 'batch_prefill',
+                      'kv_int8', 'kv_cache_dtype', 'prefix_ratio', 'graphs', 'graph_bytes', 'taps',
+                      'mtp_window', 'mtp_sinks', 'mtp_adaptive', 'mtp_prompt_lookup', 'mtp_tool_draft',
+                      'draft_geo', 'draft_resident', 'draft_scratch_bytes', 'dflash_block',
+                      'dflash_p_min', 'dspark_adaptive', 'dflash_adaptive', 'driver_costs')
+        key = (repr(cfg), _plan_runtime(kv), automatic, requested,
+               tuple(repr(options.get(name)) for name in shape_keys))
+        if key not in cache:
+            print('[planner] tracing weight storages and planning KV cache and workspace', flush=True)
+            with building(catalog if requested else None):
+                initial = _plan_load(lambda: materialize(empty), cfg, kv, automatic, measure=True)
+            initial.weights.storage_ids = initial.weights.trace.assignments(set())
+            cache[key] = initial, catalog
+        else:
+            print('[planner] reusing weight storage trace and activation layout', flush=True)
+            baseline, catalog = cache[key]
+            initial = baseline.project(empty, kv, automatic)
+            if memory_auto:
+                _check_weight_capacity(initial.total, kv, sum(initial.weights.movable_bytes.values()))
         total, sizes, by = placement.weight_sizes(initial.total, initial.weights.movable_bytes)
     else:
         with building(catalog if requested else None):
@@ -395,15 +417,20 @@ def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, ta
             selected = _plan_load(candidate, cfg, kv, automatic)
             return selected.need
 
+        def project(dmap):
+            nonlocal selected
+            selected = initial.project(dmap, kv, automatic)
+            return selected.need, max(0, selected.mapped - dmap.host_bytes)
+
         dmap, target, eligibility = _memory_device_map(
             cfg, kv, build, sizes, by, total, disk_candidates=catalog.layers,
-            initial=initial, evaluate=evaluate)
+            initial=initial, evaluate=evaluate, project=project if reusable else None)
     else:
         dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
                            host_offload=host_offload, disk_candidates=catalog.layers if requested else None,
                            initial=initial)
         if dmap is not None and dmap.host_bytes:
-            selected = _plan_load(lambda: build(dmap), cfg, kv, automatic) if initial else None
+            selected = initial.project(dmap, kv, automatic) if initial else None
     if dmap is None:
         dmap = placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
     else:
@@ -541,7 +568,7 @@ def _device_map(spec: str, cfg: dict, kv: dict | None,
 
 
 def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(), disk_candidates=None,
-                       initial=None, evaluate=None):
+                       initial=None, evaluate=None, project=None):
     from .. import ops
     from ..capacity import memory_shortage
     from ..models import placement
@@ -578,7 +605,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
     fixed_map = (placement.parse(fixed, sizes, per_layer=by if hash_layers else per_layer,
                                  disk_candidates=disk_candidates) if fixed else None)
     allow_host = kv.get('host_offload_allowed', False)
-    disk_limit = kv.get('max_disk_bytes')
+    disk_limit = kv.get('max_disk_bytes') or None
     reserve, target = 0, 0
     for _ in range(8):
         host_room = _offload_budget(kv)
@@ -601,17 +628,28 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             remaining = baseline
         else:
             print('[planner] checking host weight placement', flush=True)
-            remaining = evaluate(placed_build)
+            if project is None:
+                remaining = evaluate(placed_build)
+            else:
+                remaining, padding = project(dmap)
         if dmap.host_bytes:
             if fixed and dmap.host_bytes + padding > host_room:
                 _check_host_plan(kv, dmap.host_bytes + padding)
             if not fixed and dmap.host_bytes + padding > host_room and padding > reserve:
                 reserve = padding
                 continue
+        if project is not None and not disk_limit and not fixed:
+            remaining = max(remaining, kv.get('minimum_host_savings', 0) - dmap.host_bytes)
         if remaining <= 0 and not disk_floor:
             return dmap, None, (eligible, by)
         host_help = not fixed and planner(eligible, sum(eligible.values()), needed, by).host_bytes > dmap.host_bytes
-        if disk_limit is None:
+        # Alignment changes can leave a small deficit. Try a larger logical
+        # target before switching tiers, but do not repeat an exhausted map.
+        if (project is not None and not fixed and not disk_floor and allow_host
+                and needed <= dmap.host_bytes < host_budget and dmap.host_bytes < sum(eligible.values())):
+            needed = dmap.host_bytes + remaining
+            continue
+        if not disk_limit:
             if report is not None:
                 report.shortfall(remaining)
             raise memory_shortage(remaining, host_help=host_help)
@@ -676,6 +714,34 @@ class _LoadPlan:
     workspace_bytes: int = 0
     unified: bool = False
     startup: "StartupLayout | None" = None
+    fit_startup: "Callable | None" = None
+    runtime_spec: "RuntimeBudget | None" = None
+    report_base: tuple | None = None
+    runtime_options: dict = dataclasses.field(default_factory=dict)
+
+    def project(self, dmap, kv, automatic):
+        from .. import engine
+        from ..memory_report import current
+        weights, ledger = self.weights.trace.project(dmap, automatic, self.unified)
+        plan = dataclasses.replace(self, weights=weights, device=ledger.device, host=ledger.pinned_host,
+                                   mapped=ledger.mapped_host_bytes, host_peak=ledger.peak_host)
+        if self.runtime_spec is None:
+            return plan
+        kv.update(self.runtime_options)
+        plan.need, peak, load_room, room = self.runtime_spec.fit(
+            engine.gpu_memory_snapshot(), kv, plan, weights.device, weights.peak_device,
+            plan.host_peak, plan.host, prepare=self.fit_startup)
+        if self.report_base is not None and (report := current()) is not None:
+            base_device, base_host, values = self.report_base
+            delta = weights.device - base_device
+            report.values.update(values)
+            report.values.update(weights=values['weights'] + delta, total=values['total'] + delta,
+                                 host_weights=values['host_weights'] + ledger.host - base_host,
+                                 room=room, load_room=load_room, load_peak=peak)
+            self.runtime_spec.report(report, plan.startup)
+            if not plan.need:
+                report.suggestion = None
+        return plan
 
 
 def _plan_load(build, cfg, kv, automatic, *, measure=False):
@@ -702,6 +768,8 @@ def _plan_load(build, cfg, kv, automatic, *, measure=False):
             plan.need = carve_out_need(probe, cfg, kv, 0, weights.device, load_peak=weights.peak_device,
                                        host_weights=dry.host, load_plan=plan)
             plan.activation_layout = getattr(probe, '_activation_layout', None)
+            plan.runtime_options = {k: kv[k] for k in ('aux_host_peak', 'aux_mapped_peak', 'graph_estimate')
+                                    if k in kv}
     return plan
 
 
@@ -765,7 +833,10 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
             if report is not None and layout is not planned.startup:
                 report.startup_layout(layout, report.values['total'] - planned.startup.total)
             buffer = startup.region(0, layout.weights)
-            workspace = startup.weight_scratch(current_workspace())
+            shared = current_workspace()
+            workspace = startup.weight_scratch(shared)
+            print(f'[planner] before weight loading: model={layout.size} shared={shared.nbytes} '
+                  f'packing={layout.packing} bytes reserved', flush=True)
             peak = layout.load_peak
             automatic = False
         elif planned.workspace_bytes:
@@ -787,8 +858,14 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
                                'remain within the memory budget')
     with (placement.capture_allocations() if automatic else contextlib.nullcontext(())) as allocations:
         with weights.materialize(workspace=workspace, buffer=buffer) as padding:
+            if startup is not None and attempt is not None:
+                # Replanning is cheap only until the checkpoint reader starts.
+                attempt.weights_started = True
             model = build(dmap)
     del workspace
+    if weights.storage_ids is not None:
+        print(f'[planner] verified {sum(map(len, weights.storage_ids.values()))} weight allocations, '
+              f'{dmap.host_bytes} logical host bytes, {planned.mapped} mapped bytes', flush=True)
     model._weight_padding = padding
     model.device_map = dmap
     model._automatic_placement = automatic

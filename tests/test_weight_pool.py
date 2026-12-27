@@ -304,6 +304,199 @@ class WeightPoolTests(unittest.TestCase):
         _common.release_unused_host_mappings(owned)
         self.assertFalse(owned)
 
+    def test_projected_storage_ledger_matches_fresh_placements(self):
+        def build(dmap):
+            small = ops.empty_bytes(20)
+            work = ops.empty_bytes(512)
+            del work
+            with placement.place(dmap, 'dense', 0):
+                left = ops.empty_bytes(65540)
+            with placement.place(dmap, 'dense', 1):
+                right = ops.empty_bytes(65536)
+            # This transient mapping has no placement scope. It contributes
+            # to peak pinned memory, but not the retained weight mappings.
+            with ops.host_memory():
+                stage = ops.empty_bytes(128)
+            del stage
+            return small, left[8:], left[:16], right
+
+        with ops.dry_load() as dry:
+            probe, original = plan_weights(dry, lambda: build(None), automatic=True, unified=True)
+        del probe
+        sizes = {0: 65540, 1: 65536}
+        # Removing the last GPU matrix eliminates the tail where work could fit.
+        for layers, packed, scratch in (((0,), 131072, 0), ((1,), 131076, 0),
+                                        ((0, 1), 20, 512), ((), 262144, 0)):
+            dmap = placement.DeviceMap(frozenset({'dense'}), {'dense': sum(sizes.values())},
+                                       layers={'dense': frozenset(layers)}, per_layer={'dense': sizes})
+            with self.subTest(layers=layers):
+                plan, ledger = original.trace.project(dmap, automatic=True, unified=True)
+                mapped = sum(_common._host_buffer_size(sizes[i]) for i in layers)
+                self.assertEqual(ledger.host, sum(sizes[i] for i in layers))
+                self.assertEqual(ledger.device + ledger.host, 20 + sum(sizes.values()))
+                self.assertEqual((ledger.pinned_host, ledger.mapped_host_bytes), (mapped, mapped))
+                self.assertEqual(ledger.peak_host, mapped + _common._host_buffer_size(128))
+                self.assertEqual((plan.device, plan.scratch_bytes, plan.peak_device),
+                                 (packed, scratch, packed + scratch))
+                with ops.dry_load() as fresh:
+                    probe, expected = plan_weights(dry=fresh, build=lambda: build(dmap),
+                                                   automatic=True, unified=True)
+                    for name in ('device', 'peak_device', 'host', 'pinned_host', 'mapped_host_bytes', 'peak_host'):
+                        self.assertEqual(getattr(ledger, name), getattr(fresh, name), name)
+                    for name in ('sizes', 'padding', 'device', 'peak_device', 'scratch_bytes'):
+                        self.assertEqual(getattr(plan, name), getattr(expected, name), name)
+                del probe
+
+    def test_projected_equal_size_storages_follow_the_plan_without_a_layer_map(self):
+        def build():
+            with placement.place(None, 'experts', 3):
+                scratch = ops.empty_bytes(512)
+                view = scratch[8:16]
+                del scratch
+                weight = ops.empty_bytes(512)
+                x, y = weight[5:35:3], weight[51:]
+                del weight
+                fixed = st.empty(512, dtype=st.uint8, device='cuda')
+                if not fixed.is_meta:
+                    # The scratch view is still live here, even though the
+                    # allocating tensor was dropped before the weight.
+                    self.assertFalse(ops.host_mapped(view))
+                    self.assertNotEqual(fixed.data_ptr(), view.untyped_storage().data_ptr())
+                    borrowed = view.untyped_storage().data_ptr()
+                del view
+                tail = st.empty(512, dtype=st.uint8, device='cuda')
+                if not tail.is_meta:
+                    self.assertEqual(tail.data_ptr(), borrowed)
+                return x, y, fixed, tail
+
+        with ops.dry_load() as dry:
+            probe, original = plan_weights(dry, build, automatic=True, unified=True)
+        del probe
+        self.assertEqual(original.movable_bytes, {('experts', 3): 512})
+        dmap = placement.DeviceMap(frozenset({'experts'}), {'experts': 512},
+                                   layers={'experts': frozenset({3})}, per_layer={'experts': {3: 512}})
+        plan, ledger = original.trace.project(dmap, automatic=True, unified=True)
+        self.assertEqual((plan.device, plan.scratch_bytes, ledger.host), (1024, 0, 512))
+        self.assertEqual(ledger.mapped_host_bytes, _common._host_buffer_size(512))
+        slab = st.empty(plan.device, dtype=st.uint8, device='cuda')
+        before = ops.host_pinned_bytes()
+        with _common.capture_host_mappings() as owned, plan.materialize(buffer=slab):
+            x, y, fixed, tail = build()
+        self.assertEqual(ops.host_pinned_bytes() - before, ledger.pinned_host)
+        self.assertTrue(ops.host_mapped(x))
+        self.assertIs(x.untyped_storage(), y.untyped_storage())
+        self.assertEqual((x.storage_offset(), x.stride(), y.storage_offset()), (5, (3,), 51))
+        self.assertEqual((fixed.data_ptr(), tail.data_ptr()), (slab.data_ptr(), slab.data_ptr() + 512))
+        del x, y
+        _common.release_unused_host_mappings(owned)
+        self.assertFalse(owned)
+        self.assertEqual(ops.host_pinned_bytes(), before)
+
+    def test_host_only_projection_rejects_wrong_placement_size_and_missing_storage(self):
+        def build(n):
+            with placement.place(None, 'head'):
+                return ops.empty_bytes(n)
+
+        with ops.dry_load() as dry:
+            probe, original = plan_weights(dry, lambda: build(64), automatic=True, unified=True)
+        del probe
+        dmap = placement.DeviceMap(frozenset({'head'}), {'head': 64})
+        plan, _ = original.trace.project(dmap, automatic=True, unified=True)
+        self.assertEqual(plan.device, 0)
+        with self.assertRaises(PlanMismatch), plan.materialize():
+            pass
+        with self.assertRaises(PlanMismatch), plan.materialize():
+            weight = build(65)
+        # A GPU allocation with the right shape must not pass as mapped host memory.
+        wrong = st.empty(64, dtype=st.uint8, device='cuda')
+        with (patch.object(_common, '_pinned', return_value=wrong),
+              self.assertRaises(PlanMismatch), plan.materialize()):
+            weight = build(64)
+
+    def test_fixed_and_movable_swap_cannot_silently_change_devices(self):
+        with ops.dry_load() as dry:
+            def build():
+                with placement.place(None, 'dense', 0):
+                    return st.empty(64, dtype=st.uint8, device='cuda'), ops.empty_bytes(64)
+            probe, baseline = plan_weights(dry, build, automatic=True, unified=True)
+        del probe
+        dmap = placement.DeviceMap(frozenset({'dense'}), {'dense': 64})
+        plan, _ = baseline.trace.project(dmap, automatic=True, unified=True)
+        with (self.assertRaisesRegex(PlanMismatch, 'allocation kind'),
+              plan.materialize(), placement.place(None, 'dense', 0)):
+            ops.empty_bytes(64)
+
+    def test_mtp_storage_follows_projection_even_when_decoder_omits_map(self):
+        from types import SimpleNamespace
+        from snowllm.checkpoint import loader
+        from snowllm.models.qwen4exp import weights
+
+        class StopAtDecoder(Exception):
+            pass
+
+        calls = []
+        geo = SimpleNamespace(layer_types=['full_attention'] * 3)
+
+        def decoder(w, i, stg, geometry, **kw):
+            self.assertEqual(i, 3)
+            # Simulate a special layer that retains the group but loses dmap.
+            with placement.place(None, 'experts', i):
+                raise StopAtDecoder(ops.empty_bytes(1024))
+
+        def build(dmap):
+            calls.append(ops.drying() is not None)
+            try:
+                weights.load_mtp(None, None, geo, len(geo.layer_types), dmap)
+            except StopAtDecoder as captured:
+                return SimpleNamespace(weight=captured.args[0], bias=ops.empty_bytes(16))
+            self.fail('missing MTP decoder')
+
+        kv = dict(memory_auto=True, host_offload_allowed=True, minimum_host_savings=1024, util=1.)
+        with (patch.object(weights, 'load_decoder_layer', decoder),
+              patch.object(placement, 'auto_budget', return_value=1 << 24),
+              _common.capture_host_mappings() as owned):
+            target = loader._place_model(build, {}, kv, 'auto', None, 0, 'all', None)
+        self.assertEqual(calls, [True, False])
+        self.assertEqual(target.device_map.host_bytes, 1024)
+        self.assertTrue(target.device_map.on_host('experts', 3))
+        self.assertTrue(ops.host_mapped(target.weight))
+        self.assertFalse(ops.host_mapped(target.bias))
+        del target
+        _common.release_unused_host_mappings(owned)
+        self.assertFalse(owned)
+
+    def test_qwen4_mtp_honors_planned_expert_placement(self):
+        from types import SimpleNamespace
+        from snowllm.models.qwen4exp import weights
+
+        # Stop after the first MTP allocation, before reading actual weights.
+        class Captured(Exception):
+            pass
+
+        geo = SimpleNamespace(layer_types=['full_attention'] * 3)
+        source = SimpleNamespace(has=lambda key: key == 'mtp.fc.weight')
+        for selected in (0, 3):
+            dmap = placement.DeviceMap(frozenset({'experts'}), {},
+                                       layers={'experts': frozenset({selected})})
+
+            def decoder(w, i, stg, geometry, dmap=None, **kw):
+                self.assertEqual(i, len(geo.layer_types))
+                with placement.place(dmap, 'experts', i):
+                    raise Captured(ops.empty_bytes(512))
+
+            def build():
+                with self.assertRaises(Captured) as allocation:
+                    weights.load_weights(source, {}, range(3), False, True, device_map=dmap)
+                return allocation.exception.args[0]
+
+            with (self.subTest(selected=selected), ops.dry_load() as dry,
+                  patch.object(weights.Qwen4ExpGeometry, 'from_config', return_value=geo),
+                  patch.object(weights, 'Staging'),
+                  patch.object(weights, 'load_decoder_layer', side_effect=decoder)):
+                tensor, plan = plan_weights(dry, build, automatic=True, unified=True)
+                self.assertEqual(plan.device, 0 if selected == 3 else 512)
+                self.assertEqual(bool(dry.mapped_host_bytes), selected == 3)
+
     def test_movable_bytes_count_only_retained_device_storage(self):
         dmap = placement.DeviceMap(frozenset({'dense'}), {}, layers={'dense': frozenset({0})})
 

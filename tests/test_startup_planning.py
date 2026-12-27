@@ -6,6 +6,7 @@ from unittest.mock import patch
 from snowllm import tensor as st
 
 from snowllm import ops
+from snowllm._platform import pinned_tensor_bytes
 from snowllm.checkpoint import loader
 from snowllm.engine.block_manager import Staging
 from snowllm.engine.host_io import MappedBuffer, _mapped_hosts, pinned_tensor
@@ -36,10 +37,10 @@ class DryLoadTests(unittest.TestCase):
         self.assertEqual(dry.device, sum(n for n, h in dry._live.values() if not h))
         self.assertEqual(dry.host, sum(n for n, h in dry._live.values() if h))
         self.assertEqual(dry.pinned_host, sum(
-            _host_buffer_size(n) if dry._host_padding[tag] else n
+            _host_buffer_size(n) if dry._host_padding[tag] else pinned_tensor_bytes(n)
             for tag, (n, h) in dry._live.items() if h))
         self.assertEqual(dry.mapped_host_bytes, sum(
-            _host_buffer_size(n) if dry._host_padding[tag] else n
+            _host_buffer_size(n) if dry._host_padding[tag] else pinned_tensor_bytes(n)
             for tag, (n, h) in dry._live.items() if h and tag in dry._placements))
 
     def test_aliases_reclassification_resize_and_release(self):
@@ -102,7 +103,9 @@ class DryLoadTests(unittest.TestCase):
             mapped.write([1, 2, 3])
             self.assertEqual(dry.device, 65540*12)
             self.assertEqual(dry.host, 65540*12 + 64 + 128)
-            self.assertEqual(dry.pinned_host, dry.host)
+            # On Windows each pinned allocation is charged in whole pages.
+            allocations = (65540 * 8, 65540 * 4, 64, 128)
+            self.assertEqual(dry.pinned_host, sum(map(pinned_tensor_bytes, allocations)))
             self.assertEqual(mapped.device.untyped_storage()._cdata,
                              mapped.host.untyped_storage()._cdata)
             self.assertEqual(_mapped_hosts, mapped_before)

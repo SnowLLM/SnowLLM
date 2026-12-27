@@ -135,6 +135,108 @@ class UnifiedStartupTests(unittest.TestCase):
         gc.collect()
         self.assertEqual(st.cuda.memory_allocated(), before)
 
+    def test_host_retry_reuses_both_traces_and_rebinds_storage(self):
+        from snowllm.ops._common import capture_host_mappings, release_unused_host_mappings, _host_buffer_size
+        from snowllm.checkpoint import weight_pool
+        sizes = []
+
+        def reserve(layout):
+            sizes.append(layout.weights)
+            if len(sizes) == 1:
+                raise CapacityError('simulated pressure before weight reads', gpu_shortfall=1)
+            return StartupStorage(layout)
+
+        report = MemoryReport()
+        with (capture_host_mappings() as owned,
+              patch.object(weight_pool, 'plan_weights', wraps=weight_pool.plan_weights) as trace,
+              patch.object(placement, 'auto_budget', return_value=1 << 24),
+              patch('snowllm.memory_report.current', return_value=report),
+              patch('snowllm.engine.startup.StartupStorage', side_effect=reserve)):
+            target, engine = _start_with_placement_retry(self.load, self.start, self.kv)
+            self.assertEqual(trace.call_count, 1)
+        self.assertEqual(self.builds, [True, False])
+        self.assertEqual(self.traces, [(16, True)])
+        self.assertEqual(sizes, [ALIGN + 19, 19])
+        self.assertEqual(report.values['weights'], 19)
+        self.assertEqual(report.values['host_weights'], 63)
+        self.assertEqual(target.device_map.host_bytes, 63)
+        self.assertTrue(ops.host_mapped(target.weight))
+        self.assertIs(target.view.untyped_storage(), target.weight.untyped_storage())
+        self.assertFalse(ops.host_mapped(target.bias))
+        self.assertEqual(sum(item[3] for item in owned), _host_buffer_size(63))
+        engine.runner.resources.close()
+        del engine, target, trace
+        gc.collect()
+        release_unused_host_mappings(owned)
+        self.assertFalse(owned)
+
+    def test_host_candidate_reuses_trace_even_with_unused_disk_limit(self):
+        from snowllm.checkpoint import weight_pool
+        from snowllm.ops._common import _host_buffer_size
+        kv = dict(self.kv, minimum_host_savings=1, max_disk_bytes=1 << 20)
+        cfg = dict(num_experts_per_tok=2)
+        with (patch.object(placement, 'auto_budget', return_value=1 << 24),
+              patch.object(weight_pool, 'plan_weights', wraps=weight_pool.plan_weights) as trace,
+              patch.object(loader, '_load_placed') as final):
+            loader._place_model(self.build, cfg, kv, 'auto', None, 0, 'all', None)
+        self.assertEqual(trace.call_count, 1)
+        self.assertEqual(self.builds, [True])
+        self.assertEqual(self.traces, [(16, True)])
+        self.assertIsNone(final.call_args.kwargs['disk_target'])
+        plan = final.call_args.kwargs['planned']
+        self.assertEqual((plan.device, plan.host, plan.mapped), (19, _host_buffer_size(63), _host_buffer_size(63)))
+        self.assertEqual(plan.startup.weights, 19)
+
+    def test_repacking_shortfall_increases_host_target_without_reading_weights(self):
+        sizes = {'dense': 2048}
+        by = {'dense': {0: 1024, 1: 1024}}
+        targets = []
+
+        def project(dmap):
+            targets.append(dmap.host_bytes)
+            return int(dmap.host_bytes == 1024), 0
+
+        with patch.object(placement, 'auto_budget', return_value=1 << 22):
+            dmap, disk, _ = loader._memory_device_map(
+                {}, self.kv, self.fail, sizes, by, 2048,
+                initial=Mock(need=1024), project=project)
+        self.assertIsNone(disk)
+        self.assertEqual(targets, [1024, 2048])
+        self.assertEqual(dmap.host_bytes, 2048)
+
+    def test_host_retry_does_not_reaccept_a_layout_below_the_floor(self):
+        with (patch.object(placement, 'auto_budget', return_value=1024),
+              self.assertRaises(CapacityError)):
+            loader._memory_device_map({}, dict(self.kv, minimum_host_savings=2048), self.fail,
+                                      {'dense': 2048}, {'dense': {0: 1024, 1: 1024}}, 2048,
+                                      initial=Mock(need=0), project=lambda dm: (0, 0))
+
+    def test_projected_budget_and_report_are_independent_of_previous_selection(self):
+        from snowllm.ops._common import _host_buffer_size
+        report = MemoryReport()
+        host = placement.DeviceMap(frozenset({'dense'}), {'dense': 63})
+        with (patch('snowllm.memory_report.current', return_value=report),
+              patch.object(placement, 'auto_budget', return_value=1 << 24)):
+            plan = loader._plan_load(lambda: self.build(self.dmap), {}, self.kv, True)
+            first = report.values.copy()
+            with patch.object(ops, 'dry_load', side_effect=AssertionError('weight plan re-traced')):
+                on_host = plan.project(host, self.kv, True)
+                self.assertEqual(on_host.host, _host_buffer_size(63))
+                self.assertEqual(report.values['host_weights'], 63)
+                empty = on_host.project(self.dmap, self.kv, True)
+                self.assertEqual(report.values['weights'], first['weights'])
+                self.assertEqual(report.values['host_weights'], 0)
+                self.assertEqual(empty.startup.load_peak, plan.startup.load_peak)
+                self.assertEqual(empty.startup.runtime_peak, plan.startup.runtime_peak)
+                capacity = on_host.startup.runtime_peak
+                memory = DeviceMemory.from_info(capacity - 17, capacity * 2)
+                with patch('snowllm.engine.gpu_memory_snapshot', return_value=memory):
+                    pressured = plan.project(host, self.kv, True)
+                self.assertEqual(pressured.need, 17)
+                self.assertEqual(report.values['runtime_room'], capacity - 17)
+        self.assertEqual(self.builds, [True])
+        self.assertEqual(self.traces, [(16, True)])
+
     def test_cached_activation_layout_rebinds_to_independent_runners(self):
         count = st.cuda.allocation_count()
         first, left = _start_with_placement_retry(self.load, self.start, self.kv)
@@ -166,7 +268,7 @@ class UnifiedStartupTests(unittest.TestCase):
             target, engine = _start_with_placement_retry(self.load, self.start, self.kv)
         self.addCleanup(engine.runner.resources.close)
         self.assertLess(self.shared.nbytes, self.scratch)
-        self.assertEqual(report.values['load_peak'], report.values['startup_bytes'] + self.scratch)
+        self.assertEqual(report.values['load_peak'], report.values['startup_bytes'] + self.scratch + self.shared.nbytes)
         self.assertEqual(report.values['runtime_peak'], report.values['total'])
         self.assertEqual(report.values['workspace_alloc_bytes'], self.shared.nbytes)
         self.assertEqual(st.cuda.memory_allocated() - before, report.values['total'])
@@ -183,16 +285,87 @@ class UnifiedStartupTests(unittest.TestCase):
         probe.assert_called_once()
         self.assertEqual(probe.call_args.args[1].nbytes, self.scratch)
 
-    def test_residency_covers_model_then_shared_arena_without_rechecking_borrowed_scratch(self):
+    def test_activations_and_model_are_resident_before_any_weight_read(self):
+        original = self.build
         with patch('snowllm.device_alloc.ensure_resident') as probe:
+            def build(dmap):
+                if ops.drying() is None:
+                    probe.assert_called_once()
+                    self.assertIsNotNone(self.shared.buffer)
+                    self.assertIs(probe.call_args.args[-1], self.shared.buffer)
+                return original(dmap)
+            self.build = build
             target, engine = _start_with_placement_retry(self.load, self.start, self.kv)
         self.addCleanup(engine.runner.resources.close)
-        model_check, activation_check = probe.call_args_list
-        self.assertEqual(model_check.args[0].data_ptr(), target.weight.data_ptr())
-        self.assertIsNone(model_check.args[1])
-        self.assertEqual(model_check.kwargs['stage'], 'before weight loading')
-        self.assertIs(activation_check.args[0], self.shared.buffer)
-        self.assertEqual(activation_check.kwargs['stage'], 'during activation workspace setup')
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[0].data_ptr(), target.weight.data_ptr())
+        self.assertIsNone(probe.call_args.args[1])
+        self.assertEqual(probe.call_args.kwargs['stage'], 'before weight loading')
+        self.assertIs(engine.runner.arena.buf, self.shared.buffer)
+
+    def test_shared_growth_retry_reads_once_and_keeps_the_selected_plan(self):
+        from snowllm.ops._common import capture_host_mappings, release_unused_host_mappings
+        reserve = self.shared.reserve
+        attempts = []
+
+        def fail_once(size, allocate, *, validate):
+            if self.shared.buffer is None:
+                attempts.append(size)
+                if len(attempts) == 1:
+                    raise CapacityError('shared arena denied', gpu_shortfall=1)
+            return reserve(size, allocate, validate=validate)
+
+        with (capture_host_mappings() as owned, patch.object(self.shared, 'reserve', fail_once),
+              patch.object(placement, 'auto_budget', return_value=1 << 24)):
+            target, engine = _start_with_placement_retry(self.load, self.start, self.kv)
+        self.assertEqual(attempts, [self.shared.nbytes] * 2)
+        self.assertEqual(self.builds, [True, False])
+        self.assertEqual(self.traces, [(16, True)])
+        self.assertEqual(target.device_map.host_bytes, 63)
+        self.assertTrue(ops.host_mapped(target.weight))
+        self.assertIs(engine.runner.arena.buf, self.shared.buffer)
+        engine.runner.resources.close()
+        del engine, target
+        gc.collect()
+        release_unused_host_mappings(owned)
+        self.assertFalse(owned)
+
+    def test_startup_workspace_cannot_silently_grow_after_reading_weights(self):
+        target = self.load()
+        runner = object.__new__(Runner)
+        runner.model, runner.arena, runner.shared_workspace = target, ops.Arena(), self.shared
+        original = self.shared.buffer
+        with self.assertRaisesRegex(PlanMismatch, 'activation workspace needs'):
+            runner._freeze_arena(self.shared.nbytes + 1)
+        self.assertIs(self.shared.buffer, original)
+        self.shared.release_unused()
+
+    def test_shared_workspace_failure_precedes_checkpoint_reads(self):
+        with (patch.object(self.shared, 'reserve', side_effect=CapacityError('no workspace')),
+              self.assertRaisesRegex(CapacityError, 'no workspace')):
+            _start_with_placement_retry(self.load, self.start, self.kv)
+        self.assertEqual(self.builds, [True])
+        self.assertIsNone(self.shared.buffer)
+
+    def test_capacity_failure_after_weight_loading_starts_never_reopens_checkpoint(self):
+        original = self.build
+        for during in (True, False):
+            self.builds.clear()
+            def build(dmap):
+                target = original(dmap)
+                if during and ops.drying() is None:
+                    raise CapacityError('during load', gpu_shortfall=1)
+                return target
+            self.build = build
+            start = Mock(side_effect=CapacityError('after load', gpu_shortfall=1))
+            with (self.subTest(during=during), patch.object(placement, 'auto_budget', return_value=1 << 24),
+                  patch.object(placement.LoadPlacement, 'next_target', side_effect=AssertionError('reloaded')),
+                  self.assertRaisesRegex(CapacityError, 'during load' if during else 'after load')):
+                _start_with_placement_retry(self.load, start, self.kv)
+            self.assertEqual(self.builds, [True, False])
+            self.assertEqual(start.call_count, int(not during))
+            self.assertNotIn('minimum_host_savings', self.kv)
+            self.shared.release_unused()
 
     def test_failed_residency_never_rebinds_an_existing_model_to_a_larger_buffer(self):
         from snowllm import device_alloc
@@ -221,38 +394,37 @@ class UnifiedStartupTests(unittest.TestCase):
             self.assertIs(arena.buf, original)
             self.assertIs(arena.planner.buf, original)
 
-    def test_only_separate_draft_scratch_needs_a_residency_check(self):
-        from snowllm import device_alloc
-
-        arena = ops.Arena()
-        arena.freeze(1024)
+    def test_draft_scratch_reserved_before_target_and_reuses_packing_storage(self):
         engine = object.__new__(Engine)
-        for size in (512, 2048):
+        for size in (512, 2048, 8192):
             with self.subTest(size=size):
                 layout = StartupLayout(256, 256, 1024, 1, 0, (), 0, draft_scratch=size)
                 storage = StartupStorage(layout)
+                with patch('snowllm.device_alloc.ensure_resident') as probe:
+                    storage.weight_scratch(self.shared)
+                probe.assert_called_once()
+                arena = SimpleNamespace(buf=self.shared.buffer)
                 engine.runner = SimpleNamespace(model=SimpleNamespace(_startup_storage=storage),
                                                 arena=arena, arena_zero=True)
                 weights = SimpleNamespace(scratch_bytes=size, materialize=Mock(return_value=nullcontext()))
+                count = st.cuda.allocation_count()
                 with (st.core.device_storage(storage.provide),
-                      patch.object(device_alloc, 'ensure_resident') as probe,
-                      patch.object(st.Tensor, 'zero_') as clear):
-                    with engine._draft_weights(weights):
-                        workspace = weights.materialize.call_args.kwargs['workspace']
-                        self.assertEqual(workspace.nbytes, size)
-                        if layout.draft_extra:
-                            probe.assert_called_once_with(workspace, stage='before draft weight loading')
-                        else:
-                            self.assertEqual(workspace.data_ptr(), arena.buf.data_ptr())
-                            probe.assert_not_called()
-                    self.assertEqual(clear.call_count, int(not layout.draft_extra))
-                    if layout.draft_extra:
-                        probe.side_effect = device_alloc.ResidencyError('HIP status 719')
-                        weights.materialize.reset_mock()
-                        with self.assertRaisesRegex(device_alloc.ResidencyError, '719'), engine._draft_weights(weights):
-                            self.fail('draft load started after a failed residency check')
-                        weights.materialize.assert_not_called()
-                        clear.assert_not_called()
+                      patch.object(st.Tensor, 'zero_') as clear, engine._draft_weights(weights)):
+                    workspace = weights.materialize.call_args.kwargs['workspace']
+                    reserved = probe.call_args.args[1] if layout.draft_extra else arena.buf
+                    self.assertEqual(workspace.data_ptr(), reserved.data_ptr())
+                    self.assertEqual(workspace.nbytes, size)
+                self.assertEqual(st.cuda.allocation_count(), count)
+                self.assertEqual(clear.call_count, int(not layout.draft_extra))
+                self.assertIsNone(storage.draft_workspace)
+
+    def test_oversize_packing_region_serves_target_and_draft_in_sequence(self):
+        layout = StartupLayout(256, 0, 1024, 1, 0, (), 4096, draft_scratch=2048)
+        storage = StartupStorage(layout)
+        target = storage.weight_scratch(self.shared)
+        self.assertEqual(target.data_ptr(), storage.draft_workspace.data_ptr())
+        self.assertEqual(layout.load_peak, layout.size + 1024 + 4096)
+        self.assertEqual(layout.runtime_peak, layout.load_peak)
 
     def test_load_scratch_can_reserve_or_reuse_the_shared_workspace(self):
         for workspace, growth in ((8192, 8192), (2048, 0)):
@@ -268,25 +440,16 @@ class UnifiedStartupTests(unittest.TestCase):
                 self.assertEqual(layout.load_peak, layout.size + growth)
                 self.assertEqual(layout.runtime_peak, layout.size + growth)
 
-    def test_tight_load_room_defers_workspace_until_readers_close(self):
+    def test_tight_load_room_rejects_plan_instead_of_deferring_workspace(self):
         layout = StartupLayout(4096, 0, 8192, 1, 0, (), 2048)
-        self.assertIs(layout.fit_load(12288), layout)
-        narrow = layout.fit_load(6144)
-        self.assertEqual((narrow.load_peak, narrow.runtime_peak), (6144, 12288))
-        for planned, initial in ((narrow, 6144), (layout, 6144), (layout, 12288)):
-            with self.subTest(planned=planned, initial=initial), patch(
-                    'snowllm._platform.gpu_memory_snapshot', return_value=DeviceMemory.from_info(2048, 12288)):
-                block = reserve_startup(planned, initial, host_change=0, util=1.)
-                self.assertEqual(block.layout.load_extra, 2048)
-                before = st.cuda.memory_allocated()
-                scratch = block.weight_scratch(self.shared)
-                self.assertEqual(st.cuda.memory_allocated() - before, 2048)
-                self.assertIsNone(self.shared.buffer)
-                del scratch
-                self.assertEqual(st.cuda.memory_allocated(), before)
+        self.assertEqual((layout.load_peak, layout.runtime_peak), (12288, 12288))
         with self.assertRaises(CapacityError) as err:
-            reserve_startup(layout, 6143, host_change=0, util=1.)
-        self.assertEqual(err.exception.gpu_shortfall, 1)
+            reserve_startup(layout, 6144, host_change=0, util=1.)
+        self.assertEqual(err.exception.gpu_shortfall, 6144)
+        with (patch('snowllm._platform.gpu_memory_snapshot', return_value=DeviceMemory.from_info(2048, 12288)),
+              self.assertRaises(CapacityError) as err):
+            reserve_startup(layout, 12288, host_change=0, util=1.)
+        self.assertEqual(err.exception.gpu_shortfall, 6144)
 
     def test_second_model_needs_only_its_private_storage_when_the_arena_fits(self):
         first, engine = _start_with_placement_retry(self.load, self.start, self.kv)
@@ -395,9 +558,12 @@ class UnifiedStartupTests(unittest.TestCase):
         before, count = st.cuda.memory_allocated(), st.cuda.allocation_count()
         plan = loader._plan_load(lambda: self.build(self.dmap), {}, self.kv, True)
         self.assertEqual(plan.need, 0)
-        size = plan.startup.size
-        total = 4*size
-        for allocations, info in ((0, [(3*size-1, total)]), (1, [(total, total), (2*size-1, total)])):
+        peak = plan.startup.load_peak
+        total = 4 * peak
+        # Before the model allocation all regions are pending. Afterwards
+        # only growth of the shared workspace and packing buffer is pending.
+        after = 2 * peak + plan.startup.load_extra - 1
+        for allocations, info in ((0, [(3*peak-1, total)]), (1, [(total, total), (after, total)])):
             with (self.subTest(allocations=allocations), patch('snowllm._platform.gpu_mem_info', return_value=info[0]),
                   patch('snowllm._platform.gpu_memory_snapshot', side_effect=[DeviceMemory.from_info(*i) for i in info[1:]])):
                 with self.assertRaises(CapacityError) as error:

@@ -116,7 +116,7 @@ class GraphBudget:
             if room < self.driver_measured:
                 self.full = True
                 print(f'{term.stamp()} graphs stop at {have}: driver needs another '
-                      f'{self.driver_measured >> 20} MiB of VRAM; uncaptured shapes run eager.', flush=True)
+                      f'{self.driver_measured >> 20} MiB of VRAM.', flush=True)
                 return False
         required = self.measured if estimate is None else estimate
         if required <= memory.allowance(int(memory.total * gpu_util)):
@@ -125,8 +125,7 @@ class GraphBudget:
             self.full = True
             print(f"{term.stamp()} {term.paint('graphs stop', term.YELLOW)} at {have}: "
                   f"another {required >> 20} MiB would cross "
-                  f"the memory ceiling ({gpu_util:.2%}). Steps on shapes that have "
-                  f"no graph run eager.", flush=True)
+                  f"the memory ceiling ({gpu_util:.2%}).", flush=True)
         return False
 
     def charge(self, gpu_util=None):

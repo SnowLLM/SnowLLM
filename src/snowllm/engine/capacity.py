@@ -88,6 +88,16 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
     report.values['allocation'] = 'host' if enabled() else 'GPU'
 
 
+def graph_reserve(count, warmup_bytes):
+    from .. import _platform, host_alloc
+    if not count:
+        return 0
+    if _platform.WINDOWS and not host_alloc.enabled():
+        # The largest observed WDDM graph delta was 27 MiB rounded down in the capture log.
+        warmup_bytes = max(warmup_bytes, 28 << 20)
+    return count * warmup_bytes
+
+
 def auxiliary_bytes(r, kv, *, sizes=None):
     from . import _dspark, _spec_options, draft_block
     from .sampler import Sampler
@@ -122,9 +132,11 @@ def auxiliary_bytes(r, kv, *, sizes=None):
             spec = MtpDecoder(r, sampler, None, tables, stage, num_spec=r.num_spec,
                               window=kv.get('mtp_window', 0), sinks=kv.get('mtp_sinks', 64),
                               adaptive=adaptive, prompt_lookup=lookup)
+        if sizes is not None:
+            kv['graph_estimate'] = 0
         if sizes is not None and kv.get('graphs') and getattr(r, 'graphs_enabled', False):
             shapes = r.capture_shapes(spec, reserve=True)
-            kv['graph_estimate'] = len(shapes) * kv.get('graph_bytes', 0)
+            kv['graph_estimate'] = graph_reserve(len(shapes), kv.get('graph_bytes', 0))
         # The draft reader closes before decoder buffers become resident.
         visual = getattr(r.model, 'visual', None)
         vision_host = vision_mapped = 0

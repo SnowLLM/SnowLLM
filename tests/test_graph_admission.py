@@ -12,6 +12,94 @@ TEST_TAGS = ('hip_shim', 'unit', 'planner')
 
 
 class GraphAdmissionTests(unittest.TestCase):
+    def test_wddm_graph_reserve_survives_zero_warmup_measurement(self):
+        from snowllm.engine.capacity import graph_reserve
+        with patch('snowllm._platform.WINDOWS', True), patch('snowllm.host_alloc.enabled', return_value=False):
+            self.assertEqual(graph_reserve(0, 0), 0)
+            self.assertEqual(graph_reserve(8, 0), 224 << 20)
+            self.assertGreaterEqual(graph_reserve(8, 48 << 20), 8 * (48 << 20))
+        with patch('snowllm._platform.WINDOWS', False):
+            self.assertEqual(graph_reserve(8, 100), 800)
+
+    def test_graph_reserve_affects_minimum_placement_once_without_prefix_cache(self):
+        from snowllm import engine, ops
+        model = SimpleNamespace(config={'max_position_embeddings': 1024})
+        runner = SimpleNamespace(max_prefill_tokens=128, minimum_bytes=lambda rows: 50,
+                                 arena_bytes=300, act_bytes_for=lambda rows: 400)
+        startup = SimpleNamespace(workspace=300, load_peak=700, runtime_peak=950)
+        plan = SimpleNamespace(unified=True)
+        memory = SimpleNamespace(total=1000, allowance=lambda *args, **kwargs: 1000)
+        with (ops.dry_load(), patch.object(engine, 'gpu_memory_snapshot', return_value=memory),
+              patch.object(engine, 'Runner', return_value=runner),
+              patch('snowllm.engine.startup.preload_operators'),
+              patch('snowllm.engine.startup.plan_startup', return_value=startup) as layout,
+              patch('snowllm.engine.capacity.auxiliary_bytes', return_value=0),
+              patch('snowllm.engine.capacity.record_memory')):
+            for reserve, need in ((0, 0), (50, 0), (80, 30)):
+                kv = dict(ctx=512, slots=1, chunk=128, util=1., graph_estimate=reserve)
+                got = engine.carve_out_need(model, {}, kv, 100, 500, load_plan=plan)
+                self.assertEqual(got, need)
+                self.assertEqual(layout.call_args.args[6:8], (1000, 1000 - reserve))
+
+    def test_target_capture_precedes_optional_drafts(self):
+        from snowllm.engine.forward_context import DecodeShape
+        from snowllm.engine.graphs import GraphCase
+        from snowllm.errors import SnowLLMError
+
+        for limit in (0, 1, 2):
+            runner = object.__new__(Runner)
+            runner._init_graphs()
+            runner._arm = runner._report = lambda: None
+            runner.n_eager_forwards = runner.n_draft_eager = 0
+
+            def cases(shape):
+                yield GraphCase((shape.B, 1), 'target', None, None)
+                yield GraphCase(('draft', shape.B), 'draft', None, None, draft=True)
+
+            def capture(label, walk):
+                if len(runner.graphs) == limit:
+                    runner.budget.full = True
+                    return None
+                return object(), object()
+
+            runner._graph_cases = cases
+            runner._try_capture = capture
+            shapes = [DecodeShape(1, 1), DecodeShape(2, 1)]
+            if limit < 2:
+                with self.assertRaisesRegex(SnowLLMError, 'incomplete'):
+                    runner.capture(shapes, require_targets=True)
+            else:
+                self.assertEqual(runner.capture(shapes, require_targets=True), [1, 2])
+                self.assertEqual(set(runner.graphs), {(1, 1), (2, 1)})
+                self.assertTrue(runner.budget.full)
+
+    def test_unplanned_verification_and_context_tail_run_eager(self):
+        from snowllm.engine.paged import PagedRuntime
+        from snowllm.engine.speculative.mtp import MtpDecoder
+        from snowllm.engine.graphs import GraphCase
+
+        for count, depth, width in ((1, 3, 1), (2, 8, 9)):
+            runner = object.__new__(Runner)
+            runner._init_graphs()
+            runner.runtime = object.__new__(PagedRuntime)
+            runner.inputs = runner.history_inputs = runner.linear_heads = None
+            runner.max_num_seqs = count
+            runner._arm = runner._report = lambda: None
+            runner.n_eager_forwards = runner.n_draft_eager = 0
+            runner._try_capture = Mock(return_value=(object(), object()))
+            runner._forward_eager = Mock(return_value='eager')
+
+            def cases(shape):
+                yield GraphCase((shape.B, shape.T), 'target', None, None)
+
+            runner._graph_cases = cases
+            decoder = object.__new__(MtpDecoder)
+            decoder.num_spec, decoder.adaptive = depth, False
+            runner.capture(runner.capture_shapes(decoder, reserve=False), require_targets=True)
+            batch = SimpleNamespace(batch_size=count, input_ids=SimpleNamespace(numel=lambda: count * width),
+                                    is_prefill=False, roll_forward=False)
+            self.assertEqual(runner.forward(batch), 'eager')
+
     def test_draft_estimate_and_actual_capture_are_checked_separately(self):
         budget = GraphBudget()
         budget.measured = 28

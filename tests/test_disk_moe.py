@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 import unittest
@@ -602,7 +603,7 @@ class DiskExpertTests(unittest.TestCase):
             payload.extend(struct.pack('<e', (1 + index) / 64) * hidden)
             payload.extend(bytes(hidden * 6 + 8))
         layout = VQBlob.from_bytes(payload)
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
             path = Path(directory, 'weights')
             path.write_bytes(payload)
             gguf = SimpleNamespace(read=lambda name, off, n: payload[off:off+n],
@@ -612,7 +613,8 @@ class DiskExpertTests(unittest.TestCase):
             with ops.dry_load(), building(catalog):
                 vq_blob(reader, 'experts', layout, 0)
             store = Store(catalog, None, k, 'all', 4, None)
-            self.addCleanup(store.close)
+            # Release the native file handle before Windows removes the directory.
+            cleanup.callback(store.close)
             with building(store):
                 blob, compact, cache = vq_blob(reader, 'experts', layout, 0)
             reference = VQExpertWeight(st.frombuffer(payload, dtype=st.uint8).cuda(), layout)

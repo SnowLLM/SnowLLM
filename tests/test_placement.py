@@ -413,7 +413,8 @@ class PlacementTests(unittest.TestCase):
             return SimpleNamespace(_automatic_placement=True, _initial_host_bytes=0,
                                    device_map=SimpleNamespace(host_bytes=0), mtp=None)
 
-        with patch('snowllm.capacity.configure'), patch('snowllm._platform.device_mem_info', return_value=(1024, 1024)), \
+        with patch('snowllm.capacity.configure'), patch('snowllm.device_alloc.configure'), \
+             patch('snowllm._platform.device_mem_info', return_value=(1024, 1024)), \
              patch('snowllm.tensor.cuda.warmup_device', return_value=0), \
              patch('snowllm.checkpoint.loader.load_tokenizer', return_value=(None, [])), \
              patch('snowllm.checkpoint.loader.load', side_effect=load), patch('snowllm.device_alloc.trim'), \
