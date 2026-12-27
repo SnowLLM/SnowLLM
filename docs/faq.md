@@ -60,7 +60,7 @@ Shorten unnecessary history and use prefix caching where supported. Qwen3.8 Flas
 
 SnowLLM supports the OpenAI Chat Completions, Responses, and Anthropic Messages APIs, including streaming and tool calls. Some models support image input.
 
-Use `http://127.0.0.1:8000/v1` for OpenAI clients and `http://127.0.0.1:8000` for Anthropic clients. Connect Pi with `snowllm pi --port 8000`.
+Use `http://127.0.0.1:8000/v1` for OpenAI clients and `http://127.0.0.1:8000` for Anthropic clients. To connect Pi, load a model and copy its template from **Settings → Client configuration templates** in the Web UI.
 
 ## 8. How do I choose where model files are stored?
 

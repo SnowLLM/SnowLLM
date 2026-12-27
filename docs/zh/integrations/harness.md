@@ -109,8 +109,6 @@ DeepSeek Harness、Codewhale、Qwen Code 和 OpenClaw 的示例假设客户端�
 
 启用推理认证时，将 `"apiKey": "snowllm"` 改为 `"apiKey": "$SNOWLLM_API_KEY"`，并在同一层加上 `"authHeader": true`。[Pi 配置参考](https://docs.pi.dev/latest/models-configuration)
 
-用 `snowllm pi --bundle` 生成配置时，对于上下文不超过 16,384 个 token 的模型，CLI 将 `maxTokens` 设为上下文的一半。上下文为 8,192 时，输出上限为 4,096 个 token。再次运行命令会保留各模型已有的输出上限。
-
 ## DeepSeek Harness {#deepseek-harness}
 
 将 YAML 合并到 `$DSH_HOME/cordis.patch.yml`，默认目录为 `~/.dsh`。在 **设置 → 模型** 中选择 **SnowLLM** 提供的模型。`dsh-tui` 共用这份 provider 配置。

@@ -109,8 +109,6 @@ Set `baseUrl` to your inference address, including `/v1`. Set `id` and `contextW
 
 If inference authentication is enabled, replace `"apiKey": "snowllm"` with `"apiKey": "$SNOWLLM_API_KEY"` and add `"authHeader": true` to the provider. [Pi configuration reference](https://docs.pi.dev/latest/models-configuration)
 
-When you generate this configuration with `snowllm pi --bundle`, the CLI sets `maxTokens` to half the context for models with a context of 16,384 tokens or fewer. An 8,192-token context gets a 4,096-token output cap. Running the command again preserves existing per-model caps.
-
 ## DeepSeek Harness {#deepseek-harness}
 
 Merge the YAML snippet into `$DSH_HOME/cordis.patch.yml`. The default home is `~/.dsh`. In **Settings → Models**, select a model from the **SnowLLM** provider. The `dsh-tui` frontend uses that same provider configuration.
