@@ -20,7 +20,13 @@ def uniform_(out, generator):
     props = st.cuda.get_device_properties(out.device)
     grid = min((n + 255) // 256, props.multi_processor_count * (props.max_threads_per_multi_processor // 256))
     advance = -(-n // (grid * 256 * 4)) * 4
+    # Draft draws consume individual values. The verifier starts at the next four-value boundary.
     offset = generator.get_offset()
+    if offset < 0:
+        raise ValueError("invalid random stream offset")
+    offset = (offset + 3) & ~3
+    if offset + advance > 1 << 64:
+        raise ValueError("random stream offset overflow")
     check(lib.snowllm_sampling_uniform(_p(out), n, generator.initial_seed(), offset, grid,
                                       _stream()), "sampling_uniform")
     generator.set_offset(offset + advance)
