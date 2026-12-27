@@ -20,7 +20,9 @@ def uniform_(out, generator):
     props = st.cuda.get_device_properties(out.device)
     grid = min((n + 255) // 256, props.multi_processor_count * (props.max_threads_per_multi_processor // 256))
     advance = -(-n // (grid * 256 * 4)) * 4
-    # Draft draws consume individual values. The verifier starts at the next four-value boundary.
+    if st.cuda.is_current_stream_capturing():
+        raise RuntimeError("draw random values before graph capture and refresh them before each replay")
+    # A generator shared with tensor.rand may be partway through a four-value block.
     offset = generator.get_offset()
     if offset < 0:
         raise ValueError("invalid random stream offset")

@@ -49,7 +49,7 @@ class DFlashSampling:
 
     def draw_uniforms(self, batch):
         if any(r.params.temperature > 0 for r in batch):
-            snow.rand(generator=self.sampler.rng, out=self.uniform[:len(batch)])
+            self.sampler.draw_uniforms(self.uniform[:len(batch)].view(-1))
 
     def propose(self, draft, hidden, logits, anchor, path):
         count, length = path.shape

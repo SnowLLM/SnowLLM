@@ -182,7 +182,7 @@ class TensorOpsTests(unittest.TestCase):
         stream.synchronize()
         np.testing.assert_array_equal(out.cpu().numpy(), np.full(292, 12.0))
 
-    def test_native_verification_after_partial_draft_draws(self):
+    def test_draft_and_verifier_share_the_native_random_stream(self):
         from snowllm.engine.dflash_sampling import DFlashSampling
         from snowllm.engine.request import Request, SamplingParams
         from snowllm.engine.sampler import Sampler
@@ -193,14 +193,24 @@ class TensorOpsTests(unittest.TestCase):
         reference = Sampler((), seed=73, native_rng=True)
         for count in range(1, 5):
             sampler.rng.manual_seed(73)
+            reference.rng.manual_seed(73)
             draft.draw_uniforms(batch[:count])
-            self.assertEqual(sampler.rng.get_offset(), 7 * count)
-            aligned = (7 * count + 3) // 4 * 4
-            reference.rng.set_offset(aligned)
+            proposals = reference._uniform(7 * count)
+            np.testing.assert_array_equal(draft.uniform[:count].view(-1).cpu().numpy(), proposals.cpu().numpy())
+            self.assertEqual(sampler.rng.get_offset(), 4)
             expected = reference._uniform(8 * count)
             actual = sampler._uniform(8 * count)
             np.testing.assert_array_equal(actual.cpu().numpy(), expected.cpu().numpy())
-            self.assertEqual(sampler.rng.get_offset(), aligned + 4)
+            self.assertEqual(sampler.rng.get_offset(), 8)
+
+    def test_native_uniform_after_partial_tensor_draw(self):
+        from snowllm.engine.sampler import Sampler
+
+        sampler = Sampler((), seed=73, native_rng=True)
+        st.rand(7, device='cuda', generator=sampler.rng)
+        self.assertEqual(sampler.rng.get_offset(), 7)
+        sampler._uniform(8)
+        self.assertEqual(sampler.rng.get_offset(), 12)
 
         for offset in (-1, 2**64 - 1):
             sampler.rng.set_offset(offset)

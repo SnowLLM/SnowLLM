@@ -40,12 +40,15 @@ class Sampler:
         else:
             self.rng.manual_seed(seed)
 
-    def _uniform(self, n):
+    def _uniform(self, n: int) -> st.Tensor:
         out = self.uniforms[:n] if hasattr(self, "uniforms") else snow.empty(n, dtype=st.float32, device="cuda")
+        return self.draw_uniforms(out)
+
+    def draw_uniforms(self, out: st.Tensor) -> st.Tensor:
         if self.native_rng:
             from ..ops.sampling import uniform_
             return uniform_(out, self.rng)
-        return snow.rand(n, generator=self.rng, out=out)
+        return snow.rand(generator=self.rng, out=out)
 
     def reserve(self, rows, vocab, *, max_tokens=None, max_requests=None, arena=None):
         self.reserve_device(rows, vocab,arena=arena)
