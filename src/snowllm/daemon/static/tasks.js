@@ -48,11 +48,12 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark, to
   const nodes = new Map();
   let taskById = new Map();
   let overviewTask = null, overviewOnline = false, benchmarkProgress = null;
+  let expandedBenchmark = null;
   let selectedId = null, selectedGroup = null, focusSelected = false;
   const element = (tag, className, text = '') => {
     const node = document.createElement(tag); node.className = className; node.textContent = text; return node;
   };
-  const kindLabel = task => t(labels[task.kind] || task.kind);
+  const kindLabel = task => t(task.benchmark_id ? 'Benchmark request' : labels[task.kind] || task.kind);
   const modelNames = task => task.models?.length
     ? task.models.map(model => model.id || model.model) : [task.model || t('All models')];
   function summaryModel(task) {
@@ -283,6 +284,11 @@ export function createTaskUI({ api, post, action, refreshStatus, onBenchmark, to
     $('tasks-count').hidden = !total;
     $('tasks-empty').hidden = total > 0;
     $('tasks-inference').hidden = !inference.length;
+    const benchmarkId = inference.find(task => task.benchmark_id)?.benchmark_id;
+    if (benchmarkId && benchmarkId !== expandedBenchmark) {
+      $('tasks-inference').open = true;
+      expandedBenchmark = benchmarkId;
+    }
     $('tasks-inference-summary').textContent = t('{0} active requests · {1} running · {2} queued', inference.length, running, waiting);
     const selectedHadFocus = nodes.get(selectedId)?.node.contains(document.activeElement);
     reconcile($('tasks-active'), [...active, ...queued].map(task => taskNode(task, online)));

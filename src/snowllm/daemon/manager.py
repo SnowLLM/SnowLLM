@@ -80,6 +80,7 @@ class DaemonManager:
             path=self.config_path.with_suffix(".resource-history.json"),
         )
         self.jobs = TaskQueue()
+        self._benchmark_requests = []
         from ..benchmark.jobs import BenchmarkJobs
         self.benchmarks = BenchmarkJobs(self)
         self.log_path = self.config_path.parent / "inference.log"
@@ -145,11 +146,13 @@ class DaemonManager:
                 progress = json.loads(self.progress_path.read_text())
             except (OSError, ValueError):
                 pass
-        return dict(tasks=self.task_snapshot(), benchmark=(dict(id=self.benchmarks.current['id'], state=self.benchmarks.current['state'])
+        tasks = self.task_snapshot()
+        active = self.active + sum('benchmark_id' in task for task in tasks)
+        return dict(tasks=tasks, benchmark=(dict(id=self.benchmarks.current['id'], state=self.benchmarks.current['state'])
                                if self.benchmarks.busy else None), load_advice=self.load_advice, process_config=self.process_config, memory=self.memory, queues=self.queues, target_errors=self.target_errors, cancel_requested=self.cancel_requested, models=self.models, default_model=self.default_model, operation=self.operation, last_load=self.last_load, runtime_config=self.runtime_config, update=asdict(self.update), state=self.state, model=self.model, error=self.error,
                     error_kind="capacity" if self.error and is_capacity_error(self.error) else None,
                     inference_url=self.inference_url, inference_auth_enabled=self.inference_auth_enabled,
-                    active_requests=self.active, local_recipes_dir=str(Store(self.config_path).root), **storage,
+                    active_requests=active, local_recipes_dir=str(Store(self.config_path).root), **storage,
                     disk_offload_dir=str(offload) if offload else None,
                     moe_cache_dirs=self.config.get("moe_cache_dirs"),
                     moe_cache_dirs_override=os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or None,
@@ -313,6 +316,9 @@ class DaemonManager:
 
     def task_snapshot(self):
         rows = self.jobs.snapshot()
+        if self.benchmarks.busy:
+            rows.extend(dict(row) for row in self._benchmark_requests
+                        if row['benchmark_id'] == self.benchmarks.current['id'])
         for row in rows:
             if (self.jobs.active and row['id'] == self.jobs.active['id']
                     and row['kind'] in ('load', 'unload') and self.operation
@@ -467,7 +473,14 @@ class DaemonManager:
         if order < self._applied_snapshot:
             return False
         self._applied_snapshot = order
-        for task_id, metrics in snapshot.get('request_usage', {}).items():
+        usage = snapshot.get('request_usage', {})
+        # Benchmark requests go directly to the worker and live only for the current sample.
+        self._benchmark_requests = [
+            dict(row, kind='inference', state='running', cancellable=False,
+                 created_at=row['started_at'], metrics=usage.get(row['id']))
+            for row in snapshot.get('benchmark_requests', ())
+        ]
+        for task_id, metrics in usage.items():
             task = self.jobs.records.get(task_id)
             if task and task['kind'] == 'inference':
                 task['metrics'] = metrics

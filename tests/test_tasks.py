@@ -429,6 +429,63 @@ class ManagerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('private reply', json.dumps(tasks))
         self.assertFalse(worker.state.request_usage.active)
 
+    async def test_direct_benchmark_requests_appear_only_while_active(self):
+        worker = FastAPI()
+        worker.add_middleware(ModelRouting)
+        record = SimpleNamespace(id='main', target='gpu', active=0, state=object())
+        snapshot = dict(models=[dict(id='main', target='gpu', state='ready')], default_model='main')
+
+        def acquire(name):
+            record.active += 1
+            return record
+
+        configure(worker, SimpleNamespace(snapshot=lambda: snapshot, records={'main': record}, acquire=acquire))
+        worker.state.benchmark.owner = 'run'
+        worker.state.benchmark.started = True
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        @worker.post('/v1/chat/completions')
+        async def complete(body: dict):
+            track_usage(body['count'], SimpleNamespace(out=[12345], timing=RequestTiming()))
+            if record.active == 2:
+                entered.set()
+            await release.wait()
+            return {}
+
+        await self.manager.client.aclose()
+        self.manager.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=worker))
+        self.manager.state, self.manager.backend = 'ready', 'http://worker'
+        self.manager.shared_worker = True
+        self.manager.process = SimpleNamespace(pid=42, poll=lambda: None)
+        parent = self.manager.jobs.create('benchmark', 'main', 'all', task_id='run')
+        parent['state'] = 'running'
+        self.manager.benchmarks.current = parent
+        requests = [asyncio.create_task(self.manager.client.post('http://worker/v1/chat/completions',
+            headers={'X-SnowLLM-Benchmark': 'run'}, json={'count': count, 'prompt': 'private prompt'}))
+            for count in (128, 512)]
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            status = (await self.api.get('/daemon/status')).json()
+            self.assertEqual(status['active_requests'], 2)
+            rows = status['tasks'][1:]
+            self.assertEqual(len({row['id'] for row in rows}), 2)
+            self.assertEqual(sorted(row['metrics']['prompt_tokens'] for row in rows), [128, 512])
+            for row in rows:
+                self.assertEqual((row['kind'], row['benchmark_id'], row['model'], row['target']),
+                                 ('inference', 'run', 'main', 'gpu'))
+                self.assertEqual(row['metrics']['completion_tokens'], 1)
+                self.assertFalse(row['cancellable'])
+            self.assertNotIn('private prompt', json.dumps(rows))
+            self.assertEqual((await self.api.get('/daemon/tasks')).json()['tasks'][1:], rows)
+        finally:
+            release.set()
+            await asyncio.gather(*requests)
+            self.manager.jobs.finish('run', 'completed')
+        self.assertEqual(self.manager.task_snapshot(), [parent])
+        self.assertFalse(worker.state.request_usage.benchmark_requests)
+        self.assertFalse(worker.state.request_usage.snapshot())
+        self.assertEqual((await self.api.get('/daemon/status')).json()['active_requests'], 0)
+
     async def test_inference_task_tracks_stream_errors_and_preserves_events(self):
         class Stream(httpx.AsyncByteStream):
             def __init__(self, content):

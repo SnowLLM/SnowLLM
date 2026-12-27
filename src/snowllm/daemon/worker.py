@@ -102,7 +102,8 @@ def configure(app, registry):
 
     @app.get('/worker/status')
     async def status():
-        return with_usage({**registry.snapshot(), 'request_usage': usage.snapshot()})
+        return with_usage({**registry.snapshot(), 'request_usage': usage.snapshot(),
+                           'benchmark_requests': list(usage.benchmark_requests.values())})
 
     @app.post('/worker/load')
     async def load(body: LoadModel):

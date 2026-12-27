@@ -557,6 +557,7 @@
   "Details for {0}": "Details for {0}",
   "Inference requests": "Inference requests",
   "Inference request": "Inference request",
+  "Benchmark request": "Benchmark request",
   "Recent tasks": "Recent tasks",
   "Waiting": "Waiting",
   "All devices": "All devices",

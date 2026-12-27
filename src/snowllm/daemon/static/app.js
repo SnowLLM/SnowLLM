@@ -9,7 +9,7 @@ import { modelLoadCommand } from './commands.js';
 import { writeClipboard } from './clipboard.js';
 import { clientConfig } from './client-config.js';
 import { createBenchmarkUI } from './benchmark.js?v=2';
-import { createTaskUI, renderDownloadProgress } from './tasks.js?v=4';
+import { createTaskUI, renderDownloadProgress } from './tasks.js?v=5';
 import { recipeCreator } from './creator.js?v=7';
 import { renderMarkdown } from './markdown.js?v=2';
 

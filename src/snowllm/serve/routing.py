@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import uuid
 from collections import OrderedDict, deque
 from contextvars import ContextVar
+from datetime import datetime, timezone
 
 from starlette.responses import JSONResponse
 from starlette.datastructures import QueryParams
@@ -23,6 +25,14 @@ class RequestUsage:
         self.limit = limit
         self.active = {}
         self.recent = OrderedDict()
+        self.benchmark_requests = {}
+
+    def begin_benchmark_request(self, benchmark_id, record):
+        task_id = uuid.uuid4().hex
+        self.benchmark_requests[task_id] = dict(
+            id=task_id, benchmark_id=benchmark_id, model=record.id, target=record.target,
+            started_at=datetime.now(timezone.utc).isoformat())
+        return task_id
 
     @staticmethod
     def metrics(prompt_tokens, output, timing):
@@ -32,7 +42,10 @@ class RequestUsage:
 
     def finish(self, task_id):
         # Keep only counters after the request, never prompts or generated token IDs.
-        if (values := self.active.pop(task_id, None)) is not None:
+        values = self.active.pop(task_id, None)
+        if self.benchmark_requests.pop(task_id, None) is not None:
+            return
+        if values is not None:
             self.recent[task_id] = self.metrics(*values)
             if len(self.recent) > self.limit:
                 self.recent.popitem(last=False)
@@ -51,9 +64,10 @@ class ModelRouting:
         registry = getattr(scope['app'].state, 'registry', None)
         path = scope['path']
         lease = getattr(scope['app'].state, 'benchmark', None)
+        headers = dict(scope.get('headers', []))
         if (lease and lease.owner and scope['method'] != 'GET'
                 and not path.startswith('/worker/benchmark/')
-                and dict(scope.get('headers', [])).get(b'x-snowllm-benchmark', b'') != lease.owner.encode()):
+                and headers.get(b'x-snowllm-benchmark') != lease.owner.encode()):
             return await JSONResponse({'detail': 'a benchmark has exclusive use of inference'},
                                       status_code=503)(scope, receive, send)
         if not path.startswith('/v1/') or path == '/v1/models':
@@ -106,7 +120,10 @@ class ModelRouting:
             return chunks.popleft() if chunks else await receive()
 
         usage = getattr(scope['app'].state, 'request_usage', None)
-        task_id = dict(scope.get('headers', [])).get(b'x-snowllm-task-id', b'').decode('latin1')
+        task_id = headers.get(b'x-snowllm-task-id', b'').decode('latin1')
+        if (usage and lease and lease.owner and lease.started and scope['method'] == 'POST'
+                and headers.get(b'x-snowllm-benchmark') == lease.owner.encode()):
+            task_id = usage.begin_benchmark_request(lease.owner, record)
         task_token = _TASK.set((usage, task_id) if usage and task_id else None)
         token = _REQUEST_STATE.set(record.state)
         try:

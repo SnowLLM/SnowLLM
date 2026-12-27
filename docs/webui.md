@@ -83,7 +83,9 @@ Expand a call to inspect its arguments and result. The browser saves both with t
 
 GPU curves require an AMD integrated adapter identified by the Linux amdgpu or Windows AMD driver. On Windows, GPU memory shows the dedicated memory resident on the adapter across all processes, excluding shared system memory. Unavailable readings are omitted. New chats default to a maximum output of 32,768 tokens.
 
-Overview shows the current operation and the next three queued tasks. Open **Tasks** for the full model and benchmark queue, inference requests, and recent results. Each task row offers details such as waiting reasons or errors, plus cancellation when available. Expand **Inference requests** to inspect or cancel individual requests. Benchmark client requests go directly to the worker and are not duplicated in the task center. Task records contain model and execution metadata, without prompts or replies.
+Overview shows the current operation and the next three queued tasks. Open **Tasks** for the full model and benchmark queue, inference requests, and recent results. Each task row offers details such as waiting reasons or errors, plus cancellation when available. Task records contain model and execution metadata, without prompts or replies.
+
+**Inference requests** opens automatically when a benchmark has active requests. Each benchmark request shows its token counts and rates while it runs. To stop the run, cancel the benchmark itself. Only the overall benchmark appears in **Recent tasks**. You can still cancel ordinary inference requests individually.
 
 Loads, unloads, and benchmarks execute in submission order; operations submitted while busy enter the queue. Inference retains its concurrent scheduler. Model operations drain affected requests, while a benchmark drains existing requests and reserves the entire inference service. New inference requests still receive HTTP 503 during a benchmark; model operations may queue behind it. You can cancel queued tasks. Once a load or unload starts, it runs to completion or failure. Running benchmarks can still be cancelled.
 

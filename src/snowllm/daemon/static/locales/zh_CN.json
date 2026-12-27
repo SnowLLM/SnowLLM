@@ -557,6 +557,7 @@
   "Details for {0}": "查看 {0} 的详情",
   "Inference requests": "推理请求",
   "Inference request": "推理请求",
+  "Benchmark request": "性能测试请求",
   "Recent tasks": "最近任务",
   "Waiting": "等待中",
   "All devices": "全部设备",
