@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.5.0.dev1 — 2026-12-26
+
+- Run inference with Snow Tensor and precompiled HIP kernels without installing PyTorch or Triton. Snow Tensor supports DLPack exchange. Use the installation commands for your selected version when switching between releases.
+  推理改用 Snow Tensor 和预编译 HIP 内核，无需安装 PyTorch 或 Triton。Snow Tensor 支持通过 DLPack 交换数据。切换版本时，请使用对应版本的安装命令。
+- Plan GPU memory before loading weights. Models on the same GPU can share inference workspace while keeping separate weights and KV caches. The planner accounts for host and disk offload.
+  加载权重前规划显存。同一 GPU 上的模型可共用推理工作区，各自保留权重和 KV 缓存。规划时会计入主机和磁盘卸载所需的缓冲区。
+- Check GPU memory access on Windows during startup and include the failing stage and memory diagnostics in error reports.
+  Windows 启动时检查显存是否可访问，出错时报告失败阶段和内存诊断信息。
+
 ## 0.4.14.dev2 — 2026-12-25
 
 - On Windows systems with unified memory, reserve space for checkpoint readers before allocating GPU memory. This prevents a low initial memory budget from blocking model loading after more memory becomes available. [#18](https://github.com/SnowLLM/SnowLLM/issues/18)
