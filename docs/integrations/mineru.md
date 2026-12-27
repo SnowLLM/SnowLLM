@@ -15,7 +15,9 @@ Set MinerU's VLM API address to `http://127.0.0.1:8000` and model name to `Miner
 
 ## Full model bundle
 
-Install in the same Python environment that runs MinerU (Python 3.11+):
+The full bundle includes the VLM and eight ONNX models for layout, formulas, OCR, seals and tables. The server runs them on Snow Tensor and HIP without PyTorch or Triton.
+
+Install the same version with the MinerU extra on both the inference server and the parser host (Python 3.11–3.14).
 
 ```sh
 python -m pip install --upgrade --pre 'snowllm[mineru]'
@@ -27,7 +29,11 @@ Start the full model service. For an existing server, load `b/mineru` through th
 snowllm b/mineru --max-gpu-mem 12GiB
 ```
 
-In another terminal, launch MinerU through the adapter launcher:
+The first start downloads the ONNX bundle to `MinerU-4.1-ONNX` and leaves the previous `MinerU-4.1` directory intact. The adapter handles NumPy arrays on the CPU and delegates every model call to the server. The server reads the bundled models with `onnx`. The CPU handles shape and index metadata and loop control. Convolutions, matrix products, sampling and other tensor operations run on the current SnowLLM HIP stream. Weights and shape-planned Arena workspaces use the SnowLLM allocator and share its GPU memory budget.
+
+The executor targets the operator combinations used by these eight models. The upstream MinerU parser pulls in ONNX Runtime and platform dependencies during installation. The server creates no ONNX Runtime sessions and raises an error on unsupported operators.
+
+Check that `GET /v1/inference?model=MinerU` reports `SnowLLMHIP` in each component’s `provider` field. Launch the adapter in a second terminal.
 
 ```sh
 snowllm-mineru webui

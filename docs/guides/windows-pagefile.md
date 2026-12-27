@@ -78,17 +78,17 @@ WSL2 uses the Windows graphics driver to access the GPU. These steps cover Ubunt
    sudo apt install ./rocdxg-roct_1.2.1_amd64.deb
    ```
 
-4. **Verify GPU computation.** Follow the [Linux / WSL2 instructions](../getting-started/installation#linux-wsl2-manual-installation) to install PyTorch for your GPU. Run the following in the same Python environment.
+4. **Verify GPU computation.** Follow the [Linux / WSL2 instructions](../getting-started/installation#linux-wsl2-manual-installation) to install this checkout. Run the following in the same Python environment.
 
    ```sh
    python - <<'PYTHON'
-   import torch
-   print(torch.version.hip, torch.cuda.get_device_name(0))
-   print((torch.arange(4, device="cuda") + 1).tolist())
+   from snowllm import tensor as st
+   print(st.cuda.get_device_name(0))
+   print((st.arange(4, device="cuda") + 1).tolist())
    PYTHON
    ```
 
-   If you see the HIP version, GPU name and `[1, 2, 3, 4]`, PyTorch can use the GPU. No device ID changes are needed.
+   If you see the GPU name and `[1, 2, 3, 4]`, SnowLLM can use the GPU. No device ID changes are needed.
 
 ::: tip WSL2 memory
 Run `free -h` in Ubuntu and check the total and available memory in the `Mem` row. On our 32 GiB system with 16 GiB reserved for UMA, WSL2 reported 7.6 GiB of host RAM with default settings. Increasing the Windows page file does not raise the [WSL2 memory limit](https://learn.microsoft.com/en-us/windows/wsl/wsl-config).

@@ -21,7 +21,7 @@ import ModelRecipes from '../../reference/ModelRecipes.vue'
 | Gemma 4 26B-A4B IT | 按模型名加载时使用文本模式，额外下载约 440 MiB 的 Q8_0 自适应 MTP 助手。上下文、并发数和 prefill chunk 继承引擎默认值。在 Radeon 8060S 的 8K 输入测试中，自适应 MTP 每轮最多提议 15 个 token，PG-19 解码从 54.77 提升到 61.86 tok/s，file-edit 从 54.77 提升到 216.50 tok/s。显式选 `:q4-k-m` 使用普通解码，选 `:q4-k-m:mtp` 使用固定 3 个草稿 token。追加 `:vision=bf16` 启用图片。思考支持开启和关闭。需要支持 Gemma 4 的 SnowLLM-Kernels。[性能测试](../development/benchmarks) |
 | DeepSeek V4 / V4.1 Flash | V4 Flash 0731 支持文本。V4.1 Flash 1017 可选 BF16 视觉头，匹配的 Engram 表应放在本地 SSD。 |
 | DeepSeek V4.1 Flash 1214 | 两个预设均标注 **(disk offload)**，默认启用自适应 DSpark 和 BF16 流式视觉。使用 `b/deepseek-v4.1-flash-1214:ud-iq1-s-dspark-adaptive` 或 `b/deepseek-v4.1-flash-1214:ud-iq1-m-dspark-adaptive`（默认）。追加 `:vision=none` 可关闭视觉。单并发，显存上限 97%，主机权重预算 10 GiB，磁盘卸载上限 128 GiB。除下载文件外，IQ1_S 和 IQ1_M 分别为专家缓存预留最多 108 和 126 GiB，视觉缓存另需约 0.9 GiB。 |
-| GLM-5.3-Flash | 默认文本，可选 BF16 视觉头。图片预处理需要提供 `Glm5NextImageProcessorPil` 的 Transformers。 |
+| GLM-5.3-Flash | 默认文本，可选 BF16 视觉头。图片预处理使用 Pillow 和 NumPy，缩放前将透明像素合成到白底上。 |
 | Inkling 2 Mini | Q4 和 Q8 均有可接收单图、多图的视觉预设。DSpark 预设搭配 Q8_0 草稿。显存紧张时可试 `--no-dflash-adaptive --dflash-block 4`。 |
 | MiniCPM-V 4.7 | 支持单图、多图和高分辨率切片，不支持视频或 LES 专家流式加载。 |
 | LFM2.5-8B-A1B | 必须开启思考，主动关闭时 API 返回 HTTP 400。 |

@@ -181,7 +181,9 @@ The inference service defaults to port `8000`; the management service defaults t
 
 Select a resident model with the request's `model` field. Auxiliary endpoints use the `model` query parameter. The [MinerU adapter](./mineru) uses auxiliary endpoints for model inference; send PDFs to the native MinerU parsing API.
 
-For example, load MinerU through the management service:
+MinerU auxiliary protocol 2 exposes `components` with ONNX input and output names, `provider`, and `nodes` by provider when available. Send float32 arrays keyed by the advertised input names. Layout needs `image`, `im_shape` and `scale_factor`. Single-input models also accept `input`. OCR recognition returns `mineru_rec_ids` and `mineru_rec_scores`. Upgrade the parser adapter and server together.
+
+Load MinerU through the management service with this request.
 
 ```sh
 curl http://127.0.0.1:8001/daemon/models/load \

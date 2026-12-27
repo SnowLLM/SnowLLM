@@ -2,7 +2,7 @@
 
 Run [SnowLLM](https://snowllm.dev/) in an isolated Python environment on Linux or Windows. The **launcher** (`snowllm-sandbox`) handles downloads and listens for requests on the host. The **Runtime** (`snowllm`) loads models and runs inference inside the sandbox without direct internet access.
 
-The launcher uses only the Python standard library. Each Runtime has its own environment for SnowLLM, kernels, PyTorch and other dependencies.
+The launcher uses only the Python standard library. Each Runtime has its own environment for SnowLLM, kernels and other dependencies.
 
 [User guide](https://snowllm.dev/docs/guides/sandbox) · [中文指南](https://snowllm.dev/docs/zh/guides/sandbox) · [Supported APUs](https://snowllm.dev/docs/getting-started/installation#choose-your-apu-target)
 
@@ -24,7 +24,7 @@ For unattended setup, run `snowllm-sandbox install` in advance. If the launcher 
 
 ## Updates and maintenance
 
-Stop any running service before updating. Run `python -m pip install -U snowllm-sandbox` in the same Python environment. The next command that needs the Runtime synchronizes it in place. Unchanged dependencies, including PyTorch and ROCm, can be reused. Use `snowllm-sandbox install` to synchronize immediately.
+Stop any running service before updating. Run `python -m pip install -U snowllm-sandbox` in the same Python environment. The next command that needs the Runtime synchronizes it in place. Unchanged dependencies, including ROCm, can be reused. Use `snowllm-sandbox install` to synchronize immediately.
 
 | Task | Command |
 | --- | --- |
@@ -121,7 +121,7 @@ Only package download steps have network access during installation. Updates che
 
 ### Offline installation
 
-Prepare a directory with one complete set of wheels for your Python version, platform and GPU. Include kernels, PyTorch and all dependencies. The installer uses the bundled SnowLLM wheel unless you supply a matching SnowLLM wheel.
+Prepare a directory with one complete set of wheels for your Python version, platform and GPU. Include the kernel wheel, HIP runtime and all dependencies for the selected Runtime. Versions before 0.5.0.dev1 require the matching AMD PyTorch packages. The installer uses the bundled SnowLLM wheel unless you supply a matching SnowLLM wheel.
 
 ```sh
 snowllm-sandbox install --wheelhouse ./wheels --sha256 ./SHA256SUMS

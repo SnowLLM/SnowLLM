@@ -67,17 +67,17 @@ WSL2 通过 Windows 显卡驱动访问 GPU。以下以 Ubuntu 24.04 x86_64 和 R
    sudo apt install ./rocdxg-roct_1.2.1_amd64.deb
    ```
 
-4. **验证 GPU 运算**。按 [Linux / WSL2 安装说明](../getting-started/installation#linux-wsl2-manual-installation)安装与 GPU 对应的 PyTorch，在同一 Python 环境中运行：
+4. **验证 GPU 运算**。按 [Linux / WSL2 安装说明](../getting-started/installation#linux-wsl2-manual-installation)安装当前源码，然后在同一 Python 环境中执行以下命令。
 
    ```sh
    python - <<'PYTHON'
-   import torch
-   print(torch.version.hip, torch.cuda.get_device_name(0))
-   print((torch.arange(4, device="cuda") + 1).tolist())
+   from snowllm import tensor as st
+   print(st.cuda.get_device_name(0))
+   print((st.arange(4, device="cuda") + 1).tolist())
    PYTHON
    ```
 
-   如果输出 HIP 版本、GPU 名称和 `[1, 2, 3, 4]`，说明 PyTorch 已能使用 GPU，无需修改设备 ID。
+   如果输出 GPU 名称和 `[1, 2, 3, 4]`，说明 SnowLLM 已能使用 GPU，无需修改设备 ID。
 
 ::: tip WSL2 内存
 在 Ubuntu 中运行 `free -h`，查看 `Mem` 行的总量和可用量。例如，32&nbsp;GB 内存预留 16&nbsp;GB UMA 后，实测 WSL2 默认可见约 7.6&nbsp;GiB 主机内存。增大 Windows 分页文件不会提高 [WSL2 内存上限](https://learn.microsoft.com/zh-cn/windows/wsl/wsl-config)。

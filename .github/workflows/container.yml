@@ -19,8 +19,8 @@ on:
         description: Push the verified image to GHCR
         type: boolean
         default: false
-      rebuild_pytorch:
-        description: Rebuild the PyTorch base and publish it with the runtime if publishing is enabled
+      rebuild_rocm:
+        description: Rebuild the ROCm base and publish it with the runtime if publishing is enabled
         type: boolean
         default: false
 
@@ -38,7 +38,7 @@ jobs:
       - name: Select version and image name
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.dev[0-9]+)?$ ]] || exit 1
-          echo "PYTORCH_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:pytorch-base" >> "$GITHUB_ENV"
+          echo "ROCM_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:rocm-base" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION" >> "$GITHUB_ENV"
 
       - name: Make room for ROCm layers on the hosted runner
@@ -50,13 +50,13 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      - name: Rebuild shared PyTorch base
-        if: inputs.rebuild_pytorch
+      - name: Rebuild shared ROCm base
+        if: inputs.rebuild_rocm
         run: |
-          docker buildx build --platform linux/amd64 --target pytorch --load \
-            --cache-from "type=registry,ref=$PYTORCH_IMAGE" --build-arg BUILDKIT_INLINE_CACHE=1 \
-            -t "$PYTORCH_IMAGE" containers/runtime
-          echo "RUNTIME_BASE=pytorch" >> "$GITHUB_ENV"
+          docker buildx build --platform linux/amd64 --target rocm --load \
+            --cache-from "type=registry,ref=$ROCM_IMAGE" --build-arg BUILDKIT_INLINE_CACHE=1 \
+            -t "$ROCM_IMAGE" containers/runtime
+          echo "RUNTIME_BASE=rocm" >> "$GITHUB_ENV"
 
       - name: Wait for the published wheel on the PyPI index
         run: |
@@ -72,22 +72,21 @@ jobs:
       - name: Build runtime image
         run: |
           docker buildx build --platform linux/amd64 --load \
-            --build-arg "PYTORCH_IMAGE=${RUNTIME_BASE:-$PYTORCH_IMAGE}" \
+            --build-arg "ROCM_IMAGE=${RUNTIME_BASE:-rocm}" \
             --build-arg "SNOWLLM_VERSION=$VERSION" -t "$IMAGE" containers/runtime
 
-      - name: Check the installed version and GPU target packages
+      - name: Check the installed version and HIP runtime
         run: |
           test "$(docker run --rm "$IMAGE" --version)" = "snowllm $VERSION"
           docker run --rm --entrypoint python "$IMAGE" -c '
           from importlib.metadata import version
-          for gfx in ("gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153"):
-              print(gfx, version("amd-torch-device-" + gfx), version("rocm-sdk-device-" + gfx))
+          print(version("rocm-sdk-core"), version("snowllm-kernels"))
           '
           docker image ls "$IMAGE"
 
-      - name: Publish shared PyTorch base
-        if: inputs.publish && inputs.rebuild_pytorch
-        run: docker push "$PYTORCH_IMAGE"
+      - name: Publish shared ROCm base
+        if: inputs.publish && inputs.rebuild_rocm
+        run: docker push "$ROCM_IMAGE"
 
       - name: Publish version to GHCR
         if: inputs.publish

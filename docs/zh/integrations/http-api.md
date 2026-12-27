@@ -177,7 +177,9 @@ curl http://127.0.0.1:8000/v1/messages \
 
 多模型服务通过推理请求中的 `model` 字段选择模型；辅助模型接口通过查询参数 `model` 选择。辅助模型接口由 [MinerU 适配层](./mineru) 使用，不接收 PDF，也不生成 Markdown。
 
-例如通过管理服务加载 MinerU：
+MinerU 辅助模型协议版本为 2。`components` 包含 ONNX 输入输出名、执行提供程序 `provider` 和运行时可提供的各设备节点数 `nodes`。请求按输入名发送 float32 数组。版面分析需要 `image`、`im_shape`、`scale_factor`，单输入模型也接受 `input`。OCR 识别返回 `mineru_rec_ids` 和 `mineru_rec_scores`。服务端和解析端适配器需要一起升级。
+
+通过管理服务加载 MinerU 的请求如下。
 
 ```sh
 curl http://127.0.0.1:8001/daemon/models/load \

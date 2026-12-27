@@ -29,7 +29,7 @@ For Qwen4, send function definitions in `tools` on `POST /v1/chat/completions`. 
 
 Gemma 4 uses the tokenizer and chat template embedded in the GGUF. Its thinking control is a switch. Set `reasoning_effort` or `thinking_level` to `none` to disable it. Values from `minimal` through `max` enable the same thought channel. Chat returns that channel in `reasoning_content`. Chat and Responses expose Gemma function calls as structured output, including streaming calls and tool results in subsequent turns.
 
-DeepSeek V4.1 and GLM require SnowLLM-Kernels with 64-wide vision attention. Streaming text MoE experts from disk also requires disk expert operators in that build. GLM also uses the Transformers `Glm5NextImageProcessorPil` image processor.
+DeepSeek V4.1 and GLM require SnowLLM-Kernels with 64-wide vision attention. Streaming text MoE experts from disk also requires disk expert operators in that build. GLM uses Pillow and NumPy for image preprocessing. Transparent pixels are composited onto white before resizing.
 
 Inkling 2 Mini, MiniCPM-V 4.7, Qwen vision models, DeepSeek V4.1 and GLM-5.3-Flash default to `--vision-placement disk` when a vision head is loaded. MinerU defaults to GPU placement to reuse its vision graphs. Selecting disk placement streams its Qwen2-VL encoder using eager execution. The document pipeline keeps its own layout and OCR models.
 

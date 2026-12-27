@@ -10,6 +10,11 @@ function compareRanks(left, right) {
   return left.map((part, index) => part - right[index]).find(value => value !== 0) ?? 0
 }
 
+export function usesSnowTensor(version) {
+  const rank = versionRank(version)
+  return rank !== null && compareRanks(rank, [0, 5, 0, 0, 1]) >= 0
+}
+
 export function supportsTarget(version, target) {
   if (target === 'gfx1151') return true
   const rank = versionRank(version)

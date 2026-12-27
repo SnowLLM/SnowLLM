@@ -17,8 +17,7 @@ main() {
 
 set -eu
 
-TORCH="torch[device-gfx1151]==2.12.0+rocm7.14.0"
-TORCHVISION="torchvision==0.27.0+rocm7.14.0"
+HIP="rocm-sdk-core==7.14.0"
 ROCM_INDEX="https://repo.amd.com/rocm/whl-multi-arch/"
 GFX_TARGET=110501
 TARGET=gfx1151
@@ -155,7 +154,7 @@ check_dirs() {
     near=$(nearest_dir "$SNOWLLM_HOME")
     free=$(df -Pk "$near" | awk 'NR == 2 { print int($4 / 1048576) }')
     [ "$free" -ge "$NEED_GIB" ] || die \
-        "only ${free}G free on $near; torch and the ROCm libraries need about ${NEED_GIB}G. Set SNOWLLM_HOME to a roomier disk."
+        "only ${free}G free on $near; installation needs about ${NEED_GIB}G. Set SNOWLLM_HOME to a roomier disk."
 }
 
 http_code() {
@@ -168,7 +167,7 @@ http_code() {
 check_network() {
     code=$(http_code "$ROCM_INDEX" -I)
     [ "$code" = 200 ] || die \
-        "cannot reach $ROCM_INDEX (HTTP $code) -- that is where the ROCm build of torch comes from. Check your network or proxy."
+        "cannot reach $ROCM_INDEX (HTTP $code) -- that is where the HIP runtime comes from. Check your network or proxy."
 
     for pkg in snowllm snowllm-kernels; do
         code=$(http_code "https://pypi.org/simple/$pkg/")
@@ -263,8 +262,6 @@ done
 
 [ -z "$RELEASE_VERSION" ] || [ "$CHANNEL" = stable ] || die "--version requires the stable channel."
 
-TORCH=$(printf '%s' "$TORCH" | sed "s/device-gfx1151/device-$TARGET/")
-
 check_machine
 check_python
 check_dirs
@@ -281,11 +278,15 @@ else
 fi
 pip_install --upgrade pip
 
-say "installing torch from repo.amd.com (a few gigabytes)"
-pip_install --index-url "$ROCM_INDEX" "$TORCH" "$TORCHVISION"
+say "installing the HIP runtime from repo.amd.com"
+pip_install --index-url "$ROCM_INDEX" "$HIP"
 
 say "installing snowllm ($CHANNEL)"
 install_snowllm
+if ! "$VENV/bin/python" -c 'from importlib.util import find_spec; raise SystemExit(find_spec("snowllm.tensor") is None)'; then
+    say "installing the legacy runtime required by this older release"
+    pip_install --index-url "$ROCM_INDEX" "torch[device-$TARGET]==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"
+fi
 
 mkdir -p "$BIN_DIR"
 ln -sf "$VENV/bin/snowllm" "$BIN_DIR/snowllm"

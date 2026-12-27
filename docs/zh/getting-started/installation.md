@@ -4,7 +4,7 @@
 
 - Linux x86_64 或 Windows 11，使用下表 target 的 AMD Ryzen APU。使用 WSL2 时，先检查 [Windows 额外设置中的 WSL2 GPU 访问](../guides/windows-pagefile#wsl2)。
 - ROCm **7.x**。
-- Python **3.10 – 3.14**，以及 ROCm 版本的 torch 和 torchvision，见下文。
+- Python **3.10 – 3.14**。当前源码使用预编译的 HIP 内核进行语言模型推理。
 
 ## 支持的 APU target {#choose-your-apu-target}
 
@@ -33,13 +33,20 @@
 请参阅 [Windows 额外设置](../guides/windows-pagefile)，包括[长路径支持](../guides/windows-pagefile#long-paths)、BIOS UMA 划分和分页文件。普通 APU 可以通过增大 UMA，提高推理引擎可用的内存容量。
 :::
 
-将命令中的 `device-gfx1151` 替换为你的 APU target，例如 `device-gfx1150`。
+已发布版本请使用[官网按版本生成的命令](https://snowllm.dev/?lang=zh_cn&how=pip#install)。旧版本可能需要 PyTorch。当前 [MinerU 集成](../integrations/mineru) 通过 Snow Tensor 和 HIP 运行 VLM 和 ONNX 辅助模型。
 
-先从 AMD 的软件源安装 ROCm 版 torch 和 torchvision，再安装 SnowLLM。
+安装当前源码时，请在独立的 Python 环境中进入仓库根目录。若使用本地编译的内核包，请先安装与 `pyproject.toml` 指定版本一致的 wheel。
 
 ```sh
-python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "torch[device-gfx1151]==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"
-python -m pip install --upgrade snowllm
+python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "rocm-sdk-core==7.14.0"
+python -m pip install -e .
+```
+
+原生 Windows 在 PowerShell 中执行以下命令。若使用本地内核包，请先安装匹配的 Windows wheel。
+
+```powershell
+python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "rocm-sdk-core==7.14.0"
+python -m pip install -e .
 ```
 
 ## 使用 pip 切换渠道 {#change-channels-with-pip}
@@ -88,7 +95,7 @@ curl -fsSL https://snowllm.dev/install.sh | sh -s -- --target gfx1150
 ## 使用 Docker 运行 SnowLLM {#container}
 
 ::: tip 为什么选择 Docker？
-镜像自带 Python 和 ROCm 版 PyTorch，无需改动主机上的 Python 环境。升级或回退 SnowLLM 时，挂载相同的目录即可沿用已有的模型和配置。
+镜像自带 Python 和 ROCm 运行时，无需改动主机上的 Python 环境。升级或回退 SnowLLM 时，挂载相同的目录即可沿用已有的模型和配置。
 
 只挂载模型和配置所需的目录，可以限制容器对主机文件的读写范围，有助于提高安全性。
 :::

@@ -23,6 +23,21 @@ def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
 
+def legacy_runtime(root):
+    return not (root / 'Lib/site-packages/snowllm/tensor/__init__.py').is_file()
+
+
+def install_runtime(root, pip, version):
+    run(*pip, "--only-binary=:all:", f"snowllm=={version}")
+    amd = [*pip, "--index-url", "https://repo.amd.com/rocm/whl-multi-arch/"]
+    if legacy_runtime(root):
+        devices = ",".join(f"device-{target}" for target in TARGETS)
+        run(*amd, f"torch[{devices}]==2.12.0+rocm{ROCM}", f"torchvision==0.27.0+rocm{ROCM}")
+        return "PyTorch, torchvision"
+    run(*amd, "--only-binary=:all:", f"rocm-sdk-core=={ROCM}")
+    return "SnowLLM kernels"
+
+
 def prepare(work, version):
     package = work / "python.nupkg"
     url = f"https://api.nuget.org/v3-flatcontainer/python/{PYTHON}/python.{PYTHON}.nupkg"
@@ -36,10 +51,7 @@ def prepare(work, version):
     python = root / "python.exe"
     pip = [python, "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check",
            "--no-cache-dir", "install", "--no-compile", "--no-warn-script-location", "--timeout", "120"]
-    devices = ",".join(f"device-{target}" for target in TARGETS)
-    run(*pip, "--index-url", "https://repo.amd.com/rocm/whl-multi-arch/",
-        f"torch[{devices}]==2.12.0+rocm{ROCM}", f"torchvision==0.27.0+rocm{ROCM}")
-    run(*pip, "--only-binary=:all:", f"snowllm=={version}")
+    packages = install_runtime(root, pip, version)
 
     # Generated console launchers embed the absolute build path.
     shutil.rmtree(root / "Scripts")
@@ -60,7 +72,7 @@ An AMD graphics driver compatible with ROCm {ROCM} is required.
 Double-click WebUI.cmd to start the web interface.
 In PowerShell, run .\\snowllm.cmd --help for command line options.
 
-Includes CPython {PYTHON} with pip, PyTorch, torchvision and the ROCm runtime
+Includes CPython {PYTHON} with pip, {packages} and the ROCm runtime
 for {', '.join(TARGETS)}. Model weights are separate.
 See LICENSE.txt for CPython and Lib\\site-packages for dependency notices.
 """)
@@ -68,11 +80,12 @@ See LICENSE.txt for CPython and Lib\\site-packages for dependency notices.
 
 
 def pack(root, archive):
-    # A large shared dictionary compresses the similar per-device MIOpen DLLs.
-    group = "SnowLLM/Lib/site-packages/_rocm_sdk_libraries/bin/MIOpenCKGroupedConv_gfx*.dll"
     common = ["7z", "a", archive, "-mx=7", "-mmt=2", "-ms=on", "-mtm=off", "-mf=off"]
-    run(*common, "-md=384m", group, cwd=root.parent)
-    run(*common, "-md=128m", "-x!" + group, "-xr!__pycache__", root.name, cwd=root.parent)
+    if legacy_runtime(root):
+        group = "SnowLLM/Lib/site-packages/_rocm_sdk_libraries/bin/MIOpenCKGroupedConv_gfx*.dll"
+        run(*common, "-md=384m", group, cwd=root.parent)
+        common.append("-x!" + group)
+    run(*common, "-md=128m", "-xr!__pycache__", root.name, cwd=root.parent)
     if archive.stat().st_size >= 2**31:
         raise ValueError("Windows archive exceeds the GitHub release asset limit")
 
@@ -89,10 +102,18 @@ def verify(archive, version, work):
     run(python, "-I", "-B", "-c", """
 import sys
 from importlib.metadata import version
+from importlib.util import find_spec
 assert version('snowllm') == sys.argv[1]
-for target in sys.argv[2:]:
-    print(target, version('amd-torch-device-' + target), version('rocm-sdk-device-' + target))
-""", version, *TARGETS)
+assert version('rocm-sdk-core') == sys.argv[2]
+if sys.argv[3:]:
+    for target in sys.argv[3:]:
+        print(target, version('amd-torch-device-' + target), version('rocm-sdk-device-' + target))
+else:
+    assert find_spec('torch') is None
+    assert find_spec('triton') is None
+    import snowllm.tensor
+    print('snowllm-kernels', version('snowllm-kernels'))
+""", version, ROCM, *(TARGETS if legacy_runtime(root) else ()))
     run(root / "snowllm.cmd", "--version", cwd=dest)
 
 

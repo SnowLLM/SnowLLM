@@ -78,6 +78,10 @@ For external monitoring, use `/metrics` (Prometheus) or `/metrics?format=json` o
 
 Load multiple models on the **Models** page and choose a default. Each chat session can select its own model. Choose a new default after unloading it.
 
+Use the Web UI or `snowllm load` to add a model while keeping existing models resident. A process started with `snowllm MODEL` serves one model. The load command cannot add a model to that process.
+
+Models on one GPU keep their own weights, KV caches and state, and take turns using a shared workspace. Before loading, the worker pauses admission on that GPU and waits for active requests to finish. Growing the workspace briefly requires space for both buffers. The worker then rebuilds HIP graphs tied to the old address, which can clear the prefix cache. Unloading a model frees its private storage. The workspace keeps its capacity until the last model using it is unloaded.
+
 Manage individual models by ID from the terminal:
 
 ```sh

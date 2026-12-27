@@ -13,7 +13,7 @@ INSTALL = (ROOT / "install.sh").read_text()
 assert INSTALL.count("\ncheck_machine\n") == 1
 SOURCE = INSTALL.replace(
     "\ncheck_machine\n",
-    '\nprintf "%s\\n" "$TARGET" "$GFX_TARGET" "$TORCH"\nreturn 0\n',
+    '\nprintf "%s\\n" "$TARGET" "$GFX_TARGET" "$HIP"\nreturn 0\n',
     1,
 )
 CHANNEL_SOURCE = INSTALL.replace(
@@ -25,7 +25,7 @@ class InstallTargetsTest(unittest.TestCase):
         return subprocess.run(["sh", "-s", "--", *args], input=SOURCE, text=True,
                               capture_output=True, timeout=5)
 
-    def test_every_website_target_selects_matching_driver_id_and_torch_extra(self):
+    def test_every_website_target_selects_matching_driver_id_and_native_runtime(self):
         page = (ROOT / "web/index.html").read_text()
         options = re.findall(r'<option value="([^"]+)" data-target="(gfx\d+)"', page)
         self.assertEqual({target for _, target in options}, set(TARGETS))
@@ -34,9 +34,9 @@ class InstallTargetsTest(unittest.TestCase):
             with self.subTest(target=target):
                 result = self.run_selection("--target", target)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                arch, gfx, torch = result.stdout.splitlines()
+                arch, gfx, hip = result.stdout.splitlines()
                 self.assertEqual((arch, gfx), (target, driver_id))
-                self.assertIn(f"torch[device-{target}]==", torch)
+                self.assertIn("rocm-sdk-core==", hip)
 
     def test_default_is_gfx1151(self):
         result = self.run_selection()
@@ -47,7 +47,6 @@ class InstallTargetsTest(unittest.TestCase):
         result = self.run_selection("--target", "gfx1103", "--target", "gfx1153")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[:2], ["gfx1153", "110503"])
-        self.assertIn("device-gfx1153", result.stdout)
 
     def test_invalid_or_missing_target_fails_before_machine_checks(self):
         for args in [("--target",), ("--target", "gfx9999"), ("--unknown",)]:

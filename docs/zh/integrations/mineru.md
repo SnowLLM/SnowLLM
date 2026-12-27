@@ -15,7 +15,9 @@ snowllm b/mineru-vlm
 
 ## 使用整套模型 {#full-models}
 
-在运行 MinerU 的同一个 Python 环境中安装（Python ≥ 3.11）：
+完整配方包含 VLM 和 8 个 ONNX 辅助模型，覆盖版面、公式、OCR、印章和表格。服务端使用 Snow Tensor 和 HIP 执行推理，无需 PyTorch 或 Triton。
+
+推理服务端和解析端都要安装相同版本的 SnowLLM 及 MinerU 扩展，使用 Python 3.11 至 3.14。
 
 ```sh
 python -m pip install --upgrade --pre 'snowllm[mineru]'
@@ -27,7 +29,11 @@ python -m pip install --upgrade --pre 'snowllm[mineru]'
 snowllm b/mineru --max-gpu-mem 12GiB
 ```
 
-在另一个终端通过 适配启动器 启动 MinerU：
+首次启动会把 ONNX 配方下载到 `MinerU-4.1-ONNX`，保留原来的 `MinerU-4.1` 目录。解析端使用 CPU 处理 NumPy 数组，模型调用全部转发给服务端。服务端用 `onnx` 读取配方指定的模型。CPU 处理形状、索引元数据和循环控制，卷积、矩阵乘法、采样等张量计算使用 SnowLLM 当前的 HIP stream。权重和按形状规划的 Arena 工作区使用 SnowLLM 分配器，计入同一显存预算。
+
+执行器只支持这 8 个模型用到的算子组合。上游 MinerU 解析包会间接安装 ONNX Runtime 和平台相关依赖，服务端不创建 ONNX Runtime 会话，遇到不支持的算子会报错。
+
+可通过 `GET /v1/inference?model=MinerU` 查看各模型的 `provider` 字段，应为 `SnowLLMHIP`。在另一个终端启动适配器。
 
 ```sh
 snowllm-mineru webui

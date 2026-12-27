@@ -5,13 +5,27 @@ import test from 'node:test'
 import vm from 'node:vm'
 
 const source = await readFile(new URL('../web/install-releases.js', import.meta.url), 'utf8')
-const { installReleases, supportsTarget } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))
+const { installReleases, supportsTarget, usesSnowTensor } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))
 const latestReleases = data => {
   const { stable, dev } = installReleases(data)
   return { stable: stable[0]?.version ?? null, dev }
 }
 const wheel = { filename: 'snowllm-0.3.9-py3-none-any.whl', yanked: false }
 const report = versions => ({ releases: Object.fromEntries(versions.map(version => [version, [wheel]])) })
+
+test('0.4 releases retain their original runtime', () => {
+  for (const version of ['0.4.13', '0.4.14.dev1', '0.4.14.dev2', '0.4.14']) assert.equal(usesSnowTensor(version), false)
+  for (const version of ['0.5.0.dev1', '0.5.0', '0.5.1.dev1']) assert.equal(usesSnowTensor(version), true)
+})
+
+test('Snow Tensor needs only the HIP runtime from the AMD index', async () => {
+  const ui = await readFile(new URL('../web/install-ui.js', import.meta.url), 'utf8')
+  const context = vm.createContext({ usesSnowTensor })
+  vm.runInContext(ui.slice(ui.indexOf('  var RUNTIME_LINE'), ui.indexOf('  var SNOWLLM_LINE')), context)
+  assert.equal(context.runtimeCommand('gfx1151', '0.5.0.dev1'),
+    'python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "rocm-sdk-core==7.14.0"\n')
+  assert.match(context.runtimeCommand('gfx1103', '0.4.14.dev2'), /torch\[device-gfx1103\]/)
+})
 
 test('other GPU targets require 0.3.19.dev2, including correct dev and final release ordering', () => {
   for (const target of ['gfx1103', 'gfx1150', 'gfx1152', 'gfx1153']) {
@@ -131,7 +145,7 @@ test('the install selector hides superseded dev and switches its commands to sta
       },
       stableEl: { replaceChildren(...options) { this.options = options } },
       cmdEl: {}, copyBtn: {}, targetEl: {},
-      TORCH_LINE: '', SNOWLLM_LINE: 'python -m pip install --upgrade ', CURL_LINE: 'curl | sh',
+      runtimeCommand: () => '', SNOWLLM_LINE: 'python -m pip install --upgrade ', CURL_LINE: 'curl | sh',
       t: key => key,
     })
     vm.runInContext(render + '\nrenderInstall()', context)

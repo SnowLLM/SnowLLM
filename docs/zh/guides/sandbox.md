@@ -24,7 +24,7 @@ snowllm webui
 
 ## 升级与维护 {#runtime}
 
-先停止正在运行的服务，然后在原 Python 环境中执行 `python -m pip install -U snowllm-sandbox`。下次执行需要 Runtime 的命令时，启动器会原地同步版本，复用 PyTorch、ROCm 等未变化的依赖。也可以运行 `snowllm-sandbox install` 立即同步。
+先停止正在运行的服务，然后在原 Python 环境中执行 `python -m pip install -U snowllm-sandbox`。下次执行需要 Runtime 的命令时，启动器会原地同步版本，复用 ROCm 等未变化的依赖。也可以运行 `snowllm-sandbox install` 立即同步。
 
 | 操作 | 命令 |
 | --- | --- |

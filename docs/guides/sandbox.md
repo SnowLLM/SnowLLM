@@ -24,7 +24,7 @@ For unattended setup, run `snowllm-sandbox install` in advance. If the launcher 
 
 ## Updates and maintenance {#runtime}
 
-Stop any running service before updating. Run `python -m pip install -U snowllm-sandbox` in the same Python environment. The next command that needs the Runtime synchronizes it in place. Unchanged dependencies, including PyTorch and ROCm, can be reused. Use `snowllm-sandbox install` to synchronize immediately.
+Stop any running service before updating. Run `python -m pip install -U snowllm-sandbox` in the same Python environment. The next command that needs the Runtime synchronizes it in place. Unchanged dependencies, including ROCm, can be reused. Use `snowllm-sandbox install` to synchronize immediately.
 
 | Task | Command |
 | --- | --- |

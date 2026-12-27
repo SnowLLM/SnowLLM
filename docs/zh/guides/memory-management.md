@@ -47,9 +47,9 @@ snowllm MODEL --max-gpu-mem 20GB --max-host-mem 32GB
 
 ### Windows GPU 内存检查
 
-在 Windows 上，如果用户未设置 `GPU_RESOURCE_CACHE_SIZE`，SnowLLM 会在 HIP 启动前将它设为 `0`。PyTorch 仍会复用缓存。关闭 PAL 的第二层缓存后，Windows 可以回收更多 PyTorch 已释放的内存。修改环境变量后请重启进程。
+在 Windows 上，如果用户未设置 `GPU_RESOURCE_CACHE_SIZE`，SnowLLM 会在 HIP 启动前将它设为 `0`。关闭 PAL 的第二层缓存后，Windows 可以回收更多 Snow Tensor 分配器已释放的内存。修改环境变量后请重启进程。
 
-使用支持内存检查的 SnowLLM-Kernels DLL 时，工作进程会检查 PyTorch 新申请的设备内存段和原生锁页内存，日志会给出申请大小和触发的限制。
+使用支持内存检查的 SnowLLM-Kernels DLL 时，工作进程会检查 Snow Tensor 新申请的设备内存段和原生锁页内存，日志会给出申请大小和触发的限制。
 
 | 日志中的限制 | 建议 |
 | --- | --- |

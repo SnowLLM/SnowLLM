@@ -132,9 +132,9 @@ During model loading, SnowLLM calculates requirements from the model, context le
 
 ### Windows GPU memory checks
 
-On Windows, SnowLLM sets `GPU_RESOURCE_CACHE_SIZE=0` before HIP starts, unless the variable is already set. PyTorch continues to cache tensors. Disabling the second cache in PAL lets Windows reclaim more of the memory that PyTorch releases. Start a fresh process after changing this setting.
+On Windows, SnowLLM sets `GPU_RESOURCE_CACHE_SIZE=0` before HIP starts, unless the variable is already set. This disables the second cache in PAL so Windows can reclaim memory released by the Snow Tensor allocator. Start a fresh process after changing this setting.
 
-With a compatible SnowLLM-Kernels DLL, the worker checks each new PyTorch device segment and native pinned allocation. The log identifies the request size and the limit that blocked it.
+With a compatible SnowLLM-Kernels DLL, the worker checks each new Snow Tensor device segment and native pinned allocation. The log identifies the request size and the limit that blocked it.
 
 | Reported limit | What to do |
 | --- | --- |

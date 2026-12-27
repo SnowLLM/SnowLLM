@@ -33,14 +33,18 @@ def need(pattern: str, text: str, what: str) -> re.Match | None:
 
 
 def check_pins() -> None:
-    for var in ("TORCH", "TORCHVISION"):
+    for var in ("HIP", "ROCM_INDEX"):
         m = need(rf'^{var}="([^"]+)"', INSTALL, f"{var} in install.sh")
         if not m:
             continue
         pin = m.group(1)
-        for name, text in (("README.md", README), ("web/index.html", PAGE)):
+        for name, text in (("README.md", README), ("web/install-ui.js", PAGE)):
             if pin not in text:
                 problems.append(f"install.sh pins {pin}, {name} does not mention it")
+    for package in ("torch", "torchvision"):
+        m = need(rf'"{package}(?:\[[^"]+\])?==([^"]+)"', INSTALL, f"legacy {package} in install.sh")
+        if m and m.group().replace("$TARGET", "' + gpu + '") not in PAGE:
+            problems.append(f"legacy {package} pin differs between install.sh and web/install-ui.js")
 
 
 def check_install_command() -> None:

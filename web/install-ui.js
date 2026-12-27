@@ -1,8 +1,15 @@
 import { t, onLanguageChange } from "./i18n.js"
-import { installReleases, supportsTarget } from "./install-releases.js?v=sandbox-picker-1"
+import { installReleases, supportsTarget, usesSnowTensor } from "./install-releases.js?v=snow-tensor-050"
 
-  var TORCH_LINE = 'python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ '
-    + '"torch[device-gfx1151]==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"\n';
+  var RUNTIME_LINE = 'python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ '
+    + '"rocm-sdk-core==7.14.0"';
+  function runtimeCommand(gpu, version) {
+    if (version && !usesSnowTensor(version)) {
+      return 'python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ '
+        + '"torch[device-' + gpu + ']==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"\n';
+    }
+    return RUNTIME_LINE + "\n";
+  }
   var SNOWLLM_LINE = 'python -m pip install --upgrade ';
   var CURL_LINE = 'curl -fsSL https://snowllm.dev/install.sh | sh';
 
@@ -124,7 +131,7 @@ import { installReleases, supportsTarget } from "./install-releases.js?v=sandbox
     if (!missing && !blocked && !pendingPin) {
       if (choice.how === "script") install = curl;
       else if (sandbox) install = pip + "\nsnowllm-sandbox install --target " + choice.gpu;
-      else install = TORCH_LINE.replace("device-gfx1151", "device-" + choice.gpu) + pip;
+      else install = runtimeCommand(choice.gpu, channelVersions[choice.channel]) + pip;
     }
     cmdEl.textContent = install.replace(/^(?=.)/gm, "$ ");
     copyBtn.disabled = !install;

@@ -76,7 +76,7 @@ File Edit output caps were 1,024 tokens for Qwen3.8, Qwen4, Inkling and MiniCPM.
   [AMD's WSL guide](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html)
   first
 - ROCm **7.x**.
-- Python **3.10 – 3.14**, and ROCm builds of torch and torchvision — see below.
+- Python **3.10 – 3.14**. This checkout uses precompiled HIP kernels for LLM inference.
 
 ## Install
 
@@ -94,25 +94,20 @@ curl -fsSL https://snowllm.dev/install.sh | sh -s -- --channel dev
 - Installs into `~/.local/share/snowllm`, links `snowllm` into `~/.local/bin`
 - Re-run the same command to upgrade; use `--channel stable` to switch back to Stable, or `--uninstall` to remove
 
-Or do it by hand — torch and torchvision must come from AMD's index:
+For a published release, use its [version-specific installation commands](https://snowllm.dev/?how=pip#install). Older releases may require PyTorch. In this checkout, [MinerU](docs/integrations/mineru.md) runs both the VLM and the eight auxiliary ONNX models on Snow Tensor and HIP.
 
-```sh
-# https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html
-pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
-    "torch[device-gfx1151]==2.12.0+rocm7.14.0" \
-    "torchvision==0.27.0+rocm7.14.0"
-python -m pip install --upgrade snowllm
-```
-
-For Dev, use `python -m pip install --upgrade --pre snowllm` instead.
-See [switching channels with pip](docs/getting-started/installation.md#change-channels-with-pip).
-
-The SnowLLM container image includes Python and ROCm PyTorch for all five GPU targets.
 Follow the [Docker installation guide](https://snowllm.dev/docs/getting-started/installation#container) to choose a SnowLLM version and start the Web UI.
 
 ### Working from a checkout
 
-The native package lives in `src/snowllm/`. With the matching PyTorch and kernel dependencies installed, run `python -m pip install -e .` from the repository root for development. To run tests directly from the checkout, `scripts/run-tests.sh` sets `PYTHONPATH` for you.
+On Linux, WSL2 and Windows, run these commands from the repository root in a fresh Python environment. For a local kernel build, install the wheel matching the version in `pyproject.toml` first.
+
+```sh
+python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "rocm-sdk-core==7.14.0"
+python -m pip install -e .
+```
+
+The inference code lives in `src/snowllm/`. See the [Snow Tensor and workspace guide](docs/zh/development/snow.md) for DLPack, GPU allocation and model tests. The test launcher `scripts/run-tests.sh` sets `PYTHONPATH` for checkout runs.
 
 The optional [sandbox launcher](sandbox/README.md) lives in `src/snowllm_sandbox/`. Install it with `python -m pip install ./sandbox` in a separate environment. The standard-library modules used by both packages live in `src/snowllm_common/`. Each wheel includes its own copy under its own package name. The launcher allowlist is in `sandbox/backend.py`.
 

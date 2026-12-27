@@ -4,7 +4,7 @@
 
 - Linux x86_64 or Windows 11, an AMD Ryzen APU with one of the targets below. For WSL2, check [GPU access in WSL2](../guides/windows-pagefile#wsl2) first.
 - ROCm **7.x**.
-- Python **3.10 – 3.14**, and ROCm builds of torch and torchvision — see below.
+- Python **3.10 – 3.14**. This checkout uses precompiled HIP kernels for LLM inference.
 
 ## Choose your APU target
 
@@ -33,24 +33,22 @@ To install and run models in isolation, use [SnowLLM Sandbox](../guides/sandbox)
 
 ## Linux / WSL2: PyPI (pip) {#linux-wsl2-manual-installation}
 
-Alternatively, install manually. Replace `device-gfx1151` with your target's extra
-(for example, `device-gfx1150`). Torch and torchvision must come from AMD's index:
+For published versions use the [version-specific pip instructions](https://snowllm.dev/?how=pip#install). Older releases may require PyTorch. The current [MinerU integration](../integrations/mineru) runs the VLM and the auxiliary ONNX models with Snow Tensor and HIP.
+
+Run these commands from the repository root in a clean Python environment. For a local kernel build, install the wheel matching the version in `pyproject.toml` first.
 
 ```sh
-# https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html
-pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
-    "torch[device-gfx1151]==2.12.0+rocm7.14.0" \
-    "torchvision==0.27.0+rocm7.14.0"
-python -m pip install --upgrade snowllm
+python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "rocm-sdk-core==7.14.0"
+python -m pip install -e .
 ```
 
 ## Windows: PyPI (pip) {#windows-manual-installation}
 
-Replace `device-gfx1151` with your selected target. Run the following commands in PowerShell or Command Prompt using your Python environment. Torch and torchvision must come from AMD's index:
+For this checkout, run these commands in PowerShell from the repository root. For a local kernel build, install the matching Windows wheel first.
 
 ```powershell
-python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "torch[device-gfx1151]==2.12.0+rocm7.14.0" "torchvision==0.27.0+rocm7.14.0"
-python -m pip install --upgrade snowllm
+python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ "rocm-sdk-core==7.14.0"
+python -m pip install -e .
 ```
 
 Native Windows users should note the [Windows additional settings](../guides/windows-pagefile), including [long path support](../guides/windows-pagefile#long-paths), BIOS UMA allocation and the page file. On ordinary APUs, increasing UMA can make more memory available to inference.
@@ -103,7 +101,7 @@ curl -fsSL https://snowllm.dev/install.sh | sh -s -- --target gfx1150
 ## Run SnowLLM with Docker {#container}
 
 ::: tip Why use Docker?
-The image includes Python and ROCm PyTorch, so you can leave your host Python environment unchanged. When upgrading or rolling back SnowLLM, mount the same directories to reuse your models and configuration.
+The image includes Python and the ROCm runtime, so you can leave your host Python environment unchanged. When upgrading or rolling back SnowLLM, mount the same directories to reuse your models and configuration.
 
 Mounting only the directories needed for models and configuration helps improve security by limiting which host files the container can read or modify.
 :::

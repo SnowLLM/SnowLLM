@@ -1,12 +1,10 @@
 # SnowLLM runtime image
 
-Build from the repository root. Select a published SnowLLM version. The example
-uses the 0.4.6 stable release and includes ROCm device packages for gfx1103,
-gfx1150, gfx1151, gfx1152 and gfx1153 in one Linux x86-64 image.
+Build from the repository root. Set `SNOWLLM_VERSION` to a published version that includes `snowllm.tensor`. For versions before 0.5.0.dev1 use the Dockerfile at the matching release tag.
 
 ```sh
-docker buildx build --platform linux/amd64 --load --build-arg SNOWLLM_VERSION=0.4.6 -t snowllm:0.4.6 containers/runtime
-docker run --rm snowllm:0.4.6 --version
+docker buildx build --platform linux/amd64 --load --build-arg SNOWLLM_VERSION="${SNOWLLM_VERSION:?select a published version}" -t snowllm:local containers/runtime
+docker run --rm snowllm:local --version
 ```
 
 After a stable or development release reaches PyPI, the Release workflow builds
@@ -14,19 +12,19 @@ and checks the Linux image, then pushes the matching version tag to GHCR.
 To build an already published version, run **Build runtime image** manually.
 Enable **Push the verified image to GHCR** to publish that build.
 
-## Reuse the PyTorch base
+## Reuse the ROCm base
 
-Local builds and releases use `ghcr.io/snowllm/snowllm:pytorch-base` directly.
-It includes Python, ROCm PyTorch, torchvision and all five GPU target packages.
+Local builds use the `rocm` stage by default.
+It includes Python and the HIP runtime.
 Each release adds the SnowLLM application layer and publishes only the versioned
 image. A fresh runner still downloads and unpacks the base layers.
 
-After changing Python, system libraries or PyTorch in the `pytorch` stage,
-run **Build runtime image** manually and select **Rebuild the PyTorch base**.
+After changing Python, system libraries or ROCm in the `rocm` stage,
+run **Build runtime image** manually and select **Rebuild the ROCm base**.
 The workflow tests the runtime with the rebuilt base. Enable **Push the verified
 image to GHCR** to publish both images after the checks pass.
 
-To test a base change locally, add `--build-arg PYTORCH_IMAGE=pytorch` to the
+To reuse a published base, add `--build-arg ROCM_IMAGE=ghcr.io/snowllm/snowllm:rocm-base` to the
 build command above.
 
 ## Run the published image
