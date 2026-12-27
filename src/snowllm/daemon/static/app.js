@@ -459,18 +459,35 @@ function placeChatHistory() {
 function newSessionId() {
   return crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-');
 }
-const toolOptions = [...document.querySelectorAll('#tool-dialog input')];
+const toolOptions = [...document.querySelectorAll('#tool-dialog input[name="tool"]')];
+let defaultTools = sessions.find(item => item.id === sessionId)?.tools || [];
+try {
+  const saved = JSON.parse(localStorage.getItem('snowllm.default-tools'));
+  if (Array.isArray(saved)) defaultTools = saved;
+} catch {}
 function selectedTools() {
   return toolOptions.filter(option => option.checked).map(option => option.value);
 }
-function showToolCount() {
+function syncToolControls() {
   const count = selectedTools().length;
   $('tool-count').hidden = !count;
   $('tool-count').textContent = count;
+  const auto = $('tool-auto-approve');
+  auto.disabled = !count;
+  if (!count) auto.checked = false;
+  $('tool-auto-label').hidden = !auto.checked;
 }
 function restoreTools(item) {
-  for (const option of toolOptions) option.checked = Array.isArray(item?.tools) && item.tools.includes(option.value);
-  showToolCount();
+  const enabled = item ? item.tools : defaultTools;
+  for (const option of toolOptions) option.checked = Array.isArray(enabled) && enabled.includes(option.value);
+  $('tool-auto-approve').checked = item?.autoApproveTools === true;
+  syncToolControls();
+}
+function saveToolSelection() {
+  defaultTools = selectedTools();
+  try { localStorage.setItem('snowllm.default-tools', JSON.stringify(defaultTools)); } catch {}
+  syncToolControls();
+  saveConversation();
 }
 function selectSession(id) {
   const item = sessions.find(item => item.id === id);
@@ -1755,6 +1772,7 @@ function saveConversation() {
     thinkingLevel: preferredThinkingLevel, maxTokens: $('max-tokens').value};
   for (const input of samplingFields) item[input.name] = input.value;
   item.tools = selectedTools();
+  item.autoApproveTools = $('tool-auto-approve').checked;
   const index = sessions.findIndex(session => session.id === sessionId);
   if (index >= 0) sessions[index] = item; else sessions.push(item);
   sessions = sessions.filter((item, index) => activeChats.has(item.id) || index >= sessions.length - 50);
@@ -1824,9 +1842,10 @@ function messageNode(message, attempt = false) {
     card.querySelector('summary').textContent = t('Allow this tool call?');
     const buttons = element('div', 'tool-buttons');
     const allow = element('button', 'button chat-new', t('Allow once'));
+    const auto = element('button', 'button secondary', t('Auto-approve in this chat'));
     const decline = element('button', 'button secondary', t('Decline'));
-    allow.type = decline.type = 'button';
-    buttons.append(decline, allow);
+    allow.type = auto.type = decline.type = 'button';
+    buttons.append(decline, auto, allow);
     card.append(buttons);
     if (follow) $('messages').scrollTop = $('messages').scrollHeight;
     return new Promise(resolve => {
@@ -1840,6 +1859,12 @@ function messageNode(message, attempt = false) {
       function stop() { run.error = 'Generation stopped.'; finish(false); }
       signal.addEventListener('abort', stop, {once: true});
       allow.onclick = () => finish(true);
+      auto.onclick = () => {
+        $('tool-auto-approve').checked = true;
+        syncToolControls();
+        saveConversation();
+        finish(true);
+      };
       decline.onclick = () => finish(false);
     });
   }
@@ -1973,7 +1998,9 @@ async function sendMessage(retrying = false) {
         if (follow) list.scrollTop = list.scrollHeight;
       });
     };
-    await chatTurn(payload, assistant, {enabled: selectedTools(), signal: controller.signal, update, approve: node.approve});
+    const approve = (run, signal) => sessions.find(item => item.id === runningSession)?.autoApproveTools === true
+      || node.approve(run, signal);
+    await chatTurn(payload, assistant, {enabled: selectedTools(), signal: controller.signal, update, approve});
   } catch (error) {
     if (controller.signal.aborted) assistant.outcome = 'stopped';
     else if (error instanceof TypeError) assistant.outcome = 'interrupted';
@@ -2058,6 +2085,7 @@ function dismissOnBackdrop(dialog, dismiss = () => dialog.close()) {
   });
 }
 dismissOnBackdrop($('load-dialog'), () => $('close-load-dialog').click());
+dismissOnBackdrop($('logs-dialog'), () => resizeLogs(false));
 dismissOnBackdrop($('delete-chat-dialog'), () => $('cancel-chat-delete').click());
 dismissOnBackdrop($('recipe-creator'));
 $('add-load-model').addEventListener('click', () => { const card = addLoadCard(); card.fields['load-target'].focus(); });
@@ -2372,9 +2400,16 @@ $('chat-session').addEventListener('click', (event) => {
   saveConversation();
   selectSession(next);
 });
-$('chat-model').addEventListener('change', () => { const next = $('chat-model').value; if (conversation.length) newSession(); currentChatModel = next; renderChatModels(); updateThinkingLevels(); saveConversation(); controls(); });
+$('chat-model').addEventListener('change', () => {
+  currentChatModel = $('chat-model').value;
+  renderChatModels();
+  updateThinkingLevels();
+  saveConversation();
+  controls();
+});
 $('open-tools').addEventListener('click', () => $('tool-dialog').showModal());
-for (const option of toolOptions) option.addEventListener('change', () => { showToolCount(); saveConversation(); });
+for (const option of toolOptions) option.addEventListener('change', saveToolSelection);
+$('tool-auto-approve').addEventListener('change', () => { syncToolControls(); saveConversation(); });
 $('open-chat-settings').addEventListener('click', () => $('chat-settings-dialog').showModal());
 function deleteCurrentChat() {
   saveChatDraft('');
@@ -2420,7 +2455,7 @@ document.querySelectorAll('[data-prompt]').forEach(button => button.addEventList
   $('chat-input').focus();
 }));
 if (sessions.some(item => item.id === sessionId)) selectSession(sessionId);
-else saveConversation();
+else { restoreTools(); saveConversation(); }
 benchmarkUI = createBenchmarkUI({api, post, action, toast, getStatus: () => status, renderSettings: renderEffectiveSettings, refreshStatus});
 taskUI = createTaskUI({api, post, action, refreshStatus, tokenRate, onBenchmark: id => { benchmarkUI.select(id); location.hash = 'benchmark'; }});
 if (savedLoadSelection?.source === 'recipe' && savedLoadSelection.model.startsWith('local/')) {

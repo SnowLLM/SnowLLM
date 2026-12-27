@@ -85,6 +85,71 @@ test('saved chat IDs and aliases take precedence over legacy model sources', asy
   assert.equal(resolve('Small', [legacy, {id: 'Small', source: 'other', state: 'draining'}]), 'Small');
 });
 
+test('new chats remember tool choices while approval belongs to the saved conversation', async () => {
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const storage = new Map();
+  function load() {
+    const nodes = {}, options = [{value: 'calculate'}, {value: 'get_current_time'}];
+    const context = vm.createContext({
+      $: id => nodes[id] ??= {}, document: {querySelectorAll: () => options},
+      sessions: [], sessionId: 'chat', conversation: [], activeChats: new Map(), chatDrafts: new Map(),
+      currentChatModel: 'first', preferredThinkingLevel: '', samplingFields: [], renderSessions() {},
+      localStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value)},
+    });
+    vm.runInContext(app.slice(app.indexOf('const toolOptions ='), app.indexOf('function selectSession(')), context);
+    vm.runInContext(app.slice(app.indexOf('function saveConversation('), app.indexOf('const chatOutcomeLabels')), context);
+    context.restoreTools();
+    return {context, options, auto: nodes['tool-auto-approve']};
+  }
+  const first = load();
+  assert.equal(first.auto.disabled, true);
+  first.options[0].checked = true;
+  first.context.saveToolSelection();
+  first.auto.checked = true;
+  first.context.saveConversation();
+  const saved = JSON.parse(storage.get('snowllm.conversation'));
+  assert.deepEqual(saved.tools, ['calculate']);
+  const next = load();
+  assert.equal(next.options[0].checked, true);
+  assert.equal(next.auto.checked, false);
+  next.options[0].checked = false;
+  next.context.saveToolSelection();
+  next.context.restoreTools(saved);
+  assert.equal(next.options[0].checked, true);
+  assert.equal(next.auto.checked, true);
+  next.context.restoreTools();
+  assert.equal(next.options[0].checked, false);
+  assert.equal(next.auto.checked, false);
+});
+
+test('switching chat models saves the existing conversation and keeps its draft', async () => {
+  const app = await readFile(new URL('app.js', assets), 'utf8');
+  const messages = [{role: 'user', content: 'question'}, {role: 'assistant', content: 'answer'}];
+  const draft = new Map([['existing', 'follow-up']]);
+  const select = new EventTarget();
+  const nodes = {'chat-model': select, 'system-prompt': {value: 'brief'}, 'max-tokens': {value: '512'}};
+  const storage = new Map();
+  const context = vm.createContext({
+    $: id => nodes[id] ??= {}, sessionId: 'existing', currentChatModel: 'first', conversation: messages,
+    sessions: [{id: 'existing', model: 'first', messages}], chatDrafts: draft, activeChats: new Map(),
+    samplingFields: [], preferredThinkingLevel: '', selectedTools: () => ['calculate'],
+    localStorage: {setItem: (key, value) => storage.set(key, value)},
+    renderChatModels() {}, updateThinkingLevels() {}, renderSessions() {}, controls() {},
+  });
+  vm.runInContext(app.slice(app.indexOf('function saveConversation('), app.indexOf('const chatOutcomeLabels')), context);
+  vm.runInContext(app.slice(app.indexOf("$('chat-model').addEventListener"), app.indexOf("$('open-tools').addEventListener")), context);
+  select.value = 'second';
+  select.dispatchEvent(new Event('change'));
+  const saved = JSON.parse(storage.get('snowllm.sessions'));
+  assert.equal(saved.current, 'existing');
+  assert.equal(saved.sessions.length, 1);
+  assert.equal(saved.sessions[0].model, 'second');
+  assert.deepEqual(saved.sessions[0].messages, messages);
+  assert.deepEqual(saved.sessions[0].tools, ['calculate']);
+  assert.equal(saved.sessions[0].maxTokens, '512');
+  assert.equal(draft.get('existing'), 'follow-up');
+});
+
 test('the model download card follows the exit status even with a stale or missing progress snapshot', async () => {
   const app = await readFile(new URL('app.js', assets), 'utf8');
   const tasks = await readFile(new URL('tasks.js', assets), 'utf8');

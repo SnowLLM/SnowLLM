@@ -60,7 +60,9 @@ In **Load model**, adjust the settings and select **Save as preset**. For a read
 
 ## Conversation tools {#chat-tools}
 
-Choose **Tools** below the chat input to enable tools for the current conversation. New conversations start with tools off. The model decides when to request a tool. Review the function name and arguments before choosing **Allow once** or **Decline**. Each reply can use up to two calls.
+Choose **Tools** below the chat input to enable tools. Your browser remembers the last selection for new conversations. Existing conversations keep their own selections.
+
+By default, review each call and choose **Allow once** or **Decline**. Choose **Auto-approve in this chat** to allow this call and future calls to enabled tools in the same conversation. You can also turn **Auto-approve** on or off under **Tools**. This setting survives a refresh and starts off in each new conversation. Each reply can use up to two calls.
 
 Both tools run locally in your browser without contacting external sites or requiring an API key.
 
@@ -99,7 +101,7 @@ For external monitoring, use `/metrics` (Prometheus) or `/metrics?format=json` o
 
 ## Using multiple models {#model-lifecycle}
 
-Load multiple models on the **Models** page and choose a default. Each chat session can select its own model. Choose a new default after unloading it.
+Load multiple models on the **Models** page and choose a default. To continue a conversation with another loaded model, select it in the chat header after generation stops. The next message uses the existing conversation history. Your draft and session settings stay in place. Choose a new default after unloading it.
 
 Use the Web UI or `snowllm load` to add a model while keeping existing models resident. A process started with `snowllm MODEL` serves one model. The load command cannot add a model to that process.
 
