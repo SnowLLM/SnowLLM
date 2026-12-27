@@ -6,10 +6,11 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-import torch
+from snowllm import tensor as st
 
 from . import _cache_io
-from .. import ops
+from .reader import cast_weight
+from .. import ops, snow
 from .._capi import ABI_VERSION
 from ..config import disk_offload_directory
 from ..capacity import release_host, reserve_host
@@ -23,7 +24,7 @@ def cache_path(parts, version):
     for part in parts:
         stat = part.stat()
         identity.append((str(part.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+    arch = st.cuda.get_device_properties(st.cuda.current_device()).gcnArchName
     key = hashlib.sha256(repr((version, ABI_VERSION, arch, identity)).encode()).hexdigest()
     root = disk_offload_directory()
     if root is None:
@@ -37,15 +38,17 @@ class StreamedLinear:
     offset: int
     n: int
     k: int
-    bias: torch.Tensor | None
+    bias: st.Tensor | None
 
-    def forward(self, x, out, scratch, act=0, residual=None):
-        arena = active_arena()
+    def forward(self, x, out=None, scratch=None, act=0, residual=None, *, arena=None):
+        arena = active_arena() if arena is None else arena
+        if out is None:
+            out = arena.new(x.shape[0], self.n)
         with arena.frame():
-            weight = arena.flat(self.n * self.k, torch.bfloat16)
+            weight = arena.flat(self.n * self.k, st.bfloat16)
             if not weight.is_meta:
                 arena.vision_reader.read_device(self.path, self.offset, weight)
-            return VisionLinear(weight, self.bias, self.n, self.k).forward(x, out, scratch, act, residual)
+            return VisionLinear(weight, self.bias, self.n, self.k).forward(x, out, scratch, act, residual, arena=arena)
 
 
 class VisionWeightCache:
@@ -78,7 +81,7 @@ class VisionWeightCache:
         offset, n, k, _, _ = self.records[stem]
         bias = rd.tensor(stem + '.bias') if stem + '.bias' in rd.gguf else None
         if bias is not None and bias.numel() != n:
-            padded = bias.new_zeros(n)
+            padded = snow.zeros(n, dtype=bias.dtype, device=bias.device)
             padded[:bias.numel()].copy_(bias)
             bias = padded
         return StreamedLinear(self.path, offset, n, k, bias)
@@ -113,9 +116,12 @@ def write_cache(path, size, build):
         temp = Path(name)
         try:
             with os.fdopen(fd, 'wb') as f:
+                staging = snow.empty(chunk, dtype=st.uint8, device='cpu')
+
                 def append(weight):
-                    for piece in weight.contiguous().reshape(-1).view(torch.uint8).split(chunk):
-                        f.write(memoryview(piece.cpu().numpy()))
+                    for piece in cast_weight(weight).view(-1).view(st.uint8).split(chunk):
+                        dst = staging[:piece.numel()].copy_(piece)
+                        f.write(memoryview(dst.numpy()))
                 build(append)
                 if f.tell() != size:
                     raise ValueError('incomplete packed vision cache')
@@ -135,7 +141,7 @@ class StreamedTable:
     path: Path
     offset: int
     shape: tuple
-    dtype: torch.dtype
+    dtype: st.dtype
 
     def materialize(self, arena):
         table = arena.new(*self.shape, dtype=self.dtype)
@@ -191,7 +197,7 @@ class _TowerWeights:
             tensor, shape, bias = packed.weight, (packed.n, packed.k), packed.bias
         offset, (n, k), _ = self._record(tensor, shape)
         if bias is not None and bias.numel() != n:
-            padded = bias.new_zeros(n)
+            padded = snow.zeros(n, dtype=bias.dtype, device=bias.device)
             padded[:bias.numel()].copy_(bias)
             bias = padded
         return StreamedLinear(self.cache.path, offset, n, k, bias)

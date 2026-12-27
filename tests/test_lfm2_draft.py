@@ -3,12 +3,14 @@ from types import SimpleNamespace
 import unittest
 from dataclasses import replace
 
-import torch
+import numpy as np
+
+from snowllm import tensor as st
 
 from snowllm.engine import _check_dflash_target, draft_block
 from snowllm.errors import SnowLLMError
 from snowllm.models.geometry import DFlashGeometry
-from snowllm.models.qwen3_5.dflash_draft import NeoXSource
+from snowllm.checkpoint.gguf.dflash import NeoXSource
 
 TEST_TAGS = ('hip_shim', 'unit')
 
@@ -61,25 +63,28 @@ class LfmDraftTests(unittest.TestCase):
         self.assertEqual([i for i in range(5) if g.causal(i)], [1, 3])
 
     def test_safetensors_permutation_preserves_rotary_attention(self):
-        gen=torch.Generator(device='cpu').manual_seed(181)
-        qweight=torch.randn(128,12,generator=gen)
-        gamma=torch.randn(64,generator=gen)
-        weights={'layers.0.self_attn.q_proj.weight':qweight,
-                 'layers.0.self_attn.q_norm.weight':gamma}
-        src=NeoXSource(SimpleNamespace(dense=weights.__getitem__),64)
-        x=torch.randn(3,12,generator=gen)
-        q=(x@qweight.T).view(3,2,64)
-        q=q*torch.rsqrt(q.square().mean(-1,keepdim=True)+1e-5)*gamma
-        angle=torch.randn(3,1,32,generator=gen)
-        even,odd=q[...,::2],q[...,1::2]
-        ref=torch.stack((even*angle.cos()-odd*angle.sin(),
-                         odd*angle.cos()+even*angle.sin()),-1).flatten(-2)
-        z=(x@src.dense('layers.0.self_attn.q_proj.weight').T).view(3,2,64)
-        z=z*torch.rsqrt(z.square().mean(-1,keepdim=True)+1e-5)*src.dense('layers.0.self_attn.q_norm.weight')
-        a,b=z.chunk(2,-1)
-        got=torch.stack((a*angle.cos()-b*angle.sin(),
-                         b*angle.cos()+a*angle.sin()),-1).flatten(-2)
-        torch.testing.assert_close(got,ref)
+        gen = np.random.default_rng(181)
+        qweight = gen.standard_normal((128, 12), dtype=np.float32)
+        gamma = gen.standard_normal(64, dtype=np.float32)
+        weights = {'layers.0.self_attn.q_proj.weight': st.from_numpy(qweight),
+                   'layers.0.self_attn.q_norm.weight': st.from_numpy(gamma)}
+        src = NeoXSource(SimpleNamespace(dense=weights.__getitem__), 64)
+        x = gen.standard_normal((3, 12), dtype=np.float32)
+        angle = gen.standard_normal((3, 1, 32), dtype=np.float32)
+
+        def project(w, norm):
+            q = (x @ w.T).reshape(3, 2, 64)
+            return q / np.sqrt((q*q).mean(-1, keepdims=True) + 1e-5) * norm
+
+        def rotate(a, b):
+            return np.stack((a*np.cos(angle) - b*np.sin(angle),
+                             b*np.cos(angle) + a*np.sin(angle)), -1)
+
+        q = project(qweight, gamma)
+        ref = rotate(q[..., ::2], q[..., 1::2])
+        z = project(src.dense('layers.0.self_attn.q_proj.weight').numpy(),
+                    src.dense('layers.0.self_attn.q_norm.weight').numpy())
+        np.testing.assert_allclose(rotate(*np.split(z, 2, axis=-1)), ref, atol=1e-5, rtol=1.3e-6)
 
 
 if __name__=='__main__':

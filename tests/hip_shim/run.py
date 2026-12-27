@@ -83,7 +83,7 @@ def batches(args):
 
 def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    sdk = Path(next(iter(find_spec('_rocm_sdk_core').submodule_search_locations)))
+    sdk = Path(next(iter(find_spec('_rocm_sdk_core').submodule_search_locations))).resolve()
     runtime = sdk / 'lib/libamdhip64.so.7'
     with tempfile.TemporaryDirectory() as tmp:
         library = build(sdk, runtime, Path(tmp))
@@ -92,8 +92,10 @@ def main():
                    '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/dev/shm',
                    '--tmpfs', '/tmp', '--tmpfs', '/sys', '--die-with-parent', '--',
                    sys.executable, '-B', '-u']
+        paths = [str(ROOT / 'src'), str(ROOT / 'tests')]
+        paths.extend(filter(None, os.environ.get('PYTHONPATH', '').split(os.pathsep)))
         env = dict(os.environ, HOME='/tmp', XDG_CACHE_HOME='/tmp', LD_LIBRARY_PATH=str(runtime.parent),
-                   PYTHONPATH=os.pathsep.join(map(str, (ROOT / 'src', ROOT / 'tests'))),
+                   PYTHONPATH=os.pathsep.join(dict.fromkeys(paths)),
                    SNOWLLM_NO_USAGE_STATS='1', SNOWLLM_NO_UPDATE_CHECK='1', HF_HUB_OFFLINE='1', PYTHONFAULTHANDLER='1')
         for key in ('SNOWLLM_NUM_CUS', 'HSA_OVERRIDE_GFX_VERSION', 'LD_PRELOAD'):
             env.pop(key, None)

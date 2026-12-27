@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
+from . import _workspace
 import ctypes
 from dataclasses import replace
 from functools import cache
 
-import torch
+from snowllm import tensor as st
 
 from .._capi import SnowLLMError, check, lib
 from ._common import _chk, _overlaps, _p, _stream, empty_bytes
 from .allocation import empty
-from .disk_moe import Catalog, Layout, Plane, Records, binding, load_buffer
+from .disk_moe import Catalog, Layout, Plane, Records, binding, load_buffer, planning_disk
 from .inkling import packed_logits, add_residual, combine, normalize_rows
 from .moe import KQUANT_FORMATS, topk_scaled
 from .operation import operator, workspace_capacity
@@ -17,16 +18,16 @@ from .operation import operator, workspace_capacity
 @operator
 def post_norm_residual(residual, x, weight, eps, y=None, y_weight=None, sum_weight=None, scale=None):
     rows, width = residual.shape
-    _chk(residual, "Gemma residual", torch.float32)
-    _chk(x, "Gemma branch output", torch.bfloat16, rows, width)
-    _chk(weight, "Gemma branch norm", torch.float32, width)
+    _chk(residual, "Gemma residual", st.float32)
+    _chk(x, "Gemma branch output", st.bfloat16, rows, width)
+    _chk(weight, "Gemma branch norm", st.float32, width)
     if rows < 1 or width != 2816 or any((t is None) != (y is None) for t in (y_weight, sum_weight, scale)):
         raise SnowLLMError("invalid Gemma post-normalization dimensions or branch weights")
     if y is not None:
-        _chk(y, "Gemma expert output", torch.bfloat16, rows, width)
-        _chk(y_weight, "Gemma expert norm", torch.float32, width)
-        _chk(sum_weight, "Gemma FFN norm", torch.float32, width)
-        _chk(scale, "Gemma output scale", torch.float32, 1)
+        _chk(y, "Gemma expert output", st.bfloat16, rows, width)
+        _chk(y_weight, "Gemma expert norm", st.float32, width)
+        _chk(sum_weight, "Gemma FFN norm", st.float32, width)
+        _chk(scale, "Gemma output scale", st.float32, 1)
     inputs = (x, weight, y, y_weight, sum_weight, scale)
     if any(t.device != residual.device or _overlaps(residual, t) for t in inputs if t is not None):
         raise SnowLLMError("Gemma residual requires independent inputs on the same device")
@@ -34,8 +35,8 @@ def post_norm_residual(residual, x, weight, eps, y=None, y_weight=None, sum_weig
         update = normalize_rows(x, eps, weight)
         if y is not None:
             other = normalize_rows(y, eps, y_weight)
-            update = normalize_rows(add_residual(update, other, torch.float32), eps, sum_weight)
-        return add_residual(residual, update, torch.float32, scale=scale, inplace=True)
+            update = normalize_rows(add_residual(update, other, st.float32), eps, sum_weight)
+        return add_residual(residual, update, st.float32, scale=scale, inplace=True)
     if not residual.is_meta:
         check(lib.snowllm_gemma4_post_norm_residual(_p(residual), *map(_p, inputs), rows, width, eps,
                                                    _stream()), "gemma4_post_norm_residual")
@@ -48,28 +49,29 @@ def route_bf16(x, weight, scale, topk):
     experts = scale.numel()
     if (hidden, experts, topk) != (2816, 128, 8) or not hasattr(lib, "snowllm_gemma4_route_bf16"):
         return topk_scaled(packed_logits(x, weight, experts), scale, topk)
-    _chk(x, "Gemma router input", torch.bfloat16)
-    _chk(weight, "Gemma router matrix", torch.bfloat16, experts * hidden)
-    _chk(scale, "Gemma expert scale", torch.float32, experts)
+    _chk(x, "Gemma router input", st.bfloat16)
+    _chk(weight, "Gemma router matrix", st.bfloat16, experts * hidden)
+    _chk(scale, "Gemma expert scale", st.float32, experts)
     if weight.device != x.device or scale.device != x.device or rows < 1:
         raise SnowLLMError("Gemma routing requires nonempty rows and colocated tensors")
-    size = workspace_capacity(("gemma4_route_bf16",), rows, lib.snowllm_gemma4_route_workspace_bytes)
-    workspace = empty(size, dtype=torch.uint8, device=x.device)
-    ids = empty(rows, topk, dtype=torch.int32, device=x.device)
-    weights = empty(rows, topk, dtype=torch.float32, device=x.device)
+    size = workspace_capacity(("gemma4_route_bf16",), rows, _workspace.gemma4_route)
+    workspace = empty(size, dtype=st.uint8, device=x.device)
+    ids = empty(rows, topk, dtype=st.int32, device=x.device)
+    weights = empty(rows, topk, dtype=st.float32, device=x.device)
     if not x.is_meta:
         check(lib.snowllm_gemma4_route_bf16(*map(_p, (x, weight, scale, workspace, ids, weights)),
               rows, _stream()), "gemma4_route_bf16")
     return ids, weights
 
 
+@operator
 def pack_expert_weights(raw, quant, layer=None):
     fmt = KQUANT_FORMATS[quant.name]
     nbytes = lib.snowllm_gemma4_packed_expert_bytes(fmt)
     if not nbytes:
         raise SnowLLMError(f"unsupported Gemma 4 expert format {quant.name}")
     rows, columns = (1408, 2816) if quant.name == "Q4_K" else (2816, 704)
-    _chk(raw.view(-1), "GGUF expert weights", torch.uint8, 128 * rows * quant.nbytes(columns))
+    _chk(raw.view(-1), "GGUF expert weights", st.uint8, 128 * rows * quant.nbytes(columns))
     role = "gate_up" if quant.name == "Q4_K" else "down"
     packed = load_buffer(layer, role, "packed", nbytes) if layer is not None else None
     if packed is None:
@@ -139,8 +141,8 @@ def routed_experts(x, ids, coefficients, gate_up, down, cache=None):
         raise SnowLLMError("incompatible expert gate/up and down dimensions")
     if gate_up.quant.name != "Q4_K" or down.quant.name not in ("Q5_0", "Q5_1", "Q8_0"):
         raise SnowLLMError("Gemma 4 requires Q4_K gate/up and Q5_0, Q5_1 or Q8_0 down experts")
-    _chk(x, "expert input", torch.bfloat16, tokens, hidden)
-    _chk(ids, "expert IDs", torch.int32, tokens, topk)
+    _chk(x, "expert input", st.bfloat16, tokens, hidden)
+    _chk(ids, "expert IDs", st.int32, tokens, topk)
     for weight in (gate_up, down):
         fmt = KQUANT_FORMATS[weight.quant.name]
         if weight.meta is None:
@@ -148,45 +150,52 @@ def routed_experts(x, ids, coefficients, gate_up, down, cache=None):
         else:
             q, m = _planes(fmt, experts)
             nbytes = q.size(weight.slots)
-            _chk(weight.meta, "cached expert metadata", torch.uint8, m.size(weight.slots))
+            _chk(weight.meta, "cached expert metadata", st.uint8, m.size(weight.slots))
             if weight.meta.device != x.device:
                 raise SnowLLMError("cached expert metadata must share the input device")
-        _chk(weight.data, "packed expert weights", torch.uint8, nbytes)
+        _chk(weight.data, "packed expert weights", st.uint8, nbytes)
     if any(t.device != x.device for t in (ids, gate_up.data, down.data)):
         raise SnowLLMError("Gemma 4 expert tensors must share a device")
-    rows = cache.chunk_rows(tokens) if cache else tokens
+    adaptive = planning_disk()
+    rows = tokens if adaptive or cache is None else cache.chunk_rows(tokens)
     size = workspace_capacity(("gemma4_expert_plan", topk, experts, hidden, intermediate), rows,
-                              lambda n: lib.snowllm_gemma4_expert_plan_ints(n, topk, experts, hidden, intermediate))
+                              lambda n: lib.snowllm_gemma4_expert_plan_ints(n, topk, experts, hidden, intermediate),
+                              reserve=rows < tokens)
     if size <= 0:
         raise SnowLLMError("unsupported Gemma 4 expert geometry")
-    plan = empty(size, dtype=torch.int32, device=x.device)
+    # Wide chunks use logical IDs. Only chunks that fit in the cache need remapped IDs.
+    slot_rows = 0
+    if adaptive or cache is not None:
+        slot_rows = min(rows, experts // topk if adaptive else cache.cache_rows)
+    slot_count = slot_rows * topk
+    plan = empty(slot_count + size, dtype=st.int32, device=x.device)
     activated = empty(rows, topk, intermediate, dtype=x.dtype, device=x.device)
     projected = empty(rows, topk, hidden, dtype=x.dtype, device=x.device)
     down_format = KQUANT_FORMATS[down.quant.name]
     if cache is None:
         if not x.is_meta:
-            check(lib.snowllm_gemma4_grouped_experts(
-                _p(x), _p(ids), _p(gate_up.data), _p(down.data), _p(activated), _p(projected),
-                _p(plan), tokens, down_format, _stream()), "gemma4_grouped_experts")
+            check(lib.snowllm_gemma4_cached_experts(
+                _p(x), _p(ids), _p(ids), _p(gate_up.data), None, _p(down.data), None,
+                _p(activated), _p(projected), _p(plan), tokens, down_format, _stream()),
+                "gemma4_cached_experts")
         return combine(projected, coefficients)
 
-    _chk(coefficients, "expert coefficients", torch.float32, tokens, topk)
+    _chk(coefficients, "expert coefficients", st.float32, tokens, topk)
     if coefficients.device != x.device:
         raise SnowLLMError("expert coefficients must share the input device")
-    # Reuse one set of scratch buffers for every routing chunk in prefill and graph replay.
-    slots = empty(rows, topk, dtype=ids.dtype, device=ids.device)
     out = empty(tokens, hidden, dtype=x.dtype, device=x.device)
     if not x.is_meta:
+        slots, plan = plan[:slot_count].view(slot_rows, topk), plan[slot_count:]
         with cache.store.execution():
             for start in range(0, tokens, rows):
                 part = slice(start, start + rows)
                 logical = ids[part]
-                active_slots = slots[:len(logical)]
                 if cache.full and len(logical) > cache.cache_rows:
                     cache.materialize(logical.numel(), logical)
                     gate, projection = cache.full_gate, cache.full_down
                     gate_ids = down_ids = logical
                 else:
+                    active_slots = slots[:len(logical)]
                     active_slots.copy_(logical)
                     cache.remap(active_slots)
                     gate, projection = gate_up, down

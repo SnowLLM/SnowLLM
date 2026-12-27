@@ -4,8 +4,6 @@ import io
 import sys
 from unittest.mock import patch
 
-import torch
-
 import _harness
 from snowllm import cli, memory_report
 from snowllm.checkpoint import loader
@@ -14,7 +12,6 @@ TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'planner', 'slow')
 
 
 def main():
-    torch.set_num_threads(4)
     root = _harness.checkpoint('Qwen3.6-35B-A3B-UD-Q4_K_XL')
     ck = _harness.Checks()
     original = loader.load

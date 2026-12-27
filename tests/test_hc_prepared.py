@@ -3,18 +3,19 @@ import os
 import unittest
 from unittest.mock import patch
 
-import torch
+import numpy as np
 
-from snowllm import _capi, ops
+import _tensor_reference as ref
+from snowllm import _capi, ops, tensor as st
 
 TEST_TAGS = ('gpu', 'unit', 'numerical')
 
 
-def quantized(fmt, n, k):
+def quantized(rng, fmt, n, k):
     block, size = {8: (32, 34), 23: (256, 136), 50: (32, 22)}[fmt]
-    raw = torch.randint(0, 256, (n * k // block, size), device='cuda', dtype=torch.uint8)
-    raw[:, :2] = torch.tensor([0, 28], device='cuda', dtype=torch.uint8)
-    return raw.flatten()
+    raw = rng.integers(256, size=(n*k//block, size), dtype=np.uint8)
+    raw[:, :2] = (0, 28)
+    return st.from_numpy(raw.ravel()).cuda()
 
 
 class HcMoeInputTests(unittest.TestCase):
@@ -22,10 +23,10 @@ class HcMoeInputTests(unittest.TestCase):
         from snowllm.models.moe import StandardMoE
         from snowllm.ops import inference
 
-        storage = torch.empty((32, 64), device='cuda', dtype=torch.bfloat16)
+        storage = st.empty((32, 64), device='cuda', dtype=st.bfloat16)
         activation = ops.HcActivation(storage, 17)
         moe = StandardMoE(storage, storage, storage, None, None)
-        out = torch.empty_like(storage[:13])
+        out = st.empty_like(storage[:13])
         with patch.object(inference, 'lib') as native:
             native.snowllm_hc_moe_activation_plan.return_value = 29
             native.snowllm_inference_hc_moe.return_value = 0
@@ -47,30 +48,31 @@ class HcPreparedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
-        torch.manual_seed(73)
+        rng = np.random.default_rng(73)
+        cls.normal = staticmethod(ref.normal_factory(73))
         cls.weights = []
         for down_fmt, up_fmt in ((8, 8), (23, 50)):
-            raw = quantized(down_fmt, 384, 10240)
+            raw = quantized(rng, down_fmt, 384, 10240)
             raw[324 * raw.numel() // 384:] = 0
             dq, dm = ops.gemm_kquant_shuffle_b(down_fmt, raw, 384, 10240)
             dq, dm, df = ops.flash_prepare_weight(0, dq, dm, down_fmt, 384, 10240)
-            uq, um = ops.qwen4exp_hc_up_prepare(quantized(up_fmt, 10240, 320), 4, 2560, 320, up_fmt)
+            uq, um = ops.qwen4exp_hc_up_prepare(quantized(rng, up_fmt, 10240, 320), 4, 2560, 320, up_fmt)
             uq, um, uf = ops.flash_prepare_weight(2, uq, um, up_fmt, 10240, 320)
-            cls.weights.append(ops.HcMixWeights(torch.ones(10240, device='cuda', dtype=torch.bfloat16),
+            cls.weights.append(ops.HcMixWeights(st.ones(10240, device='cuda', dtype=st.bfloat16),
                                                dq, dm, uq, um, df, 384, 320, 1e-6, uf))
-        weight = torch.randn(13312, 2560, device='cuda', dtype=torch.bfloat16) * .01
+        weight = cls.normal(13312, 2560, device='cuda', dtype=st.bfloat16) * .01
         cls.qkv = ops.qkv_proj_shuffle_w(weight)
 
     def check_chain(self, rows, hc, pipeline, phase=ops.Path.PREFILL):
         with patch.dict(os.environ, SNOWLLM_HC_PREFILL=str(int(pipeline))):
-            entry = torch.randn(rows, 4, 2560, device='cuda', dtype=torch.bfloat16) * .1
-            block = torch.randn(rows, 2560, device='cuda', dtype=torch.bfloat16) * .1
-            inject = torch.randn(rows, 384, device='cuda', dtype=torch.bfloat16)[:, 320:324]
+            entry = self.normal(rows, 4, 2560, device='cuda', dtype=st.bfloat16) * .1
+            block = self.normal(rows, 2560, device='cuda', dtype=st.bfloat16) * .1
+            inject = self.normal(rows, 384, device='cuda', dtype=st.bfloat16)[:, 320:324]
             residual = entry.clone()
-            lo = torch.empty(rows, 384, device='cuda', dtype=torch.bfloat16)
-            dense = torch.empty_like(block)
+            lo = st.empty(rows, 384, device='cuda', dtype=st.bfloat16)
+            dense = st.empty_like(block)
             scratch = ops.empty_bytes(ops.hc_combine_mix_workspace_bytes(rows, hc, 4, 2560))
-            projection = torch.empty(rows, 13312, device='cuda', dtype=torch.bfloat16)
+            projection = st.empty(rows, 13312, device='cuda', dtype=st.bfloat16)
             proj_ws = ops.empty_bytes(ops.qkv_proj_scratch_bytes(rows))
             ops.hc_combine_mix(residual, block, inject, hc, lo, dense, scratch)
             ops.inference_qkv(dense, self.qkv, None, None, None, proj_ws, projection, phase)
@@ -78,8 +80,8 @@ class HcPreparedTests(unittest.TestCase):
 
             activation = ops.HcActivation.allocate(ops.Arena(), rows, block.shape[1], phase)
             size = activation.storage.nbytes
-            storage = torch.full((size + 512,), 173, device='cuda', dtype=torch.uint8)
-            activation = activation._replace(storage=storage[256:-256].view(torch.bfloat16).view_as(activation.storage))
+            storage = st.full((size + 512,), 173, device='cuda', dtype=st.uint8)
+            activation = activation._replace(storage=storage[256:-256].view(st.bfloat16).view_as(activation.storage))
 
             def run():
                 residual.copy_(entry)
@@ -87,15 +89,16 @@ class HcPreparedTests(unittest.TestCase):
                 ops.hc_mixed_qkv(activation, self.qkv, None, None, None, proj_ws, projection)
 
             run()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            graph = st.cuda.CUDAGraph()
+            with st.cuda.graph(graph):
                 run()
             for _ in range(2):
                 graph.replay()
-                torch.testing.assert_close(residual, expected_residual, rtol=0, atol=0)
-                torch.testing.assert_close(lo, expected_lo, rtol=0, atol=0)
-                torch.testing.assert_close(projection, expected_projection, rtol=0, atol=0)
-                self.assertTrue(bool((storage[:256] == 173).all() & (storage[-256:] == 173).all()))
+                self.assertTrue(ref.equal(residual, expected_residual))
+                self.assertTrue(ref.equal(lo, expected_lo))
+                self.assertTrue(ref.equal(projection, expected_projection))
+                for guard in (storage[:256], storage[-256:]):
+                    self.assertTrue(np.all(ref.array(guard) == 173))
 
     def test_consumers_tails_aliasing_and_graph(self):
         for hc in self.weights:
@@ -115,12 +118,12 @@ class HcPreparedTests(unittest.TestCase):
         hc = self.weights[0]
 
         def bf16(*shape):
-            return torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * .05
+            return self.normal(*shape, device="cuda", dtype=st.bfloat16) * .05
 
         w = ops.LinearAttnWeights(
             ops.linear_in_proj_shuffle_w(bf16(g.lin_in_proj_n_pad, g.hidden)),
-            bf16(g.lin_conv_dim, g.lin_conv_k), torch.zeros(g.lin_num_v_heads, device="cuda"),
-            torch.zeros(g.lin_num_v_heads, device="cuda"), bf16(g.lin_head_v),
+            bf16(g.lin_conv_dim, g.lin_conv_k), st.zeros(g.lin_num_v_heads, device="cuda"),
+            st.zeros(g.lin_num_v_heads, device="cuda"), bf16(g.lin_head_v),
             ops.linear_out_proj_shuffle_w(bf16(g.hidden, g.lin_value_dim)))
         for rows, phase in ((129, ops.Path.PREFILL), (1, ops.Path.DECODE)):
             with self.subTest(rows=rows, phase=phase):
@@ -128,22 +131,25 @@ class HcPreparedTests(unittest.TestCase):
                 entry = bf16(rows, 4, g.hidden)
                 block = bf16(rows, g.hidden)
                 inject = bf16(rows, 4)
-                cu = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
-                slot = torch.zeros(1, device="cuda", dtype=torch.int32)
+                cu = st.tensor([0, rows], device="cuda", dtype=st.int32)
+                slot = st.zeros(1, device="cuda", dtype=st.int32)
                 combine_ws = ops.empty_bytes(ops.hc_combine_mix_workspace_bytes(rows, hc, 4, g.hidden))
 
                 def run(fused):
                     residual, out = entry.clone(), block.clone()
                     lo, post_lo = bf16(rows, hc.down_n), bf16(rows, hc.down_n)
-                    buf = activation.storage if fused else torch.empty_like(out)
+                    buf = activation.storage if fused else st.empty_like(out)
                     ops.hc_combine_mix(residual, out, inject, hc, lo, activation if fused else buf, combine_ws)
-                    conv = torch.zeros(1, g.lin_conv_state, g.lin_conv_dim, device="cuda", dtype=torch.bfloat16)
-                    state = torch.zeros(1, g.lin_num_v_heads, g.lin_head_k, g.lin_head_v, device="cuda")
+                    conv = st.zeros(1, g.lin_conv_state, g.lin_conv_dim, device="cuda", dtype=st.bfloat16)
+                    state = st.zeros(1, g.lin_num_v_heads, g.lin_head_k, g.lin_head_v, device="cuda")
                     mixed = buf[:rows]
                     if fused:
                         size = ops.hc_linear_step_workspace_bytes(rows, hc, hc, 4, g.hidden, activation, phase)
+                        storage = st.full((size + 512,), 173, device='cuda', dtype=st.uint8)
                         ops.hc_linear_step(residual, hc, lo, activation, hc, post_lo, mixed, None, w,
-                                           cu, slot, slot, conv, state, ops.empty_bytes(size), out, 1, phase)
+                                           cu, slot, slot, conv, state, storage[256:-256], out, 1, phase)
+                        for guard in (storage[:256], storage[-256:]):
+                            self.assertTrue(np.all(ref.array(guard) == 173))
                     else:
                         scratch = ops.empty_bytes(ops.fused_linear_attn_workspace_bytes(rows, phase))
                         ops.fused_linear_attn(mixed, w, cu, slot, slot, conv, state, scratch, out, 1, phase)
@@ -152,7 +158,7 @@ class HcPreparedTests(unittest.TestCase):
 
                 expected, actual = run(False), run(True)
                 for got, want in zip(actual, expected):
-                    torch.testing.assert_close(got, want, rtol=0, atol=0)
+                    ref.assert_close(got, want, rtol=0, atol=0)
 
     def test_staged_prefill_tiles_and_tails(self):
         for rows in (2047, 2049, 4095, 4096, 4097, 8191):
@@ -161,7 +167,7 @@ class HcPreparedTests(unittest.TestCase):
 
     def test_group_selection_boundary(self):
         cus = int(os.environ.get('SNOWLLM_NUM_CUS') or
-                  torch.cuda.get_device_properties(0).multi_processor_count * 2)
+                  st.cuda.get_device_properties(0).multi_processor_count * 2)
         boundary = (cus - 1) * 128
         for rows in (boundary - 1, boundary, boundary + 1):
             if 2048 <= rows <= 8192:

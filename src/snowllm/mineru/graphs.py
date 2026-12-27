@@ -2,9 +2,8 @@
 from collections import OrderedDict
 import gc
 
-import torch
-
-from .. import device_alloc, ops
+from .. import device_alloc, ops, snow, tensor as st
+from ..tensor.core import _span
 from .._platform import device_memory_snapshot, release_device_cache
 from ..engine.graphs import CapturedGraph, GraphInputs, GraphBudget, capture_graph
 
@@ -14,11 +13,7 @@ def signature(value):
 
 
 def allocation_bytes(value):
-    span = (
-        1 + sum((n - 1) * stride for n, stride in zip(value.shape, value.stride()))
-        if value.numel()
-        else 0
-    )
+    span = _span(value.shape, value.stride())
     return (span * value.element_size() + 511) // 512 * 512
 
 
@@ -71,14 +66,12 @@ class GraphCache:
         except MemoryError:
             return self.fallback(key, values, out)
         static = tuple(
-            torch.empty_strided(
-                value.shape, value.stride(), dtype=value.dtype, device=value.device
-            )
-            for value in values
+            snow.empty(_span(value.shape, value.stride()), dtype=value.dtype, device=value.device)
+            .as_strided(value.shape, value.stride()) for value in values
         )
-        for index in range(len(static)):
-            static[index].copy_(values[index])
-        static_out = torch.empty_like(out)
+        for target, value in zip(static, values):
+            target.copy_(value)
+        static_out = snow.empty_like(out)
         if eager:
             from ..ops.arena import CapacityArena
             arena = CapacityArena()
@@ -92,19 +85,19 @@ class GraphCache:
             return self.fallback(key, values, out)
         planned = size + arena.planner.high + getattr(arena, 'scratch_bytes', 0)
         self.planned_peak = max(self.planned_peak, planned)
-        total = torch.cuda.get_device_properties(0).total_memory
+        total = st.cuda.get_device_properties(0).total_memory
         if not self.budget.room(self.limit() / total, len(self.cases)):
             del arena, static, static_out
             return self.fallback(key, values, out)
-        graph = torch.cuda.CUDAGraph()
+        graph = st.cuda.CUDAGraph()
         if function not in self.pools:
-            self.pools[function] = device_alloc.graph_pool() or torch.cuda.graph_pool_handle()
+            self.pools[function] = device_alloc.graph_pool() or st.cuda.graph_pool_handle()
         pool = self.pools[function]
         try:
             with capture_graph(graph, pool=getattr(pool, "id", pool), preserve_cache=True):
                 function(*static, static_out, arena=arena, admit=False)
             fits = device_memory_snapshot().in_use <= self.limit()
-        except (torch.OutOfMemoryError, device_alloc.SegmentError) as exc:
+        except (st.OutOfMemoryError, device_alloc.SegmentError) as exc:
             device_alloc.check_optional_failure(exc)
             fits = False
         if not fits:

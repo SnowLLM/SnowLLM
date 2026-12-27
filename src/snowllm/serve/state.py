@@ -15,7 +15,7 @@ from ..errors import SnowLLMError
 from ..loading import match_model_name
 
 if TYPE_CHECKING:
-    from torch import nn
+    from snowllm.tensor import nn
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
     from ..engine import Engine
@@ -88,20 +88,52 @@ class ServerState:
         object.__setattr__(self, "aliases", MappingProxyType(dict(self.aliases)))
 
 
-_STATE: ServerState | None = None
+def dispose_model(api, state):
+    import gc
+    from snowllm import tensor as st
+    from .. import device_alloc
+
+    engine = api.engine
+    mappings = getattr(api, '_host_mappings', None)
+    st.cuda.current_stream().synchronize()
+    if getattr(api, 'mineru', None) is not None:
+        api.mineru.close()
+    if hasattr(engine.runner, '_discard_pools'):
+        engine.runner._discard_pools()
+    for name in list(vars(engine)):
+        setattr(engine, name, None)
+    # A suspended stream can still finish its queue cleanup after the model is gone.
+    api.engine = None
+    for name in ('_task', '_host_mappings', 'mineru'):
+        if hasattr(api, name):
+            setattr(api, name, None)
+    if state is not None:
+        for name in ('model', 'processor', 'tokenizer'):
+            object.__setattr__(state, name, None)
+    gc.collect()
+    if mappings:
+        from ..ops._common import release_unused_host_mappings
+        release_unused_host_mappings(mappings)
+    device_alloc.trim()
+
+
 _REQUEST_STATE = ContextVar('snowllm_serving_state', default=None)
 
 
 def serving() -> ServerState:
     if (state := _REQUEST_STATE.get()) is not None:
         return state
-    if _STATE is None:
-        raise RuntimeError("the server has no model loaded yet; build() has not finished")
-    return _STATE
+    from .api import app
+    registry = getattr(app.state, 'registry', None)
+    if registry is not None and (record := registry.records.get(registry.default)) is not None:
+        if record.status == 'ready' and not registry.closing and not registry.schedulers[record.target].failed:
+            return record.state
+    raise RuntimeError("no default model is ready")
 
 
 def install(state: ServerState) -> None:
-    global _STATE
-    if _STATE is not None:
-        raise RuntimeError("a ServerState is already installed; one process serves one model")
-    _STATE = state
+    from .api import app
+    from .registry import ModelRegistry
+    if getattr(app.state, 'registry', None) is not None:
+        raise RuntimeError("a model registry is already installed")
+    app.state.registry = ModelRegistry(prepared=state)

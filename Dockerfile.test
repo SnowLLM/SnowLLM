@@ -1,14 +1,23 @@
-ARG BASE=rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
-FROM ${BASE}
+FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS rocm
 
-RUN python -c "import torch; print('torch', torch.__version__, 'hip', torch.version.hip)"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libatomic1 libdrm-amdgpu1 libelf1t64 libgomp1 libnuma1 \
+    && ln -s libnuma.so.1 /usr/lib/x86_64-linux-gnu/libnuma.so \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1
+
+RUN python -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch/ \
+        'rocm-sdk-core==7.14.0'
 
 COPY pyproject.toml /tmp/pyproject.toml
 RUN python - <<'PY'
 import subprocess, sys, tomllib
 p = tomllib.load(open("/tmp/pyproject.toml", "rb"))["project"]
 deps = p["dependencies"] + p["optional-dependencies"]["test"]
-deps = [d for d in deps if not d.startswith(("snowllm-kernels", "torch"))]
+deps = [d for d in deps if not d.startswith("snowllm-kernels")]
 print("installing:", " ".join(deps))
 subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", *deps])
 PY

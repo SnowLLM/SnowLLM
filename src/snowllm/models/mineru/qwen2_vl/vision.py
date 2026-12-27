@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-import torch
+from __future__ import annotations
 
-from .... import ops
+from typing import TYPE_CHECKING
+
+from .... import ops, snow
+from .... import tensor as st
+from ....checkpoint.reader import cast_weight
 from ...vision import VisionGeometry, VisionModel, prepare_vision_inputs
 from ...vision_layers import RESIDENT_VISION, VisionBlock, check_vision_room
 
+if TYPE_CHECKING:
+    from ....checkpoint.loader import WeightSource
+    from ...vision_layers import TowerLinear, TowerWeights
+
 
 class Qwen2Vision(VisionModel):
-    def __init__(self, source, config, weights=RESIDENT_VISION):
+    def __init__(self, source: WeightSource, config: dict, weights: TowerWeights = RESIDENT_VISION) -> None:
         self.streamed = weights is not RESIDENT_VISION
         hidden = config["embed_dim"]
         self.geo = VisionGeometry(
@@ -24,17 +32,17 @@ class Qwen2Vision(VisionModel):
         )
         self._cache = {}
 
-        def read(name):
-            return source.read_dequant("visual." + name).to(torch.bfloat16)
+        def read(name: str) -> st.Tensor:
+            return cast_weight(source.read_dequant("visual." + name), st.bfloat16)
 
-        def linear(name):
+        def linear(name: str) -> TowerLinear:
             return weights.linear(lambda: read(name + ".weight"), read(name + ".bias"))
 
-        def norm(name):
+        def norm(name: str) -> tuple[st.Tensor, st.Tensor]:
             return read(name + ".weight"), read(name + ".bias")
 
         self.patch = weights.linear(lambda: read("patch_embed.proj.weight").reshape(hidden, -1),
-                                    torch.zeros(hidden, dtype=torch.bfloat16, device="cuda"))
+                                    snow.zeros(hidden, dtype=st.bfloat16, device="cuda"))
         self.blocks = []
         for i in range(config["depth"]):
             prefix = f"blocks.{i}."
@@ -52,8 +60,7 @@ class Qwen2Vision(VisionModel):
         self.norm = norm("merger.ln_q")
         self.first, self.second = linear("merger.mlp.0"), linear("merger.mlp.2")
 
-    @torch.no_grad()
-    def forward(self, pixel_values, grid_thw):
+    def forward(self, pixel_values: st.Tensor, grid_thw: st.Tensor) -> st.Tensor:
         g = self.geo
         cache = getattr(self, "_native_graph_cache", None)
         admit = cache.admit if cache else (check_vision_room if self.streamed else None)
@@ -63,19 +70,21 @@ class Qwen2Vision(VisionModel):
         rows = pixels.shape[0]
         if admit is not None:
             admit((rows // g.merge_unit * g.out_hidden * 2 + 511) // 512 * 512)
-        out = torch.empty(
-            rows // g.merge_unit, g.out_hidden, dtype=torch.bfloat16, device="cuda"
+        out = snow.empty(
+            rows // g.merge_unit, g.out_hidden, dtype=st.bfloat16, device="cuda"
         )
         values = (pixels, cos, sin, cu)
         if cache is not None and not self.streamed:
             return cache.native(self.execute_prepared, values, out)
         return self.execute_prepared(*values, out)
 
-    def execute_prepared(self, pixels, cos, sin, cu, out, *, arena=None, admit=True):
+    def execute_prepared(self, pixels: st.Tensor, cos: st.Tensor, sin: st.Tensor, cu: st.Tensor,
+                         out: st.Tensor, *, arena: ops.Arena | None = None, admit: bool = True) -> st.Tensor:
         g = self.geo
         rows = pixels.shape[0]
 
-        def execute(pixels=pixels, cos=cos, sin=sin, out=out):
+        def execute(pixels: st.Tensor = pixels, cos: st.Tensor = cos,
+                    sin: st.Tensor = sin, out: st.Tensor = out) -> st.Tensor:
             rows = pixels.shape[0]
             patch = self._buf("patch", rows, self.patch.k)
             patch.zero_()
@@ -101,10 +110,10 @@ class Qwen2Vision(VisionModel):
             self.second.forward(intermediate, out, None)
             return out
 
-        def probe():
+        def probe() -> st.Tensor:
             capacity = (rows + 511) // 512 * 512
-            def metadata(x, shape):
-                return torch.empty(shape, dtype=x.dtype, device=x.device)
+            def metadata(x: st.Tensor, shape: tuple[int, ...]) -> st.Tensor:
+                return snow.empty(shape, dtype=x.dtype, device=x.device)
             return execute(
                 metadata(pixels, (capacity, pixels.shape[1])),
                 metadata(cos, (capacity, cos.shape[1])),

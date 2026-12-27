@@ -138,6 +138,11 @@ a trace, pass `reserve=True` at the reservation site. Keep dispatch predicates a
 launch validation tied to the current shape. A change in allocation order or
 tensor type needs a separate plan key.
 
+Pass the query from `ops._workspace` directly to `workspace_capacity` so ABI 100
+can compute a range of widths in one native call. Wrapping it in a lambda
+retains the per-width fallback. `test_capi_compatibility.py` checks incremental
+peaks, cache isolation, invalid queries and default and explicit prefill tiles.
+
 `test_mixed_gguf.py` checks packed IQ3_S/Q5_0/Q5_1 GEMMs, partial superblocks,
 independent HC formats and FP32 injection against dequantized references.
 `test_full_qkv_decode_lds.py` checks Full QKV IQ3_S/IQ4_XS mixed formats, the optional
@@ -195,8 +200,10 @@ Q/K/V against FP32 attention, including the final three causal queries of a long
 Multi-model coverage: `test_multimodel.py` and `test_multimodel_management.py` are CPU-only
 scheduler, streaming-binding and lifecycle tests, including independent GPU/NPU queues,
 target routing, cancellation, unavailable backends and device failure isolation using fake backends.
-`test_shared_workspace.py` checks per-target sharing, final batch capture, growth/recapture,
+`test_shared_workspace.py` checks per-target sharing, delayed graph capture, growth,
 failed allocations, partial batch failures and memory accounting without hardware.
+`test_unified_startup.py` uses the HIP shim to check each model's private GPU block,
+workspace reuse across runners and the release of oversized loading scratch.
 `node --test tests/test_webui.mjs`
 checks the frontend helpers. The optional CPU-only `test_multimodel_browser.py` uses
 Playwright/Chromium with GPU acceleration disabled to check background sessions,
@@ -211,10 +218,10 @@ compares independent and interleaved generation, and checks targeted unloading. 
 `SNOWLLM_MULTI_IMAGE_B=1` additionally compares isolated and interleaved image requests
 using a MiniCPM-V 4.7 checkpoint as model B.
 
-`test_single_model_path.py` is a CPU-only check of the original standalone executor
-and recovery after a failed step. `test_single_model_e2e.py` checks standalone Chat,
-Responses and Messages with ordinary and streaming responses, plus legacy model-name
-fallback. Run the latter through withgpu; `SNOWLLM_SINGLE_MODEL` selects its checkpoint.
+`test_single_model_path.py` checks scheduler ownership, shared workspace reuse and
+recovery after a failed step on CPU. `test_single_model_e2e.py` checks the registry lifecycle,
+ordinary and streaming Chat, Responses and Messages, unknown model rejection and absence
+of worker management endpoints. Run it through withgpu. `SNOWLLM_SINGLE_MODEL` selects its checkpoint.
 `SNOWLLM_SINGLE_REPORT` saves deterministic protocol outputs for baseline comparison.
 `test_capacity.py` and `test_startup_planning.py` cover a shared 12 GB/GiB ceiling
 with 8 GB/GiB already occupied, including loading peaks and reusable host pool blocks.
@@ -234,28 +241,29 @@ load/unload cycles. Run it through withgpu with the same checkpoint overrides.
 
 Set `SNOWLLM_MULTI_PROFILE_DIR` and `SNOWLLM_TRACE=1` for a per-model CPU/GPU trace of the interleaved inference test. `SNOWLLM_MULTI_EAGER_A=1` / `SNOWLLM_MULTI_EAGER_B=1` select mixed eager/graph execution when `SNOWLLM_MULTI_EAGER=0`.
 
-MinerU CPU checks: `python -m unittest discover -s tests -p test_mineru.py`.
-`python tests/test_miopen_loader.py` checks that convolution symbols come from
-PyTorch's dependencies and cannot fall back to a system MIOpen installation.
-The GPU checks require the `mineru` extra, the complete recipe download and a
-kernel library with MinerU support; launch each through `~/withgpu/withgpu`:
+Run `python -m unittest discover -s tests -p test_mineru.py` for the CPU checks.
+Install the `mineru` extra and pull `b/mineru` to run the GPU checks.
+Set `SNOWLLM_MINERU_DIR` to the downloaded `MinerU-4.1-ONNX` directory.
 
 ```sh
-python tests/test_mineru_reference.py
-python tests/test_mineru_tables.py
-python tests/test_mineru_memory.py
-python tests/test_mineru_native_models.py
-python tests/test_mineru_projections.py
-python tests/test_mineru_transpose.py
-python tests/test_mineru_relation.py
-python tests/test_mineru_norm.py
-python tests/test_mineru_graphs.py
-python tests/test_mineru_capacity.py
-python tests/test_mineru_vision_graphs.py
-python tests/test_mineru_vision_attention.py
-python tests/test_mineru_formula.py
-python tests/test_mineru_e2e.py
+~/withgpu/withgpu python tests/test_mineru_onnx.py
+~/withgpu/withgpu python tests/test_mineru_memory.py
+~/withgpu/withgpu python tests/test_mineru_transpose.py
+~/withgpu/withgpu python tests/test_mineru_relation.py
+~/withgpu/withgpu python tests/test_mineru_norm.py
+~/withgpu/withgpu python tests/test_mineru_graphs.py
+~/withgpu/withgpu python tests/test_mineru_capacity.py
+~/withgpu/withgpu python tests/test_mineru_vision_graphs.py
+~/withgpu/withgpu python tests/test_mineru_e2e.py
 ```
+
+`test_mineru_onnx.py` compares the eight GPU sessions against CPU ONNX Runtime,
+including the OCR class IDs and scores. It checks that the native ONNX kernels
+receive the selected non-default HIP stream and that device allocations match
+the admitted weights and workspaces. The three optional reference tests
+`test_mineru_reference.py`, `test_mineru_projections.py` and
+`test_mineru_vision_attention.py` use a separate PyTorch environment for
+the reference calculation. Run them through the same GPU launcher.
 
 `test_mineru_e2e.py` checks model-only serving without importing MinerU, the native
 parser through all three model tiers, formula/seal/table inference, the adapter CLI,
@@ -263,26 +271,15 @@ and the native WebUI managed API subprocess with the upstream Tasks client.
 `SNOWLLM_MINERU_COEXIST=1` also checks colocated LFM inference.
 `SNOWLLM_MINERU_DIR` selects the bundle directory.
 `SNOWLLM_MINERU_GPU_LIMIT_GIB` selects the worker ceiling (default 12 GiB).
-`SNOWLLM_MINERU_OCCUPIED_GIB` allocates an existing occupancy before loading and
-checks rejection of an allocation larger than the remaining budget. For example,
-10 GiB / 5 GiB checks a 5 GiB remaining allowance. These are test inputs, not model
-capacity requirements; the model's loading and inference peaks must also fit.
-
 The projection test covers BF16 bias/activation/residual fusion, native FP16
 projections, aliased residuals and the shared workspace query. Graph tests cover
 shared Arena plans, admission of a whole forward, changed inputs,
-independent vision outputs, pool eviction/recapture and formula KV growth.
+independent vision outputs, pool eviction and recapture.
 The vision attention test checks head dimensions 72/80 against FP32 attention,
 8/16-key boundaries, packed output dispatch, unaligned output views, ragged and
 empty image segments, varied input scales, and graph input refresh.
 
 `test_mineru_memory.py` checks remaining shared GPU allowance and rejects oversized
-Arena plans before allocation, including eager mode. `test_mineru_native_models.py`
-compares own OCR, seal and layout definitions against official checkpoint models.
-`test_mineru_graphs.py` verifies input refresh, output independence and cache eviction
-through the shared graph runner. `test_mineru_formula.py` checks 130 decode steps,
-KV capacity growth and repeated requests against the official formula decoder.
-`test_mineru_capacity.py` checks capacity reuse across OCR and vision shapes,
-non-monotone workspace growth, graph promotion, output independence and budget
-rejection before allocation. Dynamic OCR, seal and vision outputs must match the
-original exact-shape execution bit for bit.
+Arena plans before allocation, including eager mode.
+`test_mineru_capacity.py` checks capacity reuse across vision shapes, workspace
+growth, graph promotion, output independence and admission before allocation.

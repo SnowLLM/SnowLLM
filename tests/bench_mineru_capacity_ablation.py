@@ -58,18 +58,17 @@ async def frontend(app):
 
 
 async def worker(args):
-    import torch
+    from snowllm import tensor as st
     from snowllm.ops.arena import Arena, CapacityArena
     import snowllm.ops.arena as arena_module
     from snowllm.serve.api import app
     from snowllm.serve.registry import ModelRegistry
 
-    torch.set_num_threads(2)
     registry = ModelRegistry()
     app.state.registry = registry
     os.environ["SNOWLLM_MODELS"] = str(args.model.parent)
     fixtures = args.fixtures
-    report = dict(mode=args.mode, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+    report = dict(mode=args.mode, gpu=st.cuda.get_device_properties(0).name,
                   library_sha256=hashlib.sha256(Path(os.environ["SNOWLLM_LIB"]).read_bytes()).hexdigest(),
                   fixture_sha256=hashlib.sha256((fixtures / "long.pdf").read_bytes()).hexdigest(),
                   requests=[])
@@ -116,14 +115,13 @@ async def worker(args):
                 for _ in range(2):
                     await request(fixtures / "warmup.pdf")
                 for index in range(args.requests):
-                    torch.cuda.synchronize()
-                    torch.cuda.reset_peak_memory_stats()
+                    st.cuda.synchronize()
                     active = dict(index=index, trace_seconds=0.0, pack_seconds=0.0,
                                   trace_calls=0, pack_calls=0)
                     before = runtime.graphs.status()
                     start = time.perf_counter()
                     value = await request(fixtures / "long.pdf")
-                    torch.cuda.synchronize()
+                    st.cuda.synchronize()
                     active["seconds"] = time.perf_counter() - start
                     active["markdown_sha256"] = hashlib.sha256(value["markdown"].encode()).hexdigest()
                     active["pages"] = len(value["document"]["pages"])
@@ -132,7 +130,7 @@ async def worker(args):
                     active["graph_delta"] = {k: after[k] - before[k] for k in
                                              ("captures", "replays", "fallbacks", "capacity_rebuilds",
                                               "capacity_probes", "capacity_reuses")}
-                    active["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+                    active["snow_allocated_bytes"] = st.cuda.memory_allocated()
                     report["requests"].append(active)
                     print(json.dumps(active), flush=True)
                     active = None

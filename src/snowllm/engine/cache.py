@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+import array
 import math
 from dataclasses import dataclass
 
-import torch
+from snowllm import tensor as st
 
 from .. import ops
 from .block_manager import BlockAllocator
 
 
 def tensor(slabs, shape, dtype, *, zero=False):
-    n = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+    n = math.prod(shape) * dtype.itemsize
     if slabs is not None:
         return slabs.take(n, dtype=dtype).span().view(shape)
     return (ops.zero_bytes(n) if zero else ops.empty_bytes(n)).view(dtype).view(shape)
@@ -21,13 +22,13 @@ def paged_buffers(slabs, blocks, block_size, *, int8=False, planes=None, qsa_for
     sizes = ops.kv_pool_bytes(blocks, int8, block_size, qsa_format=qsa_format)
     if planes is not None:
         sizes = sizes[:planes]
-    dtype = torch.int8 if int8 else torch.uint8
+    dtype = st.int8 if int8 else st.uint8
     return tuple(slabs.take(n, dtype=dtype).span() for n in sizes)
 
 
 @dataclass
 class StateRows:
-    tensor: torch.Tensor
+    tensor: st.Tensor
     axis: int = 0
     width: int = 1
 
@@ -52,7 +53,7 @@ class StateRows:
 
 @dataclass
 class PageWindow:
-    tensor: torch.Tensor
+    tensor: st.Tensor
     window: int
     block_size: int
 
@@ -66,13 +67,15 @@ class PageWindow:
 
 
 class CheckpointLayout:
-    def __init__(self, parts=()):
+    def __init__(self, parts=(), *, slabs=None):
         self.parts = tuple(parts)
+        windows = dict.fromkeys((p.block_size, p.window) for p in self.parts if isinstance(p, PageWindow))
+        self.page_indices = {key: tensor(slabs, (key[1],), st.int64) for key in windows}
 
     def packing(self):
         at, alignment, segments = 0, 1, []
         for p in self.parts:
-            size = torch.empty((), dtype=p.dtype).element_size()
+            size = p.dtype.itemsize
             alignment = max(alignment, size)
             at = -(-at//size)*size
             n = math.prod(p.shape)*size
@@ -81,12 +84,12 @@ class CheckpointLayout:
         return segments, -(-at//alignment)*alignment
 
     def bytes_each(self):
-        return sum(math.prod(p.shape)*torch.empty((), dtype=p.dtype).element_size()
+        return sum(math.prod(p.shape)*p.dtype.itemsize
                    for p in self.parts)
 
     def allocate(self, rows, slabs, *, packed=False):
         if packed:
-            return tensor(slabs, (rows, self.packing()[1]), torch.uint8)
+            return tensor(slabs, (rows, self.packing()[1]), st.uint8)
         return tuple(tensor(slabs, (rows, *p.shape), p.dtype) for p in self.parts)
 
     def views(self, buffer, index=None):
@@ -104,15 +107,13 @@ class CheckpointLayout:
                     p.window <= position//p.block_size <= len(blocks)) for p in self.parts)
 
     def _indices(self, blocks, position):
-        result = {}
-        for p in self.parts:
-            if isinstance(p, PageWindow):
-                key = p.block_size, p.window
-                if key not in result:
-                    end = position//p.block_size
-                    result[key] = torch.tensor(blocks[end-p.window:end], dtype=torch.int64,
-                                               device=p.tensor.device)
-        return result
+        for (block_size, window), indices in self.page_indices.items():
+            end = position // block_size
+            if end < window or end > len(blocks):
+                raise ValueError("checkpoint page window exceeds the request's block table")
+            if ops.drying() is None:
+                ops.copy_from_host(indices, array.array("q", blocks[end-window:end]))
+        return self.page_indices
 
     def save(self, slot, buffer, *, blocks=(), position=0):
         if not self.can_save(blocks, position):

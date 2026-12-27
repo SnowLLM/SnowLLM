@@ -142,6 +142,8 @@ def _find_lib() -> str:
 
 
 def _preload_hip_runtime() -> None:
+    if hip_runtimes():
+        return
     for pkg, pattern in HIP_RUNTIME_GLOBS:
         try:
             spec = importlib.util.find_spec(pkg)
@@ -173,36 +175,40 @@ except OSError as exc:
     raise SnowLLMError(f"cannot load kernel library {_lib_path}: {exc}") from exc
 _lib_path = lib._name
 
-ABI_VERSION = 95
+ABI_VERSION = 103
 
 
-def _check_abi() -> int:
+def _check_abi(expected: int) -> int:
     try:
         lib.snowllm_abi_version.restype = c_int
         got = lib.snowllm_abi_version()
     except AttributeError:
         got = 0
-    if got != ABI_VERSION:
+    supported = tuple(range(95, expected + 1)) if 95 <= expected <= 103 else (expected,)
+    if got not in supported:
         raise SnowLLMError(
-            f"ABI mismatch: this snowllm expects {ABI_VERSION}, "
+            f"ABI mismatch: this snowllm expects {' or '.join(map(str, supported))}, "
             f"{_lib_path} provides {got or 'no version at all'}. Rebuild the one that is stale."
         )
     return got
 
 
-ABI_VERSION = _check_abi()
+ABI_VERSION = _check_abi(ABI_VERSION)
 
 class Stream:
     pass
 
 
 P, S = c_void_p, Stream
+_RESIDUAL = [P, P, c_int64, c_int64] if ABI_VERSION >= 103 else [P]
 _SIGS = [
+    ("snowllm_tensor_op", c_int, [c_char_p, P, c_int, ctypes.c_double, c_int, S]),
+    ("snowllm_tensor_rows", c_int, [c_char_p, P, c_int, c_int, c_int, ctypes.c_double, S]),
+    ("snowllm_tensor_rand", c_int, [P, ctypes.c_uint64, ctypes.c_uint64, S]),
     ("snowllm_tensor_copy", c_int, [P]*5+[c_int]*3+[S]),
     ("snowllm_copy_from_host", c_int, [P,P,c_int64,S]),
     ("snowllm_sampling_uniform", c_int, [P]+[c_int64]*3+[c_int,S]),
     ("snowllm_dsv41_hc_init", c_int, [P,P,c_int64,c_int64,S]),
-    ("snowllm_dsv4_attention_scratch_bytes", c_int64, [c_int64,c_int]),
     ("snowllm_dsv4_attention", c_int, [P,P,P,c_int64,S]),
     ("snowllm_dsv41_fp4_row_bytes", c_int64, [c_int]),
     ("snowllm_dsv41_fp4_pack", c_int, [P,c_int64,P,P,c_int64,c_int64,c_int,P,P,P,S]),
@@ -214,7 +220,6 @@ _SIGS = [
     ("snowllm_dsv41_candidate_scores", c_int, [P]*7+[c_int64]*3+[c_int,S]),
     ("snowllm_dsv41_engram_unpack", c_int, [P,P,c_int64,S]),
     ("snowllm_dsv41_engram_gate", c_int, [P]*4+[c_int64,c_int,c_float,S]),
-    ("snowllm_paged_attention_scratch_bytes", c_int64, [c_int64,c_int64,c_int]),
     ("snowllm_paged_attention_varlen", c_int, [c_int,c_int64,c_int]),
     ("snowllm_paged_attention", c_int, [P,P,c_int64,S]),
     ("snowllm_dsv4_projection_plan", c_int, [c_int64]*4+[P]),
@@ -222,14 +227,10 @@ _SIGS = [
     ("snowllm_attn_output_gate", P, [P,c_int,c_int]),
     ("snowllm_attn_output_destination", P, [P,P,c_int64]),
     ("snowllm_attn_output_project", c_int, [P,P,c_int64,P,P,P,P,c_int,P,P,c_int64,c_int,c_int,S]),
-    ("snowllm_draft_mlp_activation_workspace_bytes", c_int64, [c_int64,c_int,c_int]),
     ("snowllm_draft_projection_shape", c_int, [c_int,P]),
     ("snowllm_draft_projection_plan", c_int, [c_int,P,c_int64,P]),
-    ("snowllm_draft_projections_workspace_bytes", c_int64, [c_int64]),
     ("snowllm_draft_projection", c_int, [c_int,P,P,P,P,c_int64,c_int64,S]),
     ("snowllm_draft_mlp_activation", c_int, [P,P,P,P,c_int,P,P,c_int64,c_int64,S]),
-    ("snowllm_glm_dense_projection_workspace_bytes", c_int64, [c_int]*4),
-    ("snowllm_glm_dense_projection", c_int, [P]*4+[c_int64]+[c_int]*5+[S]),
     ("snowllm_model_config", None, [POINTER(BuildGeometry)]),
     ("snowllm_select_draft", c_int, [POINTER(DraftShape)]),
     ("snowllm_active_draft", c_int, []),
@@ -245,43 +246,11 @@ _SIGS = [
     ("snowllm_error_string", c_char_p, [c_int]),
     ("snowllm_synchronize", c_int, [S]),
 
-    ("snowllm_qkv_proj_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_qkv_proj_index_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_qkv_proj_scratch_bytes", c_int64, [c_int64]),
-    ("snowllm_qkv_proj_shuffle_w_fp8", c_int, [P, P, S]),
-    ("snowllm_attn_out_scale_oproj_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_attn_out_scale_oproj_scratch_bytes", c_int64, [c_int64]),
-    ("snowllm_attn_out_scale_oproj_shuffle_w_fp8", c_int, [P, P, S]),
-    ("snowllm_linear_in_proj_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_linear_out_proj_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_linear_out_proj_shuffle_w_fp8", c_int, [P, P, S]),
-    ("snowllm_linear_in_proj_qz_shuffle_w_fp8", c_int, [P, P, S]),
-    ("snowllm_qkv_proj_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_qkv_proj_qk_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_qkv_proj_v_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_qkv_proj_q_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_qkv_proj_kv_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_attn_out_scale_oproj_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_linear_in_proj_qz_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_linear_in_proj_qkv_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_linear_in_proj_z_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_linear_out_proj_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_linear_in_proj_ba_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_fused_linear_attn_workspace_bytes", c_int64, [c_int64, c_int]),
     ("snowllm_linear_attn_checkpoint_rows", c_int64, [c_int64, c_int64, c_int64]),
-    ("snowllm_mtp_fc_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_mtp_fc_scratch_bytes", c_int64, [c_int64]),
     ("snowllm_mtp_pre_fc", c_int, [P, P, P, P, P, c_int64, c_float, c_int, S]),
     ("snowllm_mtp_fc", c_int, [P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_draft_proj_shuffle_w", c_int, [c_int, P, P, S]),
-    ("snowllm_draft_proj_scratch_bytes", c_int64, [c_int, c_int64, c_int]),
-    ("snowllm_draft_proj", c_int, [c_int, P, P, P, P, c_int64, c_int, S]),
     ("snowllm_draft_swiglu", c_int, [P, c_int64, P, c_int64, S]),
-    ("snowllm_draft_gate_up_swiglu", c_int, [P, P, P, P, c_int, P, c_int64, S]),
-    ("snowllm_draft_proj_shuffle_w_kquant", c_int, [c_int, c_int, P, P, P, S]),
-    ("snowllm_draft_proj_kquant", c_int, [c_int, c_int, P, P, P, P, P, c_int64, c_int, S]),
     ("snowllm_draft_dyn_conv", c_int, [P, P, P, P, c_int64, c_int64, c_int, S]),
-    ("snowllm_draft_select_scratch_bytes", c_int64, [c_int64]),
     ("snowllm_draft_select", c_int,
      [P, P, P, P, P, P, P, c_int64, c_int64, c_int64, S]),
     ("snowllm_draft_sample", c_int, [P]*12 + [c_int64]*4 + [S]),
@@ -296,77 +265,24 @@ _SIGS = [
     ("snowllm_draft_paged_attn", c_int,
      [P, P, P, P, P, P, P, c_int64, c_int64, c_int64, P, c_float, c_int64, c_int64, c_int64, c_int, S]),
     ("snowllm_draft_paged_attn_plan", c_int, [P, P, c_int64, c_int64, c_int64, c_int, S]),
-    ("snowllm_draft_paged_attn_workspace_size", c_int64, [c_int64, c_int64]),
     ("snowllm_draft_paged_attn_num_slots", c_int64, [c_int64]),
     ("snowllm_draft_paged_attn_plan_elems", c_int64, [c_int64, c_int64]),
     ("snowllm_gated_delta_rule_advance", c_int,
      [P, P, P, c_int64, P, P, P, P, P, c_int64, c_int64, S]),
-    ("snowllm_moe_shuffle_gate_up", c_int, [P, P, P, c_int64, S]),
-    ("snowllm_moe_shuffle_down", c_int, [P, P, c_int64, S]),
-    ("snowllm_moe_shuffle_gate_up_fused", c_int, [P, P, c_int64, S]),
-    ("snowllm_proj_scale_shuffle_fp8", c_int, [P, P, c_int64, c_int64, S]),
-    ("snowllm_moe_scale_shuffle_gate_up_fp8", c_int, [P, P, P, c_int64, S]),
-    ("snowllm_moe_scale_shuffle_down_fp8", c_int, [P, P, c_int64, S]),
-    ("snowllm_moe_shuffle_gate_up_fp8", c_int, [P, P, P, c_int64, S]),
-    ("snowllm_moe_shuffle_down_fp8", c_int, [P, P, c_int64, S]),
     ("snowllm_moe_shuffle_router_bytes", c_int64, []),
-    ("snowllm_moe_shuffle_router", c_int, [P, P, P, S]),
-    ("snowllm_moe_workspace_bytes", c_int64, [c_int64]),
 
-    ("snowllm_lm_head_kquant_gguf_bytes", c_int64, [c_int]),
-    ("snowllm_lm_head_kquant_quant_bytes", c_int64, [c_int]),
-    ("snowllm_lm_head_kquant_meta_bytes", c_int64, [c_int]),
-    ("snowllm_lm_head_kquant_shuffle_weight", c_int, [c_int, P, P, P, S]),
-    ("snowllm_lm_head_kquant", c_int, [c_int, P, P, P, P, c_int64, P, S]),
-
-    ("snowllm_kquant_gguf_bytes", c_int64, [c_int, c_int64, c_int64]),
-    ("snowllm_kquant_quant_bytes", c_int64, [c_int, c_int64, c_int64]),
-    ("snowllm_kquant_meta_bytes", c_int64, [c_int, c_int64, c_int64]),
-    ("snowllm_moe_kquant_gate_up_quant_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_kquant_gate_up_meta_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_kquant_down_quant_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_kquant_down_meta_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_kquant_shuffle_gate_up", c_int, [c_int, P, P, P, P, c_int64, S]),
-    ("snowllm_moe_kquant_shuffle_down", c_int, [c_int, P, P, P, c_int64, S]),
-    ("snowllm_fused_moe_kquant_split", c_int,
-     [c_int, c_int, c_int, c_int, P, P, P, P, P, P, P, P, P, P, P, P, c_int64, S]),
-
-    ("snowllm_moe_lowbit_gate_up_p0_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_lowbit_gate_up_p1_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_lowbit_gate_up_p2_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_lowbit_down_p0_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_lowbit_down_p1_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_lowbit_down_p2_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_moe_lowbit_gate_up_stride", c_int64, [c_int64]),
-    ("snowllm_moe_lowbit_down_stride", c_int64, [c_int64]),
-    ("snowllm_moe_lowbit_shuffle_gate_up", c_int, [c_int, P, P, P, P, P, c_int64, S]),
-    ("snowllm_moe_lowbit_shuffle_gate_up_fused", c_int, [c_int, P, P, P, P, c_int64, S]),
-    ("snowllm_moe_lowbit_shuffle_down", c_int, [c_int, P, P, P, P, c_int64, S]),
-    ("snowllm_fused_moe_lowbit_split", c_int,
-     [c_int, c_int, c_int, c_int, P, P, P, P, P, P, P, P, P, P, P, P, P, P, c_int64, S]),
-    ("snowllm_fused_moe_lowbit_kquant_down_split", c_int,
-     [c_int, c_int, c_int, c_int, P, P, P, P, P, P, P, P, P, P, P, P, P, c_int64, S]),
     ("snowllm_moe_router_tid2eid", c_int, [P, P, P, P, P, P, P, c_int64, S]),
-    ("snowllm_moe_router_shuffle_bytes", c_int64, [c_int64]),
     ("snowllm_moe_experts_lowbit_split_tid2eid", c_int,
      [c_int, c_int, c_int, c_int, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, c_int64, S]),
-    ("snowllm_lm_head_shuffle_weight", c_int, [P, P, S]),
-    ("snowllm_lm_head_scratch_bytes", c_int64, [c_int64]),
-    ("snowllm_lm_head", c_int, [P, P, P, c_int64, P, S]),
     ("snowllm_paged_prefill_max_tokens", c_int64, []),
-    ("snowllm_paged_decode_workspace_size", c_int64, [c_int64, c_int64]),
     ("snowllm_kv_pool_bytes", None, [c_int64, c_int64, c_int, P, P]),
     ("snowllm_kv_scale_bytes", None, [c_int64, c_int64, P, P]),
     ("snowllm_resolve_slots", c_int, [P, c_int64, P, P, P, c_int64, c_int64, S]),
     ("snowllm_kv_blocks_for", c_int64, [c_int64, c_int64]),
     ("snowllm_linear_state_slots", None, [c_int64, c_int64, c_int64, c_int64, P]),
-    ("snowllm_prefill_q_blocks", c_int64, [P, c_int64]),
-    ("snowllm_prefill_q_block_map", None, [P, c_int64, P]),
     ("snowllm_moe_variant_force", None, [c_int]),
     ("snowllm_moe_variant_name", c_char_p, [c_int]),
     ("snowllm_paged_window_blocks", c_int64, [c_int64, c_int64, c_int64]),
-    ("snowllm_paged_window_view", c_int, [P, c_int64, P, c_int64, c_int64, c_int64, P,
-                                          c_int64, P, c_int64, S]),
     ("snowllm_paged_decode_max_q_tokens", c_int64, []),
     ("snowllm_paged_decode_num_slots", c_int64, [c_int64]),
     ("snowllm_paged_decode_plan_elems", c_int64, [c_int64, c_int64]),
@@ -377,53 +293,19 @@ _SIGS = [
      [P, P, P, c_int64, c_int64, c_int64, c_float, S]),
     ("snowllm_dsv4_rmsnorm", c_int,
      [P, P, P, c_int64, c_int64, c_float, c_int64, c_int64, S]),
-    ("snowllm_rmsnorm_residual", c_int, [P, P, P, P, c_int64, c_float, S]),
-    ("snowllm_qkv_proj", c_int, [P, P, P, c_float, P, P, P, c_int64, c_int, P, P, S]),
-    ("snowllm_qkv_proj_fp8", c_int,
-     [P, P, P, c_float, P, P, P, P, c_int64, c_int, P, P, S]),
-    ("snowllm_qkv_proj_kquant", c_int,
-     [c_int, P, P, P, c_float, P, P, P, P, c_int64, c_int, P, P, S]),
-    ("snowllm_qkv_proj_q_kv_kquant", c_int,
-     [c_int, P, P, P, c_float, P, P, P, P, P, c_int64, c_int, P, P, S]),
-    ("snowllm_qkv_proj_pair_kquant", c_int,
-     [c_int, c_int, P, P, P, c_float, P, P, P, P, P, P, c_int64, c_int, P, P, S]),
+    ("snowllm_rmsnorm_residual", c_int, [P, *_RESIDUAL, P, P, c_int64, c_float, S]),
     ("snowllm_qk_norm", c_int, [P, c_int64, P, P, P, P, c_int64, c_float, S]),
     ("snowllm_qk_norm_rope_split_k", c_int,
      [P, c_int64, P, c_int64, P, P, P, P, P, P, c_int64, c_float, S]),
     ("snowllm_qk_norm_rope", c_int, [P, c_int64, P, P, P, P, P, P, c_int64, c_float, S]),
     ("snowllm_latent_norm_store", c_int,
      [P, c_int64, P, P, P, P, P, c_int64, c_int, c_int, c_int, c_float, S]),
-    ("snowllm_qk_norm_rope_cache", c_int,
-     [P, c_int64, P, c_int64, P, c_int64, P, P, P, P, P, P, P, P, P, P,
-      c_int64, c_float, c_int64, S]),
-    ("snowllm_attn_out_scale_oproj", c_int, [P, P, c_int64, P, P, P, c_int64, c_int, S]),
-    ("snowllm_attn_out_scale_oproj_fp8", c_int, [P, P, c_int64, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_attn_oproj_shuffled_a", c_int, [P, P, P, c_int64, S]),
-    ("snowllm_attn_oproj_shuffled_a_fp8", c_int, [P, P, P, P, c_int64, S]),
-    ("snowllm_attn_oproj_shuffled_a_kquant", c_int, [c_int, P, P, P, P, c_int64, S]),
-    ("snowllm_attn_out_scale_oproj_kquant", c_int,
-     [c_int, P, P, c_int64, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_rope_cos_sin_scaled", c_int, [P, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_rope_cos_sin", c_int, [P, P, P, P, c_int64, S]),
-    ("snowllm_rope_cos_sin_mrope", c_int, [P, P, P, P, c_int64, S]),
     ("snowllm_rope_apply_q", c_int, [P, P, P, c_int64, S]),
     ("snowllm_rope_apply_k", c_int, [P, P, P, c_int64, S]),
     ("snowllm_dsv4_rope_cos_sin", c_int, [P, P, c_float, P, P, c_int64, S]),
     ("snowllm_dsv4_rope_tail", c_int, [P, P, P, c_int64, c_int64, c_int64, c_int, S]),
     ("snowllm_dsv4_rope_tail_group", c_int,
      [P, P, P, P, c_int64, c_int64, c_int64, c_int64, c_int64, c_int64, c_int, S]),
-    ("snowllm_reshape_and_cache", c_int,
-     [P, P, c_int64, c_int64, P, P, P, c_int64, c_int64, S]),
-    ("snowllm_reshape_and_cache_int8", c_int,
-     [P, P, c_int64, c_int64, P, P, P, P, P, c_int64, c_int64, S]),
-    ("snowllm_paged_attn_prefill_int8", c_int,
-     [P, P, P, P, P, P, P, P, P, c_int64, c_int64, c_int64, c_float, c_int64, S, P]),
-    ("snowllm_paged_attn_decode_int8", c_int,
-     [P, P, P, P, P, P, P, P, P, c_int64, c_int64, c_int64, P, c_float, c_int64, c_int64, c_int64,
-      c_int64, S]),
-    ("snowllm_paged_attn_prefill", c_int,
-     [P, P, P, P, P, P, P, c_int64, c_int64, c_int64, c_float, c_int64, S, P, P, c_int64,
-      c_int64]),
     ("snowllm_dsv4_hc_split_sinkhorn", c_int,
      [P, P, P, P, c_int64, c_int64, c_int64, c_int64, c_int64, c_float, S]),
     ("snowllm_dsv4_hc_gate", c_int,
@@ -438,7 +320,6 @@ _SIGS = [
     ("snowllm_qwen4exp_hc_norm", c_int, [P, P, P, c_int64, c_int64, c_int64, c_float, S]),
     ("snowllm_qwen4exp_hc_up_prepare", c_int, [P, P, P, c_int, c_int, c_int64, c_int64, c_int64, S]),
     ("snowllm_glm_sparse_cache_gather", c_int, [P, P, P, c_int, c_int64, c_int, S]),
-    ("snowllm_qwen4exp_hc_mix_ws_bytes", c_int64, [c_int64, c_int64, c_int64, c_int64]),
     ("snowllm_qwen4exp_hc_mix", c_int,
      [P, P, P, P, P, P, c_int64, c_int64, c_int64, c_int64, c_int64, c_float, P, P, S]),
     ("snowllm_qwen4exp_hc_mix_kquant", c_int,
@@ -460,13 +341,6 @@ _SIGS = [
     ("snowllm_qwen4exp_indexer_pool_norm", c_int,
      [P, P, P, c_int64, c_int64, c_int64, c_float, S]),
     ("snowllm_qwen4exp_indexer_rope", c_int, [P, P, P, c_int64, c_int64, S]),
-    ("snowllm_qwen4exp_qsa_produce", c_int,
-     [P, c_int64, P, P, P, P, P, P, P, P, P, P, P, c_int64, c_int64, c_int64, c_int64, c_int64,
-      c_int64, c_float, S]),
-    ("snowllm_qwen4exp_qsa_produce_workspace_bytes", c_int64, [c_int64, c_int64, c_int64]),
-    ("snowllm_qwen4exp_qsa_produce_snapshot", c_int,
-     [P, c_int64, P, P, P, P, P, P, P, P, P, P, P, c_int64, c_int64, c_int64, c_int64,
-      c_int64, c_float, P, c_int64, S]),
     ("snowllm_qwen4exp_indexer_q", c_int,
      [P, c_int64, P, P, P, P, c_int64, c_int64, c_int64, c_float, S]),
     ("snowllm_qwen4exp_qsa_attn_prefill", c_int,
@@ -500,14 +374,10 @@ _SIGS = [
      [P, P, P, P, P, P, P, c_int64, c_int64, c_int64, c_float, P, P, c_int64,
       P, P, P, P, P, c_int64, c_int64, P, P, c_int64, P, c_int64, S]),
     ("snowllm_dsv4_mla_split_worth", c_int64, [c_int64]),
-    ("snowllm_dsv4_mla_split_workspace_bytes", c_int64, [c_int64]),
     ("snowllm_dsv4_mla_raw_ring_blocks", c_int64, [c_int64, c_int64, c_int64]),
-    ("snowllm_paged_attn_decode", c_int,
-     [P, P, P, P, P, P, P, c_int64, c_int64, c_int64, P, c_float, c_int64, c_int64, c_int64,
-      c_int64, S]),
     ("snowllm_paged_attn_decode_plan", c_int, [P, P, c_int64, c_int64, c_int64, c_int, S]),
     ("snowllm_fused_linear_attn", c_int,
-     [P, P, P, c_float,
+     [P, *_RESIDUAL, P, c_float,
       P, P, P, P, P, P,
       P, P, P, P,
       P, P, P, P, c_int, c_int,
@@ -519,14 +389,6 @@ _SIGS = [
       P, P,
       c_int64, c_int64, c_int, S,
       P, P, P]),
-    ("snowllm_qwen4exp_hc_qkv_ws_bytes", c_int64, [c_int64, c_int64]),
-    ("snowllm_qwen4exp_hc_linear_ws_bytes", c_int64, [c_int64, c_int64]),
-    ("snowllm_qwen4exp_hc_qkv_proj_kquant", c_int,
-     [P,
-      P, P, P, P, P, c_int, c_int, P, c_int, c_int64, c_int64, c_float,
-      P,
-      P,
-      c_int, P, P, P, P, P, P, c_int64, c_int, S]),
     ("snowllm_qwen4exp_hc_linear_attn", c_int,
      [P,
       P, P, P, P, P, c_int, c_int, P, c_int, c_int64, c_int64, c_float,
@@ -546,35 +408,19 @@ _SIGS = [
     ("snowllm_linear_attn_retain_bytes", c_int64, [c_int64, c_int]),
     ("snowllm_linear_attn_advance", c_int,
      [P, P, P, P, P, P, P, P, P, c_int64, c_int64, P, S]),
-    ("snowllm_fused_moe", c_int, [P, P, P, P, P, P, c_int64, S]),
-    ("snowllm_fused_moe_fp8", c_int, [P, P, P, P, P, P, P, P, c_int64, S]),
-    ("snowllm_lm_head_gemm_decode", c_int, [P, P, P, c_int64, S]),
-    ("snowllm_lm_head_gemm_prefill", c_int, [P, P, P, P, c_int64, S]),
-    ("snowllm_glm_projection_plan", c_int, [P]+[c_int]*4+[P]),
-    ("snowllm_glm_projection_fanout_workspace_bytes", c_int64, [P]+[c_int]*3),
-    ("snowllm_glm_projection_fanout", c_int, [P,P]+[c_int]*3+[P,c_int64,S]),
-    ("snowllm_glm_hc_projection_workspace_bytes", c_int64, [P]+[c_int]*4),
-    ("snowllm_glm_hc_projection", c_int, [P]*3+[c_float]+[P,P]+[c_int]*4+[P,c_int64,S]),
-    ("snowllm_glm_projection", c_int, [P]*4+[c_int64]+[c_int]*4+[S]),
     ("snowllm_latent_norm_store_layout", c_int, [c_int64]*3+[c_int]*3+[P]),
     ("snowllm_draft_norm_rope_store_layout", c_int, [c_int64,c_int,c_int,c_int64,P]),
     ("snowllm_glm_sparse_geometry", c_int, [c_int]*6),
-    ("snowllm_sampling_workspace_bytes", c_int64, [c_int64]*3),
     ("snowllm_sampling_sample", c_int, [P]*7+[c_int64]*4+[S]),
-    ("snowllm_row_copies_workspace_bytes",c_int64,[P,c_int64]),
     ("snowllm_row_copies",c_int,[P,c_int64,P,c_int64,S]),
     ("snowllm_dspark_weight_bytes",c_int64,[c_int64]*2),
-    ("snowllm_dspark_pack_weight",c_int,[P,P,c_int64,c_int64,S]),
     ("snowllm_dspark_tap_mean",c_int,[P,P]+[c_int64]*5+[S]),
-    ("snowllm_dspark_context_workspace_bytes",c_int64,[c_int64]*3),
     ("snowllm_dspark_context",c_int,[P]*4+[c_int64]*4+[S]),
-    ("snowllm_dspark_markov_workspace_bytes",c_int64,[c_int64]*4),
     ("snowllm_dspark_markov",c_int,[P]*10+[c_int64]*8+[c_int,S]),
     ("snowllm_metadata_ranges",c_int,[P,c_int64,S]),
     ("snowllm_row_copy_workspace_bytes",c_int64,[P]),
     ("snowllm_row_copy",c_int,[P,P,c_int64,S]),
     ("snowllm_causal_compress_mask",c_int,[P]*4+[c_int64]*4+[S]),
-    ("snowllm_qsa_metadata",c_int,[P]*9+[c_int64]*7+[c_float,c_int,S]),
     ("snowllm_spec_accept",c_int,[P]*3+[c_int64]*4+[S]),
     ("snowllm_spec_first_metadata",c_int,[P]*7+[c_int64]*5+[S]),
     ("snowllm_spec_step_table_width",c_int64,[c_int64]*3),
@@ -583,95 +429,36 @@ _SIGS = [
     ("snowllm_paged_window_view_shifted",c_int,[P,c_int64,P,c_int]+[c_int64]*4+[P,c_int64,P,c_int64,S]),
     ("snowllm_sampling_softmax", c_int, [P, P, c_int64, c_int64, P, S]),
     ("snowllm_sampling_topk_topp", c_int, [P, P, P, c_int64, c_int64, c_int64, P, P, S]),
-    ("snowllm_sampling_topk_topp_sample", c_int, [P, P, P, c_int64, c_int64, c_int64, P, P, S]),
-    ("snowllm_sampling_multinomial", c_int, [P, P, P, P, c_int64, c_int64, S]),
     ("snowllm_sampling_penalties", c_int, [P, P, P, c_int, c_int, c_float, c_float, c_float, S]),
     ("snowllm_sampling_argmax", c_int, [P, P, c_int64, c_int64, S]),
 
     ("snowllm_mlp_swiglu", c_int, [P,P,P,c_int64,c_float,c_int,S]),
-    ("snowllm_mlp_gate_up_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_mlp_gate_up_shuffle_w_fp8", c_int, [P, P, S]),
-    ("snowllm_mlp_gate_up_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_mlp_down_shuffle_w", c_int, [P, P, S]),
-    ("snowllm_mlp_down_shuffle_w_fp8", c_int, [P, P, S]),
-    ("snowllm_mlp_down_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_fused_mlp_workspace_bytes", c_int64, [c_int64]),
-    ("snowllm_fused_mlp", c_int, [P, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_fused_mlp_fp8", c_int, [P, P, P, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_fused_mlp_kquant", c_int,
-     [c_int, c_int, P, P, P, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_mlp_gate_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_mlp_up_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
-    ("snowllm_fused_mlp_kquant_split", c_int,
-     [c_int, c_int, c_int, P, P, P, P, P, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_fused_mlp_kquant_bf16_down", c_int,
-     [c_int, P, P, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_fused_mlp_kquant_split_bf16_down", c_int,
-     [c_int, c_int, P, P, P, P, P, P, P, P, c_int64, c_int, S]),
 
-    ("snowllm_gemm_bf16_shuffle_b", c_int, [P, P, c_int64, c_int64, S]),
-    ("snowllm_gemm_bf16_a_ws_bytes", c_int64, [c_int64, c_int64]),
-    ("snowllm_gemm_bf16_a", c_int,
-     [P, P, P, c_int64, c_int64, c_int64, c_int, P, S]),
-    ("snowllm_gemm_bf16_a2", c_int,
-     [P, P, P, P, P, c_int64, c_int64, c_int64, c_int64, c_int, P, S]),
-    ("snowllm_gemm_kquant_shuffle_b", c_int, [c_int, P, P, P, c_int64, c_int64, S]),
-    ("snowllm_gemm_kquant_a_ws_bytes", c_int64, [c_int64, c_int64]),
-    ("snowllm_gemm_kquant_a", c_int,
-     [c_int, P, P, P, P, c_int64, c_int64, c_int64, c_int, P, S]),
-    ("snowllm_dsv4_norm_proj_scratch_bytes", c_int64, [c_int, c_int64, c_int]),
-    ("snowllm_dsv4_norm_proj_bf16", c_int,
-     [c_int, P, P, c_float, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_dsv4_norm_proj_kquant_scratch_bytes", c_int64, [c_int, c_int64, c_int]),
-    ("snowllm_dsv4_norm_proj_kquant", c_int,
-     [c_int, P, P, c_float, c_int, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_dsv4_attn_fanout_scratch_bytes", c_int64, [c_int64, c_int]),
     ("snowllm_dsv4_attn_fanout", c_int,
      [P, P, c_float, c_int, c_int, P, P, P, c_int, P, P, P, P, P, P, P, c_int64, c_int,
       S]),
-    ("snowllm_dsv4_q_proj_scratch_bytes", c_int64, [c_int64, c_int]),
     ("snowllm_dsv4_q_proj_kquant", c_int,
      [P, P, c_float, c_int, P, P, P, c_int, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_dsv4_o_proj_scratch_bytes", c_int64, [c_int64, c_int, c_int64]),
     ("snowllm_dsv4_o_proj", c_int,
      [P, P, P, c_int, P, P, c_int, P, P, P, P, c_int64, c_int, P, c_int64, c_int, c_int, S]),
-    ("snowllm_dsv4_proj_scratch_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_dsv4_proj_kquant", c_int, [c_int, c_int, P, P, P, P, P, c_int64, c_int, S]),
-    ("snowllm_dsv4_proj_bf16", c_int, [c_int, P, P, P, P, c_int64, c_int, S]),
     ("snowllm_dsv4_proj_kquant_grouped", c_int, [c_int, P, P, P, P, c_int64, S]),
     ("snowllm_dsv4_narrow_proj_rows", c_int64, [c_int]),
-    ("snowllm_dsv4_narrow_proj_partials_bytes", c_int64, [c_int, c_int64]),
-    ("snowllm_dsv4_narrow_proj_bf16", c_int, [c_int, P, P, P, P, c_int64, S]),
-    ("snowllm_glm_proj_workspace_bytes", c_int64, [c_int]*5 + [P]),
     ("snowllm_glm_grouped_projection_cols", c_int, [c_int]*3),
     ("snowllm_glm_grouped_projection", c_int, [P]*3 + [c_int]*4 + [S]),
-    ("snowllm_glm_proj", c_int, [c_int] + [P]*5 + [c_int]*4 + [c_int64, S]),
-    ("snowllm_glm_proj_fanout_workspace_bytes", c_int64, [P,c_int,c_int,c_int]),
-    ("snowllm_glm_proj_fanout", c_int, [P,P,c_int,c_int,c_int,P,c_int64,S]),
-    ("snowllm_vision_layernorm", c_int, [P, P, P, P, c_int64, c_int64, c_float, S]),
-    ("snowllm_vision_gemm_scratch_bytes", c_int64, [c_int64, c_int64]),
     ("snowllm_auxiliary_affine_activation", c_int, [P,P,P,P,c_int64,c_int64,c_int64,c_int,c_int,S]),
-    ("snowllm_vision_gemm_workspace_bytes", c_int64, [c_int64, c_int64, c_int64]),
-    ("snowllm_auxiliary_gemm_half_workspace_bytes", c_int64, [c_int64,c_int64,c_int64]),
-    ("snowllm_auxiliary_gemm_half", c_int, [P,P,P,P,P,c_int64,c_int64,c_int64,S]),
     ("snowllm_auxiliary_depthwise", c_int, [P,P,P,P,P,P,c_int,c_int,c_int,c_int,c_int,c_int,c_int,c_int,S]),
-    ("snowllm_auxiliary_pointwise_f32", c_int, [P,P,P,P,P,P,c_int,c_int,c_int,c_int,c_int,c_int,S]),
     ("snowllm_auxiliary_pointwise_64_8_f32", c_int, [P,P,P,P,c_int,c_int,S]),
     ("snowllm_auxiliary_transpose_f32", c_int, [P,P,c_int,c_int,c_int,c_int64,S]),
     ("snowllm_vision_bias_act", c_int, [P, P, P, P, c_int64, c_int64, c_int, S]),
-    ("snowllm_vision_gemm_bias_act", c_int,
-     [P, P, P, P, P, P, c_int64, c_int64, c_int64, c_int, S]),
     ("snowllm_vision_rope_qk", c_int, [P, P, P, c_int64, c_int64, c_int64, c_int64, S]),
     ("snowllm_vision_attn", c_int, [P, P, P, P, c_int64, c_int64, c_int64, c_int64, S]),
     ("snowllm_vision_pos_embed_add", c_int, [P, P, P, P, c_int64, c_int64, c_int64, S]),
-    ("snowllm_vision_attention", c_int, [P, P, P, P, P, c_int64, c_int64, c_int64, c_int64, c_int64, S]),
     ("snowllm_vision_merge_norm", c_int, [P, P, P, P, P, P, c_int64, c_int64, c_float, S]),
     ("snowllm_vision_supported_head_dims", c_int64, [P, c_int64]),
     ("snowllm_vision_supported_ln_hidden", c_int64, [P, c_int64]),
 
     ("snowllm_file_reader_create", P, [c_int, c_int64, c_int]),
     ("snowllm_file_reader_destroy", None, [P]),
-    ("snowllm_file_reader_read", c_int, [P, c_char_p, c_int64, c_int64, P, S]),
 ]
 _SIGS += [
  ("snowllm_qsa_job_plan", c_int64, [P,P,c_int64,P]),
@@ -684,15 +471,13 @@ _SIGS += [
 ]
 _SIGS += [
  ("snowllm_inference_qkv_layout", None, [P,c_int64,P]),
- ("snowllm_inference_qkv", c_int, [P,P,P,P,c_float,P,P,c_int64,c_int,P,P,S]),
+ ("snowllm_inference_qkv", c_int, [P,P,*_RESIDUAL,P,c_float,P,P,c_int64,c_int,P,P,S]),
  ("snowllm_inference_mlp", c_int, [P,P,P,P,c_int64,c_int,S]),
- ("snowllm_inference_moe_workspace_bytes", c_int64, [c_int64,c_int64]),
  ("snowllm_inference_moe", c_int, [P]*7+[c_int64]*3+[S]),
  ("snowllm_inference_head", c_int, [P,P,P,P,c_int64,S]),
  ("snowllm_inference_hc", c_int, [P,P,P,P,P,c_int64,c_int64,c_int64,c_int64,c_int64,c_float,P,P,P,c_int,S]),
 ]
 _SIGS += [
- ("snowllm_indexer_select_scratch_bytes", c_int64, [c_int64,c_int64]),
  ("snowllm_indexer_select", c_int, [P,P,c_int64,S]),
 ]
 _SIGS += [
@@ -706,11 +491,8 @@ _SIGS += [
 ]
 _SIGS += [
     ("snowllm_glm_prepare_embedding", c_int, [P]*10+[c_int]*2+[S]),
-    ("snowllm_glm_kda", c_int, [P]*12+[c_int]*3+[c_float,S]),
     ("snowllm_glm_kda_checkpoint", c_int, [P]*16+[c_int]*4+[c_float,S]),
     ("snowllm_glm_kda_spec", c_int, [P]*12+[c_int]*3+[c_float,S]),
-    ("snowllm_glm_sparse_produce_step", c_int, [P]*12+[c_int]*5+[S]),
-    ("snowllm_glm_sparse_produce_accepted", c_int, [P]*13+[c_int]*5+[S]),
     ("snowllm_glm_sparse_attention", c_int, [P]*15+[c_int]*5+[c_float,c_int64,S]),
     ("snowllm_glm_hc_norm_proj", c_int, [P]*4+[c_int,c_float,S]),
 ]
@@ -718,21 +500,14 @@ _SIGS += [
     ("snowllm_gather_embedding_q4_k", c_int, [P]*3 + [c_int64]*3 + [S]),
     ("snowllm_mtp_tail_rows", c_int64, [c_int64, c_int]),
     ("snowllm_dsv41_projection_decode_rows", c_int64, []),
-    ("snowllm_dsv41_projection_workspace_bytes", c_int64, [c_int, c_int64, c_int64, c_int, c_int]),
     ("snowllm_dsv41_projection", c_int, [c_int]*2 + [P]*5 + [c_int64]*3 + [c_int, S]),
     ("snowllm_dsv41_projection_path", c_int, [c_int64, c_int]),
-    ("snowllm_vision_projection_workspace_bytes", c_int64, [c_int64]*3 + [c_int]),
-    ("snowllm_vision_projection", c_int, [P]*5 + [c_int64]*3 + [S]),
     ("snowllm_auxiliary_gemm_half_preferred", c_int, [c_int64]*3),
     ("snowllm_auxiliary_transpose_preferred", c_int, [P, P, c_int]),
     ("snowllm_convolution_plan", c_char_p, [P]*5),
     ("snowllm_convolution_execute", c_char_p, [P]*8 + [S]),
     ("snowllm_convolution_destroy", None, [P]),
     ("snowllm_vq_moe_normalized_supported", c_int, [c_int64]*3),
-    ("snowllm_vq_moe_workspace_bytes", c_int64, [c_int64]*5),
-    ("snowllm_vq_moe_normalized_workspace_bytes", c_int64, [c_int64]*5),
-    ("snowllm_vq_moe_normalized", c_int, [P]*10 + [c_int64, P, S]),
-    ("snowllm_vq_moe", c_int, [P]*10 + [c_int64, S]),
 ]
 _SIGS += [sig for sig in (
     # Allocator callbacks accept stream pointers but are not kernel launches.
@@ -770,34 +545,28 @@ _SIGS += [sig for sig in (
     ("snowllm_disk_proxy_destroy", None, [P]),
     ("snowllm_moe_disk_batch_rows", c_int64, [P]),
     ("snowllm_moe_disk_graph_rows", c_int64, [P, c_int64, c_int]),
-    ("snowllm_moe_disk_batch", c_int, [P, c_int] + [P]*9 + [c_int64, c_int64, S]),
-    ("snowllm_moe_disk_batch_down", c_int, [P, c_int] + [P]*9 + [c_int64, c_int64, S]),
     ("snowllm_moe_disk_execute", c_int, [P]*5 + [c_int64, c_int64, c_int, S]),
     ("snowllm_vq_moe_disk", c_int, [P]*10 + [c_int64, P, P, c_int, S]),
     ("snowllm_moe_cache_route", c_int, [P]*6 + [c_int64, S]),
     ("snowllm_moe_cache_gate_up", c_int, [P]*3 + [c_int64, S]),
     ("snowllm_moe_cache_down", c_int, [P]*4 + [c_int64, c_int64, c_int, S]),
     ("snowllm_moe_cache_copy", c_int, [P, P, c_int, c_int64, c_int64, S]),
-    ("snowllm_moe_cache_execute", c_int, [P]*5 + [c_int64, c_int64, c_int, S]),
     ("snowllm_moe_cache_execute_phase", c_int, [P]*5 + [c_int64, c_int64, c_int, S]),
-    ("snowllm_moe_cache_workspace_bytes", c_int64, [c_int64]),
 ) if hasattr(lib, sig[0])]
 
 if hasattr(lib, "snowllm_dsv41_attention_reference"):
     _SIGS.append(("snowllm_dsv41_attention_reference", c_int,
                   [P]*11+[c_int64]+[c_int]*5+[S]))
 if hasattr(lib, "snowllm_dsv41_attention_split"):
-    _SIGS.extend((("snowllm_dsv41_attention_scratch_bytes", c_int64, [c_int64, c_int]),
-                  ("snowllm_dsv41_attention_split", c_int,
-                   [P]*11+[c_int64]+[c_int]*5+[P, c_int64, S])))
+    _SIGS.append(("snowllm_dsv41_attention_split", c_int,
+                  [P]*11+[c_int64]+[c_int]*5+[P, c_int64, S]))
 
-_SIGS.append(("snowllm_rmsnorm_residual_rounded", c_int, [P,P,P,P,c_int64,c_int64,c_float,S]))
+_SIGS.append(("snowllm_rmsnorm_residual_rounded", c_int, [P,*_RESIDUAL,P,P,c_int64,c_int64,c_float,S]))
 
 _SIGS.append(("snowllm_rmsnorm_rows_rounded_supported", c_int, [c_int64,c_int]))
 
 if hasattr(lib, "snowllm_lfm2_qkv_project"):
-    _SIGS.extend((("snowllm_lfm2_qkv_workspace_bytes", c_int64, [c_int,c_int]),
-                  ("snowllm_lfm2_qkv_project", c_int, [P,P,c_int,P,c_int64,S])))
+    _SIGS.append(("snowllm_lfm2_qkv_project", c_int, [P,P,c_int,P,c_int64,S]))
 if hasattr(lib, "snowllm_sampling_mask_tokens"):
     _SIGS.append(("snowllm_sampling_mask_tokens", c_int, [P, P, c_int, c_int, S]))
 
@@ -809,7 +578,6 @@ if hasattr(lib, "snowllm_gather_embedding_packed"):
 
 if hasattr(lib, "snowllm_gemma4_route_bf16"):
     _SIGS.extend([
-        ("snowllm_gemma4_route_workspace_bytes", c_int64, [c_int]),
         ("snowllm_gemma4_route_bf16", c_int, [P]*6 + [c_int, S]),
     ])
 
@@ -825,17 +593,15 @@ if hasattr(lib, "snowllm_gemma4_cached_experts"):
         ("snowllm_gemma4_cached_experts", c_int, [P] * 10 + [c_int] * 2 + [S]),
     ])
 
-if hasattr(lib, "snowllm_gemma4_grouped_experts"):
+if hasattr(lib, "snowllm_gemma4_expert_plan_ints"):
     _SIGS.extend([
         ("snowllm_gemma4_expert_plan_ints", c_int, [c_int] * 5),
-        ("snowllm_gemma4_grouped_experts", c_int, [P] * 7 + [c_int] * 2 + [S]),
     ])
 if hasattr(lib, "snowllm_rmsnorm_f32_rows"):
     _SIGS.extend([
         ("snowllm_rmsnorm_f32_rows", c_int, [P]*3 + [c_int, c_int, c_float, S]),
         ("snowllm_residual_add_scaled", c_int, [P]*4 + [c_int64, S]),
         ("snowllm_moe_topk_scaled", c_int, [P]*4 + [c_int]*3 + [S]),
-        ("snowllm_mlp_geglu", c_int, [P]*3 + [c_int64, S]),
         ("snowllm_rope_cos_sin_half", c_int, [P]*4 + [c_int64, c_int, S]),
     ])
 
@@ -844,34 +610,14 @@ if hasattr(lib, "snowllm_gemma4_post_norm_residual"):
 
 if hasattr(lib, "snowllm_gemma4_verify_attention"):
     _SIGS.extend([
-        ("snowllm_gemma4_verify_workspace", c_int64, [c_int]*3),
         ("snowllm_gemma4_verify_attention", c_int, [P]*8 + [c_int]*6 + [S]),
     ])
-
-if hasattr(lib, "snowllm_gemma4_image_prefill_oproj"):
-    _SIGS.extend([
-        ("snowllm_gemma4_image_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [P, S]),
-        ("snowllm_gemma4_image_attention", c_int, [P]*9 + [c_int]*5 + [P, S]),
-    ])
-
-if hasattr(lib, "snowllm_gemma4_prefill_oproj"):
-    _SIGS.extend([
-        ("snowllm_gemma4_prefill_oproj_workspace", c_int64, [c_int, c_int]),
-        ("snowllm_gemma4_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [S]),
-    ])
-
-for _store in ("snowllm_qk_norm_rope_cache_nvfp4", "snowllm_qk_norm_rope_cache_qsa_int8"):
-    if hasattr(lib, _store):
-        _SIGS.append((_store, c_int,
-                      [P, c_int64, P, c_int64, P, c_int64] + [P]*8 + [c_int64, c_float, c_int64, S]))
 
 if hasattr(lib, "snowllm_gemma4_attention_layout"):
     _SIGS.extend([
         ("snowllm_gemma4_heads", c_int, [P]*11 + [c_int]*4 + [c_int64, c_float, S]),
-        ("snowllm_gemma4_attention", c_int, [P]*9 + [c_int]*5 + [S]),
         ("snowllm_gemma4_attention_layout", c_int, [c_int, c_int, P]),
         ("snowllm_gemma4_decode_plan", c_int, [P]*2 + [c_int]*3 + [S]),
-        ("snowllm_prefill_q_map_for", c_int64, [P, c_int64, c_int64, P]),
         ("snowllm_paged_ring_window_view", c_int, [P,c_int64,P,P,c_int64,c_int64,P,c_int64,P,P,c_int64,S]),
     ])
 
@@ -889,10 +635,35 @@ if hasattr(lib, "snowllm_inkling_small_router"):
     _SIGS.extend([
         ("snowllm_inkling_small_router", c_int, [c_int]*3),
         ("snowllm_inkling_router_scores", c_int, [P]*5 + [c_int]*3 + [S]),
-        ("snowllm_inkling_router_gather", c_int, [P]*4 + [c_int]*3 + [c_float, S]),
         ("snowllm_inkling_capped_swiglu", c_int, [P]*2 + [c_int]*2 + [c_float]*2 + [S]),
         ("snowllm_inkling_combine_experts", c_int, [P]*3 + [c_int]*3 + [S]),
     ])
+if ABI_VERSION >= 102:
+    _SIGS += [
+        ("snowllm_glm_projection_plan", c_int, [P]+[c_int]*5+[P]),
+        ("snowllm_vision_projection", c_int, [P]*6 + [c_int64]*4 + [c_int, c_int, S]),
+        ("snowllm_glm_projection", c_int, [P]+[c_int]*5+[P]*3+[c_float,P,P,c_int64,S]),
+        ("snowllm_dsv4_project", c_int, [c_int]*3 + [P]*5 + [c_float, P, P, c_int64, c_int64, c_int, S]),
+        ("snowllm_inkling_controller", c_int, [P, c_int, P, P, P, c_int, c_int, c_float, c_int, S]),
+    ]
+else:
+    _SIGS += [
+        ("snowllm_auxiliary_gemm_half", c_int, [P,P,P,P,P,c_int64,c_int64,c_int64,S]),
+        ("snowllm_vision_gemm_bias_act", c_int,
+         [P, P, P, P, P, P, c_int64, c_int64, c_int64, c_int, S]),
+        ("snowllm_vision_projection", c_int, [P]*5 + [c_int64]*3 + [S]),
+        ("snowllm_glm_projection_plan", c_int, [P]+[c_int]*4+[P]),
+        ("snowllm_glm_projection_fanout_workspace_bytes", c_int64, [P]+[c_int]*3),
+        ("snowllm_glm_projection_fanout", c_int, [P,P]+[c_int]*3+[P,c_int64,S]),
+        ("snowllm_glm_hc_projection_workspace_bytes", c_int64, [P]+[c_int]*4),
+        ("snowllm_glm_hc_projection", c_int, [P]*3+[c_float]+[P,P]+[c_int]*4+[P,c_int64,S]),
+        ("snowllm_glm_projection", c_int, [P]*4+[c_int64]+[c_int]*4+[S]),
+        ("snowllm_dsv4_norm_proj_bf16", c_int, [c_int, P, P, c_float, P, P, P, P, c_int64, c_int, S]),
+        ("snowllm_dsv4_norm_proj_kquant", c_int, [c_int, P, P, c_float, c_int, P, P, P, P, c_int64, c_int, S]),
+        ("snowllm_dsv4_proj_kquant", c_int, [c_int, c_int, P, P, P, P, P, c_int64, c_int, S]),
+        ("snowllm_dsv4_proj_bf16", c_int, [c_int, P, P, P, P, c_int64, c_int, S]),
+        ("snowllm_dsv4_narrow_proj_bf16", c_int, [c_int, P, P, P, P, c_int64, S]),
+    ]
 if hasattr(lib, "snowllm_inkling_qkv_controller"):
     _SIGS.extend([
         ("snowllm_inkling_qkv_controller_supported", c_int, [c_int]*3),
@@ -900,18 +671,6 @@ if hasattr(lib, "snowllm_inkling_qkv_controller"):
     ])
 if hasattr(lib, "snowllm_inkling_controller_gemm"):
     _SIGS.append(("snowllm_inkling_controller_gemm", c_int, [P]*8 + [c_int]*4 + [c_float, c_int, S]))
-if hasattr(lib, "snowllm_inkling_controller_prefill_supported"):
-    _SIGS.extend([
-        ("snowllm_inkling_controller_prefill_inputs", c_int, [P]*3 + [c_int]*4 + [c_float, S]),
-        ("snowllm_inkling_controller_prefill_supported", c_int, [c_int]*2),
-        ("snowllm_inkling_controller_blend", c_int, [P]*5 + [c_int]*4 + [S]),
-    ])
-if hasattr(lib, "snowllm_inkling_controller_supported"):
-    _SIGS.extend([
-        ("snowllm_inkling_controller_supported", c_int, [c_int]*3),
-        ("snowllm_inkling_controller_inputs", c_int, [P]*3 + [c_int]*4 + [c_float, S]),
-        ("snowllm_inkling_controller_output", c_int, [P]*6 + [c_int]*4 + [S]),
-    ])
 if hasattr(lib, "snowllm_inkling_mix_workspace_floats"):
     _SIGS.append(("snowllm_inkling_mix_workspace_floats", c_int64, [c_int]*4))
 if hasattr(lib, "snowllm_inkling_mix_blocks"):
@@ -931,6 +690,8 @@ if hasattr(lib, "snowllm_inkling_prepare_heads"):
 if hasattr(lib, "snowllm_inkling_combine_post_conv_supported"):
     _SIGS.extend((("snowllm_inkling_combine_post_conv_supported", c_int, [c_int]*4),
                   ("snowllm_inkling_combine_post_conv", c_int, [P]*8 + [c_int]*2 + [c_int64]*2 + [S])))
+if hasattr(lib, "snowllm_inkling_dspark_mix_rows"):
+    _SIGS.append(("snowllm_inkling_dspark_mix_rows", c_int, [P]*8 + [c_int]*3 + [c_float, S]))
 if hasattr(lib, "snowllm_inkling_dspark_mix"):
     _SIGS.extend([
         ("snowllm_inkling_dspark_mix", c_int, [P]*4 + [c_int]*2 + [c_float, S]),
@@ -957,67 +718,43 @@ if hasattr(lib, "snowllm_inkling_candidate_tiles"):
         ("snowllm_inkling_compact_inputs", c_int, [P]*6 + [c_int]*2 + [S]),
     ])
 if hasattr(lib, "snowllm_inkling_q8_logits"):
-    _SIGS.extend([
-        ("snowllm_inkling_q8_logits", c_int, [P]*4 + [c_int]*3 + [S]),
-        ("snowllm_inkling_mixed_input_projections", c_int, [P]*4 + [c_int]*3 + [S]),
-    ])
-if hasattr(lib, "snowllm_inkling_input_projections"):
-    _SIGS.extend([
-        ("snowllm_inkling_inputs_supported", c_int, [c_int, P, c_int]),
-        ("snowllm_inkling_input_projections", c_int, [P]*3 + [c_int]*3 + [S]),
-    ])
-if hasattr(lib, "snowllm_inkling_dense"):
+    _SIGS.append(("snowllm_inkling_q8_logits", c_int, [P]*4 + [c_int]*3 + [S]))
+if hasattr(lib, "snowllm_inkling_inputs_supported"):
+    _SIGS.append(("snowllm_inkling_inputs_supported", c_int, [c_int, P, c_int]))
+if hasattr(lib, "snowllm_inkling_relative_projection"):
     _SIGS.extend([
         ("snowllm_inkling_relative_projection", c_int, [P]*3 + [c_int]*2 + [S]),
         ("snowllm_inkling_float_projection", c_int, [P]*3 + [c_int]*3 + [S]),
-        ("snowllm_inkling_logits_workspace_bytes", c_int64, [c_int]*3),
+    ])
+if hasattr(lib, "snowllm_inkling_dense"):
+    _SIGS.extend([
         ("snowllm_inkling_logits", c_int, [P]*4 + [c_int]*3 + [S]),
-        ("snowllm_inkling_dense_workspace_bytes", c_int64, [c_int]*4),
         ("snowllm_inkling_dense", c_int, [P]*4 + [c_int]*4 + [S]),
     ])
 if hasattr(lib, "snowllm_inkling_attention_project"):
     _SIGS.append(("snowllm_inkling_attention_project", c_int, [P]*13 + [c_int]*11 + [S]))
 if hasattr(lib, "snowllm_inkling_attention_with_workspace"):
-    _SIGS.append(("snowllm_inkling_attention_workspace_bytes", c_int64, [c_int]*7))
     _SIGS.append(("snowllm_inkling_attention_with_workspace", c_int, [P]*10 + [c_int]*10 + [S]))
 if hasattr(lib, "snowllm_inkling_normalize_qkv"):
     _SIGS.append(("snowllm_inkling_normalize_qkv", c_int, [P]*7 + [c_int]*6 + [c_float, S]))
-if hasattr(lib, "snowllm_inkling_attention_bf16_bias"):
-    _SIGS.append(("snowllm_inkling_attention_bf16_bias", c_int, [P]*9 + [c_int]*9 + [S]))
-if hasattr(lib, "snowllm_inkling_attention"):
-    _SIGS.append(("snowllm_inkling_attention", c_int, [P]*9 + [c_int]*9 + [S]))
+if hasattr(lib, "snowllm_inkling_kquant_shuffle"):
+    _SIGS.append(("snowllm_inkling_kquant_shuffle", c_int, [P]*3 + [c_int, c_int, S]))
 if hasattr(lib, "snowllm_inkling_kquant_project"):
-    _SIGS += [
-        ("snowllm_inkling_kquant_shuffle", c_int, [P]*3 + [c_int, c_int, S]),
-        ("snowllm_inkling_kquant_project", c_int, [P]*6 + [c_int, c_int, c_int, S]),
-    ]
+    _SIGS.append(("snowllm_inkling_kquant_project", c_int, [P]*6 + [c_int, c_int, c_int, S]))
 if hasattr(lib, "snowllm_inkling_grouped_project"):
     _SIGS.append(("snowllm_inkling_grouped_project", c_int, [P]*5 + [c_int, c_int, S]))
 if hasattr(lib, "snowllm_inkling_bf16_plan_ints"):
     _SIGS.extend([
         ("snowllm_inkling_bf16_plan_ints", c_int, [c_int]*6),
         ("snowllm_inkling_bf16_sort", c_int, [P, P, c_int, S]),
-        ("snowllm_inkling_bf16_project", c_int, [P]*4 + [c_int, c_int, S]),
     ])
-if hasattr(lib, "snowllm_inkling_expert_tiled"):
-    _SIGS.append(("snowllm_inkling_expert_tiled", c_int, [P]*5 + [c_int]*7 + [S]))
-for name in ("snowllm_inkling_expert_linear", "snowllm_inkling_expert_prefill"):
-    if hasattr(lib, name):
-        _SIGS.append((name, c_int, [P]*5 + [c_int]*6 + [S]))
-if hasattr(lib, "snowllm_lfm2_short_conv"):
-    _SIGS.extend((("snowllm_lfm2_short_conv", c_int, [P]*10+[c_int64]*5+[S]),
-                  ("snowllm_lfm2_rope", c_int, [P]*3+[c_int64]*2+[S])))
-
-if hasattr(lib, "snowllm_lfm2_short_conv_spec"):
-    _SIGS.extend((("snowllm_lfm2_short_conv_spec", c_int, [P]*8+[c_int64]*4+[S]),
-                  ("snowllm_lfm2_conv_advance", c_int, [P]*4+[c_int64]*3+[S])))
+if hasattr(lib, "snowllm_lfm2_rope"):
+    _SIGS.append(("snowllm_lfm2_rope", c_int, [P]*3+[c_int64]*2+[S]))
+if hasattr(lib, "snowllm_lfm2_conv_advance"):
+    _SIGS.append(("snowllm_lfm2_conv_advance", c_int, [P]*4+[c_int64]*3+[S]))
 
 if hasattr(lib, "snowllm_mtp_prefill_suffix_rows"):
     _SIGS.append(("snowllm_mtp_prefill_suffix_rows", c_int64, [c_int64, c_int, c_int]))
-
-if hasattr(lib, "snowllm_mtp_hc_qkv_proj_kquant"):
-    _qkv_args = next(args for name, _, args in _SIGS if name == "snowllm_qwen4exp_hc_qkv_proj_kquant")
-    _SIGS.append(("snowllm_mtp_hc_qkv_proj_kquant", c_int, _qkv_args[:-1] + [c_int64, S]))
 
 _missing = []
 if hasattr(lib, 'snowllm_linear_commit'):
@@ -1050,28 +787,15 @@ _SIGS.append(('snowllm_attention_projection_rows',c_int,[P,c_int64,c_int64,P,c_i
 if hasattr(lib, 'snowllm_mtp_head_q2_bytes'):
     _SIGS.extend((
         ('snowllm_mtp_head_q2_bytes', c_int64, [c_int]*4),
-        ('snowllm_mtp_head_proxy_q2', c_int, [P, P, c_int, c_int, c_int, S]),
         ('snowllm_mtp_head_q2', c_int, [P]*6+[c_int64]+[c_int]*4+[S]),
     ))
-if hasattr(lib, 'snowllm_glm_hc_norm_proj_workspace_bytes'):
-    _SIGS.append(('snowllm_glm_hc_norm_proj_workspace_bytes', c_int64, [c_int]))
-if hasattr(lib, 'snowllm_mtp_head_proxy_q4'):
+if hasattr(lib, 'snowllm_mtp_head_refine_kquant'):
     _SIGS.extend((
-        ('snowllm_mtp_head_proxy_q4', c_int, [P, P, c_int, c_int, S]),
-        ('snowllm_mtp_head_refine_bytes', c_int64, [c_int]*2),
-        ('snowllm_mtp_head_refine', c_int, [P]*5+[c_int64]+[c_int]*3+[S]),
-    ))
-if hasattr(lib, 'snowllm_mtp_head_proxy_q4_kquant'):
-    _SIGS.extend((
-        ('snowllm_mtp_head_proxy_q4_kquant', c_int, [c_int, P, P, c_int, c_int, S]),
         ('snowllm_mtp_head_refine_bytes_kquant', c_int64, [c_int]*3),
         ('snowllm_mtp_head_refine_kquant', c_int, [c_int]+[P]*5+[c_int64]+[c_int]*3+[S]),
     ))
-if hasattr(lib, 'snowllm_mtp_norm_project'):
-    _SIGS.append(('snowllm_mtp_norm_project', c_int, [P]*5+[c_int64,c_int64,c_int,c_float,S]))
 if hasattr(lib,'snowllm_mtp_norm_project_step'):
     _SIGS.extend((
-        ('snowllm_mtp_norm_project_workspace_bytes',c_int64,[c_int64,c_int,c_int64,c_int]),
         ('snowllm_mtp_norm_project_step',c_int,[P]*5+[c_int64,c_int64,c_int,c_int64,c_float,c_int,S]),
     ))
 if hasattr(lib, 'snowllm_disk_iq_supported'):
@@ -1080,7 +804,6 @@ if hasattr(lib, 'snowllm_disk_pack_iq'):
     _SIGS.append(('snowllm_disk_pack_iq', c_int, [c_int, c_int, P, c_int64, P, c_int64, P, S]))
 if hasattr(lib, 'snowllm_dspark_mxfp4'):
     _SIGS.extend([
-        ('snowllm_dspark_mxfp4_workspace_bytes', c_int64, [c_int64]),
         ('snowllm_dspark_mxfp4', c_int, [c_int64] + [P]*11 + [c_int64, S]),
     ])
 if hasattr(lib, 'snowllm_moe_compact_iq_role_bytes'):
@@ -1094,7 +817,6 @@ if hasattr(lib,'snowllm_ple_plan'):
 if hasattr(lib,'snowllm_ple_project'):
     _SIGS.extend((
         ('snowllm_ple_prepared_bytes',c_int64,[c_int64]),
-        ('snowllm_ple_project_workspace_bytes',c_int64,[c_int64]),
         ('snowllm_ple_pack_fp32',c_int,[P,P]+[c_int64]*4+[S]),
         ('snowllm_ple_project',c_int,[P,c_int64]+[P]*5+[c_int64,c_int64,c_int,S]),
     ))
@@ -1105,18 +827,13 @@ if hasattr(lib, 'snowllm_hc_moe_activation_plan') and hasattr(lib, 'snowllm_infe
     ))
 if hasattr(lib, 'snowllm_inference_moe_norm'):
     _SIGS.append(('snowllm_inference_moe_norm', c_int,
-                  [c_void_p]*4+[c_float]+[c_void_p]*4+[c_int64,c_int64,S]))
+                  [P,P,*_RESIDUAL,P]+[c_float]+[c_void_p]*4+[c_int64,c_int64,S]))
 if hasattr(lib, 'snowllm_paged_attention_prepare'):
     _SIGS += [
-        ('snowllm_paged_attention_prepared_bytes', c_int64, [c_int64,c_int64,c_int64,c_int]),
         ('snowllm_paged_attention_prepare', c_int, [P,P,c_int64,c_int64,c_int64,c_int64,S]),
     ]
 if hasattr(lib, 'snowllm_mlp_geglu_rows'):
     _SIGS.append(('snowllm_mlp_geglu_rows', c_int, [P]*3 + [c_int64]*4 + [S]))
-if hasattr(lib, 'snowllm_gemm_kquant_fanout'):
-    _SIGS.append(('snowllm_gemm_kquant_fanout', c_int, [P, P, c_int, c_int, c_int, P, c_int64, S]))
-if hasattr(lib, 'snowllm_qsa_prefill_metadata'):
-    _SIGS.append(('snowllm_qsa_prefill_metadata', c_int, [P]*9+[c_int64]*7+[c_float,P,P,S]))
 if hasattr(lib, 'snowllm_gemma4_vision_attention'):
     _SIGS.append(('snowllm_gemma4_vision_attention', c_int, [P]*4 + [c_int64, S]))
 
@@ -1126,6 +843,263 @@ if hasattr(lib, 'snowllm_vision_attention_mapped'):
         ('snowllm_vision_attention_tile_map', c_int, [P,P,c_int64,c_int64,S]),
         ('snowllm_vision_attention_mapped', c_int, [P]*6+[c_int64]*5+[S]),
     ]
+if hasattr(lib, 'snowllm_preload_operator'):
+    _SIGS.append(('snowllm_preload_operator', c_int, [c_char_p, c_int]))
+_qkv_args = [P]*6 + [c_int, c_int, P, c_int, c_int64, c_int64, c_float, P, P, c_int] + [P]*6 + [c_int64, c_int]
+_cache_args = [P, c_int64]*3 + [P]*7
+_qsa_args = [P]*9 + [c_int64]*7 + [c_float]
+_disk_args = [P, c_int] + [P]*9 + [c_int64, c_int64]
+if ABI_VERSION >= 101:
+    _SIGS.extend([
+        ("snowllm_vq_moe", c_int, [P]*10 + [c_int64, P, S]),
+        ("snowllm_rope_cos_sin", c_int, [P]*5 + [c_int64, c_int, S]),
+        ("snowllm_reshape_and_cache", c_int, [P, P, c_int64, c_int64] + [P]*5 + [c_int64, c_int64, c_int, S]),
+        ("snowllm_paged_attn_prefill", c_int, [P]*9 + [c_int64]*3 + [c_float, c_int64, P, P, c_int64, c_int64, c_int, S]),
+        ("snowllm_paged_attn_decode", c_int, [P]*9 + [c_int64]*3 + [P, c_float] + [c_int64]*4 + [c_int, S]),
+        ("snowllm_gemma4_attention", c_int, [P]*9 + [c_int]*5 + [P, S]),
+        ("snowllm_gemma4_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [P, S]),
+        ("snowllm_glm_sparse_produce_step", c_int, [P]*13 + [c_int]*5 + [S]),
+        ("snowllm_inkling_input_projections", c_int, [P]*4 + [c_int]*3 + [S]),
+        ("snowllm_inkling_expert_linear", c_int, [P]*(6 if ABI_VERSION >= 102 else 5) + [c_int]*8 + [S]),
+        ("snowllm_qk_norm_rope_cache", c_int, _cache_args + [P]*3 + [c_int64, c_float, c_int64, c_int, S]),
+        ("snowllm_qsa_metadata", c_int, _qsa_args + [c_int, P, P, S]),
+        ("snowllm_qwen4exp_hc_qkv_proj_kquant", c_int, _qkv_args + [c_int64, S]),
+        ("snowllm_moe_disk_batch", c_int, _disk_args + [c_int, S]),
+        ("snowllm_lfm2_short_conv", c_int, [P]*10 + [c_int64]*5 + [P, c_int64, S]),
+    ])
+else:
+    _SIGS.extend([
+        ("snowllm_rope_cos_sin", c_int, [P, P, P, P, c_int64, S]),
+        ("snowllm_rope_cos_sin_scaled", c_int, [P, P, P, P, P, c_int64, c_int, S]),
+        ("snowllm_rope_cos_sin_mrope", c_int, [P, P, P, P, c_int64, S]),
+        ("snowllm_reshape_and_cache", c_int,
+         [P, P, c_int64, c_int64, P, P, P, c_int64, c_int64, S]),
+        ("snowllm_reshape_and_cache_int8", c_int,
+         [P, P, c_int64, c_int64, P, P, P, P, P, c_int64, c_int64, S]),
+        ("snowllm_paged_attn_prefill", c_int,
+         [P, P, P, P, P, P, P, c_int64, c_int64, c_int64, c_float, c_int64, S, P, P, c_int64,
+          c_int64]),
+        ("snowllm_paged_attn_prefill_int8", c_int,
+         [P, P, P, P, P, P, P, P, P, c_int64, c_int64, c_int64, c_float, c_int64, S, P]),
+        ("snowllm_paged_attn_decode", c_int,
+         [P, P, P, P, P, P, P, c_int64, c_int64, c_int64, P, c_float, c_int64, c_int64, c_int64,
+          c_int64, S]),
+        ("snowllm_paged_attn_decode_int8", c_int,
+         [P, P, P, P, P, P, P, P, P, c_int64, c_int64, c_int64, P, c_float, c_int64, c_int64, c_int64,
+          c_int64, S]),
+        ("snowllm_vq_moe_normalized", c_int, [P]*10 + [c_int64, P, S]),
+        ("snowllm_vq_moe", c_int, [P]*10 + [c_int64, S]),
+        ("snowllm_moe_cache_execute", c_int, [P]*5 + [c_int64, c_int64, c_int, S]),
+        ("snowllm_glm_sparse_produce_step", c_int, [P]*12 + [c_int]*5 + [S]),
+        ("snowllm_glm_sparse_produce_accepted", c_int, [P]*13 + [c_int]*5 + [S]),
+        ("snowllm_qk_norm_rope_cache", c_int, _cache_args + [P]*3 + [c_int64, c_float, c_int64, S]),
+        ("snowllm_qsa_metadata", c_int, _qsa_args + [c_int, S]),
+        ("snowllm_qwen4exp_hc_qkv_proj_kquant", c_int, _qkv_args + [S]),
+    ])
+    _SIGS.extend(sig for sig in (
+        ("snowllm_moe_disk_batch", c_int, _disk_args + [S]),
+        ("snowllm_moe_disk_batch_down", c_int, _disk_args + [S]),
+        ("snowllm_mtp_hc_qkv_proj_kquant", c_int, _qkv_args + [c_int64, S]),
+        ("snowllm_qsa_prefill_metadata", c_int, _qsa_args + [P, P, S]),
+        ("snowllm_qk_norm_rope_cache_nvfp4", c_int, _cache_args + [P, c_int64, c_float, c_int64, S]),
+        ("snowllm_qk_norm_rope_cache_qsa_int8", c_int, _cache_args + [P, c_int64, c_float, c_int64, S]),
+        ("snowllm_gemma4_attention", c_int, [P]*9 + [c_int]*5 + [S]),
+        ("snowllm_gemma4_image_attention", c_int, [P]*9 + [c_int]*5 + [P, S]),
+        ("snowllm_gemma4_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [S]),
+        ("snowllm_gemma4_image_prefill_oproj", c_int, [P]*11 + [c_int]*7 + [P, S]),
+        ("snowllm_inkling_input_projections", c_int, [P]*3 + [c_int]*3 + [S]),
+        ("snowllm_inkling_mixed_input_projections", c_int, [P]*4 + [c_int]*3 + [S]),
+        ("snowllm_inkling_expert_linear", c_int, [P]*5 + [c_int]*6 + [S]),
+        ("snowllm_inkling_expert_prefill", c_int, [P]*5 + [c_int]*6 + [S]),
+        ("snowllm_inkling_expert_tiled", c_int, [P]*5 + [c_int]*7 + [S]),
+        ("snowllm_lfm2_short_conv", c_int, [P]*10 + [c_int64]*5 + [S]),
+        ("snowllm_lfm2_short_conv_spec", c_int, [P]*8 + [c_int64]*4 + [S]),
+    ) if hasattr(lib, sig[0]))
+
+if ABI_VERSION >= 100 or hasattr(lib, "snowllm_prefill_q_map_for"):
+    _SIGS.append(("snowllm_prefill_q_map_for", c_int64, [P, c_int64, c_int64, P]))
+if ABI_VERSION >= 100:
+    _SIGS.append(("snowllm_workspace_bytes", c_int64, [c_int, c_int64, P, c_int, P, c_int64]))
+else:
+    _SIGS.extend((
+        ("snowllm_prefill_q_blocks", c_int64, [P, c_int64]),
+        ("snowllm_prefill_q_block_map", None, [P, c_int64, P]),
+    ))
+    _SIGS.extend(sig for sig in (
+        ("snowllm_gemm_bf16_a_ws_bytes", c_int64, [c_int64] * 2),
+        ("snowllm_gemm_kquant_a_ws_bytes", c_int64, [c_int64] * 2),
+        ("snowllm_inference_moe_workspace_bytes", c_int64, [c_int64] * 2),
+        ("snowllm_moe_workspace_bytes", c_int64, [c_int64]),
+        ("snowllm_moe_cache_workspace_bytes", c_int64, [c_int64]),
+        ("snowllm_moe_router_shuffle_bytes", c_int64, [c_int64]),
+        ("snowllm_vq_moe_workspace_bytes", c_int64, [c_int64] * 5),
+        ("snowllm_vq_moe_normalized_workspace_bytes", c_int64, [c_int64] * 5),
+        ("snowllm_qkv_proj_scratch_bytes", c_int64, [c_int64]),
+        ("snowllm_attn_out_scale_oproj_scratch_bytes", c_int64, [c_int64]),
+        ("snowllm_lm_head_scratch_bytes", c_int64, [c_int64]),
+        ("snowllm_fused_mlp_workspace_bytes", c_int64, [c_int64]),
+        ("snowllm_fused_linear_attn_workspace_bytes", c_int64, [c_int64, c_int]),
+        ("snowllm_paged_attention_scratch_bytes", c_int64, [c_int64, c_int64, c_int]),
+        ("snowllm_paged_attention_prepared_bytes", c_int64, [c_int64, c_int64, c_int64, c_int]),
+        ("snowllm_paged_decode_workspace_size", c_int64, [c_int64] * 2),
+        ("snowllm_draft_paged_attn_workspace_size", c_int64, [c_int64] * 2),
+        ("snowllm_draft_projections_workspace_bytes", c_int64, [c_int64]),
+        ("snowllm_draft_select_scratch_bytes", c_int64, [c_int64]),
+        ("snowllm_draft_mlp_activation_workspace_bytes", c_int64, [c_int64, c_int, c_int]),
+        ("snowllm_dspark_context_workspace_bytes", c_int64, [c_int64] * 3),
+        ("snowllm_dspark_markov_workspace_bytes", c_int64, [c_int64] * 4),
+        ("snowllm_dspark_mxfp4_workspace_bytes", c_int64, [c_int64]),
+        ("snowllm_mtp_fc_scratch_bytes", c_int64, [c_int64]),
+        ("snowllm_mtp_norm_project_workspace_bytes", c_int64, [c_int64, c_int, c_int64, c_int]),
+        ("snowllm_qwen4exp_hc_mix_ws_bytes", c_int64, [c_int64] * 4),
+        ("snowllm_qwen4exp_hc_qkv_ws_bytes", c_int64, [c_int64] * 2),
+        ("snowllm_qwen4exp_hc_linear_ws_bytes", c_int64, [c_int64] * 2),
+        ("snowllm_qwen4exp_qsa_produce_workspace_bytes", c_int64, [c_int64] * 3),
+        ("snowllm_ple_project_workspace_bytes", c_int64, [c_int64]),
+        ("snowllm_glm_sparse_attention_workspace_bytes", c_int64, [c_int] * 3),
+        ("snowllm_glm_hc_norm_proj_workspace_bytes", c_int64, [c_int]),
+        ("snowllm_dsv4_norm_proj_scratch_bytes", c_int64, [c_int, c_int64, c_int]),
+        ("snowllm_dsv4_norm_proj_kquant_scratch_bytes", c_int64, [c_int, c_int64, c_int]),
+        ("snowllm_dsv4_attn_fanout_scratch_bytes", c_int64, [c_int64, c_int]),
+        ("snowllm_dsv4_q_proj_scratch_bytes", c_int64, [c_int64, c_int]),
+        ("snowllm_dsv4_o_proj_scratch_bytes", c_int64, [c_int64, c_int, c_int64]),
+        ("snowllm_dsv4_proj_scratch_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_dsv4_narrow_proj_partials_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_dsv4_mla_split_workspace_bytes", c_int64, [c_int64]),
+        ("snowllm_dsv4_attention_scratch_bytes", c_int64, [c_int64, c_int]),
+        ("snowllm_dsv41_projection_workspace_bytes", c_int64, [c_int, c_int64, c_int64, c_int, c_int]),
+        ("snowllm_dsv41_attention_scratch_bytes", c_int64, [c_int64, c_int]),
+        ("snowllm_indexer_select_scratch_bytes", c_int64, [c_int64] * 2),
+        ("snowllm_sampling_workspace_bytes", c_int64, [c_int64] * 3),
+        ("snowllm_vision_gemm_scratch_bytes", c_int64, [c_int64] * 2),
+        ("snowllm_vision_gemm_workspace_bytes", c_int64, [c_int64] * 3),
+        ("snowllm_vision_projection_workspace_bytes", c_int64, [c_int64, c_int64, c_int64, c_int]),
+        ("snowllm_auxiliary_gemm_half_workspace_bytes", c_int64, [c_int64] * 3),
+        ("snowllm_gemma4_route_workspace_bytes", c_int64, [c_int]),
+        ("snowllm_gemma4_verify_workspace", c_int64, [c_int] * 3),
+        ("snowllm_gemma4_prefill_oproj_workspace", c_int64, [c_int] * 2),
+        ("snowllm_inkling_logits_workspace_bytes", c_int64, [c_int] * 3),
+        ("snowllm_inkling_dense_workspace_bytes", c_int64, [c_int] * 4),
+        ("snowllm_inkling_attention_workspace_bytes", c_int64, [c_int] * 7),
+        ("snowllm_lfm2_qkv_workspace_bytes", c_int64, [c_int] * 2),
+    ) if hasattr(lib, sig[0]))
+
+if ABI_VERSION >= 99:
+    _SIGS.extend([
+        ("snowllm_kquant_weight_sizes", c_int, [c_int, c_int64, c_int64, P]),
+        ("snowllm_expert_weight_sizes", c_int, [c_int, c_int, c_int64, c_int, P]),
+    ])
+else:
+    _SIGS.extend([
+        ("snowllm_kquant_gguf_bytes", c_int64, [c_int, c_int64, c_int64]),
+        ("snowllm_kquant_quant_bytes", c_int64, [c_int, c_int64, c_int64]),
+        ("snowllm_kquant_meta_bytes", c_int64, [c_int, c_int64, c_int64]),
+        ("snowllm_moe_kquant_gate_up_quant_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_kquant_gate_up_meta_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_kquant_down_quant_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_kquant_down_meta_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_lowbit_gate_up_p0_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_lowbit_gate_up_p1_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_lowbit_gate_up_p2_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_lowbit_down_p0_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_lowbit_down_p1_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_lowbit_down_p2_bytes", c_int64, [c_int, c_int64]),
+        ("snowllm_moe_lowbit_gate_up_stride", c_int64, [c_int64]),
+        ("snowllm_moe_lowbit_down_stride", c_int64, [c_int64]),
+    ])
+
+if ABI_VERSION >= 98:
+    _SIGS.extend([
+        ("snowllm_pack_weight", c_int, [P]*5 + [c_int64]*2 + [c_int]*3 + [S]),
+        ("snowllm_pack_expert_weight", c_int, [P, S]),
+        ("snowllm_pack_router", c_int, [P, P, P, S]),
+        ("snowllm_pack_proxy_weight", c_int, [P, P, c_int, c_int, c_int, c_int, S]),
+    ])
+else:
+    _SIGS.extend([
+        ("snowllm_qkv_proj_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_qkv_proj_index_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_qkv_proj_shuffle_w_fp8", c_int, [P, P, S]),
+        ("snowllm_attn_out_scale_oproj_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_attn_out_scale_oproj_shuffle_w_fp8", c_int, [P, P, S]),
+        ("snowllm_linear_in_proj_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_linear_out_proj_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_linear_out_proj_shuffle_w_fp8", c_int, [P, P, S]),
+        ("snowllm_linear_in_proj_qz_shuffle_w_fp8", c_int, [P, P, S]),
+        ("snowllm_qkv_proj_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_qkv_proj_qk_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_qkv_proj_v_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_qkv_proj_q_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_qkv_proj_kv_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_attn_out_scale_oproj_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_linear_in_proj_qz_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_linear_in_proj_qkv_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_linear_in_proj_z_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_linear_out_proj_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_linear_in_proj_ba_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_mtp_fc_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_draft_proj_shuffle_w", c_int, [c_int, P, P, S]),
+        ("snowllm_draft_proj_shuffle_w_kquant", c_int, [c_int, c_int, P, P, P, S]),
+        ("snowllm_moe_shuffle_gate_up", c_int, [P, P, P, c_int64, S]),
+        ("snowllm_moe_shuffle_down", c_int, [P, P, c_int64, S]),
+        ("snowllm_moe_shuffle_gate_up_fused", c_int, [P, P, c_int64, S]),
+        ("snowllm_proj_scale_shuffle_fp8", c_int, [P, P, c_int64, c_int64, S]),
+        ("snowllm_moe_scale_shuffle_gate_up_fp8", c_int, [P, P, P, c_int64, S]),
+        ("snowllm_moe_scale_shuffle_down_fp8", c_int, [P, P, c_int64, S]),
+        ("snowllm_moe_shuffle_gate_up_fp8", c_int, [P, P, P, c_int64, S]),
+        ("snowllm_moe_shuffle_down_fp8", c_int, [P, P, c_int64, S]),
+        ("snowllm_moe_shuffle_router", c_int, [P, P, P, S]),
+        ("snowllm_lm_head_kquant_shuffle_weight", c_int, [c_int, P, P, P, S]),
+        ("snowllm_moe_kquant_shuffle_gate_up", c_int, [c_int, P, P, P, P, c_int64, S]),
+        ("snowllm_moe_kquant_shuffle_down", c_int, [c_int, P, P, P, c_int64, S]),
+        ("snowllm_moe_lowbit_shuffle_gate_up", c_int, [c_int, P, P, P, P, P, c_int64, S]),
+        ("snowllm_moe_lowbit_shuffle_gate_up_fused", c_int, [c_int, P, P, P, P, c_int64, S]),
+        ("snowllm_moe_lowbit_shuffle_down", c_int, [c_int, P, P, P, P, c_int64, S]),
+        ("snowllm_lm_head_shuffle_weight", c_int, [P, P, S]),
+        ("snowllm_dspark_pack_weight",c_int,[P,P,c_int64,c_int64,S]),
+        ("snowllm_mlp_gate_up_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_mlp_gate_up_shuffle_w_fp8", c_int, [P, P, S]),
+        ("snowllm_mlp_gate_up_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_mlp_down_shuffle_w", c_int, [P, P, S]),
+        ("snowllm_mlp_down_shuffle_w_fp8", c_int, [P, P, S]),
+        ("snowllm_mlp_down_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_mlp_gate_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_mlp_up_shuffle_w_kquant", c_int, [c_int, P, P, P, S]),
+        ("snowllm_gemm_bf16_shuffle_b", c_int, [P, P, c_int64, c_int64, S]),
+        ("snowllm_gemm_kquant_shuffle_b", c_int, [c_int, P, P, P, c_int64, c_int64, S]),
+    ])
+    if hasattr(lib, 'snowllm_mtp_head_proxy_q2'):
+        _SIGS.append(('snowllm_mtp_head_proxy_q2', c_int, [P, P, c_int, c_int, c_int, S]))
+    if hasattr(lib, 'snowllm_mtp_head_proxy_q4_kquant'):
+        _SIGS.append(('snowllm_mtp_head_proxy_q4_kquant', c_int, [c_int, P, P, c_int, c_int, S]))
+
+if ABI_VERSION >= 97:
+    _SIGS.extend([
+        ("snowllm_dense_project_workspace", c_int64, [P, c_int, c_int64, c_int64, c_int]),
+        ("snowllm_dense_project", c_int, [P, P, c_int, c_int64, c_int64, c_int, P, c_int64, S]),
+    ])
+else:
+    _SIGS.extend([
+        ('snowllm_fused_moe_kquant_split', c_int, [c_int]*4 + [P]*12 + [c_int64, S]),
+        ('snowllm_fused_moe_lowbit_split', c_int, [c_int]*4 + [P]*14 + [c_int64, S]),
+        ('snowllm_fused_moe_lowbit_kquant_down_split', c_int, [c_int]*4 + [P]*13 + [c_int64, S]),
+        ('snowllm_qkv_proj', c_int, [P, P, P, c_float, P, P, P, c_int64, c_int, P, P, S]),
+        ('snowllm_qkv_proj_fp8', c_int, [P, P, P, c_float, P, P, P, P, c_int64, c_int, P, P, S]),
+        ('snowllm_qkv_proj_kquant', c_int, [c_int, P, P, P, c_float, P, P, P, P, c_int64, c_int, P, P, S]),
+        ('snowllm_qkv_proj_q_kv_kquant', c_int, [c_int, P, P, P, c_float, P, P, P, P, P, c_int64, c_int, P, P, S]),
+        ('snowllm_qkv_proj_pair_kquant', c_int, [c_int, c_int, P, P, P, c_float, P, P, P, P, P, P, c_int64, c_int, P, P, S]),
+        ('snowllm_fused_moe', c_int, [P]*6 + [c_int64, S]),
+        ('snowllm_fused_moe_fp8', c_int, [P]*8 + [c_int64, S]),
+        ('snowllm_gemm_bf16_a', c_int, [P, P, P, c_int64, c_int64, c_int64, c_int, P, S]),
+        ('snowllm_gemm_bf16_a2', c_int, [P, P, P, P, P, c_int64, c_int64, c_int64, c_int64, c_int, P, S]),
+        ('snowllm_gemm_kquant_a', c_int, [c_int, P, P, P, P, c_int64, c_int64, c_int64, c_int, P, S]),
+    ])
+    if hasattr(lib, 'snowllm_gemm_kquant_fanout'):
+        _SIGS.append(('snowllm_gemm_kquant_fanout', c_int, [P, P, c_int, c_int, c_int, P, c_int64, S]))
+
+if hasattr(lib, "snowllm_onnx_op"):
+    _SIGS.append(("snowllm_onnx_op", c_int, [c_char_p, P, c_int, P, c_int, S]))
+
 for _name, _res, _args in _SIGS:
     try:
         _fn = getattr(lib, _name)
@@ -1140,6 +1114,11 @@ if _missing:
 
 
 LAUNCHES = frozenset(_n for _n, _, _a in _SIGS if _a and S in _a)
+
+
+def read_device_range(reader, path, offset, size, dst, stream):
+    return lib.snowllm_file_reader_readv(reader, (c_char_p * 1)(path), (c_int64 * 1)(offset),
+                                         (c_int64 * 1)(size), (P * 1)(dst), 1, stream)
 
 
 def check(status: int, what: str) -> None:
@@ -1158,6 +1137,6 @@ def assert_single_hip_runtime() -> None:
     paths = hip_runtimes()
     if len(paths) > 1:
         raise SnowLLMError(
-            "two HIP runtimes are loaded in this process -- torch's device pointers are not valid "
+            "two HIP runtimes are loaded in this process. Device pointers cannot be shared "
             "in snowllm's kernels:\n  " + "\n  ".join(sorted(paths))
         )

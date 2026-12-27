@@ -1,17 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
 import unittest
 from types import SimpleNamespace
 
-import torch
+import numpy as np
 
-from snowllm import _capi, ops
+import _tensor_reference as ref
+from snowllm import _capi, ops, tensor as st
 
 TEST_TAGS = ('gpu', 'unit', 'numerical')
 
 
-def quantized(fmt, n, k):
+def quantized(rng, fmt, n, k):
     block,size,scale = {23:(256,136,0),50:(32,22,0),6:(256,210,208),8:(32,34,0)}[fmt]
-    raw = torch.randint(0,256,(n*k//block,size),device='cuda',dtype=torch.uint8)
-    raw[:,scale:scale+2] = torch.tensor([0,28],device='cuda',dtype=torch.uint8)
+    data = rng.integers(256, size=(n*k//block, size), dtype=np.uint8)
+    data[:, scale:scale+2] = (0, 28)
+    raw = st.from_numpy(data).cuda()
     q,meta = ops.gemm_kquant_shuffle_b(fmt,raw.flatten(),n,k)
     return ops.KQuantProjWeight(q,meta,fmt)
 
@@ -22,29 +25,30 @@ class HcWorkspaceTests(unittest.TestCase):
         ops.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
         if not hasattr(_capi.lib,'snowllm_hc_combine_mix'):
             self.skipTest('HC composition requires an updated kernel library')
-        torch.manual_seed(73)
-        gamma = torch.randn(4*2560,device='cuda',dtype=torch.bfloat16)
-        down = quantized(hc_formats[0],384,10240)
+        rng = np.random.default_rng(73)
+        normal = ref.normal_factory(73)
+        gamma = normal(4*2560,device='cuda',dtype=st.bfloat16)
+        down = quantized(rng, hc_formats[0],384,10240)
         q,meta,df = ops.flash_prepare_weight(0,down.quant,down.meta,down.fmt,384,10240)
         down = SimpleNamespace(quant=q,meta=meta,fmt=df)
-        up = quantized(hc_formats[1],10240,320)
+        up = quantized(rng, hc_formats[1],10240,320)
         weights = ops.HcMixWeights(gamma,q,meta,up.quant,up.meta,df,384,320,1e-6,up.fmt)
         elements,need = ops.attn_output_plan(rows,prefill,False)
-        a = torch.randn(elements,device='cuda',dtype=torch.bfloat16)
-        proj = torch.empty(rows,13312,device='cuda',dtype=torch.bfloat16)
-        output_weight = quantized(fmt,2560,6144)
-        block = torch.empty(rows,2560,device='cuda',dtype=torch.bfloat16)
-        scratch = torch.empty(need,device='cuda',dtype=torch.uint8)
-        original = torch.randn(rows,4,2560,device='cuda',dtype=torch.bfloat16)
+        a = normal(elements,device='cuda',dtype=st.bfloat16)
+        proj = st.empty(rows,13312,device='cuda',dtype=st.bfloat16)
+        output_weight = quantized(rng, fmt,2560,6144)
+        block = st.empty(rows,2560,device='cuda',dtype=st.bfloat16)
+        scratch = st.empty(need,device='cuda',dtype=st.uint8)
+        original = normal(rows,4,2560,device='cuda',dtype=st.bfloat16)
         residual = original.clone()
-        inject = torch.randn(rows,384,device='cuda',dtype=torch.bfloat16)[:,320:324]
+        inject = normal(rows,384,device='cuda',dtype=st.bfloat16)[:,320:324]
         ops.attn_output_project(a,proj,output_weight,None,scratch,block,prefill,False)
         expected = original.clone()
         ops.qwen4exp_hc_combine(expected,block,inject,expected)
-        ref_lo = torch.empty(rows,384,device='cuda',dtype=torch.bfloat16)
-        ref_mixed = torch.empty(rows,2560,device='cuda',dtype=torch.bfloat16)
-        ref_ws = torch.empty(ops.qwen4exp_hc_mix_ws_bytes(rows,4,2560,320),
-                             device='cuda',dtype=torch.uint8)
+        ref_lo = st.empty(rows,384,device='cuda',dtype=st.bfloat16)
+        ref_mixed = st.empty(rows,2560,device='cuda',dtype=st.bfloat16)
+        ref_ws = st.empty(ops.qwen4exp_hc_mix_ws_bytes(rows,4,2560,320),
+                             device='cuda',dtype=st.uint8)
         ops.inference_hc(expected,gamma,down,up,ref_lo,ref_mixed,320,1e-6,ref_ws)
         arena = ops.Arena()
 
@@ -55,14 +59,14 @@ class HcWorkspaceTests(unittest.TestCase):
             with arena.frame():
                 need = (ops.hc_output_project_workspace_bytes(rows,weights,4,2560,prefill,False)
                         if project else ops.hc_combine_mix_workspace_bytes(rows,weights,4,2560))
-                ws = arena.flat(need,torch.uint8)
+                ws = arena.flat(need,st.uint8)
                 if project:
                     ops.hc_output_project(a,proj,output_weight,None,residual,inject,weights,
                         lo,mixed,block,ws,prefill,False)
                 else:
                     ops.hc_combine_mix(residual,block,inject,weights,lo,mixed,ws)
             with arena.frame():
-                arena.flat(8192,torch.uint8).fill_(51)
+                arena.flat(8192,st.uint8).fill_(51)
             return mixed,lo
 
         if first_graph:
@@ -73,15 +77,15 @@ class HcWorkspaceTests(unittest.TestCase):
             mixed,lo = arena.execute(('hc_workspace_test',),rows,forward)
 
         def check():
-            torch.cuda.synchronize()
-            self.assertTrue(torch.equal(residual.view(torch.int16),expected.view(torch.int16)))
-            self.assertTrue(torch.equal(lo[:,:324].view(torch.int16),ref_lo[:,:324].view(torch.int16)))
-            self.assertTrue(torch.equal(mixed.view(torch.int16),ref_mixed.view(torch.int16)))
+            st.cuda.synchronize()
+            self.assertTrue(ref.equal(residual.view(st.int16),expected.view(st.int16)))
+            self.assertTrue(ref.equal(lo[:,:324].view(st.int16),ref_lo[:,:324].view(st.int16)))
+            self.assertTrue(ref.equal(mixed.view(st.int16),ref_mixed.view(st.int16)))
 
         if not first_graph:
             check()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = st.cuda.CUDAGraph()
+        with st.cuda.graph(graph):
             mixed,lo = arena.execute(('hc_workspace_test',),rows,forward)
         for _ in range(2):
             graph.replay()

@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import Mock
 
-import torch
+import numpy as np
 from tokenizers.pre_tokenizers import ByteLevel
 
 from snowllm.checkpoint.gguf.tokenizer import build
@@ -56,7 +56,7 @@ class Qwen4ChatTests(unittest.TestCase):
 
     def test_image_grids_expand_only_structured_placeholders(self):
         images = Mock(merge_size=2)
-        images.return_value = {"image_grid_thw": torch.tensor([[1, 4, 4], [1, 4, 6]])}
+        images.return_value = {"image_grid_thw": np.array([[1, 4, 4], [1, 4, 6]])}
         processor = Qwen4ImageProcessor(self.tok, images)
         messages = [{"role": "user", "content": [{"type": "image"},
                     {"type": "text", "text": "<|image_pad|>"}, {"type": "image"}]}]

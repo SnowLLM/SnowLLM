@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+from dataclasses import replace
 import hashlib
 import os
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-import torch
+from snowllm import tensor as st
 
 from snowllm import ops
 from snowllm._capi import GEO_QWEN4_35B_A3B
@@ -12,13 +13,24 @@ from snowllm.benchmark import context as bc
 from snowllm.cli import build
 from snowllm.engine import SamplingParams
 from snowllm.engine.mtp_lookup import MtpLookup
-from snowllm.engine.qwen4exp_spec import MtpDepth, Qwen4ExpSpecDecoder
 from snowllm.engine.request import Request
-from snowllm.engine.spec_decode import SpecDecoder
+from snowllm.engine.speculative.adaptive import MtpDepth
+from snowllm.engine.speculative.mtp import MtpDecoder
 
 from _test_tags import tags
 
 TEST_TAGS = ('gpu', 'unit')
+
+
+def adaptive_decoder(*, probe_margin=True):
+    decoder = object.__new__(MtpDecoder)
+    decoder.adaptive = MtpDepth()
+    decoder.adaptive_sources = True
+    decoder.probe_margin = probe_margin
+    decoder.max_native_depth = None
+    decoder.tool_states = {}
+    decoder.lookups = None
+    return decoder
 
 
 @tags('hip_shim')
@@ -64,8 +76,7 @@ class MtpDepthTests(unittest.TestCase):
             with self.subTest(k=k, history=history, remaining=remaining, cap=cap):
                 request = Request(prompt=[], out=[0] * 12,
                                   params=SamplingParams(temperature=0, max_new_tokens=remaining + 12))
-                decoder = object.__new__(Qwen4ExpSpecDecoder)
-                decoder.adaptive = MtpDepth()
+                decoder = adaptive_decoder()
                 for width, kept in history:
                     decoder.adaptive.observe([request], width, [kept + 1])
                 accepted = Mock()
@@ -79,6 +90,21 @@ class MtpDepthTests(unittest.TestCase):
                 self.assertEqual(propose.call_args.args[-1], first_depth)
                 self.assertEqual(result, (first_depth, [3]))
 
+    def test_greedy_history_only_increases_depth_without_margin(self):
+        decoder = adaptive_decoder(probe_margin=False)
+        request = Request([1], SamplingParams(temperature=0, max_new_tokens=100),
+                          out=[5], drafts=[1, 2])
+        for _ in range(6):
+            decoder.adaptive.observe([request], 2, [3])
+        decoder.verify_hist = [0] * 8
+        with (patch.object(decoder, 'propose_first') as propose,
+              patch.object(decoder, '_second_draft_margin') as margin):
+            result = decoder._propose_verified([request], None, None, 0, 2, None,
+                                               st.tensor([3]), None, None, 7)
+        self.assertEqual(result, (3, [3]))
+        self.assertEqual(propose.call_args.args[-1], 3)
+        margin.assert_not_called()
+
     def test_greedy_copied_passage_can_jump_early(self):
         accepted = Mock()
         accepted.tolist.return_value = [3]
@@ -87,14 +113,13 @@ class MtpDepthTests(unittest.TestCase):
                                            (3, float('nan'), 7, 2), (3, 7., 5, 5)):
             request = Request(prompt=list(range(11)), out=list(range(4)), drafts=[4, 5],
                               params=SamplingParams(temperature=0, max_new_tokens=96))
-            decoder = object.__new__(Qwen4ExpSpecDecoder)
-            decoder.adaptive = MtpDepth()
-            decoder.lookups = None
+            decoder = adaptive_decoder()
             decoder.adaptive.observe([request], 2, [3])
             decoder.runner = MagicMock()
             decoder.tables = Mock()
-            decoder.slots = Mock()
-            decoder.indexer = None
+            decoder.state = Mock()
+            scratch, hidden = object(), object()
+            decoder.state.resume.return_value = scratch, hidden
             decoder.d_accept = [3]
             with (self.subTest(count=count, gap=gap, cap=cap),
                   patch.object(decoder, 'propose_first') as first,
@@ -106,9 +131,10 @@ class MtpDepthTests(unittest.TestCase):
                 margin.assert_called_once()
                 self.assertEqual(first.call_args.args[-1], 2)
                 self.assertEqual(extend.call_count, int(expected > 2))
+                self.assertEqual(decoder.state.resume.call_count, int(expected > 2))
                 if expected > 2:
-                    self.assertEqual(extend.call_args.args[2], expected)
-                    self.assertEqual(extend.call_args.kwargs, {'start': 2})
+                    self.assertIs(decoder._scratch, scratch)
+                    extend.assert_called_once_with(1, hidden, expected, [3], start=2)
                 self.assertEqual(request.drafts, [4, 5])
 
     def test_lookup_precedes_native_extension_after_commit(self):
@@ -121,18 +147,16 @@ class MtpDepthTests(unittest.TestCase):
             with self.subTest(first=first, limit=limit, done=done):
                 request = Request(list(range(60)), SamplingParams(temperature=0, max_new_tokens=13 + limit),
                                   out=list(range(9)), drafts=[9, 10, 99, 99])
-                decoder = object.__new__(Qwen4ExpSpecDecoder)
-                decoder.adaptive = MtpDepth()
+                decoder = adaptive_decoder()
                 decoder.max_native_depth = 7
                 decoder.adaptive.observe([request], 4, [5])
                 decoder.verify_hist = [0] * 32
-                decoder.tool_states = {}
                 lookup = MtpLookup(request, 100)
                 decoder.lookups = {request: lookup}
                 decoder.propose_first = Mock()
                 decoder._second_draft_margin = Mock(return_value=(3, 7.))
                 decoder._extend_drafts = Mock()
-                decoder.d_drafts = torch.tensor([[first, 91, 92, 93, 94, 95, 96]])
+                decoder.d_drafts = st.tensor([[first, 91, 92, 93, 94, 95, 96]])
 
                 def verify(spec, batch, width, cap):
                     depth, counts = spec._propose_verified(batch, None, None, 0, width - 1,
@@ -143,7 +167,7 @@ class MtpDepthTests(unittest.TestCase):
                     request.done = done
                     request.drafts = [] if done else spec.d_drafts[0, :depth].tolist()
 
-                with patch.object(SpecDecoder, 'verify_step', verify):
+                with patch.object(MtpDecoder, '_verify_step', verify):
                     decoder.verify_step([request], 5, 31)
                 self.assertEqual(request.drafts, expected)
                 if done:
@@ -171,29 +195,27 @@ class MtpDepthTests(unittest.TestCase):
                 limit = start + count + remaining
                 request = Request(list(range(60)), SamplingParams(temperature=0, max_new_tokens=limit),
                                   out=list(range(start)), drafts=[start, start + 1])
-                decoder = object.__new__(Qwen4ExpSpecDecoder)
-                decoder.adaptive = MtpDepth()
+                decoder = adaptive_decoder()
                 decoder.max_native_depth = 7
                 decoder.verify_hist = [0] * 32
-                decoder.tool_states = {}
                 decoder.lookups = {}
                 decoder.runner = Mock()
                 decoder.runner.geo.vocab_size = 100
                 decoder.propose_first = Mock()
                 decoder._second_draft_margin = Mock(return_value=(count, gap))
                 decoder._extend_drafts = Mock()
-                decoder.d_drafts = torch.arange(first, first + 7).view(1, 7)
+                decoder.d_drafts = st.arange(first, first + 7).view(1, 7)
                 decoder.d_drafts[0, 2:] = 99
 
                 def verify(spec, batch, width, cap):
                     depth, counts = spec._propose_verified(batch, None, None, 0, width - 1, None,
-                                                           torch.tensor([count]), None, None, cap)
+                                                           st.tensor([count]), None, None, cap)
                     self.assertEqual((depth, counts), (2, [count]))
                     spec._extend_drafts.assert_not_called()
                     request.out.extend(range(start, start + count))
                     request.drafts = spec.d_drafts[0, :depth].tolist()
 
-                with patch.object(SpecDecoder, 'verify_step', verify):
+                with patch.object(MtpDecoder, '_verify_step', verify):
                     decoder.verify_step([request], 3, 31)
                 self.assertEqual(request.drafts, list(range(first, first + expected)))
                 lookup = decoder.lookups[request]
@@ -203,7 +225,7 @@ class MtpDepthTests(unittest.TestCase):
                 if expected > 2:
                     self.assertIs(lookup.suffix, request.drafts)
                     depth, counts = decoder._propose_verified([request], None, None, 0, expected,
-                                                              None, torch.tensor([2]), None, None, 31)
+                                                              None, st.tensor([2]), None, None, 31)
                     self.assertEqual((depth, counts), (1, [2]))
                     self.assertNotIn(request, decoder.adaptive.samples)
                 else:
@@ -219,17 +241,16 @@ class MtpDepthTests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 request = Request(prompt, SamplingParams(temperature=0, max_new_tokens=64),
                                   out=[0, 1, 2, 3], drafts=[4, 5])
-                decoder = object.__new__(Qwen4ExpSpecDecoder)
+                decoder = adaptive_decoder()
                 lookup = MtpLookup(request, 100)
                 decoder.lookups = {request: lookup}
-                decoder.tool_states = {}
                 decoder._extend_drafts = Mock()
-                decoder.d_drafts = torch.tensor([[4, 5, 90, 91, 92, 93, 94]])
+                decoder.d_drafts = st.tensor([[4, 5, 90, 91, 92, 93, 94]])
 
                 def verify(spec, batch, width, cap):
                     spec._prompt_probe_depth = 7
 
-                with patch.object(SpecDecoder, 'verify_step', verify):
+                with patch.object(MtpDecoder, '_verify_step', verify):
                     decoder.verify_step([request], 3, 31)
                 self.assertEqual(request.drafts, expected)
                 if 90 in expected:
@@ -243,8 +264,7 @@ class MtpDepthTests(unittest.TestCase):
     def test_first_pair_does_not_probe_other_paths(self):
         request = Request(list(range(60)), SamplingParams(temperature=0, max_new_tokens=64),
                           out=[0], drafts=[1, 2])
-        decoder = object.__new__(Qwen4ExpSpecDecoder)
-        decoder.adaptive = MtpDepth()
+        decoder = adaptive_decoder()
         decoder.propose_first = Mock()
         decoder._second_draft_margin = Mock()
         for native_cap, cap, lookups, tool in ((7, 7, None, None), (7, 7, {}, Mock()),
@@ -253,15 +273,14 @@ class MtpDepthTests(unittest.TestCase):
             decoder.lookups = lookups
             request.tool_draft = tool
             result = decoder._guarded_proposals([request], None, None, 0, 2, None,
-                                                torch.tensor([3]), None, None, cap)
+                                                st.tensor([3]), None, None, cap)
             self.assertEqual(result, (2, [3]))
         decoder._second_draft_margin.assert_not_called()
 
     def test_tool_draft_keeps_full_native_proposal_before_lookup(self):
         request = Request(list(range(60)), SamplingParams(temperature=0, max_new_tokens=64),
                           out=list(range(9)), drafts=[9, 10, 11, 12], tool_draft=Mock())
-        decoder = object.__new__(Qwen4ExpSpecDecoder)
-        decoder.adaptive = MtpDepth()
+        decoder = adaptive_decoder()
         decoder.adaptive.observe([request], 4, [5])
         decoder.lookups = {request: MtpLookup(request, 100)}
         decoder.propose_first = Mock()
@@ -280,16 +299,16 @@ class MtpDepthTests(unittest.TestCase):
                                  (source + [99] * 4085, True), (source + [99] * 4086, False)):
             request.prompt = prompt
             with self.subTest(prompt_length=len(prompt)):
-                self.assertEqual(Qwen4ExpSpecDecoder._greedy_prompt_match(request, 7), expected)
+                self.assertEqual(MtpDecoder._greedy_prompt_match(request, 7), expected)
         request.prompt = []
         request.out = source + request.out
-        self.assertFalse(Qwen4ExpSpecDecoder._greedy_prompt_match(request, 7))
+        self.assertFalse(MtpDecoder._greedy_prompt_match(request, 7))
         request.prompt = source
         request.out = request.out[-3:]
-        self.assertFalse(Qwen4ExpSpecDecoder._greedy_prompt_match(request, 7))
+        self.assertFalse(MtpDecoder._greedy_prompt_match(request, 7))
         request.out = source[:4]
         request.drafts = [4]
-        self.assertFalse(Qwen4ExpSpecDecoder._greedy_prompt_match(request, 7))
+        self.assertFalse(MtpDecoder._greedy_prompt_match(request, 7))
 
     def test_feedback_reaches_cap_and_shrinks_on_rejections(self):
         policy = MtpDepth()
@@ -397,8 +416,6 @@ MTP_MODEL = os.getenv('SNOWLLM_QWEN4_MTP_MODEL') or os.getenv('SNOWLLM_QWEN38_FL
 class Qwen4ExpMtpGraphTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        torch.set_num_threads(4)
-        torch.set_grad_enabled(False)
         cls.k = int(os.environ.get('SNOWLLM_TEST_NUM_SPEC', '2'))
         cls.adaptive = os.environ.get('SNOWLLM_TEST_MTP_ADAPTIVE') == '1'
         model = MTP_MODEL
@@ -418,7 +435,7 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
 
     @staticmethod
     def digest(value):
-        bits = value.contiguous().view(torch.int16).cpu().numpy().tobytes()
+        bits = value.contiguous().view(st.int16).cpu().numpy().tobytes()
         return hashlib.sha256(bits).hexdigest()
 
     def compare(self, count, prefix, sampling=False, graph_available=True, force_depth=False):
@@ -427,9 +444,9 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
         records, arms = [], []
         original = spec.propose_first
 
-        def record(batch, pos, cu, total, width, tokens, accepted, seq, states, draft_k):
+        def record(batch, pos, cu, total, tokens, accepted, seq, states, draft_k):
             kept = accepted.tolist()
-            original(batch, pos, cu, total, width, tokens, accepted, seq, states, draft_k)
+            original(batch, pos, cu, total, tokens, accepted, seq, states, draft_k)
             valid = slice(len(batch))
             records.append((kept, spec.d_drafts[:len(batch), :draft_k].cpu().tolist(),
                 self.digest(engine.runner.mtp_streams[valid]) if draft_k > 1 else None,
@@ -463,7 +480,7 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
                     self.assertTrue(any(len(row) == native_depth for _, drafts, _, _ in records for row in drafts))
                 else:
                     engine.run()
-            torch.cuda.synchronize()
+            st.cuda.synchronize()
             replays = engine.runner.n_draft_replays - old
             self.assertEqual(replays > 0, graph and graph_available)
             if prefix:
@@ -514,12 +531,9 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
         engine = self.engine
         spec = engine.spec
 
-        def full_rows(batch, source, rows):
-            logits, hidden = engine.runner.mtp_draft(source, batch.input_ids, batch)
-            ops.gather_rows(spec._draft_tokens(logits), rows, out=spec.d_drafts[:len(rows), 0])
-            return ops.gather_rows(hidden, rows, out=engine.runner.mtp_h[:len(rows)])
+        draft = engine.runner.mtp_draft
 
-        def run(count, propose):
+        def run(count, *, select_first):
             while engine.cache.evict():
                 pass
             spec.accept_hist = []
@@ -527,19 +541,24 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
             requests = [engine.add(ids, SamplingParams(temperature=0, max_new_tokens=32))
                         for ids in self.prompts[:count]]
 
-            def record(batch, source, rows):
-                mlp_rows = []
+            def record(source, ids, batch):
+                rows = batch.last_row
+                if batch.is_prefill or rows is None:
+                    return draft(source, ids, batch)
                 mlp = engine.runner.model.mtp.layer.mlp
-                with mlp.register_forward_pre_hook(lambda _, args: mlp_rows.append(args[1].shape[0])):
-                    hidden = propose(batch, source, rows)
+                with patch.object(mlp, 'forward', wraps=mlp.forward) as forward:
+                    logits, hidden = draft(source, ids, batch if select_first else replace(batch, last_row=None))
                 if ops.geometry_id() == GEO_QWEN4_35B_A3B:
-                    expected = batch.num_tokens if propose is full_rows else rows.numel()
-                    self.assertEqual(mlp_rows, [expected])
+                    expected = rows.numel() if select_first else batch.num_tokens
+                    self.assertEqual([call.args[1].shape[0] for call in forward.call_args_list], [expected])
+                if not select_first:
+                    logits = ops.gather_rows(logits, rows)
+                    hidden = ops.gather_rows(hidden, rows, out=engine.runner.mtp_h[:len(rows)])
                 if batch.tokens_per_req > 2:
                     selected_states.append(self.digest(hidden))
-                return hidden
+                return logits, hidden
 
-            with patch.object(spec, '_first_proposal', record):
+            with patch.object(engine.runner, 'mtp_draft', record):
                 engine.run()
             self.assertTrue(selected_states)
             return [r.out for r in requests], list(spec.accept_hist), selected_states
@@ -547,7 +566,7 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
         with patch.object(spec, 'use_graphs', False):
             for count in (1, 2, 4):
                 with self.subTest(batch=count):
-                    self.assertEqual(run(count, full_rows), run(count, spec._first_proposal))
+                    self.assertEqual(run(count, select_first=False), run(count, select_first=True))
 
 
 if __name__ == '__main__':

@@ -23,9 +23,7 @@ WINDOWS_PAGEFILE_HINT = (
     f"See {WINDOWS_PAGEFILE_GUIDE}"
 )
 
-HIP_RUNTIME_GLOBS = ((("_rocm_sdk_core", "bin/amdhip64*.dll"), ("torch", "lib/amdhip64*.dll"))
-                     if WINDOWS else
-                     (("_rocm_sdk_core", "lib/libamdhip64.so.7"), ("torch", "lib/libamdhip64.so")))
+HIP_RUNTIME_GLOBS = (("_rocm_sdk_core", "bin/amdhip64*.dll" if WINDOWS else "lib/libamdhip64.so.7"),)
 
 MAPS = pathlib.Path("/proc/self/maps")
 
@@ -115,17 +113,23 @@ def prepare_host_commit(nbytes: int) -> None:
         _prepare_commit(nbytes, 'mapped host', charges=2)
 
 
-def _prepare_commit(nbytes: int, kind: str, charges: int = 1) -> None:
+def windows_memory_info():
     info = _PerformanceInfo()
     info.cb = ctypes.sizeof(info)
     if not K32.K32GetPerformanceInfo(ctypes.byref(info), info.cb):
         raise ctypes.WinError(ctypes.get_last_error())
+    return (info.CommitTotal * info.PageSize, info.CommitLimit * info.PageSize,
+            info.PhysicalAvailable * info.PageSize, info.PhysicalTotal * info.PageSize)
+
+
+def _prepare_commit(nbytes: int, kind: str, charges: int = 1) -> None:
+    used, limit, _, _ = windows_memory_info()
     # Windows HIP can return success after VidMm runs out of system commit.
     # Encourage pagefile growth before GPU allocation, retaining some headroom.
     # This is a heuristic: releasing the charge cannot reserve it for hipMalloc.
     # https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/slow-page-file-growth-memory-allocation-errors
     needed = int(nbytes) * charges + (256 << 20)
-    if (info.CommitLimit - info.CommitTotal) * info.PageSize >= needed:
+    if limit - used >= needed:
         return
     guard = K32.VirtualAlloc(None, needed, 0x3000, 0x04)  # RESERVE | COMMIT, READWRITE
     if not guard:
@@ -339,17 +343,16 @@ def _windows_device_mem_info(device, reserved, reusable=0, *, host_change=0):
 def host_mapping_room(*, minimum=0):
     if not WINDOWS:
         return None
-    import torch
-    if not torch.version.hip:
-        return None
+    from .tensor import cuda
     from . import host_alloc
     from .capacity import budget
-    device = torch.cuda.current_device()
+    device = cuda.current_device()
     adapter = _windows_adapter(device)
     if not adapter.uma:
         return None
     host = host_alloc.enabled()
-    memory = _windows_memory(device, 0 if host else torch.cuda.memory_reserved(device))
+    reserved = 0 if host else cuda.memory_reserved(device)
+    memory = _windows_memory(device, reserved)
     limit = 0 if host else budget.gpu_limit(memory.total)
     room = min(adapter.shared - memory.mapped, memory.host_allowance(limit, minimum))
     segments = windows_segment_room(device)
@@ -360,14 +363,12 @@ def host_mapping_room(*, minimum=0):
 def pinned_tensor_bytes(nbytes):
     if not WINDOWS or not nbytes:
         return nbytes
-    # Torch's CachingHostAllocator requests a power of two on a cache miss.
-    return max(mmap.PAGESIZE, 1 << (int(nbytes) - 1).bit_length())
+    return (nbytes + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
 
 
 def retain_device_cache():
-    import torch
     from . import host_alloc
-    return WINDOWS and bool(torch.version.hip) and not host_alloc.enabled()
+    return WINDOWS and not host_alloc.enabled()
 
 
 def trim_host_heap():
@@ -378,31 +379,23 @@ def trim_host_heap():
 
 
 def release_device_cache():
-    import torch
-    # Keep reusable blocks tracked by Torch while PAL's release accounting can lag.
-    if retain_device_cache():
-        return
-    torch.cuda.empty_cache()
+    from .tensor import cuda
+    if not retain_device_cache():
+        cuda.empty_cache()
 
 
-def _torch_memory(device):
-    import torch
-    from . import device_alloc, host_alloc
-    if host_alloc.enabled():
-        return 0, 0
-    reserved = torch.cuda.memory_reserved(device)
-    reusable = device_alloc.reclaimable(device)
-    if reusable is None:
-        reusable = max(0, reserved - torch.cuda.memory_allocated(device))
-    return reserved, reusable
+def _device_memory(device):
+    from . import host_alloc
+    from .tensor import cuda
+    return (0, 0) if host_alloc.enabled() else (cuda.memory_reserved(device), 0)
 
 
 def device_memory_snapshot():
-    import torch
-    if not WINDOWS or not torch.version.hip:
-        return DeviceMemory.from_info(*torch.cuda.mem_get_info())
-    device = torch.cuda.current_device()
-    return _windows_memory(device, *_torch_memory(device))
+    from .tensor import cuda
+    if not WINDOWS:
+        return DeviceMemory.from_info(*cuda.mem_get_info())
+    device = cuda.current_device()
+    return _windows_memory(device, *_device_memory(device))
 
 
 def gpu_memory_snapshot():
@@ -420,11 +413,11 @@ def gpu_mem_info(*, host_change=0) -> tuple[int, int]:
 
 
 def device_mem_info(*, host_change=0) -> tuple[int, int]:
-    import torch
-    if WINDOWS and torch.version.hip:
-        device = torch.cuda.current_device()
-        return _windows_device_mem_info(device, *_torch_memory(device), host_change=host_change)
-    return torch.cuda.mem_get_info()
+    from .tensor import cuda
+    if WINDOWS:
+        device = cuda.current_device()
+        return _windows_device_mem_info(device, *_device_memory(device), host_change=host_change)
+    return cuda.mem_get_info()
 
 
 class _SegmentInfo(ctypes.Structure):

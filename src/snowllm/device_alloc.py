@@ -1,17 +1,79 @@
 # SPDX-License-Identifier: Apache-2.0
-import contextlib
 import ctypes
-import threading
+import mmap
 import warnings
-import weakref
 from typing import NamedTuple
 
 from . import _platform
-from .errors import CapacityError, SnowLLMError, is_fatal_gpu_error
+from .errors import CapacityError, SnowLLMError, exception_chain, fatal_gpu_message, is_launch_failure
 
 
 class SegmentError(CapacityError):
     pass
+
+
+class WindowsExecutionError(SnowLLMError):
+    pass
+
+
+class ResidencyError(WindowsExecutionError):
+    pass
+
+
+def windows_execution_error(summary, error, *, buffers=0, size=0):
+    details = [f'buffers={buffers} ({size} B)'] if buffers else []
+    try:
+        used, limit, available, total = _platform.windows_memory_info()
+        details.extend((f'commit={used / 2**30:.2f}/{limit / 2**30:.2f} GiB',
+                        f'RAM available={available / 2**30:.2f}/{total / 2**30:.2f} GiB'))
+    except (OSError, AttributeError):
+        details.extend(('commit=unavailable', 'RAM available=unavailable'))
+    message = ' '.join(str(error).splitlines())
+    lines = [f'{summary}. {message}', ' | '.join(details)]
+    lines.extend((f'Docs: {_platform.WINDOWS_PAGEFILE_GUIDE}',
+                  'Suspect a bug? Open an issue: https://github.com/SnowLLM/SnowLLM/issues/new?template=01-bug.yml'))
+    return '\n'.join(lines)
+
+
+def launch_diagnostic(exc, stage):
+    original = None
+    for cause in exception_chain(exc):
+        if isinstance(cause, WindowsExecutionError):
+            return cause if cause is exc else type(cause)(str(cause))
+        if is_launch_failure(str(cause)):
+            # A later hipFree can report the same status as the failed operation.
+            original = cause
+    if original is not None:
+        message = f'{type(original).__name__}: {original}'
+        return WindowsExecutionError(windows_execution_error(f'GPU launch failed during {stage}', message))
+
+
+def ensure_resident(*buffers, stage):
+    if not _platform.WINDOWS:
+        return
+    from . import tensor as st
+    if st.core.observer() is not None:
+        return
+    blocks = [b for b in buffers if b is not None and b.nbytes and not b.is_meta]
+    if not blocks:
+        return
+    if any(not b.is_cuda or not b.is_contiguous() or b.device != blocks[0].device for b in blocks):
+        raise ValueError('residency checks require contiguous buffers on one GPU')
+    try:
+        with st.cuda.device(blocks[0].device):
+            for block in blocks:
+                # Touch one byte per page in place without changing shared workspace contents.
+                data = block.view(-1).view(st.uint8)
+                offset = -data.data_ptr() % mmap.PAGESIZE
+                if offset:
+                    data[:1].bitwise_or_(0)
+                if offset < data.nbytes:
+                    data[offset::mmap.PAGESIZE].bitwise_or_(0)
+            st.cuda.current_stream().synchronize()
+    except RuntimeError as exc:
+        raise ResidencyError(windows_execution_error(
+            f'GPU residency check failed {stage}', exc, buffers=len(blocks), size=sum(b.nbytes for b in blocks)
+        )) from exc
 
 
 class _Config(ctypes.Structure):
@@ -25,6 +87,15 @@ class _Failure(ctypes.Structure):
                 ('requested', ctypes.c_uint64), ('room', ctypes.c_uint64), ('host', ctypes.c_int)]
 
 
+class _JobLimits(ctypes.Structure):
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION on Win64.
+    _fields_ = [('time_limits', ctypes.c_int64 * 2), ('flags', ctypes.c_uint32),
+                ('working_sets', ctypes.c_size_t * 2), ('active_processes', ctypes.c_uint32),
+                ('affinity', ctypes.c_size_t), ('priority', ctypes.c_uint32), ('scheduling', ctypes.c_uint32),
+                ('io_counters', ctypes.c_uint64 * 6), ('process_memory', ctypes.c_size_t),
+                ('job_memory', ctypes.c_size_t), ('peak_memory', ctypes.c_size_t * 2)]
+
+
 class _Guard(NamedTuple):
     adapter: object
     host: bool
@@ -34,12 +105,24 @@ class _Guard(NamedTuple):
 
 
 _guard = None
-_allocator = None
-_idle = []
-_retired = []
-_in_use = 0
-_local = threading.local()
-_lock = threading.Lock()
+_cleanup_failure = None
+
+
+def finalize(function, *args, **kwargs):
+    global _cleanup_failure
+    try:
+        function(*args, **kwargs)
+    except Exception as exc:
+        message = fatal_gpu_message(exc)
+        if not message:
+            raise
+        # GC can run on another thread and cannot propagate an exception to the worker.
+        _cleanup_failure = _cleanup_failure or message
+
+
+def check_cleanup():
+    if _cleanup_failure:
+        raise SnowLLMError(f'{_cleanup_failure}. Restart the GPU worker.')
 
 
 def check_mode(host):
@@ -48,12 +131,10 @@ def check_mode(host):
 
 
 def configure(limits, *, host=False):
-    global _guard, _allocator
+    global _guard
     if not _platform.WINDOWS:
         return
-    import torch
-    if not torch.version.hip:
-        return
+    from .tensor import cuda
     from ._capi import lib
     if not all(hasattr(lib, 'snowllm_' + symbol) for symbol in (
             'configure_memory_guard', 'take_memory_failure', 'device_workspace_bytes',
@@ -61,9 +142,7 @@ def configure(limits, *, host=False):
         warnings.warn('Installed SnowLLM-Kernels lacks the Windows allocation guard. '
                       'Using the existing allocator with Python memory checks.', RuntimeWarning)
         return
-    if not host and torch.cuda.memory.get_allocator_backend() != 'native':
-        raise SnowLLMError('Windows GPU memory checks require the native PyTorch caching allocator')
-    device = torch.cuda.current_device()
+    device = cuda.current_device()
     adapter = _platform._windows_adapter(device)
     check_mode(host)
     if _guard is not None and _guard.adapter is not adapter:
@@ -94,9 +173,26 @@ def configure(limits, *, host=False):
             if reserved:
                 capacity.release_host(reserved, mapped=True)
             raise
-    if not host and _allocator is None:
-        _allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            lib._name, 'snowllm_device_alloc', 'snowllm_device_free')
+
+
+def _job_limit_hint():
+    if not _platform.WINDOWS or _platform.K32 is None:
+        return ''
+    limits = _JobLimits()
+    try:
+        if not _platform.K32.QueryInformationJobObject(None, 9, ctypes.byref(limits), ctypes.sizeof(limits), None):
+            return ''
+    except (AttributeError, OSError):
+        return ''
+    active = []
+    if limits.flags & 0x100:
+        active.append(f'process={limits.process_memory} bytes')
+    if limits.flags & 0x200:
+        active.append(f'job={limits.job_memory} bytes')
+    if not active:
+        return ''
+    return (f'\nCheck Windows Job Object memory limits ({", ".join(active)}). '
+            'Large HIP allocations can count toward these commit limits.')
 
 
 def take_rejection():
@@ -114,7 +210,8 @@ def take_rejection():
         message = f'{calls[reason]} for {size} bytes failed with HIP error {failure.hip_status}'
         if reason != 6 or failure.hip_status != 2:
             raise SnowLLMError(message)
-        return SegmentError(message + ' (out of memory)')
+        hint = '' if failure.host else _job_limit_hint()
+        return SegmentError(message + ' (out of memory)' + hint)
     limits = {1: 'GPU segment budget', 2: 'DXGI budget',
               3: 'WDDM shared residency' if failure.host else 'WDDM residency',
               4: 'available RAM', 5: 'Windows commit'}
@@ -128,202 +225,61 @@ def take_rejection():
 
 
 def clear_rejection():
+    check_cleanup()
     take_rejection()
 
 
+def native_enabled():
+    return _guard is not None and not _guard.host
+
+
 def routing():
-    return getattr(_local, 'route', None) is not None
-
-
-def slab_pool_id():
-    route = getattr(_local, 'route', None)
-    if route is None or route.active is None:
-        return None
-    import torch
-    # Slab matching models the native allocator's default rounding and splitting rules.
-    settings = getattr(torch._C, '_accelerator_getAllocatorSettings', None)
-    if settings is None:
-        return None
-    config = settings()
-    custom = ('max_split_size_mb', 'roundup_power2_divisions', 'large_segment_size_mb', 'expandable_segments')
-    if not isinstance(config, str) or any(key in config for key in custom):
-        return None
-    return route.pool.id
-
-
-def slab_segment_size(size):
-    # PyTorch native get_allocation_size with the default AllocatorConfig.
-    if size <= 1 << 20:
-        return 2 << 20
-    if size < 10 << 20:
-        return 20 << 20
-    align = 2 << 20
-    return (size + align - 1) // align * align
-
-
-def pool_segments(pool_id):
-    import torch
-    # Passing a pool ID to PyTorch 2.12's snapshot can crash after many pool rotations.
-    return (s for s in torch.cuda.memory_snapshot(include_traces=False) if s['segment_pool_id'] == pool_id)
-
-
-def allocate(factory, *args, **kwargs):
-    if _allocator is None or not routing():
-        return factory(*args, **kwargs)
-    import torch
-    try:
-        return factory(*args, **kwargs)
-    except torch.OutOfMemoryError as exc:
-        if is_fatal_gpu_error(str(exc)) or torch.cuda.is_current_stream_capturing():
-            raise
-        unused = reclaimable(torch.cuda.current_device())
-        if not unused:
-            raise
-        error = take_rejection()
-        if error is None:
-            raise
-        if not 0 < error.gpu_shortfall <= unused:
-            raise error from exc
-    # Only repeat a tensor factory rejected before hipMalloc, never a kernel or graph.
-    trim()
-    return factory(*args, **kwargs)
+    return native_enabled()
 
 
 def check_optional_failure(exc):
-    if is_fatal_gpu_error(str(exc)):
+    if fatal_gpu_message(exc):
         raise exc
     clear_rejection()
 
 
-def _new_pool():
-    import torch
-    return torch.cuda.MemPool(_allocator.allocator())
-
-
-class _GraphPool:
-    def __init__(self):
-        pool = _new_pool()
-        self.id = pool.id
-        # Torch 2.12 can abort in ~MemPool during another pool's recording.
-        weakref.finalize(self, _retired.append, pool).atexit = False
-
-
-def graph_pool():
-    return _GraphPool() if _allocator is not None else None
-
-
-class _Route:
-    def __init__(self):
-        global _in_use
-        with _lock:
-            self.pool = _idle.pop() if _idle else _new_pool()
-            self.start()
-            _in_use += 1
-
-    def start(self):
-        import torch
-        self.active = torch.cuda.use_mem_pool(self.pool)
-        self.active.__enter__()
-
-    def stop(self):
-        self.active.__exit__(None, None, None)
-        self.active = None
-
-
-@contextlib.contextmanager
-def scope():
-    global _in_use
-    if _allocator is None or routing():
-        yield
-        return
-    # Torch permits one active recording per pool, even on different worker threads.
-    route = _local.route = _Route()
-    fatal = False
-    try:
-        yield
-    except BaseException as exc:
-        fatal = is_fatal_gpu_error(str(exc))
-        raise
-    finally:
-        _local.route = None
-        route.stop()
-        with _lock:
-            _idle.append(route.pool)
-            route.pool = None
-            _in_use -= 1
-            if not _in_use and not fatal:
-                _retired.clear()
-
-
 def run(function, *args, **kwargs):
-    if _guard is None:
-        return function(*args, **kwargs)
-    import torch
     clear_rejection()
     try:
-        with scope():
-            return function(*args, **kwargs)
-    except torch.OutOfMemoryError as exc:
-        if is_fatal_gpu_error(str(exc)):
+        result = function(*args, **kwargs)
+    except BaseException as exc:
+        # A finalizer can report hipFree failure while the original launch failure unwinds.
+        if fatal_gpu_message(exc):
+            raise
+        check_cleanup()
+        if _guard is None or not isinstance(exc, MemoryError):
+            raise
+        from .tensor import cuda
+        if not isinstance(exc, cuda.OutOfMemoryError):
             raise
         error = take_rejection()
         if error is not None:
             raise error from exc
         raise
-
-
-@contextlib.contextmanager
-def suspend():
-    route = getattr(_local, 'route', None)
-    if route is None:
-        yield
-        return
-    route.stop()
-    try:
-        yield
-    finally:
-        route.start()
-
-
-def release_graph_pools():
-    if not _retired:
-        return
-    with suspend(), _lock:
-        if _in_use == int(routing()):
-            _retired.clear()
+    check_cleanup()
+    return result
 
 
 def trim():
-    if _allocator is None:
+    check_cleanup()
+    if _guard is None:
         _platform.release_device_cache()
         return
-    import torch
-    if torch.cuda.is_current_stream_capturing():
-        return
-    torch.cuda.synchronize()
-    # A live MemPool pins even entirely inactive segments across empty_cache().
-    with suspend(), _lock:
-        route = getattr(_local, 'route', None)
-        if _in_use > int(route is not None):
-            return
-        _retired.clear()
-        _idle.clear()
-        if route is not None:
-            route.pool = _new_pool()
-        torch.cuda.empty_cache()
+    from .tensor import cuda
+    if not cuda.is_current_stream_capturing():
+        cuda.synchronize()
         clear_rejection()
 
 
-def reclaimable(device):
-    if _allocator is None:
-        return None
-    route = getattr(_local, 'route', None)
-    with _lock:
-        pools = [pool.id for pool in _idle]
-    if route is not None:
-        pools.append(route.pool.id)
-    # A split segment or graph-private block cannot back an arbitrary new allocation.
-    import torch
-    return sum(segment['total_size'] for segment in torch.cuda.memory_snapshot(include_traces=False)
-               if segment['device'] == device and not segment['active_size']
-               and segment['segment_pool_id'] in pools)
+# MinerU creates its own graph pools when no external pool is supplied.
+def graph_pool():
+    return None
+
+
+def release_graph_pools():
+    pass

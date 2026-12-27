@@ -20,7 +20,7 @@ def suggest_context(r, plan, fits, maximum):
         pass
 
 
-def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=None):
+def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=None, aux=None):
     from ..memory_report import current
     report = current()
     if report is None:
@@ -28,10 +28,10 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
     report.suggestion = None
     from ..models.geometry import DeepSeekV4Geometry, Glm5NextGeometry
     plan = r._pool_plan(0)
-    units = plan.minimum if plan.requested is None else plan.requested
+    units = plan.units
     cache = cache_total = plan.bytes_for(units)
     if isinstance(r.geo, Glm5NextGeometry):
-        cache -= r.sparse_state_bytes()
+        cache -= plan.bytes_for(0)
     step = 100000 if isinstance(r.geo, DeepSeekV4Geometry) else ops.kv_blocks_for(100000, r.block_size)
     cache_100k = plan.bytes_for(units + step) - cache_total
     linear, fixed_workspace = 0, 0
@@ -56,7 +56,8 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
             unused = max(0, t.shape[0] - r.max_num_seqs*r.slots_per_request)
             fixed_workspace += t.nbytes // t.shape[0] * unused
     workspace = r.act_bytes_for(r.max_prefill_tokens) + fixed_workspace
-    aux = auxiliary_bytes(r, kv)
+    if aux is None:
+        aux = auxiliary_bytes(r, kv)
     fixed = r.fixed_bytes(r.max_prefill_tokens)
     vision = getattr(r, 'vision_bytes', 0)
     other = fixed - cache - plan.snapshot_floor - linear - fixed_workspace + aux - vision
@@ -74,6 +75,7 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
         cache=cache, cache_100k=cache_100k, linear=linear,
         snapshot_each=snapshot_each, cache_snapshot_each=cache_snapshot_each, fixed_workspace=fixed_workspace,
         other=other, snapshots=snapshot_bytes, snapshot_count=snapshots, workspace=workspace,
+        static_outputs=workspace - fixed_workspace - getattr(r, 'arena_bytes', workspace - fixed_workspace),
         total=weights + resident + cache + linear + other + snapshot_bytes + workspace + vision,
         load_peak=load_peak, load_room=room if load_room is None else load_room, room=room)
     capacity = getattr(r, 'context_capacity', None)
@@ -86,11 +88,12 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
     report.values['allocation'] = 'host' if enabled() else 'GPU'
 
 
-def auxiliary_bytes(r, kv):
-    from . import _dspark, draft_block
+def auxiliary_bytes(r, kv, *, sizes=None):
+    from . import _dspark, _spec_options, draft_block
     from .sampler import Sampler
-    from .spec_decode import SpecDecoder, DFlashDecoder
-    from .dspark_decode import DSparkDecoder
+    from .speculative.mtp import MtpDecoder
+    from .speculative.dspark import DSparkDecoder
+    parent = ops.drying()
     with ops.dry_load() as dry:
         sampler = Sampler(())
         context = r.context_capacity.per_request if r.context_capacity else r.ctx_cap
@@ -101,37 +104,45 @@ def auxiliary_bytes(r, kv):
         spec = None
         geo = kv.get('draft_geo')
         if geo is not None:
-            block = draft_block(geo, kv.get('dflash_block', 0))
-            width = draft_table_blocks(geo, context, block, r.block_size)
             if _dspark(geo):
-                draft = SimpleNamespace(geo=geo, tap_layers=geo.tap_layers,
-                    conf_proj=object() if kv.get('dspark_adaptive') or kv.get('dflash_p_min') else None)
+                block = draft_block(geo, kv.get('dflash_block', 0))
+                width = draft_table_blocks(geo, context, block, r.block_size)
+                draft = r.draft_workspace.draft if r.draft_workspace is not None else geo
                 spec = DSparkDecoder(r, sampler, None, draft, None, tables, stage,
                     max_blocks_per_seq=width, block=block,
                     p_min=kv.get('dflash_p_min', 0.), adaptive=kv.get('dspark_adaptive', False))
             else:
-                from ..models.qwen3_5.dflash_draft import DFlashDraft
-                draft = object.__new__(DFlashDraft)
-                draft.geo, draft._scratch, draft._sel_ws = geo, None, None
-                draft.w = {'conf_weight': None}
-                spec = DFlashDecoder(r, sampler, None, draft, None, tables, stage,
-                    block=block, max_blocks_per_seq=width,
-                    window=kv.get('mtp_window', 0), sinks=kv.get('mtp_sinks', 64),
-                    p_min=kv.get('dflash_p_min', 0.), adaptive=kv.get('dspark_adaptive', False),
-                    dflash_adaptive=kv.get('dflash_adaptive', False))
+                draft = (r.draft_workspace.draft if r.draft_workspace is not None
+                         else SimpleNamespace(geo=geo, w={'conf_weight': None}))
+                spec = r.draft_options.decoder(r, draft, sampler=sampler, tables=tables, stage=stage)
         elif r.num_spec:
-            decoder = getattr(r, 'spec_decoder_type', SpecDecoder)
-            spec = decoder(r, sampler, None, tables, stage, num_spec=r.num_spec,
-                           window=kv.get('mtp_window', 0), sinks=kv.get('mtp_sinks', 64))
+            adaptive, lookup, _ = _spec_options(
+                r.model, r.num_spec, None, adaptive=kv.get('mtp_adaptive'),
+                lookup=kv.get('mtp_prompt_lookup', False), tools=kv.get('mtp_tool_draft', False))
+            spec = MtpDecoder(r, sampler, None, tables, stage, num_spec=r.num_spec,
+                              window=kv.get('mtp_window', 0), sinks=kv.get('mtp_sinks', 64),
+                              adaptive=adaptive, prompt_lookup=lookup)
+        if sizes is not None and kv.get('graphs') and getattr(r, 'graphs_enabled', False):
+            shapes = r.capture_shapes(spec, reserve=True)
+            kv['graph_estimate'] = len(shapes) * kv.get('graph_bytes', 0)
         # The draft reader closes before decoder buffers become resident.
         visual = getattr(r.model, 'visual', None)
         vision_host = vision_mapped = 0
-        if r.vision_bytes and hasattr(visual, 'plan_workspace'):
-            workspace = visual.plan_workspace(context, r.max_num_seqs)
+        plan_vision = getattr(visual, 'plan_workspace', None)
+        workspace = plan_vision(context, r.max_num_seqs) if r.vision_bytes and plan_vision else None
+        if workspace is not None:
             vision_host, vision_mapped = workspace.host_bytes, workspace.mapped_bytes
         draft_load = before_draft + int(kv.get('host_taken') or 0)
         inference = dry.pinned_host + int(kv.get('draft_pinned_bytes', kv.get('draft_host_weight_bytes')) or 0)
         support = getattr(r, 'support_host_bytes', 0)
         kv['aux_host_peak'] = support + max(draft_load, inference + vision_host)
         kv['aux_mapped_peak'] = support + max(draft_load, inference + vision_mapped)
-        return dry.device + getattr(r, 'vision_bytes', 0)
+        device = dry.device
+        if sizes is not None:
+            # Graph inputs can hold views into the runner's existing block tables.
+            owned = dry.device_sizes(parent=parent)
+            device = sum(owned)
+            sizes.extend(owned)
+            if workspace is not None:
+                sizes.extend(workspace.device_sizes)
+        return device + getattr(r, 'vision_bytes', 0)

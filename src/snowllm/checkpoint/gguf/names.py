@@ -4,8 +4,9 @@
 import re
 from typing import NamedTuple
 
-import torch
+from snowllm import tensor as st
 
+from ... import snow
 from ..._capi import SnowLLMError
 from . import deepseek4
 from . import dspark
@@ -165,13 +166,19 @@ def vision_config(g: GGUF) -> dict:
     }
 
 
-def unpermute(x: torch.Tensor, n_key: int, n_value: int, dim: int = 0) -> torch.Tensor:
-    if x.shape[dim] % n_value:
+def unpermute(x: st.Tensor, n_key: int, n_value: int, dim: int = 0, *, out=None) -> st.Tensor:
+    if n_key <= 0 or n_value <= 0 or n_value % n_key or x.shape[dim] % n_value:
         raise SnowLLMError(f"axis {dim} of {tuple(x.shape)} is not {n_value} value heads")
-    if dim != 0:
-        return unpermute(x.transpose(0, dim), n_key, n_value).transpose(0, dim).contiguous()
-    per = x.shape[0] // n_value
-    return x.reshape(n_value // n_key, n_key, per, *x.shape[1:]).transpose(0, 1).reshape(x.shape)
+    if out is None:
+        if (n_key == 1 or n_key == n_value) and x.is_contiguous():
+            return x
+        out = snow.empty(x.shape, dtype=x.dtype, device=x.device)
+    src = x.transpose(0, dim)
+    dst = out.transpose(0, dim)
+    per, groups = src.shape[0] // n_value, n_value // n_key
+    values = src.view(groups, n_key, per, *src.shape[1:]).transpose(0, 1)
+    dst.view(values.shape).copy_(values)
+    return out
 
 
 LAYER = {

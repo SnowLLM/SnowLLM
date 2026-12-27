@@ -144,12 +144,14 @@ serve('--admin-port')
 FIXTURE_VERSION = runpy.run_path(str(ROOT / 'src/snowllm_common/_version.py'))['__version__']
 
 
-def fixture(folder, code=RUNTIME, version=FIXTURE_VERSION, requirements=()):
+def fixture(folder, code=RUNTIME, version=FIXTURE_VERSION, requirements=(), *, legacy=False):
     info = f'snowllm-{version}.dist-info/'
     files = {'snowllm/__init__.py': '', 'snowllm/cli.py': code,
              'snowllm/daemon/listeners.py': (ROOT / 'src/snowllm/daemon/listeners.py').read_bytes(),
              info + 'METADATA': f'Metadata-Version: 2.1\nName: snowllm\nVersion: {version}\n',
              info + 'WHEEL': 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n'}
+    if not legacy:
+        files['snowllm/tensor/__init__.py'] = ''
     files[info + 'METADATA'] += ''.join(f'Requires-Dist: {req}\n' for req in requirements)
     files[info + 'RECORD'] = ''.join(name + ',,\n' for name in [*files, info + 'RECORD'])
     with zipfile.ZipFile(folder / f'snowllm-{version}-py3-none-any.whl', 'w') as wheel:
@@ -238,7 +240,9 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(self.cli('--version').strip(), f'snowllm-sandbox {__version__}')
         self.assertEqual(__version__, version('snowllm-sandbox'))
         with zipfile.ZipFile(runtime.bundled_wheel()) as inner:
-            self.assertIn(f'snowllm-{__version__}.dist-info/METADATA', inner.namelist())
+            metadata = inner.read(f'snowllm-{__version__}.dist-info/METADATA')
+            for name in (b'triton', b'torch', b'mineru[torch]'):
+                self.assertNotIn(b'requires-dist: ' + name, metadata.lower())
             self.assertEqual(inner.read('snowllm/_version.py'), (common / '_version.py').read_bytes())
         self.assertEqual(self.cli('--version', proxy=True).strip(), f'snowllm {__version__}')
         self.assertIn('snowllm webui', self.cli(proxy=True))
@@ -922,8 +926,8 @@ class Sandbox(unittest.TestCase):
         from snowllm_sandbox import runtime
         with patch.object(runtime, 'run', side_effect=[7, OSError('access denied')]):
             for reason in ('exit code 7', 'access denied'):
-                with self.assertRaisesRegex(RuntimeError, f'ROCm source download.*{reason}'):
-                    runtime.stage(self.base, [], runtime.Install(online=True), None, 'ROCm source download')
+                with self.assertRaisesRegex(RuntimeError, f'AMD wheel download.*{reason}'):
+                    runtime.stage(self.base, [], runtime.Install(online=True), None, 'AMD wheel download')
 
     def test_runtime_interruption(self):
         from unittest.mock import patch
@@ -989,11 +993,10 @@ class Sandbox(unittest.TestCase):
         first, second = self.base / 'first', self.base / 'second'
         first.mkdir()
         second.mkdir()
-        for name, version in [('torch', runtime.TORCH), ('torchvision', runtime.VISION),
-                              ('rocm', runtime.ROCM), ('snowllm-kernels', '1.0')]:
+        for name, version in [*runtime._RUNTIME_VERSIONS.items(), ('snowllm-kernels', '1.0')]:
             dependency(first, name, version)
         fixture(first, requirements=['snowllm-kernels==1.0'])
-        fixture(second, version='1.1.2', requirements=['snowllm-kernels==1.0', 'Torch>=2,<3',
+        fixture(second, version='1.1.2', requirements=['snowllm-kernels==1.0', 'rocm-sdk-core>=7,<8',
                                                        'absent; python_version < "3.0"'])
         new = next(second.glob('*.whl'))
         original = next(first.glob('snowllm-*.whl'))
@@ -1008,7 +1011,7 @@ class Sandbox(unittest.TestCase):
             return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in env.root.rglob('keep')}
 
         previous = signatures()
-        self.assertEqual(len(previous), 4)
+        self.assertEqual(len(previous), len(runtime._RUNTIME_VERSIONS) + 1)
         with patch.object(runtime, 'create_environment', side_effect=AssertionError('unexpected venv creation')), \
              patch.object(runtime, 'download', side_effect=AssertionError('unexpected download')):
             for version, wheel in [('1.1.2', new), (FIXTURE_VERSION, original)]:
@@ -1020,7 +1023,7 @@ class Sandbox(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, 'in use'):
                             runtime.provision(env, 'gfx1103', check, state, force=True)
 
-        fixture(second, version='1.1.2', requirements=['snowllm-kernels==2.0', 'torch>=2', 'new-package>=1.2',
+        fixture(second, version='1.1.2', requirements=['snowllm-kernels==2.0', 'rocm-sdk-core>=7', 'new-package>=1.2',
                                                        'ignore-me; extra == "optional"'])
         stage = runtime.stage
         downloads = []
@@ -1056,9 +1059,10 @@ class Sandbox(unittest.TestCase):
         with patch.object(runtime, 'launch') as launch:
             process = launch.return_value.__enter__.return_value
             process.wait.return_value = 0
-            header = b'3.12.0\n2.12.0\n0.27.0\n7.14.0\n1.0\n'
+            header = b'3.12.0\n7.14.0\n1.0\n'
             process.stdout = BytesIO(header + b'1\n')
-            _, missing = runtime.inspect_packages(self.base, lambda path: None, bundle)
+            packages, missing = runtime.inspect_packages(self.base, lambda path: None, bundle)
+            self.assertEqual(packages, {'Python': '3.12.0', 'rocm-sdk-core': '7.14.0', 'snowllm-kernels': '1.0'})
             self.assertEqual(missing, ['new-package>=1.2'])
             launch.assert_called_once()
             self.assertTrue(launch.call_args.kwargs['probe'])
@@ -1081,14 +1085,56 @@ class Sandbox(unittest.TestCase):
             common.check_cli_packages()
         dist.assert_called_once_with('snowllm')
 
-    def test_install_stages(self):
+    def test_legacy_incremental_packages(self):
+        from io import BytesIO
         from unittest.mock import patch
         from snowllm_sandbox import runtime
-        base = self.base / 'download'
+        base = self.base / 'legacy-sync'
+        directory = base / 'wheels'
+        directory.mkdir(parents=True)
+        fixture(base, legacy=True)
+        bundle, = base.glob('*.whl')
+        with patch.object(runtime, 'bundled_wheel', return_value=bundle), patch.object(runtime, 'launch') as launch:
+            process = launch.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = BytesIO(b'3.12.0\n2.12.0+rocm7.14.0\n0.27.0+rocm7.14.0\n7.14.0\n1.0\n')
+            files, args = runtime.incremental(base, directory, base / 'cache', 'gfx1150', lambda path: None)
+            self.assertIn('torch,torchvision,rocm,snowllm-kernels', launch.call_args.args[1])
+            self.assertIn(str(files / bundle.name), args)
+            self.assertIn('--no-index', args)
+
+    def test_windows_portable_dependencies(self):
+        from unittest.mock import patch
+        script = runpy.run_path(str(ROOT / 'scripts/build-windows.py'))
+        for legacy in (False, True):
+            root = self.base / ('old-portable' if legacy else 'portable')
+            folder = root / 'Lib/site-packages/snowllm'
+            folder.mkdir(parents=True)
+            if not legacy:
+                (folder / 'tensor').mkdir()
+                (folder / 'tensor/__init__.py').touch()
+            with self.subTest(legacy=legacy), patch.object(subprocess, 'run') as run:
+                script['install_runtime'](root, ['pip', 'install'], FIXTURE_VERSION)
+                install, amd = (call.args[0] for call in run.call_args_list)
+                self.assertIn('snowllm==' + FIXTURE_VERSION, install)
+                if legacy:
+                    self.assertIn('torchvision==0.27.0+rocm7.14.0', amd)
+                    for target in script['TARGETS']:
+                        self.assertIn('device-' + target, amd[-2])
+                else:
+                    self.assertIn('rocm-sdk-core==7.14.0', amd)
+                    self.assertFalse(any('torch' in arg for arg in amd))
+
+    def test_legacy_install_stages(self):
+        from unittest.mock import patch
+        from snowllm_sandbox import runtime
+        base = self.base / 'legacy-download'
         wheels, cache = base / 'wheels', base / 'pip-cache'
         wheels.mkdir(parents=True)
         config = base / 'pip.conf'
         config.write_text('[global]\ntimeout = 40\n')
+        fixture(base, legacy=True)
+        bundle, = base.glob('*.whl')
         def simulate(root, args, *, install, check_access):
             if install.target:
                 (install.write[0] / 'rocm-7.14.0-py3-none-any.whl').touch()
@@ -1101,7 +1147,7 @@ class Sandbox(unittest.TestCase):
             return 0
 
         with patch.dict(os.environ, PIP_CONFIG_FILE=str(config)), patch.object(runtime, 'run', side_effect=simulate) as run:
-            files = runtime.download(base / 'root', wheels, cache, 'gfx1150', runtime.bundled_wheel(), runtime.access_check({}))
+            files = runtime.download(base / 'root', wheels, cache, 'gfx1150', bundle, runtime.access_check({}))
         self.assertEqual(files, wheels / 'files')
         calls = [(call.args[1], call.kwargs['install']) for call in run.call_args_list]
         self.assertEqual(len(calls), 5)
@@ -1125,8 +1171,54 @@ class Sandbox(unittest.TestCase):
         self.assertTrue(all(access.config is None for _, access in calls[:-1]))
         self.assertEqual(calls[-1][1].config, config)
         self.assertIn('torch[device-gfx1150]==2.12.0+rocm7.14.0', calls[-2][0])
+        self.assertIn('torchvision==0.27.0+rocm7.14.0', calls[-2][0])
         self.assertIn(runtime.AMD, calls[-2][0])
-        self.assertIn(str(files / runtime.bundled_wheel().name), calls[-1][0])
+        self.assertIn(str(files / bundle.name), calls[-1][0])
+
+    def test_install_stages(self):
+        from unittest.mock import patch
+        from snowllm_sandbox import runtime
+        base = self.base / 'download'
+        wheels, cache = base / 'wheels', base / 'pip-cache'
+        wheels.mkdir(parents=True)
+        config = base / 'pip.conf'
+        config.write_text('[global]\ntimeout = 40\n')
+        def simulate(root, args, *, install, check_access):
+            dest = Path(args[args.index('--dest') + 1])
+            self.assertIn(dest.parent, install.write)
+            dest.mkdir(exist_ok=True)
+            if runtime.AMD in args:
+                for package in args[args.index(runtime.AMD) + 1:]:
+                    name, version = package.split('==')
+                    dependency(dest, name, version)
+            return 0
+
+        for platform in ('linux', 'win32'):
+            directory = wheels / platform
+            directory.mkdir()
+            with self.subTest(platform=platform), patch.object(sys, 'platform', platform), \
+                 patch.dict(os.environ, PIP_CONFIG_FILE=str(config)), \
+                 patch.object(runtime, 'run', side_effect=simulate) as run:
+                files = runtime.download(base / 'root', directory, cache, 'gfx1150',
+                                         runtime.bundled_wheel(), runtime.access_check({}))
+            self.assertEqual(files, directory / 'files')
+            calls = [(call.args[1], call.kwargs['install']) for call in run.call_args_list]
+            self.assertEqual(len(calls), 2)
+            for args, permissions in calls:
+                self.assertIn('download', args)
+                self.assertTrue(permissions.online)
+                self.assertIn('--only-binary=:all:', args)
+                self.assertEqual(args[args.index('--cache-dir') + 1], str(cache))
+                self.assertIn(cache, permissions.write)
+                self.assertFalse(any('torch' in item or 'triton' in item for item in args))
+            amd, pypi = calls
+            self.assertIsNone(amd[1].config)
+            self.assertEqual(pypi[1].config, config)
+            self.assertIn(runtime.AMD, amd[0])
+            self.assertIn('rocm-sdk-core==7.14.0', amd[0])
+            self.assertNotIn(runtime.AMD, pypi[0])
+            for wheel in files.glob('*.whl'):
+                self.assertIn(str(wheel), pypi[0])
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('bwrap'), 'requires Bubblewrap')
     def test_install_isolation(self):

@@ -340,6 +340,7 @@ sys.argv[1:] = ['--isolated', '--disable-pip-version-check', 'install', '--ignor
                 '--no-index', '--no-deps', '--no-cache-dir', str(wheel)]
 """ + _RUN_PIP
 
+
 # Run the pinned archive's PEP 517 backend in the offline AppContainer without nested pip processes.
 _WINDOWS_ROCM_BUILD = _WINDOWS_TEMP + """
 import contextlib, hashlib, io, shutil, tarfile, zipfile
@@ -404,8 +405,15 @@ def download_args(cache):
     return [*_PIP, '--cache-dir', str(cache), 'download', '--only-binary=:all:']
 
 
-def download(root, directory, cache, target, bundle, check_access):
-    config = download_config(cache, check_access)
+def _legacy_bundle(bundle):
+    # Older wheels use PyTorch but did not list it in Requires-Dist.
+    with zipfile.ZipFile(bundle) as archive:
+        return 'snowllm/tensor/__init__.py' not in archive.namelist()
+
+
+def _legacy_rocm(root, directory, cache, target, check_access):
+    if not target:
+        raise RuntimeError('Unknown GPU target. Run snowllm-sandbox install --force --target GFX.')
     sources, built = directory.parent / 'sources', directory.parent / 'built'
     sources.mkdir()
     built.mkdir()
@@ -426,11 +434,22 @@ def download(root, directory, cache, target, bundle, check_access):
     output = wheel_files(built)
     if len(output) != 1 or not output[0].name.startswith(f'rocm-{ROCM}-'):
         raise RuntimeError('unexpected ROCm wheel')
-    packages = (f'torch[device-{target}]=={TORCH}', f'torchvision=={VISION}')
+    return output[0]
+
+
+def download(root, directory, cache, target, bundle, check_access):
+    config = download_config(cache, check_access)
+    if _legacy_bundle(bundle):
+        wheel = _legacy_rocm(root, directory, cache, target, check_access)
+        packages = [str(wheel), f'torch[device-{target}]=={TORCH}', f'torchvision=={VISION}']
+        read = (wheel.parent,)
+    else:
+        packages = [f'rocm-sdk-core=={ROCM}']
+        read = ()
     files = directory / 'files'
-    fetch += ['--dest', str(files)]
-    stage(root, [*fetch, '--index-url', AMD, str(output[0]), *packages],
-          Install(read=(built,), write=(directory, cache), online=True), check_access, 'AMD wheel download')
+    fetch = [*download_args(cache), '--dest', str(files)]
+    stage(root, [*fetch, '--index-url', AMD, *packages],
+          Install(read=read, write=(directory, cache), online=True), check_access, 'AMD wheel download')
     shutil.copyfile(bundle, files / bundle.name)
     stage(root, [*fetch, *map(str, wheel_files(files))],
           Install(write=(directory, cache), online=True, config=config), check_access, 'SnowLLM wheel download')
@@ -444,9 +463,9 @@ def validate(root, check):
         raise RuntimeError('Runtime dependency check failed. Use --force to reinstall.')
 
 
-_AMD_VERSIONS = {'torch': TORCH, 'torchvision': VISION, 'rocm': ROCM}
-_PACKAGES = (*_AMD_VERSIONS, 'snowllm-kernels')
-_INSPECT = f"""
+_RUNTIME_VERSIONS = {'rocm-sdk-core': ROCM}
+_LEGACY_VERSIONS = {'torch': TORCH, 'torchvision': VISION, 'rocm': ROCM}
+_INSPECT = """
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
 import sys
@@ -456,9 +475,9 @@ def installed(name):
         return version(name)
 
 print(sys.version.split()[0])
-for name in {_PACKAGES!r}:
+for name in sys.argv[1].split(','):
     print(installed(name) or '-')
-if specs := sys.argv[1:]:
+if specs := sys.argv[2:]:
     from packaging.requirements import Requirement
     for req in map(Requirement, specs):
         if req.marker and not req.marker.evaluate(dict(extra='')):
@@ -475,12 +494,13 @@ def inspect_packages(root, check, bundle=None):
         with zipfile.ZipFile(bundle) as archive:
             metadata = archive.read(f'snowllm-{__version__}.dist-info/METADATA')
         specs = BytesParser().parsebytes(metadata, headersonly=True).get_all('Requires-Dist', [])
-    args = ['-c', _INSPECT, *specs]
+    packages = _LEGACY_VERSIONS if _legacy_bundle(bundle or bundled_wheel()) else _RUNTIME_VERSIONS
+    names = ('Python', *packages, 'snowllm-kernels')
+    args = ['-c', _INSPECT, ','.join(names[1:]), *specs]
     with launch(root, args, check_access=check, probe=True) as process:
         if process.wait(timeout=30):
             raise RuntimeError('Cannot inspect Runtime packages. Run snowllm-sandbox install --force.')
         rows = process.stdout.read(1024 + 3 * len(specs)).splitlines()
-    names = ('Python', *_PACKAGES)
     versions, flags = rows[:len(names)], rows[len(names):]
     if len(versions) != len(names) or not all(re.fullmatch(rb'[a-zA-Z0-9.+_-]{1,80}', v) for v in versions):
         raise RuntimeError('Invalid Runtime package versions.')
@@ -587,14 +607,13 @@ _PIP_INSTALL = [*_PIP, 'install', '--no-index', '--no-cache-dir', '--only-binary
 def incremental(root, directory, cache, target, check):
     bundle = bundled_wheel()
     packages, missing = inspect_packages(root, check, bundle)
-    amd_changed = any(packages[name] != want for name, want in _AMD_VERSIONS.items())
-    if amd_changed and not target:
-        raise RuntimeError('Unknown GPU target. Run snowllm-sandbox install --force --target GFX.')
-    if amd_changed or missing:
+    versions = _LEGACY_VERSIONS if _legacy_bundle(bundle) else _RUNTIME_VERSIONS
+    runtime_changed = any(packages[name] != want for name, want in versions.items())
+    if runtime_changed or missing:
         downloader = directory.parent / 'downloader'
         downloader.mkdir()
         create_environment(downloader, check)
-    if amd_changed:
+    if runtime_changed:
         return download(downloader, directory, cache, target, bundle, check), None
 
     files = directory / 'files'

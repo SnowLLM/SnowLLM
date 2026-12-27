@@ -8,7 +8,7 @@ def main():
     import torch
     import torch.nn.functional as F
 
-    from snowllm import ops
+    from snowllm import ops, tensor as st
     from snowllm._capi import GEO_MINERU_12B
 
     ops.select_geometry(GEO_MINERU_12B)
@@ -62,32 +62,36 @@ def main():
                     .transpose(0, 1)
                     .reshape(-1, hidden)
                 )
-            ops.vision_attention(qkv, None, None, cu, out, 16, dim)
+            qkv_native = st.from_dlpack(qkv)
+            cu_native = st.from_dlpack(cu)
+            out_native = st.from_dlpack(out)
+            expected_native = st.from_dlpack(expected)
+            ops.vision_attention(qkv_native, None, None, cu_native, out_native, 16, dim)
             torch.testing.assert_close(out, expected, atol=0.006 * scale, rtol=0.03)
             relative_l2 = (
                 out.float() - expected.float()
             ).norm() / expected.float().norm().clamp_min(1e-30)
             assert relative_l2 < 0.006, (dim, lengths, scale, relative_l2.item())
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                ops.vision_attention(qkv, None, None, cu, out, 16, dim)
+            graph = st.cuda.CUDAGraph()
+            with st.cuda.graph(graph):
+                ops.vision_attention(qkv_native, None, None, cu_native, out_native, 16, dim)
             qkv.copy_(qkv.flip(0)).mul_(3)
-            ops.vision_attention(qkv, None, None, cu, expected, 16, dim)
+            ops.vision_attention(qkv_native, None, None, cu_native, expected_native, 16, dim)
             graph.replay()
             torch.testing.assert_close(out, expected, atol=0, rtol=0)
             misaligned = torch.empty(
                 rows * hidden + 1, device=qkv.device, dtype=qkv.dtype
             )[1:].view(rows, hidden)
-            ops.vision_attention(qkv, None, None, cu, misaligned, 16, dim)
+            ops.vision_attention(qkv_native, None, None, cu_native, st.from_dlpack(misaligned), 16, dim)
             torch.testing.assert_close(
                 misaligned.view(torch.int16), out.view(torch.int16), atol=0, rtol=0
             )
             if len(lengths) == 1:
                 ops.vision_attn(
-                    qkv,
-                    qkv[:, hidden:],
-                    qkv[:, 2 * hidden :],
-                    expected,
+                    qkv_native,
+                    qkv_native[:, hidden:],
+                    qkv_native[:, 2 * hidden :],
+                    expected_native,
                     rows,
                     hidden,
                     16,

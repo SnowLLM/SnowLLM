@@ -4,10 +4,8 @@ import os
 import pathlib
 import sys
 
-import torch
-
 import _harness
-from snowllm import ops
+from snowllm import ops, tensor as st
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
 
@@ -50,7 +48,7 @@ def main():
     long=prompt("下面的数字是背景，请忽略："+"123 "*3750+"\n计算1+1，只回答结果。")
     r=engine.add(long,params);engine.run()
     ck("sparse selection beyond 2048 tokens works",len(long)>7000 and r.finish_reason=="stop" and "2" in tok.decode(r.out))
-    print("memory allocated/reserved GiB",torch.cuda.memory_allocated()/2**30,torch.cuda.memory_reserved()/2**30)
+    print("memory allocated/reserved GiB",st.cuda.memory_allocated()/2**30,st.cuda.memory_reserved()/2**30)
     return ck.done()
 
 

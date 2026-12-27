@@ -1,34 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the HuggingFace transformers project
 
+from __future__ import annotations
+
 import math
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
-import torch
+from snowllm import tensor as st
 
-from ... import ops
-from ...ops.allocation import copy_into
+from ... import ops, snow
 from ..._capi import SnowLLMError
-from ..vision_layers import RESIDENT_VISION, VisionBlock, check_vision_room, execute_vision, position_weights
+from ...ops.allocation import copy_into
+from ..vision_layers import (
+    RESIDENT_VISION,
+    VisionBlock,
+    check_vision_room,
+    execute_vision,
+    position_weights,
+)
+
+if TYPE_CHECKING:
+    from ...checkpoint.gguf.source import GGUFReader
+    from ..vision_layers import TowerLinear, TowerWeights
 
 
-def _cu(grids):
+def _cu(grids: Sequence[tuple[int, int]]) -> st.Tensor:
     values = [0]
     for h, w in grids:
         values.append(values[-1] + h * w)
-    return torch.tensor(values, dtype=torch.int32)
+    return snow.tensor(values, dtype=st.int32)
 
 
-def _windows(grids):
+def _windows(grids: Sequence[tuple[int, int]]) -> st.Tensor:
     rows, start = [], 0
     for h, w in grids:
-        rows.append(torch.arange(h * w).reshape(h // 2, 2, w // 2, 2)
-                    .permute(0, 2, 1, 3).flatten() + start)
+        indices = snow.arange(h * w).reshape(h // 2, 2, w // 2, 2).permute(0, 2, 1, 3).flatten()
+        rows.append(st.add(indices, start))
         start += h * w
-    return torch.cat(rows)
+    return snow.cat(rows)
 
 
 class MiniCPMVision:
-    def __init__(self, sd, cfg, weights=RESIDENT_VISION):
+    def __init__(self, sd: Mapping[str, st.Tensor], cfg: dict, weights: TowerWeights = RESIDENT_VISION) -> None:
         self.streamed = weights is not RESIDENT_VISION
         self.config = cfg
         self.hidden = h = cfg["hidden_size"]
@@ -41,25 +55,25 @@ class MiniCPMVision:
         self.out_hidden = cfg["out_hidden_size"]
         p = "model.vision_tower."
 
-        def get(name):
-            return sd[p + name].to(torch.bfloat16).cuda()
+        def get(name: str, prefix: str = p) -> st.Tensor:
+            return snow.to_device(sd[prefix + name], dtype=st.bfloat16)
 
-        def linear(name):
+        def linear(name: str) -> TowerLinear:
             return weights.linear(lambda: get(name + ".weight"), get(name + ".bias"))
 
-        def attention(name):
+        def attention(name: str) -> TowerLinear:
             return weights.linear(
-                lambda: torch.cat([get(name + f".{proj}_proj.weight") for proj in ("q", "k", "v")]),
-                torch.cat([get(name + f".{proj}_proj.bias") for proj in ("q", "k", "v")]))
+                lambda: snow.cat([get(name + f".{proj}_proj.weight") for proj in ("q", "k", "v")]),
+                snow.cat([get(name + f".{proj}_proj.bias") for proj in ("q", "k", "v")]))
 
-        def norm(name):
+        def norm(name: str) -> tuple[st.Tensor, st.Tensor]:
             return get(name + ".weight"), get(name + ".bias")
 
         self.patch = weights.linear(lambda: get("embeddings.patch_embedding.weight").reshape(h, -1),
                                        get("embeddings.patch_embedding.bias"))
         self.positions = weights.table(lambda: get("embeddings.position_embedding.weight"))
         self.post_norm = norm("post_layernorm")
-        self.blocks = []
+        self.blocks: list[VisionBlock] = []
         for i in range(cfg["num_hidden_layers"]):
             b = f"encoder.layers.{i}."
             self.blocks.append(VisionBlock(
@@ -74,21 +88,19 @@ class MiniCPMVision:
                 qkv=attention(b + "self_attn"), proj=linear(b + "self_attn.out_proj"),
                 fc1=linear(b + "linear_1"), fc2=linear(b + "linear_2"))
         mp = "model.merger.mlp.0."
-        self.merger_norm = tuple(sd[mp + "pre_norm." + s].to(torch.bfloat16).cuda()
-                                 for s in ("weight", "bias"))
-        self.merger = [weights.linear(lambda: sd[mp + name + ".weight"].to(torch.bfloat16).cuda(),
-                                         sd[mp + name + ".bias"].to(torch.bfloat16).cuda())
+        self.merger_norm = tuple(get("pre_norm." + s, mp) for s in ("weight", "bias"))
+        self.merger = [weights.linear(lambda: get(name + ".weight", mp), get(name + ".bias", mp))
                        for name in ("linear_1", "linear_2")]
 
     @classmethod
-    def from_gguf(cls, rd, weights=RESIDENT_VISION):
-        from ...checkpoint.reader import TensorMapping
+    def from_gguf(cls, rd: GGUFReader, weights: TowerWeights = RESIDENT_VISION) -> MiniCPMVision:
         from ...checkpoint.gguf.minicpmv import vision_config, vision_names
+        from ...checkpoint.reader import TensorMapping
         cfg = vision_config(rd.gguf)
         names = vision_names(rd.gguf)
         return cls(TensorMapping(names, lambda key: rd.tensor(names[key])), cfg, weights)
 
-    def _grids(self, target_sizes, mode):
+    def _grids(self, target_sizes: st.Tensor, mode: str) -> list[tuple[int, int]]:
         if mode not in ("4x", "16x"):
             raise SnowLLMError(f"unknown MiniCPM downsample_mode {mode!r}")
         if mode == "16x" and (self.window is None or self.insert_layer < 0):
@@ -102,22 +114,16 @@ class MiniCPMVision:
             raise SnowLLMError(f"MiniCPM patch grids must be positive multiples of {factor}")
         return [(int(h), int(w)) for h, w in grids]
 
-    def _allocate(self, arena, grids, mode, out):
-        m,h = sum(y*x for y,x in grids),self.hidden
-        return dict(hidden=arena.new(m,h),cu=arena.new(len(grids)+1,dtype=torch.int32),
-                    scratch=None,patches=arena.new(m,self.patch.k),
-                    positions=arena.new(m,dtype=torch.int32),out=out)
-
-    def workspace_bytes(self, target_sizes, mode=None):
+    def workspace_bytes(self, target_sizes: st.Tensor, mode: str | None = None) -> int:
         mode = mode or self.downsample_mode
         grids = self._grids(target_sizes,mode)
         m = sum(y*x for y,x in grids)
-        patches = torch.empty(m,self.patch.k,dtype=torch.bfloat16)
+        patches = snow.empty(m, self.patch.k, dtype=st.bfloat16, device="meta")
         arena = ops.Arena()
         with ops.dry_load():
-            out = torch.empty(m//(16 if mode=='16x' else 4),self.out_hidden,
-                              dtype=torch.bfloat16,device='cuda')
-            def walk():
+            out = snow.empty(m//(16 if mode=='16x' else 4),self.out_hidden,
+                              dtype=st.bfloat16,device='cuda')
+            def walk() -> st.Tensor:
                 arena.planner.begin(('vision',))
                 arena.reset()
                 try:return self._forward_gpu(arena,grids,mode,patches,out)
@@ -125,77 +131,51 @@ class MiniCPMVision:
             arena.plan(('vision',),m,walk,lifetimes='uses')
         return arena.planner.high + out.nbytes
 
-    def _norm(self, x, norm, out):
-        ops.vision_layernorm(x, *norm, out, self.eps)
-
-    def _gemm(self, x, linear, out, b, act=0, residual=None):
-        linear.forward(x, out, b["scratch"], act, residual)
-
-    @torch.no_grad()
-    def forward(self, pixel_values, target_sizes, downsample_mode=None):
-        from transformers.vision_utils import get_vision_nearest_position_ids
+    def forward(self, pixel_values: st.Tensor, target_sizes: st.Tensor,
+                downsample_mode: str | None = None) -> st.Tensor:
         mode = downsample_mode or self.downsample_mode
         grids = self._grids(target_sizes, mode)
-        m, h, p = sum(y * x for y, x in grids), self.hidden, self.patch_size
+        m, p = sum(y * x for y, x in grids), self.patch_size
         if tuple(pixel_values.shape) != (1, 3, p, m * p):
             raise SnowLLMError("MiniCPM pixel_values do not match target_sizes")
-        patches = torch.zeros(m, self.patch.k, dtype=torch.bfloat16)
-        patches[:, :3*p*p].copy_(pixel_values.cpu().reshape(3, p, m, p)
-                                 .permute(2, 0, 1, 3).reshape(m, -1))
+        patches = snow.zeros(m, self.patch.k, dtype=st.bfloat16)
+        patches[:, :3*p*p].view(m, 3, p, p).copy_(pixel_values.cpu().reshape(3, p, m, p)
+                                                  .permute(2, 0, 1, 3))
         rows = m // (16 if mode == '16x' else 4)
         if self.streamed:
             check_vision_room(rows * self.out_hidden * 2)
-        out = torch.empty(rows, self.out_hidden, dtype=torch.bfloat16, device='cuda')
+        out = snow.empty(rows, self.out_hidden, dtype=st.bfloat16, device='cuda')
         arena = ops.Arena()
         return execute_vision(arena, ('vision',), m,
             lambda: self._forward_gpu(arena,grids,mode,patches,out), self.streamed)
 
-    def _forward_gpu(self,arena,grids,mode,patches,out):
-        from transformers.vision_utils import get_vision_nearest_position_ids
-        h = self.hidden
-        b = self._allocate(arena,grids,mode,out)
-        copy_into(b['patches'],patches)
-        hidden = b["hidden"]
-        self._gemm(b["patches"], self.patch, hidden, b)
-        ids = get_vision_nearest_position_ids(torch.tensor(grids), math.isqrt(self.positions.shape[0]))
-        copy_into(b["positions"],ids.to(torch.int32))
-        ops.vision_pos_embed_add(hidden, position_weights(self.positions, arena), b["positions"])
-        copy_into(b["cu"],_cu(grids))
-        cu = b["cu"]
-        b["tile_map"] = ops.vision_attention_tile_map(cu,hidden.shape[0])
+    def _forward_gpu(self, arena: ops.Arena, grids: Sequence[tuple[int, int]],
+                     mode: str, patches: st.Tensor, out: st.Tensor) -> st.Tensor:
+        from .processing import nearest_position_ids
+
+        def upload(t: st.Tensor) -> st.Tensor:
+            return copy_into(arena.like(t), t)
+
+        hidden = self.patch.forward(upload(patches))
+        ids = nearest_position_ids(grids, math.isqrt(self.positions.shape[0]))
+        ops.vision_pos_embed_add(hidden, position_weights(self.positions, arena), upload(ids))
+        cu = upload(_cu(grids))
+        buffers = dict(scratch=None, tile_map=ops.vision_attention_tile_map(cu, hidden.shape[0]))
         for i, block in enumerate(self.blocks):
-            n = hidden.shape[0]
-            block.forward(hidden, cu, b, self.heads, self.dim, self.eps)
+            hidden = block.forward(hidden, cu, buffers, self.heads, self.dim, self.eps)
             if mode == "16x" and i == self.insert_layer:
-                block = self.window
-                w = dict(reordered=arena.new(n,h),window_index=arena.new(n,dtype=torch.int64),
-                         scratch=None,residual=arena.new(n//4,h),
-                         flat_norm=arena.new(n//4,4*h),ff=arena.new(n//4,block.fc1.n))
-                copy_into(w["window_index"],_windows(grids))
-                reordered = w["reordered"]
-                ops.gather_rows(hidden, w["window_index"], out=reordered)
-                block.attention(reordered, None, w, self.heads, self.dim, self.eps)
-                residual = w["residual"]
-                ln = w["flat_norm"]
-                ops.vision_merge_norm(reordered, *block.norm2, ln, self.eps,
-                                       mean=residual)
-                ff = w["ff"]
-                self._gemm(ln, block.fc1, ff, b, act=1)
-                hidden = b["hidden"][:n // 4]
-                self._gemm(ff, block.fc2, hidden, b, residual=residual)
+                window = self.window
+                assert window is not None
+                reordered = ops.gather_rows(hidden, upload(_windows(grids)))
+                reordered = window.attention(reordered, None, {"scratch": None}, self.heads, self.dim, self.eps)
+                residual = arena.new(hidden.shape[0] // 4, self.hidden)
+                ln = ops.vision_merge_norm(reordered, *window.norm2, eps=self.eps, mean=residual)
+                ff = window.fc1.forward(ln, act=1)
+                hidden = window.fc2.forward(ff, residual=residual)
                 grids = [(y // 2, x // 2) for y, x in grids]
-                copy_into(b["cu"],_cu(grids))
-                b["tile_map"] = ops.vision_attention_tile_map(cu,hidden.shape[0])
-        n = hidden.shape[0]
-        ln = arena.new(n,h)
-        self._norm(hidden, self.post_norm, ln)
-        merge_index = arena.new(n,dtype=torch.int64)
-        copy_into(merge_index,_windows(grids))
-        merged_norm = arena.new(n//4,4*h)
-        ops.vision_merge_norm(ln, *self.merger_norm, merged_norm, self.eps,
-                               indices=merge_index)
-        merged = arena.new(n//4,4*h)
-        self._gemm(merged_norm, self.merger[0], merged, b, act=2)
-        out = b["out"]
-        self._gemm(merged, self.merger[1], out, b)
-        return out
+                cu = upload(_cu(grids))
+                buffers["tile_map"] = ops.vision_attention_tile_map(cu, hidden.shape[0])
+        ln = ops.vision_layernorm(hidden, *self.post_norm, eps=self.eps)
+        merged_norm = ops.vision_merge_norm(ln, *self.merger_norm, eps=self.eps, indices=upload(_windows(grids)))
+        merged = self.merger[0].forward(merged_norm, act=2)
+        return self.merger[1].forward(merged, out=out)

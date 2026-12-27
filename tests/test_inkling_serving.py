@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+import sys
 
-import torch
+import numpy as np
 
-from torch.utils._python_dispatch import TorchDispatchMode
+from snowllm import tensor as st
+
+from _tensor_reference import array, assert_close
 
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
@@ -15,27 +19,30 @@ from _test_tags import tags
 TEST_TAGS = ('hip_shim', 'unit')
 
 
-class NativeComputeOnly(TorchDispatchMode):
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func._schema.name in {
-            "aten::linear", "aten::mm", "aten::bmm", "aten::mv", "aten::addmm", "aten::baddbmm",
-            "aten::addmv", "aten::matmul", "aten::_scaled_mm", "aten::einsum", "aten::dot",
-            "aten::add", "aten::add_", "aten::mul", "aten::mul_", "aten::div", "aten::div_",
-            "aten::sigmoid", "aten::sigmoid_", "aten::tanh", "aten::tanh_", "aten::topk",
-            "aten::rms_norm", "aten::_fused_rms_norm", "aten::linalg_vector_norm",
-            "aten::index_copy_", "aten::index_select", "aten::embedding", "aten::searchsorted",
-        }:
-            raise AssertionError(f"Inkling inference dispatched {func}")
-        return func(*args, **(kwargs or {}))
+@contextmanager
+def without_torch():
+    class RejectTorch:
+        def find_spec(self, name, *args):
+            if name == 'torch' or name.startswith('torch.'):
+                raise AssertionError(f'Inkling inference tried to import {name}')
+
+    if 'torch' in sys.modules:
+        raise AssertionError('Inkling inference test requires a process without PyTorch loaded')
+    guard = RejectTorch()
+    sys.meta_path.insert(0, guard)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(guard)
 
 
 class InklingServingTest(unittest.TestCase):
     def test_wrapped_window_snapshot(self):
-        from snowllm.engine.inkling_runner import InklingResidue
-        cache = torch.arange(2*2*3*4*4).view(2, 2, 3, 4, 4, 1, 1)
-        history = torch.arange(6).view(3, 2)
-        windows = torch.empty(1, 2, 2, 7, 1, 1, dtype=cache.dtype)
-        residue = InklingResidue(history, torch.zeros_like(history[:1]), cache, windows)
+        from snowllm.models.inkling2.runtime import InklingResidue
+        cache = st.arange(2*2*3*4*4).view(2, 2, 3, 4, 4, 1, 1)
+        history = st.arange(6).view(3, 2)
+        windows = st.empty(1, 2, 2, 7, 1, 1, dtype=cache.dtype)
+        residue = InklingResidue(history, st.zeros_like(history[:1]), cache, windows)
         for pos in (3, 16, 19, 55):
             expected = cache[:, :, 2].flatten(2, 3).clone()
             cache[:, :, 1].fill_(-1)
@@ -45,9 +52,9 @@ class InklingServingTest(unittest.TestCase):
             self.assertEqual(history[1].tolist(), history[2].tolist())
             for i in range(16):
                 if i in {n % 16 for n in range(max(0, pos - 7), pos)}:
-                    torch.testing.assert_close(ring[:, :, i], expected[:, :, i])
+                    assert_close(ring[:, :, i], expected[:, :, i])
                 else:
-                    self.assertTrue((ring[:, :, i] == -1).all())
+                    self.assertTrue(np.all(array(ring[:, :, i]) == -1))
             residue.drop(0)
 
     @tags('gpu', 'e2e', 'checkpoint', 'slow')
@@ -70,7 +77,7 @@ class InklingServingTest(unittest.TestCase):
         def run(*prompts):
             params = SamplingParams(temperature=0, max_new_tokens=8)
             requests = [engine.add(p, params) for p in prompts]
-            with NativeComputeOnly():
+            with without_torch():
                 while not all(r.done for r in requests):
                     engine.step()
             return requests

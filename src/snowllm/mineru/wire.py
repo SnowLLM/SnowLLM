@@ -4,6 +4,7 @@ import math
 import zipfile
 
 
+PROTOCOL = 2
 MAX_BYTES = 256 << 20
 
 

@@ -4,9 +4,10 @@ import os
 from pathlib import Path
 import unittest
 
-import torch
+import numpy as np
 
-from snowllm import ops, _capi
+from _tensor_reference import array, assert_close, normal_factory
+from snowllm import _capi, ops, tensor as st
 
 TEST_TAGS = ('gpu', 'unit', 'checkpoint', 'numerical')
 
@@ -18,7 +19,7 @@ class Qwen38FlashNextUD31Tests(unittest.TestCase):
         from snowllm.checkpoint.gguf.names import config
         from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
         from snowllm.models.geometry import Qwen4ExpGeometry
-        from snowllm.models.qwen4exp.qwen4exp_weights import load_moe
+        from snowllm.models.qwen4exp.weights import load_moe
 
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
         with GGUFReader(Path(os.environ['SNOWLLM_QWEN38_FLASH_NEXT_UD31_GGUF'])) as rd:
@@ -36,9 +37,9 @@ class Qwen38FlashNextUD31Tests(unittest.TestCase):
                     moe = load_moe(weights, f'model.language_model.layers.{layer}.', geo)
                     for rows in (1, 2, 3, 4, 6, 8, 9, 12, 16, 17, 1024, 2048, 8192, 8193):
                         with self.subTest(layer=layer, formats=formats, rows=rows):
-                            torch.manual_seed(1743 + rows)
-                            x = torch.randn(rows, geo.hidden, device='cuda').bfloat16() * .1
-                            out = torch.empty_like(x)
+                            randn = normal_factory(1743 + rows)
+                            x = randn(rows, geo.hidden, device='cuda').bfloat16() * .1
+                            out = st.empty_like(x)
                             ops.moe_variant_force(2)
                             reference_bytes = ops.inference_moe_workspace_bytes(rows)
                             ops.moe_variant_force(-1)
@@ -55,20 +56,21 @@ class Qwen38FlashNextUD31Tests(unittest.TestCase):
                             ops.moe_variant_force(-1)
                             out.fill_(float('nan'))
                             run()
-                            self.assertTrue(torch.isfinite(out).all().item())
-                            error = ((out.float() - want.float()).norm() / want.float().norm()).item()
+                            self.assertTrue(np.isfinite(array(out).astype(np.float32)).all())
+                            ref = array(want).astype(np.float32)
+                            error = np.linalg.norm(array(out).astype(np.float32) - ref) / np.linalg.norm(ref)
                             self.assertLess(error, .006)
                             eager = out.clone()
-                            graph = torch.cuda.CUDAGraph()
-                            with torch.cuda.graph(graph):
+                            graph = st.cuda.CUDAGraph()
+                            with st.cuda.graph(graph):
                                 run()
                             out.fill_(float('nan'))
                             graph.replay()
-                            torch.testing.assert_close(out, eager, rtol=0, atol=0)
+                            assert_close(out, eager, rtol=0, atol=0)
                             del graph, x, out, want, eager, scratch
                     del moe
                     gc.collect()
-                    torch.cuda.empty_cache()
+                    st.cuda.empty_cache()
             finally:
                 ops.moe_variant_force(-1)
 

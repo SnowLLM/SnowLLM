@@ -34,12 +34,8 @@ def _share_loads() -> None:
 
 def _reclaim() -> None:
     gc.collect()
-    try:
-        import torch
-
+    if (torch := sys.modules.get("torch")) is not None and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
-    except Exception:
-        pass
 
 
 def _run(name: str) -> tuple[str, float]:

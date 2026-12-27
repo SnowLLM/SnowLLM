@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from . import _workspace
 import contextlib
 import ctypes
 import dataclasses
@@ -11,20 +12,49 @@ import weakref
 from contextvars import ContextVar
 from pathlib import Path
 
-import torch
+from snowllm import tensor as st
 
-from .. import _hip_memory
-from .._capi import SnowLLMError, check, lib
+from .. import _hip_memory, snow
+from .._capi import ABI_VERSION, SnowLLMError, check, lib
 from .._platform import pinned_tensor_bytes
 from ..checkpoint import _cache_io
 from ..checkpoint.expert_cache import ALIGN as IQ_HEADER, IQDiskCache, expert_cache_directories
 from ..capacity import release_host, reserve_host
 from ._common import _p, _stream, drying, empty_bytes, host_memory, zero_bytes
-from .inference import _weights
-from .moe import KQuantExpertWeight, LowBitExpertWeight
+from .allocation import result_tensor, scratch_buffer
+from .inference import _weights, inference_moe_workspace_bytes
+from .moe import KQuantExpertWeight, LowBitExpertWeight, _expert_sizes
 from .operation import operator, workspace_capacity
 
 _build = ContextVar('disk_expert_build', default=None)
+_planning_disk = ContextVar('planning_disk', default=False)
+
+
+@contextlib.contextmanager
+def plan_expert_workspace(store):
+    token = _planning_disk.set(bool(getattr(store, 'active', False) and
+                                    getattr(store, 'adaptive_layout', True)))
+    try:
+        yield
+    finally:
+        _planning_disk.reset(token)
+
+
+def planning_disk():
+    return _planning_disk.get()
+
+
+def expert_workspace_bytes(rows, *, cache_rows=None):
+    # Until placement is fixed any layer can use either backend, including a full prefill.
+    if planning_disk():
+        return max(inference_moe_workspace_bytes(rows), _cache_workspace_bytes(rows))
+    if cache_rows is None:
+        return inference_moe_workspace_bytes(rows)
+    return _cache_workspace_bytes(min(rows, cache_rows))
+
+
+def _cache_workspace_bytes(rows):
+    return workspace_capacity(('disk_moe',), rows, _workspace.moe_cache) if rows else 0
 
 
 @contextlib.contextmanager
@@ -74,7 +104,7 @@ class Layout:
     full_prefill: bool = False
 
     def native_rows(self, mode):
-        if mode == 'all' or hasattr(lib, 'snowllm_moe_disk_batch_down'):
+        if mode == 'all' or ABI_VERSION >= 101 or hasattr(lib, 'snowllm_moe_disk_batch_down'):
             return self.batch_rows
         return 0
 
@@ -114,7 +144,7 @@ def tensors(weight, scale):
 
 def compact_weight(original, buffers, capacity, role):
     if isinstance(original, LowBitExpertWeight):
-        stride = getattr(lib, 'snowllm_moe_lowbit_' + role + '_stride')(capacity)
+        _, stride = _expert_sizes('lowbit', original.fmt, capacity, role)
         return LowBitExpertWeight(*(buffers + [None])[:3], stride, original.fmt)
     if isinstance(original, KQuantExpertWeight):
         return KQuantExpertWeight(*buffers, original.fmt)
@@ -245,7 +275,8 @@ def array(dtype, values):
 
 class Store:
     def __init__(self, catalog, dmap, topk, mode, count, target, batch_limit=None, cache_policy=None,
-                 disk_limit=None):
+                 disk_limit=None, adaptive_layout=False, graph_bytes=0):
+        self.adaptive_layout = adaptive_layout
         self.host_layers = [i for i in catalog.layers if dmap and any(
             dmap.on_host(g, i) for g in ('experts.gate_up', 'experts.down'))]
         self.specs = {i: layout for i, layout in catalog.layers.items()
@@ -255,7 +286,8 @@ class Store:
         self.offload_target = target
         self.disk_cache = None
         self.iq_cache = IQDiskCache()
-        self.options = (catalog, dmap, topk, mode, count, target, batch_limit, cache_policy, disk_limit)
+        self.options = (catalog, dmap, topk, mode, count, target, batch_limit, cache_policy, disk_limit,
+                        adaptive_layout, graph_bytes)
         self.topk = topk
         if not catalog.layers:
             raise SnowLLMError('this model has no routed experts to offload')
@@ -325,6 +357,11 @@ class Store:
                 count = capacity(mode, target)
             if count < topk:
                 raise SnowLLMError(f'requested {target} bytes of disk offload, maximum {savings(mode, topk)}')
+            # Graphs are optional. Never change offload mode or exceed the disk limit for them.
+            if graph_bytes > 0:
+                preferred = capacity(mode, target + graph_bytes)
+                if preferred >= topk and (disk_limit is None or offloaded(mode, preferred) <= disk_limit):
+                    count = preferred
         self.mode, self.capacity = mode, count
         self.capacities = dict.fromkeys(self.specs, count)
         if (cache_policy is not None and mode == 'all' and self.specs
@@ -404,15 +441,15 @@ class Store:
             raise SnowLLMError('disk offload requires SnowLLM-Kernels with the native disk proxy')
         reserve_host(self.host_staging_bytes, mapped=True)
         self.resources.callback(release_host, self.host_staging_bytes, mapped=True)
-        self.ids = torch.empty(self.route_rows * self.ids_per_row, dtype=torch.int32, pin_memory=True)
-        self.mapping = torch.empty(self.experts + 1, dtype=torch.int32, pin_memory=True)
-        self.hit_map = torch.empty_like(self.mapping, pin_memory=True) if self.batch_rows else None
-        self.cold_map = torch.empty_like(self.mapping, pin_memory=True) if self.overflow_bytes else None
-        self.records = torch.empty((self.stage_count, self.record_bytes), dtype=torch.uint8, pin_memory=True)
+        self.ids = snow.empty(self.route_rows * self.ids_per_row, dtype=st.int32, pin_memory=True)
+        self.mapping = snow.empty(self.experts + 1, dtype=st.int32, pin_memory=True)
+        self.hit_map = snow.empty_like(self.mapping, pin_memory=True) if self.batch_rows else None
+        self.cold_map = snow.empty_like(self.mapping, pin_memory=True) if self.overflow_bytes else None
+        self.records = snow.empty((self.stage_count, self.record_bytes), dtype=st.uint8, pin_memory=True)
         self.stages = self.records[:2].unbind()
-        self.graph_slots = (torch.empty(self.graph_width + 1, dtype=torch.int32, pin_memory=True)
+        self.graph_slots = (snow.empty(self.graph_width + 1, dtype=st.int32, pin_memory=True)
                             if self.graph_native else None)
-        self.io = torch.cuda.Stream()
+        self.io = st.cuda.Stream()
         # Keep host pointers and the transfer stream alive until the worker has joined.
         self.resources.callback(lambda *keepalive: None, self.ids, self.mapping, self.hit_map, self.cold_map, self.records, self.graph_slots, self.io)
         self.proxy = lib.snowllm_disk_proxy_create(self.experts, self.max_capacity, _p(self.ids),
@@ -425,7 +462,7 @@ class Store:
         if self.graph_native:
             check(lib.snowllm_disk_proxy_graph_buffers(self.proxy, _p(self.records), self.graph_width,
                                                        _p(self.graph_slots)), 'graph expert staging')
-        self.consumed = torch.cuda.Event()
+        self.consumed = st.cuda.Event()
         self.resources.callback(self.consumed.synchronize)
 
     def close(self):
@@ -440,14 +477,14 @@ class Store:
 
     @contextlib.contextmanager
     def execution(self):
-        from .trace import tracing
+        from .trace import simulating
         from ..engine.graphs import expert_capture
-        if self.dry or expert_capture(self) or (tracing() is not None and not tracing().launch):
+        if self.dry or expert_capture(self) or simulating():
             yield
             return
         with self.lock:
             self.check_open()
-            stream = torch.cuda.current_stream()
+            stream = st.cuda.current_stream()
             stream.wait_event(self.consumed)
             try:
                 yield
@@ -488,9 +525,9 @@ class Store:
         directory = self._directory(layer)
         directory.mkdir(parents=True, exist_ok=True)
         records.file = self.resources.enter_context(tempfile.TemporaryFile(dir=directory, buffering=0))
-        stream = torch.cuda.current_stream()
+        stream = st.cuda.current_stream()
         views = [memoryview(stage.numpy())[:records.size] for stage in self.stages]
-        ready = [torch.cuda.Event(), torch.cuda.Event()]
+        ready = [st.cuda.Event(), st.cuda.Event()]
         try:
             for step in range(self.experts + 1):
                 if step < self.experts:
@@ -514,7 +551,6 @@ class Store:
         self._release_layer(layer)
         if not hasattr(lib, 'snowllm_disk_pack_iq'):
             raise SnowLLMError('IQ expert offload requires SnowLLM-Kernels with startup IQ packing support')
-        from .._capi import ABI_VERSION
         directory = self._directory(layer)
         sources = []
         streams = []
@@ -528,7 +564,7 @@ class Store:
                 info = path.stat()
                 sources.append((name, str(path.resolve()), info.st_dev, info.st_ino, info.st_size,
                                 info.st_mtime_ns, info.st_ctime_ns, offset, length))
-        arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+        arch = st.cuda.get_device_properties(st.cuda.current_device()).gcnArchName
         planes = [(p.width, p.groups) for p in records.planes]
         self.iq_cache.plan(directory, layer, self.experts, records.size,
                            (ABI_VERSION, arch, gate, down, planes, sources))
@@ -549,7 +585,7 @@ class Store:
         # Reuse the planned pinned records in pairs so the next read overlaps the shuffle.
         depth = min(len(missing), self.stage_count // 2)
         views = [memoryview(stage.numpy()) for stage in self.records[:2 * depth]]
-        ready = [torch.cuda.Event() for _ in range(depth)]
+        ready = [st.cuda.Event() for _ in range(depth)]
         with contextlib.ExitStack() as resources:
             files = {}
             try:
@@ -616,8 +652,8 @@ class Store:
         check(lib.snowllm_disk_proxy_graph_status(self.proxy), 'graph disk expert read')
 
     def acquire(self, layer, count, remap):
-        from .trace import tracing
-        if self.dry or (tracing() is not None and not tracing().launch):
+        from .trace import simulating
+        if self.dry or simulating():
             return
         from ..engine.graphs import expert_capture
         graph = expert_capture(self)
@@ -629,6 +665,11 @@ class Store:
 
 
 class OffloadMoE:
+    gate: "st.Tensor | KQuantExpertWeight | LowBitExpertWeight"
+    down: "st.Tensor | KQuantExpertWeight | LowBitExpertWeight"
+    gate_scale: "st.Tensor | None"
+    down_scale: "st.Tensor | None"
+
     def __init__(self, store, layer):
         self.store, self.index = store, layer
         self.batch_rows = min(store.specs[layer].native_rows(store.mode), store.batch_rows)
@@ -641,7 +682,7 @@ class OffloadMoE:
     def chunk_rows(self, rows):
         if self.full and rows > self.cache_rows and not self.store.dry:
             from ..engine.graphs import expert_capture
-            if expert_capture(self.store) is None and torch.cuda.is_current_stream_capturing():
+            if expert_capture(self.store) is None and st.cuda.is_current_stream_capturing():
                 return self.cache_rows
         return min(rows, self.rows)
 
@@ -656,16 +697,15 @@ class OffloadMoE:
         return hits.value, misses.value
 
     def workspace_bytes(self, rows):
-        return workspace_capacity(('disk_moe',), min(rows, self.rows),
-                                  lib.snowllm_moe_cache_workspace_bytes) if rows else 0
+        return expert_workspace_bytes(rows, cache_rows=self.rows)
 
     def set_full_planes(self, records):
         values = [v for plane in records.destinations() for v in plane]
         self.full_planes = array(ctypes.c_int64, values)
 
     def materialize(self, count, ids=None):
-        from .trace import tracing
-        if self.store.dry or (tracing() is not None and not tracing().launch):
+        from .trace import simulating
+        if self.store.dry or simulating():
             return
         if ids is not None:
             self.store.ids[:count].view_as(ids).copy_(ids, non_blocking=True)
@@ -681,8 +721,8 @@ class OffloadMoE:
             graph.boundary(gather)
 
     def remap(self, ids):
-        from .trace import tracing
-        if self.store.dry or ids.is_meta or (tracing() is not None and not tracing().launch):
+        from .trace import simulating
+        if self.store.dry or ids.is_meta or simulating():
             return
         host = self.store.ids[:ids.numel()].view_as(ids)
         host.copy_(ids, non_blocking=True)
@@ -690,25 +730,32 @@ class OffloadMoE:
         ids.copy_(host, non_blocking=True)
 
     @operator
-    def forward(self, hidden, router, shared_gate, shared_down, out, workspace, token_ids=None, tid2eid=None):
-        if self.batch_rows and len(hidden) > self.graph_rows:
-            from ..engine.graphs import expert_capture
-            if graph := expert_capture(self.store):
-                graph.boundary(functools.partial(self._forward, hidden, router, shared_gate, shared_down,
-                                                 out, workspace, token_ids, tid2eid))
-                return
-        with self.store.execution():
-            self._forward(hidden, router, shared_gate, shared_down, out, workspace, token_ids, tid2eid)
+    def forward(self, hidden, router, shared_gate, shared_down, out=None, workspace=None,
+                token_ids=None, tid2eid=None, *, arena=None):
+        out = result_tensor(out, hidden, arena=arena)
+        need = self.workspace_bytes(len(hidden)) if workspace is None else 0
+        with scratch_buffer(workspace, need, hidden.device, arena) as ws:
+            if self.batch_rows and len(hidden) > self.graph_rows:
+                from ..engine.graphs import expert_capture
+                if graph := expert_capture(self.store):
+                    graph.boundary(functools.partial(self._forward, hidden, router, shared_gate, shared_down,
+                                                     out, ws, token_ids, tid2eid))
+                    return out
+            with self.store.execution():
+                self._forward(hidden, router, shared_gate, shared_down, out, ws, token_ids, tid2eid)
+        return out
 
+    @operator
     def forward_norm(self, x, residual, gamma, hidden_row, eps, router, shared_gate, shared_down,
-                     out, workspace):
+                     out=None, workspace=None, *, residual_out=None, arena=None):
         from . import rmsnorm_residual
-        rmsnorm_residual(x, residual, gamma, hidden_row, eps)
-        self.forward(hidden_row, router, shared_gate, shared_down, out, workspace)
+        norm = rmsnorm_residual(x, residual, gamma, out=hidden_row, eps=eps,
+                                residual_out=residual_out, arena=arena)
+        return self.forward(norm, router, shared_gate, shared_down, out=out, workspace=workspace, arena=arena)
 
     def _forward(self, hidden, router, shared_gate, shared_down, out, workspace, token_ids, tid2eid):
         store = self.store
-        if hidden.shape != out.shape or hidden.dtype != torch.bfloat16 or out.dtype != hidden.dtype:
+        if hidden.shape != out.shape or hidden.dtype != st.bfloat16 or out.dtype != hidden.dtype:
             raise SnowLLMError('disk MoE expects matching BF16 input and output')
         if workspace.nbytes < self.workspace_bytes(len(hidden)):
             raise SnowLLMError('insufficient disk MoE workspace')
@@ -723,11 +770,15 @@ class OffloadMoE:
             tokens = token_ids[at:at + len(x)] if token_ids is not None else None
             ids = getattr(store, 'ids', None)
             if self.batch_rows:
-                launch = lib.snowllm_moe_disk_batch if store.mode == 'all' else lib.snowllm_moe_disk_batch_down
+                down_only = store.mode == 'down'
+                launch = lib.snowllm_moe_disk_batch
+                if ABI_VERSION < 101 and down_only:
+                    launch = lib.snowllm_moe_disk_batch_down
+                flags = (int(down_only),) if ABI_VERSION >= 101 else ()
                 check(launch(getattr(store, 'proxy', None), getattr(self, 'native', -1),
                     weights, _p(x), _p(router), _p(tokens), _p(tid2eid), _p(ids),
                     _p(getattr(store, 'hit_map', None)), _p(out[at:]), _p(workspace), len(x),
-                    self.capacity, _stream()), 'schedule disk experts')
+                    self.capacity, *flags, _stream()), 'schedule disk experts')
                 continue
             check(lib.snowllm_moe_cache_route(_p(x), _p(router), _p(tokens), _p(tid2eid),
                   _p(ids), _p(workspace), len(x), _stream()), 'route disk experts')
@@ -765,7 +816,7 @@ def disk_iq_weights(gguf, layer, formats):
         raise SnowLLMError(f'layer {layer} needs matching gate and up expert formats')
 
     def weight(role, fmt):
-        stride = getattr(lib, 'snowllm_moe_lowbit_' + role + '_stride')(build.capacities[layer])
+        _, stride = _expert_sizes('lowbit', fmt, build.capacities[layer], role)
         return LowBitExpertWeight(*build.buffers(layer, role), stride, fmt)
 
     return weight('gate_up', gate), weight('down', down)
@@ -780,7 +831,7 @@ def bind_standard(module, layer, *, gguf=None):
     e = geo.moe_num_experts
     gate, down = module.gate_up, module.down
     gs, ds = getattr(module.backend, 'gate_scale', None), getattr(module.backend, 'down_scale', None)
-    embedded = isinstance(gate, torch.Tensor) and module.shared_gate_up is None
+    embedded = isinstance(gate, st.Tensor) and module.shared_gate_up is None
     count = geo.moe_num_slabs if embedded else e
     batch_rows = 0
     if hasattr(lib, 'snowllm_moe_disk_batch_rows'):
@@ -811,7 +862,7 @@ def bind_standard(module, layer, *, gguf=None):
             # Separate the always-active shared slab before compacting routed IDs.
             part = [t.reshape(count, -1)[e:] for t in src]
             if build.mode == 'all' or role == 'down':
-                part = [t.clone() for t in part]
+                part = [snow.empty(t.shape, dtype=t.dtype, device=t.device).copy_(t) for t in part]
             setattr(module, shared, part[0])
             shared_scale = part[1] if scale is not None else None
         setattr(cache, 'shared_' + scale_attr, shared_scale)
@@ -861,31 +912,48 @@ def inkling_buffers(proj):
 class OffloadInklingMoE(OffloadMoE):
     def project(self, module, x, ids, prefill):
         with self.store.execution():
-            width = self.chunk_rows(len(x))
-            if len(x) <= width:
-                return self._project(module, x, ids, prefill)
-            from .allocation import empty
-            states = empty(len(x), module.topk, x.shape[-1], device=x.device, dtype=x.dtype)
-            for at in range(0, len(x), width):
-                chunk = slice(at, at + width)
-                states[chunk].copy_(self._project(module, x[chunk], ids[chunk], prefill))
+            return self.project_chunks(module, x, ids, prefill, self)
+
+    @staticmethod
+    def project_chunks(module, x, ids, prefill, cache=None):
+        from .metadata import copy_tensor
+        width = len(x) if cache is None or planning_disk() else cache.chunk_rows(len(x))
+        down_only = cache is not None and cache.store.mode == 'down'
+
+        def project(part):
+            inputs, routes = x[part], ids[part]
+            wide = cache is not None and cache.full and len(inputs) > cache.cache_rows
+            if wide:
+                cache.materialize(routes.numel(), routes)
+                activated, plan = module.activate(inputs, routes, prefill, gate_up=cache.full_gate)
+                down = cache.full_down
+            else:
+                if cache is not None and not down_only:
+                    cache.remap(routes)
+                activated, plan = module.activate(inputs, routes, prefill)
+                down = module.down
+            # Down-only remapping changes the expert order after gate/up used the logical IDs.
+            if down_only and not wide:
+                cache.remap(routes)
+            if down_only or getattr(module, 'adaptive_layout', False):
+                plan = snow.cond(down_only and not wide,
+                                 lambda: module.plan(routes, prefill, down.scale is not None),
+                                 lambda: plan)
+            return down(activated, routes, prefill, plan=plan)
+
+        def many():
+            states = snow.empty(len(x), module.topk, x.shape[-1], device=x.device, dtype=x.dtype)
+            def write(part):
+                copy_tensor(states[part], project(part))
+            snow.for_chunks(len(x), width, write)
             return states
 
-    def _project(self, module, x, ids, prefill):
-        if self.full and len(x) > self.cache_rows:
-            self.materialize(ids.numel(), ids)
-            activated, plan = module.activate(x, ids, prefill, gate_up=self.full_gate)
-            return self.full_down(activated, ids, prefill, plan=plan)
-        if self.store.mode == 'all':
-            self.remap(ids)
-        activated, plan = module.activate(x, ids, prefill)
-        if self.store.mode == 'down':
-            self.remap(ids)
-            plan = module.plan(ids, prefill, module.down.scale is not None)
-        return module.down(activated, ids, prefill, plan=plan)
+        return snow.cond(len(x) <= width, lambda: project(slice(0, width)), many)
 
 
 def bind_inkling(module, layer):
+    store = _build.get()
+    module.adaptive_layout = isinstance(store, Store) and store.active and store.adaptive_layout
     build = binding(layer)
     if build is None:
         return
@@ -1008,7 +1076,7 @@ def vq_blob(rd, name, layout, layer):
                 for expert in range(layout.experts):
                     base = records.prefix + (expert if cache.full else expert % cache.capacity) * records.size
                     struct.pack_into('<3Q', header, 16 + expert * 24, *(base + n for n in records.offsets))
-                blob[:len(header)].copy_(torch.frombuffer(header, dtype=torch.uint8))
+                blob[:len(header)].copy_(st.frombuffer(header, dtype=st.uint8))
             cache.native = store.register(records)
             return blob, dataclasses.replace(layout, nbytes=size), cache
     blob = empty_bytes(layout.nbytes)

@@ -9,13 +9,15 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from snowllm.engine import Engine
-from snowllm.engine.mtp_adaptive import AdaptiveMtpDecoder
 from snowllm.engine.request import Request, SamplingParams
 from snowllm.engine.sampler import Sampler
-from snowllm.engine.spec_decode import DSparkScheduling
-from snowllm.serve import api, generation as gen, state
+from snowllm.engine.speculative.decoder import DSparkScheduling
+from snowllm.engine.speculative.mtp import MtpDecoder
+from snowllm.serve import api, generation as gen
 from snowllm.serve.state import Alias
 from snowllm.serve.tool_constraints import ToolConstraint
+
+from _serving import registered_model
 
 TEST_TAGS = ('hip_shim', 'unit')
 
@@ -90,7 +92,7 @@ class ToolGrammarTests(unittest.TestCase):
         _, req = self.draft_request(policy, mtp=True, budget=5)
         self.assertIsNone(req.tool_state)
         req.drafts = [ids[0]]
-        self.assertTrue(AdaptiveMtpDecoder._offer_tool_draft(decoder, req, 31))
+        self.assertTrue(MtpDecoder._offer_tool_draft(decoder, req, 31))
         self.assertEqual(req.drafts, ids[:4])
         _, disabled = self.draft_request(self.compile(), enabled=False)
         self.assertIsNone(disabled.tool_draft)
@@ -205,7 +207,7 @@ class ToolChoiceTests(unittest.IsolatedAsyncioTestCase):
         self.server = SimpleNamespace(model=model, engine=engine, tokenizer=self.tok, model_name="local",
                                       aliases={"local": Alias(1, 4096)}, default_max_tokens=256, sampling={},
                                       think_open_id=None, think_close_id=None)
-        self.enterContext(patch.object(state, "_STATE", self.server))
+        self.enterContext(registered_model(self.server))
         self.enterContext(patch.object(gen, "prompt_with_images", render))
         self.client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app),
                                                                      base_url="http://test"))

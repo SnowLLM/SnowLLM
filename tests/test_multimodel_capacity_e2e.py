@@ -11,7 +11,7 @@ TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'planner', 'slow')
 
 
 async def main():
-    import torch
+    from snowllm import host_alloc as host_allocator, tensor as st
     from snowllm.serve.api import app
     from snowllm.serve.registry import ModelRegistry
 
@@ -42,7 +42,7 @@ async def main():
         transport=httpx.ASGITransport(app), base_url='http://test'
     ) as client:
 
-        async def generate(name, tokens=16):
+        async def generate(name, tokens=16, *, cancelled=False):
             response = await client.post(
                 '/v1/chat/completions',
                 json=dict(
@@ -52,21 +52,21 @@ async def main():
                     max_tokens=tokens,
                 ),
             )
+            if cancelled:
+                assert response.status_code == 503, response.text
+                assert response.json()['detail'] == 'Generation was cancelled by the server.'
+                return
             assert response.status_code == 200, response.text
             return response.json()['choices'][0]
 
         async def allocated():
             def measure():
                 gc.collect()
+                device = st.cuda.memory_allocated()
+                mapped = host_allocator.allocated_bytes()
                 if host_alloc:
-                    from snowllm.host_alloc import allocated_bytes
-
-                    active = sum(segment['active_size'] for segment in torch.cuda.memory_snapshot())
-                    print(
-                        f'host allocator: active={active}, reserved={allocated_bytes()}', flush=True
-                    )
-                    return active
-                return torch.cuda.memory_allocated()
+                    print(f'live tensor bytes on device={device}, mapped host={mapped}', flush=True)
+                return device, mapped
 
             return await registry.scheduler.run(measure)
 
@@ -86,13 +86,13 @@ async def main():
             assert await generate('two') == expected
             assert await allocated() == before, (await allocated(), before)
             await registry.unload('too-large')
-            first = asyncio.create_task(generate('one', 256))
+            first = asyncio.create_task(generate('one', 256, cancelled=True))
             while registry.records['one'].active == 0:
                 await asyncio.sleep(0.005)
             second = asyncio.create_task(generate('two'))
             await registry.unload('one', force=True)
-            await first
-            assert await second == expected
+            _, result = await asyncio.gather(first, second)
+            assert result == expected
             baseline = await allocated()
             from snowllm import cli
 

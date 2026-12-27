@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import torch
+from snowllm import tensor as st
 
 from snowllm import _platform, capacity, ops
 from snowllm.checkpoint import reader
@@ -34,9 +34,8 @@ class WindowsHostPreflightTests(unittest.TestCase):
             _platform, WINDOWS=True, host_available=lambda: 4 << 30, host_total=lambda: 16 << 30,
             _windows_adapter=lambda device: self.adapter if device == 2 else None,
             _segment_query=lambda: self.query))
-        context.enter_context(patch.object(torch.version, 'hip', 'test'))
-        context.enter_context(patch.object(torch.cuda, 'current_device', return_value=2))
-        context.enter_context(patch.object(torch.cuda, 'memory_reserved', return_value=0))
+        context.enter_context(patch.object(st.cuda, 'current_device', return_value=2))
+        context.enter_context(patch.object(st.cuda, 'memory_reserved', return_value=0))
         context.enter_context(patch.multiple(capacity, _host_reserved=0, _host_pageable=0,
                                              budget=capacity.MemoryBudget()))
         context.enter_context(patch.multiple(_common, WINDOWS=True, _host_pinned=0))
@@ -87,13 +86,13 @@ class WindowsHostPreflightTests(unittest.TestCase):
                 ops.empty_bytes(weight.numel())
         self.assertEqual(_common._host_pinned, 0)
 
-    def test_pinned_cache_miss_checked_at_torch_size(self):
-        self.shared_free = 3 * PAGE
+    def test_pinned_preflight_uses_page_aligned_size(self):
+        self.shared_free = 2 * PAGE
         with ops.dry_load() as dry:
-            buffer = pinned_tensor((3 * PAGE,), torch.uint8)
-            self.assertEqual(dry.pinned_host, 4 * PAGE)
-        with patch.object(torch, 'empty', side_effect=AssertionError()):
-            with self.assertRaisesRegex(SnowLLMError, f'host mapping needs {4 * PAGE} bytes'):
+            buffer = pinned_tensor((3 * PAGE - 1,), st.uint8)
+            self.assertEqual(dry.pinned_host, 3 * PAGE)
+        with patch.object(st, 'empty', side_effect=AssertionError()):
+            with self.assertRaisesRegex(SnowLLMError, f'host mapping needs {3 * PAGE} bytes'):
                 pinned_tensor(buffer.shape, buffer.dtype)
         self.assertEqual(capacity._host_reserved, 0)
 
@@ -104,20 +103,21 @@ class WindowsHostPreflightTests(unittest.TestCase):
         self.assertEqual((capacity._host_reserved, capacity._host_pageable), (0, 0))
         capacity.reserve_host(PAGE)
         self.addCleanup(capacity.release_host, PAGE)
-        with patch.object(torch, 'empty', side_effect=MemoryError()):
+        with patch.object(st, 'empty', side_effect=MemoryError()):
             with self.assertRaises(MemoryError):
-                pinned_tensor((3 * PAGE,), torch.uint8)
+                pinned_tensor((3 * PAGE,), st.uint8)
         self.assertEqual((capacity._host_reserved, capacity._host_pageable), (PAGE, PAGE))
         self.assertEqual(_platform._mapped_host_bytes(), 0)
 
     def test_optional_gguf_read_ahead_obeys_rounded_banks_and_live_room(self):
+        self.shared_free = 2 * sequential.WINDOW
         reads = sequential.WeightReads()
         reads.requests = [('sample', [('weights', 0, sequential.WINDOW * 2)])]
         with patch.object(sequential, 'SequentialReads', side_effect=CapacityError('late pressure')) as create:
             with reads.loading(False):
                 self.assertIsNone(reads.reader)
             create.assert_not_called()
-            self.shared_free = 256 * MIB
+            self.shared_free += 2 * PAGE
             with reads.loading(False):
                 self.assertIsNone(reads.reader)
             create.assert_called_once()
@@ -224,7 +224,7 @@ class WindowsHostPreflightTests(unittest.TestCase):
             self.assertEqual(capacity.host_room(), self.shared_free)
 
     def test_runner_charges_only_pending_mappings_as_buffers_become_live(self):
-        from snowllm.engine.runner import BaseRunner
+        from snowllm.engine.runner import Runner
         capacity.budget = capacity.MemoryBudget(max_gpu_mem_util=1.)
         model = SimpleNamespace(_placement_pageable=32*MIB)
         runner = SimpleNamespace(model=model, gpu_util=1., reserve_bytes=0, vision_bytes=0)
@@ -232,8 +232,8 @@ class WindowsHostPreflightTests(unittest.TestCase):
             model._placement_host_reserve = 96*MIB - live
             self.adapter.memory_info.return_value = (12 << 30, (4 << 30) + live)
             with self.subTest(live=live), patch.object(capacity, '_host_reserved', live), \
-                 patch.object(_platform, '_torch_memory', return_value=(4 << 30, 0)):
-                self.assertEqual(BaseRunner._allowance(runner), (8 << 30) - 64*MIB)
+                 patch.object(_platform, '_device_memory', return_value=(4 << 30, 0)):
+                self.assertEqual(Runner._allowance(runner), (8 << 30) - 64*MIB)
 
     def test_device_planning_replaces_readers_with_the_runtime_floor(self):
         from snowllm import engine
@@ -242,7 +242,7 @@ class WindowsHostPreflightTests(unittest.TestCase):
         reader_bytes, stage = 96*MIB, 8*MIB
         model = SimpleNamespace(config={'max_position_embeddings': 1024},
                                 moe_offload_plan=SimpleNamespace(host_staging_bytes=stage))
-        runner = SimpleNamespace(candidates=lambda: [128], minimum_bytes=lambda rows: gib,
+        runner = SimpleNamespace(max_prefill_tokens=128, minimum_bytes=lambda rows: gib,
                                  act_bytes_for=lambda rows: gib)
         for runtime in (32*MIB, 160*MIB):
             for loaded in (False, True):
@@ -257,8 +257,8 @@ class WindowsHostPreflightTests(unittest.TestCase):
                 self.adapter.memory_info.return_value = (12*gib, reserved + mapped)
                 with self.subTest(runtime=runtime, loaded=loaded), \
                      patch.object(capacity, '_host_reserved', mapped), \
-                     patch.object(_platform, '_torch_memory', return_value=(reserved, 0)), \
-                     patch.object(engine, '_runner_for', return_value=lambda *a, **kw: runner), \
+                     patch.object(_platform, '_device_memory', return_value=(reserved, 0)), \
+                     patch.object(engine, 'Runner', return_value=runner), \
                      patch.object(planning, 'auxiliary_bytes', return_value=0), \
                      patch.object(planning, 'record_memory') as record:
                     load_room = 8*gib - reader_bytes - stage

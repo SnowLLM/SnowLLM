@@ -9,11 +9,10 @@ import pathlib
 import struct
 import sys
 
-import torch
-from safetensors import safe_open
-
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 
+from snowllm import tensor as st
+from snowllm.checkpoint.reader import Shard
 from snowllm.checkpoint.gguf.names import LAYER, PAIRED  # noqa: E402
 
 GGML_F32, GGML_BF16 = 0, 30
@@ -81,10 +80,10 @@ class Writer:
                 print(f"  {name:44s} {shape}  {len(b) / 1e6:8.1f} MB", flush=True)
 
 
-def raw_bytes(t: torch.Tensor, ggml_type: int) -> bytes:
+def raw_bytes(t: st.Tensor, ggml_type: int) -> bytes:
     if ggml_type == GGML_F32:
         return t.float().contiguous().numpy().tobytes()
-    return t.to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes()
+    return t.to(st.bfloat16).contiguous().view(st.int16).numpy().tobytes()
 
 
 def main() -> None:
@@ -96,30 +95,32 @@ def main() -> None:
 
     hf = pathlib.Path(a.hf).expanduser()
     out = pathlib.Path(a.out_dir).expanduser() / a.name
-    wm = json.load(open(hf / "model.safetensors.index.json"))["weight_map"]
+    wm = json.loads((hf / "model.safetensors.index.json").read_text())["weight_map"]
+    shards = {}
 
-    def _open(key: str) -> safe_open:
+    def shard(key: str) -> Shard:
         if key not in wm:
             raise SystemExit(f"{hf.name} has no {key!r}; is this the checkpoint with the MTP head?")
-        return safe_open(hf / wm[key], framework="pt")
+        name = wm[key]
+        if name not in shards:
+            shards[name] = Shard(hf / name)
+        return shards[name]
 
     def shape_of(key: str) -> tuple:
-        with _open(key) as f:
-            return tuple(f.get_slice(key).get_shape())
+        return shard(key).spec(key)[1]
 
-    def get(key: str) -> torch.Tensor:
-        with _open(key) as f:
-            return f.get_tensor(key)
+    def get(key: str) -> st.Tensor:
+        return shard(key).mapped_tensors((key,))[key]
 
     w = Writer("qwen35moe")
 
     def stage(hf_key: str, gguf_name: str, kind: str,
-              slicer: Callable[[torch.Tensor], torch.Tensor] | None = None,
+              slicer: Callable[[st.Tensor], st.Tensor] | None = None,
               squeeze: bool = False) -> None:
         suffix = gguf_name[len(MTP_PREFIX):]
         ty = GGML_F32 if (suffix in F32_NAMES or kind == "gamma") else GGML_BF16
 
-        def shaped(v: torch.Tensor) -> torch.Tensor:
+        def shaped(v: st.Tensor) -> st.Tensor:
             if slicer:
                 v = slicer(v)
             return v.reshape(-1) if squeeze else v
@@ -130,7 +131,7 @@ def main() -> None:
                 v = 1.0 + v.float()
             return raw_bytes(v, ty)
 
-        w.add(gguf_name, shaped(torch.empty(shape_of(hf_key), device="meta")).shape, ty, payload)
+        w.add(gguf_name, shaped(st.empty(shape_of(hf_key), device="meta")).shape, ty, payload)
 
     lp = "mtp.layers.0."
     for hf_suffix, (gguf_suffix, kind) in LAYER.items():

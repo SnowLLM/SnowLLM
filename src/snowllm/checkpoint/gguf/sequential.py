@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-import torch
+from snowllm import tensor as st
 
 from ... import ops
 from ..._platform import pinned_tensor_bytes
@@ -101,7 +101,7 @@ class SequentialReads:
         self.requests, self.groups, self.pieces = requests, groups, pieces
         self.banks = []
         for _ in range(min(2, len(groups))):
-            buf = pinned_tensor((bank_size + ALIGN - 1,), torch.uint8)
+            buf = pinned_tensor((bank_size + ALIGN - 1,), st.uint8)
             pad = -buf.data_ptr() % ALIGN
             self.banks.append(buf[pad:pad+bank_size])
         if os.name == 'nt':
@@ -112,7 +112,7 @@ class SequentialReads:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='gguf-read')
         self.jobs = {}
         self.current, self.used = -1, 0
-        self.consumer = torch.cuda.current_stream()
+        self.consumer = st.cuda.current_stream()
         for j in range(len(self.banks)):
             self.submit(j)
 
@@ -135,7 +135,7 @@ class SequentialReads:
     def copy(self, key, out):
         i = self.used
         if (i >= len(self.requests) or self.requests[i][0] != key or not out.is_contiguous()
-                or torch.cuda.current_stream() != self.consumer):
+                or st.cuda.current_stream() != self.consumer):
             return False
         dest = out.view(-1)
         for j, offset, dst, size in self.pieces[i]:
@@ -174,7 +174,7 @@ class WeightReads:
                 if required <= host_room(ops.host_pinned_bytes()):
                     try:
                         self.reader = SequentialReads(self.requests, groups, pieces, bank_size)
-                    except (MemoryError, torch.OutOfMemoryError, CapacityError) as exc:
+                    except (MemoryError, st.OutOfMemoryError, CapacityError) as exc:
                         from ... import device_alloc
                         device_alloc.check_optional_failure(exc)
                         self.reader = None

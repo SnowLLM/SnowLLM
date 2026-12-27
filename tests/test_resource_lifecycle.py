@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 import gc
-import contextlib
 import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
-
 import _harness
-from snowllm import ops
+from snowllm import ops, tensor as st
 from snowllm.engine.inputs import synthetic_batch
 from snowllm.engine.host_io import HostArena, host_view
 from snowllm.engine.resources import Resource, ResourceSet, PoolPlan
-from snowllm.engine.runner import GraphRunner
+from snowllm.engine.runner import Runner
 
 TEST_TAGS = ('gpu', 'unit')
 
@@ -22,7 +19,7 @@ def main():
     ck = _harness.Checks()
     target = SimpleNamespace(state=None)
     def allocate(slabs, rows, fail=False):
-        target.state = slabs.take(rows*32).span().view(torch.float32).view(rows, 8)
+        target.state = slabs.take(rows*32).span().view(st.float32).view(rows, 8)
         if fail:
             raise RuntimeError('allocation failed')
     resource = Resource(allocate, [(target, ('state',))])
@@ -47,7 +44,7 @@ def main():
     gc.collect()
     ck('release drops every owned tensor reference', ref() is None)
 
-    class Phased(GraphRunner):
+    class Phased(Runner):
         slots_per_request = 1
         fail = ''
         def _configure(self):
@@ -83,7 +80,7 @@ def main():
                 raise RuntimeError('activations')
         def _pool_plan(self, graph_bytes):
             return PoolPlan(lambda n: n*16, self.max_blocks_per_seq, maximum=64)
-        def _allocate_pools(self, n):
+        def _allocate_pools(self, n, *, probe=False):
             self.resources.cache.allocate(n)
 
     for phase in ('persistent', 'prepare', 'activations', 'pools'):
@@ -114,7 +111,7 @@ def main():
 
     from snowllm.engine import DraftPlan, Engine
     model = SimpleNamespace(geo=SimpleNamespace(vocab_size=8), config={}, state=None, cache=None)
-    with patch('snowllm.engine._runner_for', return_value=Phased), \
+    with patch('snowllm.engine.Runner', Phased), \
          patch('snowllm.engine.plan_draft', return_value=DraftPlan(
              SimpleNamespace(tap_layers=(), dspark=False, num_layers=1, num_sliding_layers=0))), \
          patch('snowllm.engine._check_dflash_target'), \
@@ -132,26 +129,25 @@ def main():
 
     owner = SimpleNamespace(metadata={})
     parts = ResourceSet()
-    def metadata(slabs):
+    def metadata(slabs, blocks):
         owner.metadata = {}
-    part = parts.add(metadata, [(owner, ('metadata',))])
-    parts.planning_parts = (part,)
-    part.allocate()
+    parts.cache = parts.add(metadata, [(owner, ('metadata',))])
+    parts.cache.allocate(1)
     real = owner.metadata
     from snowllm.ops._common import dry_alloc
-    with dry_alloc(), parts.planning():
-        owner.metadata['constant'] = torch.zeros(3, device='cuda')
+    with dry_alloc(), parts.cache.temporary(0):
+        owner.metadata['constant'] = st.zeros(3, device='cuda')
         ck('planning memoizes meta constants only in its temporary cache',
            owner.metadata['constant'].device.type=='meta')
     ck('planning never publishes meta constants to the runtime cache',
        owner.metadata is real and not real)
-    from snowllm.engine.qwen_runner import QwenRunner
-    runner = object.__new__(QwenRunner)
+    from snowllm.engine.paged import PagedRuntime
+    runner = object.__new__(Runner)
+    runner.runtime = PagedRuntime()
     runner.resources, runner.decode_rows = parts, 1
-    runner._probe_pools = contextlib.nullcontext
-    runner._activation_cases = lambda *_: iter(())
-    with runner._activation_scope(8), dry_alloc():
-        owner.metadata['constant'] = torch.zeros(3, device='cuda')
+    runner.runtime._activation_cases = lambda *_: iter(())
+    with runner.runtime._activation_scope(runner, 8), dry_alloc():
+        owner.metadata['constant'] = st.zeros(3, device='cuda')
     ck('Qwen activation planning scopes its metadata through real graph startup',
        owner.metadata is real and not real)
     parts.close()
@@ -162,16 +158,16 @@ def main():
         cu = [sum(lengths[:i]) for i in range(len(lengths)+1)]
         ck('batch builder preserves ragged offsets and dtypes',
            batch.cu_seqlens.tolist() == cu and batch.seq_lens.tolist() == lengths
-           and batch.positions.shape == (3,sum(lengths)) and batch.positions.dtype == torch.int64
-           and batch.block_tables.shape == (len(lengths),5) and batch.num_accepted.dtype == torch.int32)
+           and batch.positions.shape == (3,sum(lengths)) and batch.positions.dtype == st.int64
+           and batch.block_tables.shape == (len(lengths),5) and batch.num_accepted.dtype == st.int32)
         messages = HostArena()
         batch = synthetic_batch(lengths, 5, tensor=messages.tensor, num_accepted=[1]*len(lengths))
         ck('static batch retains mapped message ownership',
            host_view(batch.input_ids) is not None and host_view(batch.state_indices) is not None
            and host_view(batch.num_accepted).tolist() == [1]*len(lengths))
-    from snowllm.engine.cache_resources import Dsv4Resources
+    from snowllm.models.deepseek_v4.runtime import Dsv4Resources
     for chunk in (1, 64, 128, 8192):
-        probe = SimpleNamespace(lm_rows=6, num_taps=3, draft_geo=None,
+        probe = SimpleNamespace(decode_rows=6, num_taps=3, draft_geo=None,
             geo=SimpleNamespace(v41=True, sliding_window=128, vocab_size=256, hidden=32),
             walker=SimpleNamespace())
         outputs = object.__new__(Dsv4Resources)
@@ -192,10 +188,10 @@ def main():
     draft.geo = SimpleNamespace(stack=geo, fc_k=16)
     draft.stack = SimpleNamespace(geo=geo)
     draft.walker = Dsv4Walker(arena)
-    draft.fc = lambda ctx, taps, out: out.zero_()
-    draft.enc_norm = lambda ctx, values, out: out
+    draft.fc = lambda ctx, taps: ctx.arena.new(ctx.M, geo.hidden).zero_()
+    draft.enc_norm = lambda ctx, values: values
     buffer = arena.buf
-    feature = draft.context_feature(torch.zeros(4, 16, dtype=torch.bfloat16, device='cuda'))
+    feature = draft.context_feature(st.zeros(4, 16, dtype=st.bfloat16, device='cuda'))
     ck('V4.1 DSpark context reuses the consumed target arena stage',
        feature.shape == (4, 8) and arena.buf is buffer and feature.data_ptr() == buffer.data_ptr())
     arena.release()

@@ -6,6 +6,8 @@ import collections
 import contextlib
 import ctypes
 import json
+import math
+import mmap
 import os
 import pathlib
 import threading
@@ -13,13 +15,16 @@ import time
 import weakref
 from collections.abc import KeysView, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import numpy as np
+
+from snowllm import tensor as st
 
 from . import single_safetensors
-from .. import ops, term
-from .. import device_alloc
-from .._capi import SnowLLMError, check, lib
+from .. import device_alloc, ops, snow, term
+from .._capi import SnowLLMError, check, lib, read_device_range
 from .._platform import WINDOWS
 
 PROGRESS_EVERY = 2.0
@@ -43,22 +48,29 @@ def read_bytes() -> int:
     return _seen
 
 
+def cast_weight(value, dtype=None):
+    dtype = dtype or value.dtype
+    if value.dtype == dtype and value.is_contiguous():
+        return value
+    return snow.empty(value.shape, dtype=dtype, device=value.device).copy_(value)
+
+
 _DTYPE = {
-    "BF16": torch.bfloat16,
-    "F16": torch.float16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-    "I8": torch.int8,
-    "U8": torch.uint8,
-    "I16": torch.int16,
-    "I32": torch.int32,
-    "I64": torch.int64,
-    "BOOL": torch.bool,
-    "F8_E4M3": torch.uint8,
+    "BF16": st.bfloat16,
+    "F16": st.float16,
+    "F32": st.float32,
+    "F64": st.float64,
+    "I8": st.int8,
+    "U8": st.uint8,
+    "I16": st.int16,
+    "I32": st.int32,
+    "I64": st.int64,
+    "BOOL": st.bool,
+    "F8_E4M3": st.uint8,
 }
 
 
-def _chk_dst(key: str, out: torch.Tensor, nbytes: int, held: str = "") -> None:
+def _chk_dst(key: str, out: st.Tensor, nbytes: int, held: str = "") -> None:
     if out.numel() * out.element_size() != nbytes or not out.is_contiguous():
         raise SnowLLMError(
             f"{key}: destination is {out.numel() * out.element_size()} bytes "
@@ -94,10 +106,24 @@ class Shard:
         self.data_start = 8 + n
         self.meta = {k: v for k, v in header.items() if k != "__metadata__"}
 
-    def spec(self, key: str) -> tuple[torch.dtype, tuple[int, ...], int, int]:
+    def spec(self, key: str) -> tuple[st.dtype, tuple[int, ...], int, int]:
         m = self.meta[key]
         start, end = m["data_offsets"]
         return _DTYPE[m["dtype"]], tuple(m["shape"]), self.data_start + start, end - start
+
+    def mapped_tensors(self, keys=None):
+        with open(self.path, "rb") as source:
+            # Each CPU tensor keeps this private mapping alive and cannot modify the file.
+            data = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_COPY)
+        result = {}
+        for key in self.meta if keys is None else keys:
+            dtype, shape, offset, size = self.spec(key)
+            if (any(type(d) is not int or d < 0 for d in shape)
+                    or math.prod(shape) * dtype.itemsize != size
+                    or offset < self.data_start or offset + size > len(data)):
+                raise SnowLLMError(f"{key}: malformed safetensors data range or shape")
+            result[key] = st.frombuffer(data, dtype=dtype, count=math.prod(shape), offset=offset).view(shape)
+        return result
 
 
 class _HostBuffer(bytearray):
@@ -165,8 +191,8 @@ class FileReader:
     def read_device(self, path, offset, out):
         if not self._r or self._host_only or not out.is_cuda or not out.is_contiguous():
             raise SnowLLMError('device reads require an open device reader and a contiguous GPU buffer')
-        check(lib.snowllm_file_reader_read(self._r, os.fsencode(path), offset, out.nbytes,
-                                           out.data_ptr(), torch.cuda.current_stream().cuda_stream),
+        check(read_device_range(self._r, os.fsencode(path), offset, out.nbytes,
+                                           out.data_ptr(), st.cuda.current_stream().cuda_stream),
               'read packed device weights')
 
     def readv_host(self, path, offsets, sizes, destinations):
@@ -231,6 +257,9 @@ class FileReader:
 
 
 class RowReader:
+    if TYPE_CHECKING:
+        def read(self, ids, destination=None) -> bytearray | memoryview | np.ndarray: ...
+
     def __init__(self):
         self._reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="row-read")
 
@@ -366,14 +395,14 @@ class Reader(FileReader):
     def keys(self) -> KeysView[str]:
         return self.weight_map.keys()
 
-    def spec(self, key: str) -> tuple[torch.dtype, tuple[int, ...], int, int]:
+    def spec(self, key: str) -> tuple[st.dtype, tuple[int, ...], int, int]:
         return self._shard(key).spec(key)
 
     def file_range(self, key):
         dtype, shape, offset, size = self.spec(key)
         return self.root / self.weight_map[key], dtype, shape, offset, size
 
-    def to_device(self, key: str, out: torch.Tensor | None = None) -> torch.Tensor:
+    def to_device(self, key: str, out: st.Tensor | None = None) -> st.Tensor:
         if self._cache_cap > 0 and self.weight_map.get(key) not in self.uncached_shards:
             return self._from_cache(key, out)
         s = self._shard(key)
@@ -386,18 +415,18 @@ class Reader(FileReader):
                 return out
             return dry.meta(shape, dtype)
         if out is None:
-            out = device_alloc.allocate(torch.empty, shape, dtype=dtype, device="cuda")
+            out = snow.empty(shape, dtype=dtype, device="cuda")
         check(
-            lib.snowllm_file_reader_read(
+            read_device_range(
                 self._r, s.path.encode(), offset, nbytes, out.data_ptr(),
-                torch.cuda.current_stream().cuda_stream,
+                st.cuda.current_stream().cuda_stream,
             ),
             f"file_reader_read({key})",
         )
         note_bytes(nbytes)
         return out
 
-    def _from_cache(self, key: str, out: torch.Tensor | None) -> torch.Tensor:
+    def _from_cache(self, key: str, out: st.Tensor | None) -> st.Tensor:
         name = self.weight_map.get(key)
         if name is None:
             raise SnowLLMError(f"checkpoint has no tensor {key!r}")
@@ -410,29 +439,29 @@ class Reader(FileReader):
         else:
             self._cache.move_to_end(name)
         v = entry[1][key]
-        vbytes = v.reshape(-1).view(torch.uint8)
+        vbytes = v.reshape(-1).view(st.uint8)
         if out is None:
-            return v.clone()
+            out = snow.empty(v.shape, dtype=v.dtype, device=v.device)
         _chk_dst(key, out, vbytes.numel())
-        out.reshape(-1).view(torch.uint8).copy_(vbytes)
+        out.reshape(-1).view(st.uint8).copy_(vbytes)
         return out
 
     def shards(self) -> list[str]:
         return sorted(set(self.weight_map.values()))
 
-    def read_shard(self, name: str) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def read_shard(self, name: str) -> tuple[st.Tensor, dict[str, st.Tensor]]:
         keys = [k for k, v in self.weight_map.items() if v == name]
         s = self._shard(keys[0])
         specs = {k: s.spec(k) for k in keys}
         lo = min(v[2] for v in specs.values())
         hi = max(v[2] + v[3] for v in specs.values())
 
-        buf = device_alloc.allocate(torch.empty, hi - lo, dtype=torch.uint8, device="cuda")
+        buf = snow.empty(hi - lo, dtype=st.uint8, device="cuda")
         if ops.drying() is None:
             check(
-                lib.snowllm_file_reader_read(
+                read_device_range(
                     self._r, s.path.encode(), lo, hi - lo, buf.data_ptr(),
-                    torch.cuda.current_stream().cuda_stream,
+                    st.cuda.current_stream().cuda_stream,
                 ),
                 f"file_reader_read({name})",
             )
@@ -441,7 +470,7 @@ class Reader(FileReader):
         views = {}
         for k, (dtype, shape, off, n) in specs.items():
             a = off - lo
-            itemsize = torch.empty(0, dtype=dtype).element_size()
+            itemsize = dtype.itemsize
             if a % itemsize:
                 raise SnowLLMError(
                     f"{k}: byte offset {a} in the shard is not a multiple of {itemsize}, so it "
@@ -454,66 +483,3 @@ class Reader(FileReader):
         if getattr(self, "_cache", None) is not None:
             self._cache.clear()
         super().close()
-
-
-class TorchReader:
-    def __init__(self, path):
-        import zipfile
-        self.weights = torch.load(path, map_location='cpu', weights_only=True,
-                                  mmap=zipfile.is_zipfile(path))
-        if 'state_dict' in self.weights:
-            self.weights = self.weights['state_dict']
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.weights.clear()
-
-    def loading(self):
-        return contextlib.nullcontext()
-
-    def keys(self):
-        return self.weights.keys()
-
-    def spec(self, key):
-        value = self.weights[key]
-        return value.dtype, tuple(value.shape), 0, value.numel() * value.element_size()
-
-    def to_device(self, key, out=None):
-        value = self.weights[key]
-        if out is None:
-            return value.cuda()
-        out.copy_(value)
-        return out
-
-
-class ONNXReader(TorchReader):
-    def __init__(self, path):
-        import onnx
-        from onnx import helper, numpy_helper
-        model = onnx.load(str(path))
-        self.root = pathlib.Path(path).parent
-        self.weights = {}
-        self.convolutions = []
-        self.normalizations = {}
-        self.metadata = {item.key: item.value for item in model.metadata_props}
-        self.inputs = [x.name for x in model.graph.input]
-        self.outputs = [x.name for x in model.graph.output]
-        def read_graph(graph):
-            for value in graph.initializer:
-                self.weights[value.name] = torch.from_numpy(numpy_helper.to_array(value).copy())
-            for node in graph.node:
-                attributes = {value.name: helper.get_attribute_value(value) for value in node.attribute}
-                if node.op_type == 'Constant':
-                    self.weights[node.output[0]] = torch.from_numpy(numpy_helper.to_array(attributes['value']).copy())
-                elif node.op_type == 'Identity' and node.input[0] in self.weights:
-                    self.weights[node.output[0]] = self.weights[node.input[0]]
-                elif node.op_type in ('Conv', 'ConvTranspose'):
-                    self.convolutions.append((tuple(node.input[1:]), attributes, node.op_type == 'ConvTranspose', node.output[0]))
-                elif node.op_type == 'BatchNormalization':
-                    self.normalizations[node.input[0]] = (tuple(node.input[1:]), attributes.get('epsilon', 1e-5))
-                for attribute in node.attribute:
-                    if attribute.type == onnx.AttributeProto.GRAPH:
-                        read_graph(attribute.g)
-        read_graph(model.graph)

@@ -11,6 +11,8 @@
 #include <sys/mman.h>
 #include <vector>
 
+static size_t limit = 64UL << 20;
+
 extern "C" {
 void **__hipRegisterFatBinary(const void *) {
     static void *handle;
@@ -27,6 +29,9 @@ hipError_t hipGetDeviceCount(int *count) {
     *count = 1;
     return hipSuccess;
 }
+const char *hipGetErrorName(hipError_t error) {
+    return error == hipErrorOutOfMemory ? "hipErrorOutOfMemory" : "unknown shim error";
+}
 hipError_t hipGetDeviceProperties(hipDeviceProp_t *p, int dev) {
     if (dev != 0)
         return hipErrorInvalidDevice;
@@ -34,6 +39,8 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t *p, int dev) {
     std::strcpy(p->gcnArchName, "gfx1151");
     std::strcpy(p->name, "SnowLLM CPU control-flow test");
     p->multiProcessorCount = 20;
+    p->totalGlobalMem = limit;
+    p->maxThreadsPerBlock = 1024;
     p->l2CacheSize = 2 << 20;
     p->warpSize = 32;
     return hipSuccess;
@@ -55,7 +62,6 @@ extern "C" hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessor(int *blocks, 
     *blocks = 2;
     return hipSuccess;
 }
-static size_t limit = 64UL << 20;
 static void *model_mode;
 static std::map<const void *, std::vector<unsigned char>> readbacks;
 static unsigned model_launches, replays;
@@ -68,6 +74,23 @@ static auto &allocations() {
     return *a;
 }
 static std::mutex guard;
+
+static bool device_range(const void *p, size_t bytes) {
+    std::lock_guard<std::mutex> lock(guard);
+    auto it = allocations().upper_bound(const_cast<void *>(p));
+    if (it == allocations().begin())
+        return false;
+    --it;
+    size_t offset = uintptr_t(p) - uintptr_t(it->first);
+    if (offset >= it->second)
+        return false;
+    if (bytes > it->second - offset) {
+        std::fprintf(stderr, "HIP copy exceeds allocation\n");
+        std::abort();
+    }
+    return true;
+}
+
 extern "C" {
 hipError_t hipStreamCreateWithPriority(hipStream_t *out, unsigned, int) {
     if (!model_mode)
@@ -112,6 +135,11 @@ void shim_readback(const void *src, const unsigned char *data, size_t size) {
     readbacks[src].assign(data, data + size);
 }
 hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, hipMemcpyKind kind, hipStream_t stream) {
+    if (kind == hipMemcpyDefault) {
+        bool from = device_range(src, size), to = device_range(dst, size);
+        kind = to ? (from ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice)
+                  : (from ? hipMemcpyDeviceToHost : hipMemcpyHostToHost);
+    }
     if (model_mode && !stream && kind == hipMemcpyDeviceToHost) {
         auto it = readbacks.find(src);
         if (it != readbacks.end() && size <= it->second.size()) {
@@ -150,7 +178,7 @@ hipError_t hipDeviceGetStreamPriorityRange(int *low, int *high) {
     *high = 0;
     return hipSuccess;
 }
-// Let PyTorch build real graph pools. Keep only the kernel count in each handle.
+// Graph handles store the number of recorded dispatches.
 unsigned shim_replays() { return replays; }
 hipError_t hipThreadExchangeStreamCaptureMode(hipStreamCaptureMode *mode) {
     if (!model_mode)
@@ -198,6 +226,12 @@ hipError_t hipGraphInstantiateWithFlags(hipGraphExec_t *out, hipGraph_t graph, u
         std::abort();
     *out = reinterpret_cast<hipGraphExec_t>(new size_t(count));
     return hipSuccess;
+}
+hipError_t hipGraphInstantiate(hipGraphExec_t *out, hipGraph_t graph, hipGraphNode_t *error,
+                               char *log, size_t size) {
+    if (error || log || size)
+        std::abort();
+    return hipGraphInstantiateWithFlags(out, graph, 0);
 }
 hipError_t hipGraphLaunch(hipGraphExec_t graph, hipStream_t) {
     if (!model_mode || !graph || !*reinterpret_cast<size_t *>(graph) || capturing)
@@ -398,7 +432,7 @@ hipError_t hipLaunchKernel(const void *fn, dim3 grid, dim3 block, void **args, s
     if (model_mode && !launch.remaining) {
         if (info.dli_fbase == model_mode)
             ++model_launches;
-        else if (!std::strstr(info.dli_fname, "/libtorch_hip.so")) {
+        else {
             std::fprintf(stderr, "unexpected kernel library %s\n", info.dli_fname);
             std::abort();
         }
@@ -418,6 +452,12 @@ hipError_t hipLaunchKernel(const void *fn, dim3 grid, dim3 block, void **args, s
         launch.tokens.clear();
     }
     --launch.remaining;
+    return hipSuccess;
+}
+
+hipError_t hipFuncGetAttributes(hipFuncAttributes *attributes, const void *kernel) {
+    if (!attributes || !kernel) return hipErrorInvalidValue;
+    *attributes = {};
     return hipSuccess;
 }
 }

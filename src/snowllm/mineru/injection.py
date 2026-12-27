@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -25,6 +26,9 @@ def install(stack, client):
 
     if hybrid.AtomModelSingleton._models or hybrid.HybridLocalModelContextSingleton._models:
         raise RuntimeError('install the MinerU inference adapter before loading any models')
+    from mineru.model.ocr import pp_ocr_v6_onnx
+    from mineru.model.table.rec.slanet_plus.table_structure_utils import OrtInferSession
+
     directory = stack.enter_context(TemporaryDirectory(prefix='snowllm-mineru-models-'))
     root = Path(directory)
     for name, value in client.description['assets'].items():
@@ -33,28 +37,19 @@ def install(stack, client):
             raise ValueError('invalid model metadata path')
         target = root / 'small-models' / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(value)
-    configure_models(stack, root, lambda path, **kw: RemoteSession(client, path, **kw),
-                     device='cpu', require_weights=False)
+        target.write_text(value, encoding="utf-8")
+
+    def prepare_rec(path):
+        return SimpleNamespace(path=str(path), num_classes=client.components['ocr_rec']['num_classes'])
+
+    def verify_slanet(path):
+        if RemoteSession(client, path).component != 'table_slanet':
+            raise ValueError('expected the remote SLANet checkpoint')
+
+    stack.enter_context(patch.object(OrtInferSession, '_verify_model', staticmethod(verify_slanet)))
+    stack.enter_context(patch.object(pp_ocr_v6_onnx, 'prepare_rec_model', prepare_rec))
+    configure_models(stack, root, lambda path, *args, **kw: RemoteSession(client, path))
     config = get_config()
     config.model.vlm.server_url = client.url
     config.model.vlm.model = client.model
     config.model.vlm.api_key = client.http.headers.get('Authorization', '').removeprefix('Bearer ')
-    original = hybrid.atom_model_init
-
-    def initialize(*args, **kwargs):
-        name = kwargs.get('model_name', args[0] if args else None)
-        if name == 'layout':
-            from .layout import Layout
-            return Layout(root / 'small-models/Layout/PP-DocLayoutV2', client.load)
-        if name == 'mfr':
-            from .mfr import Formula
-            return Formula(root / 'small-models/MFR/pp_formulanet_plus_m', client.load)
-        if name == 'ocr':
-            from .ocr import OCR
-            options = {key: value for key, value in kwargs.items()
-                       if key not in ('model_name', 'small_backend', 'device')}
-            return OCR(client.load, device='cpu', **options)
-        return original(*args, **kwargs)
-
-    stack.enter_context(patch.object(hybrid, 'atom_model_init', initialize))

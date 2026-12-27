@@ -4,15 +4,20 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
+from snowllm import tensor as st
 
 import _harness
-from snowllm import _capi, ops
+from snowllm import _capi, ops, snow
+from snowllm.engine.runner import Runner
+from snowllm.ops import _workspace
 from snowllm.engine.inputs import synthetic_batch
-from snowllm.engine.qwen_runner import QwenRunner
+from snowllm.engine.paged import PagedRuntime
 from snowllm.engine.resources import ActivationProbe, ActivationReservation, ProbeGroup, plan_activations
 
 from _test_tags import tags
+
+import _tensor_reference as reference
+
 
 TEST_TAGS = ('gpu', 'unit', 'planner')
 
@@ -25,13 +30,119 @@ class WorkspaceBoundTests(unittest.TestCase):
         bounds.start()
         self.addCleanup(bounds.stop)
 
+    def test_static_allocations_do_not_create_workspace_traces(self):
+        from snowllm.ops.trace import Trace
+        arena = ops.Arena()
+        with patch('snowllm.ops.trace.Trace', wraps=Trace) as records:
+            with ops.dry_load() as static:
+                with ops.dry_load():
+                    self.assertTrue(ops.planning())
+                    self.assertIsNone(ops.tracing())
+                buf = st.empty(256, device='cuda', dtype=st.uint8)
+                self.assertEqual(static.device, buf.nbytes)
+                records.assert_not_called()
+                plan_activations(arena, [ProbeGroup([
+                    ActivationProbe((i,), 8, lambda: arena.new(8)) for i in range(3)])])
+                records.assert_called_once()
+                self.assertEqual(static.device, buf.nbytes)
+                self.assertIsNone(ops.tracing())
+        self.assertFalse(ops.planning())
+
+    def test_activation_paths_share_one_trace_and_replay_only_their_own_ids(self):
+        from snowllm.ops.trace import PlanMismatch
+
+        arena = ops.Arena()
+        main, decode = ('main',), ('decode',)
+        held = []
+
+        def walk(rows, flag=None):
+            out = arena.new(snow.rows(rows))
+            if flag is not None:
+                snow.when(flag, arena.workspace, 0)
+                arena.workspace(0)
+            if ops.tracing() is not None:
+                held.append(out)
+            return out
+
+        groups = [
+            ProbeGroup([ActivationProbe(main, 256, lambda: walk(256), lifetimes='uses')]),
+            ProbeGroup([ActivationProbe(decode, 128, lambda: walk(128, False), lifetimes='uses'),
+                        ActivationProbe(('post',), 128, lambda: arena.workspace(1024), retain_inputs=True)]),
+        ]
+        with (patch.object(arena, 'trace', wraps=arena.trace) as trace,
+              patch('snowllm.ops.arena.pack', wraps=ops.pack) as pack):
+            plan_activations(arena, groups)
+        trace.assert_called_once()
+        pack.assert_called_once()
+        self.assertEqual([t.nbytes for t in held], [512, 256])
+        self.assertTrue(all(t.is_meta for t in held))
+        self.assertCountEqual(arena.planner.plans, [main, decode])
+        first, second = (arena.planner.plans[key] for key in (main, decode))
+        self.assertIs(first.offset, second.offset)
+        self.assertIs(first.sizes, second.sizes)
+        self.assertIs(first.ranges, second.ranges)
+        self.assertEqual((first.control.start, first.control.stop), (0, 1))
+        self.assertEqual((second.control.start, second.control.stop), (1, 4))
+        self.assertEqual(first.sizes, {0: 512, 1: 256, 2: 0, 3: 0})
+        self.assertIn(0, first.retained)
+        self.assertIn(1, second.retained)
+        self.assertLess(first.ranges[0][1], second.ranges[1][0])
+        self.assertEqual(first.offset[0], second.offset[1])
+        self.assertFalse(first.overlaps())
+        self.assertEqual(arena.tail_high, 512)
+        self.assertEqual(arena.bytes_after(), 512 + 1024)
+
+        arena.planner.buf = st.empty(arena.bytes_after(), dtype=st.uint8, device='meta')
+        with arena.activate():
+            for flag in (False, True):
+                self.assertTrue(arena.planner.begin(decode))
+                self.assertEqual(arena.planner.seq, second.control.start)
+                self.assertEqual(walk(64, flag).nbytes, 128)
+                self.assertEqual(arena.planner.seq, second.control.stop)
+                arena.end_plan()
+            self.assertTrue(arena.planner.begin(main))
+            walk(256)
+            # The following ID exists and matches this request, but belongs to decode.
+            with self.assertRaises(PlanMismatch):
+                arena.new(128)
+            arena.end_plan()
+
+    def test_activation_probes_advance_lazily_and_reset_patience_on_growth(self):
+        arena = ops.Arena()
+        key = ('decode',)
+        events = []
+
+        def probes(widths):
+            for rows in widths:
+                events.append(('probe', rows))
+                def walk():
+                    events.append(('run', rows))
+                    return arena.new(rows)
+                yield ActivationProbe(key, rows, walk, lifetimes='uses')
+            self.fail('probe iterator advanced beyond its patience')
+
+        groups = [ProbeGroup(probes(widths), patience=2) for widths in ((2, 2, 4, 4, 3), (4, 8, 8, 7))]
+        plan_activations(arena, groups)
+        self.assertEqual(events, [
+            ('probe', 2), ('run', 2), ('probe', 2), ('probe', 4), ('run', 4), ('probe', 4), ('probe', 3),
+            ('probe', 4), ('probe', 8), ('run', 8), ('probe', 8), ('probe', 7)])
+        plan = arena.planner.plans[key]
+        self.assertEqual(plan.rows, 8)
+        with patch.object(arena, 'trace', side_effect=AssertionError('cached path retraced')):
+            plan_activations(arena, [ProbeGroup([ActivationProbe(key, 4, self.fail, lifetimes='uses')])])
+        self.assertIs(arena.planner.plans[key], plan)
+        arena.planner.buf = st.empty(plan.high, dtype=st.uint8, device='meta')
+        self.assertTrue(arena.planner.begin(key))
+        self.assertEqual(arena.new(8).nbytes, 16)
+        arena.end_plan()
+
     def check_capacity(self, query, limit, *tails):
         arena = ops.Arena()
         sizes = {n: query(n) for n in (limit, *tails)}
         arena.plan(('probe',), limit, lambda: arena.workspace(query(limit)))
         self.assertEqual(arena.planner.plans[('probe',)].sizes[0],
                          max(query(n) for n in range(1, limit + 1)))
-        arena.planner.buf = torch.empty(arena.planner.high, device='meta', dtype=torch.uint8)
+        arena.planner.buf = st.empty(arena.planner.high, device='meta', dtype=st.uint8)
         for n, size in sizes.items():
             with self.subTest(rows=n):
                 self.assertTrue(arena.planner.begin(('probe',)))
@@ -47,7 +158,7 @@ class WorkspaceBoundTests(unittest.TestCase):
 
     def test_qwen4_mtp_short_prefills_fit_each_projection_in_the_same_plan(self):
         from snowllm.engine.forward_context import PLAN_MTP, Qwen4ExpContext
-        from snowllm.models.qwen4exp.qwen4exp_mtp import Qwen4ExpMTP
+        from snowllm.models.qwen4exp.mtp import Qwen4ExpMTP
         from snowllm.ops import gemm
 
         _capi.select_geometry(_capi.GEO_QWEN4_35B_A3B)
@@ -55,12 +166,12 @@ class WorkspaceBoundTests(unittest.TestCase):
         geo = SimpleNamespace(hidden=2048, hc_count=4, index_ratio=4, index_n_heads=4, index_head_dim=128)
 
         def bf(*shape):
-            return torch.empty(*shape, dtype=torch.bfloat16, device='meta')
+            return st.empty(*shape, dtype=st.bfloat16, device='meta')
 
-        projection = SimpleNamespace(w=bf(2048, 2048))
+        projection = SimpleNamespace(weight=bf(2048, 2048))
         mtp = SimpleNamespace(eh_hidden=projection, eh_embed=projection, hnorm=bf(8192), enorm=bf(2048),
-                              layer=lambda ctx, x: None, head_fold=lambda ctx, x, xn: x)
-        parent = SimpleNamespace(geo=geo, model=SimpleNamespace(embed_tokens=lambda ids, out: None),
+                              layer=lambda ctx, x, rope, **kwargs: (x, False, None), head_fold=lambda ctx, x, xn: x)
+        parent = SimpleNamespace(geo=geo, model=SimpleNamespace(embed_tokens=lambda ids: arena.new(ids.numel(), geo.hidden)),
                                  inv_freq=None)
 
         def walk(rows):
@@ -68,9 +179,10 @@ class WorkspaceBoundTests(unittest.TestCase):
             jobs = [(at, n, r, first, batch.cu_seqlens, batch.seq_lens, total, None)
                     for at, n, r, first, total in ops.qsa_job_plan([0, rows], [rows])]
             ctx = Qwen4ExpContext(batch, rows, 1e-6, ops.Path.PREFILL, arena, PLAN_MTP, geo=geo,
-                                  max_prefill_seqs=1, stream_buf=bf(rows, 4, 2048), qsa_lens=jobs,
+                                  max_prefill_seqs=1, qsa_lens=jobs,
                                   qsa_format=ops.KV_NVFP4)
-            return Qwen4ExpMTP.forward(mtp, ctx, parent, bf(rows, 4, 2048), batch.input_ids)
+            return Qwen4ExpMTP.forward(mtp, ctx, parent, bf(rows, 4, 2048), batch.input_ids,
+                                        out=bf(rows, 4, 2048))
 
         # Simulate the old partial-tile temporary even on kernels that no longer need it.
         def native(rows, streams, hidden, prefill):
@@ -80,12 +192,12 @@ class WorkspaceBoundTests(unittest.TestCase):
         def exact(key, rows, query, *args):
             return query(rows, *args)
 
-        with patch.object(_capi.lib, 'snowllm_mtp_norm_project_workspace_bytes', native), \
-                patch.object(ops, 'rope_cos_sin', return_value=None):
+        with patch.object(_workspace, 'mtp_norm_project', native), \
+                patch.object(ops, 'rope_cos_sin', return_value=(None, None)):
             arena.plan(PLAN_MTP, 8192, lambda: walk(8192), lifetimes='uses')
             plan = arena.planner.plans[PLAN_MTP]
             self.assertFalse(plan.overlaps())
-            arena.planner.buf = torch.empty(plan.high, device='meta', dtype=torch.uint8)
+            arena.planner.buf = st.empty(plan.high, device='meta', dtype=st.uint8)
             for rows in (7216, 7232, 8191, 8192):
                 with self.subTest(rows=rows), patch.object(gemm, 'workspace_capacity', exact):
                     trace, _ = arena.trace(lambda: walk(rows), lifetimes='uses')
@@ -107,7 +219,7 @@ class WorkspaceBoundTests(unittest.TestCase):
             return (1 << 32) + _capi.geometry_id() * 1024 + width if rows == 5 else rows
 
         geometries = sorted(value for name, value in vars(_capi).items() if name.startswith('GEO_'))
-        with patch.object(_capi.lib, 'snowllm_gemm_kquant_a_ws_bytes', native):
+        with patch.object(_workspace, 'gemm_kquant_a', native):
             for geometry in geometries:
                 with self.subTest(geometry=geometry):
                     _capi.select_geometry(geometry)
@@ -128,16 +240,71 @@ class WorkspaceBoundTests(unittest.TestCase):
             return 0, batch, 128 if batch == 2 else batch, 4096 if batch == 3 else 0
 
         with patch.object(gemma4_attention, 'layout', layout), ops.dry_load():
-            lengths = torch.empty(4, dtype=torch.int32, device='meta')
+            lengths = st.empty(4, dtype=st.int32, device='meta')
             plan = gemma4_attention.make_plan(None, lengths, None, 256, None, 0)
             self.assertEqual(plan.blocks.numel(), 128)
             self.assertEqual(plan.scratch.nbytes, 4096)
             self.assertEqual(plan.units, 4)
 
+    def test_hc_meta_weight_presence_is_query_only(self):
+        from snowllm.ops import hyper
+        from snowllm.ops.flash import PACKED_WEIGHT
+
+        def query(ptr, *args):
+            step = ptr._obj
+            self.assertIsNone(step.inject)
+            down_meta, up_meta, inject = (bool(step.weights[i]) for i in (2, 4, 5))
+            return 8 + down_meta + 2 * up_meta + 4 * inject
+
+        with (ops.dry_load(), patch.object(hyper, 'lib') as native,
+              patch.object(hyper, '_stream', return_value=0)):
+            native.snowllm_hc_combine_mix_workspace_bytes.side_effect = query
+            native.snowllm_hc_output_project_workspace_bytes.side_effect = query
+            native.snowllm_hc_linear_step_workspace_bytes.side_effect = query
+            w = st.empty(10240, device='meta', dtype=st.bfloat16)
+            injection = st.empty(4, 10240, device='meta', dtype=st.float32)
+            base = ops.HcMixWeights(w, w, None, w, None, 0, 384, 320, 1e-6)
+            for down, up, inject, size in ((None, None, None, 8), (w, None, None, 9),
+                                           (w, w, None, 11), (w, w, injection, 15)):
+                hc = ops.HcMixWeights(w, w, down, w, up, PACKED_WEIGHT | 23, 384, 320, 1e-6, 8, inject)
+                self.assertEqual(ops.hc_combine_mix_workspace_bytes(2, hc, 4, 2560), size)
+                self.assertEqual(ops.hc_output_project_workspace_bytes(2, hc, 4, 2560, True, False), size)
+                self.assertEqual(ops.hc_linear_step_workspace_bytes(
+                    2, base, hc, 4, 2560, None, ops.Path.PREFILL), size)
+
+            native.snowllm_hc_combine_mix.return_value = 0
+            streams = st.empty(2, 4, 2560, device='meta', dtype=st.bfloat16)
+            lo = st.empty(2, 384, device='meta', dtype=st.bfloat16)
+            block = st.empty(2, 2560, device='meta', dtype=st.bfloat16)
+            ws = st.empty(size, device='meta', dtype=st.uint8)
+            ops.hc_combine_mix(streams, block, lo[:, 320:324], hc, lo, st.empty_like(block), ws)
+            post = native.snowllm_hc_combine_mix.call_args.args[0]._obj
+            self.assertFalse(any(post.weights))
+
+    def test_flash_hc_workspace_matches_materialized_weights(self):
+        from snowllm.ops.flash import PACKED_WEIGHT
+
+        _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
+
+        def weights(device, separate):
+            w = st.empty(10240, device=device, dtype=st.bfloat16)
+            inject = st.empty(4, 10240, device=device, dtype=st.float32) if separate else None
+            return ops.HcMixWeights(w, w, w, w, w, PACKED_WEIGHT | 23, 384, 320, 1e-6, 8, inject)
+
+        with patch.dict('os.environ', SNOWLLM_HC_PREFILL='1'):
+            for separate in (False, True):
+                with self.subTest(separate=separate):
+                    real = weights('cuda', separate)
+                    with ops.dry_load():
+                        meta = weights('meta', separate)
+                        expected = ops.hc_output_project_workspace_bytes(2048, real, 4, 2560, True, False)
+                        planned = ops.hc_output_project_workspace_bytes(2048, meta, 4, 2560, True, False)
+                    self.assertEqual(planned, expected)
+
     def test_flash_next_linear(self):
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
         with ops.dry_load():
-            weight = torch.empty(10240, device='meta', dtype=torch.bfloat16)
+            weight = st.empty(10240, device='meta', dtype=st.bfloat16)
             hc = ops.HcMixWeights(weight, weight, None, weight, None, 0, 384, 320, 1e-6)
         self.check_capacity(lambda m: ops.qwen4exp_hc_linear_ws_bytes(m, 320), 17, 16)
         for path in (ops.Path.DECODE, ops.Path.PREFILL):
@@ -168,24 +335,9 @@ class WorkspaceBoundTests(unittest.TestCase):
             with self.subTest(n=n, k=k):
                 self.check_capacity(lambda m: inkling._dense_workspace_bytes(m, n, k, True), limit, limit - 1)
 
-    def test_mineru_convolution_reads_dense_copy_alongside_workspace(self):
-        from snowllm.ops import image
-
-        arena = ops.Arena()
-        x = torch.empty(2, 3, 8, 16, device='meta')[..., ::2]
-        weight = torch.empty(4, 3, 1, 1, device='meta')
-        conv = SimpleNamespace(dense_input=True, workspace=2048)
-        with patch.object(image, 'plan_convolution', return_value=conv):
-            arena.plan(('conv',), 2, lambda: image.convolution(x, weight), lifetimes='uses')
-        plan = arena.planner.plans[('conv',)]
-        self.assertEqual(plan.sizes[1], x.nbytes)
-        self.assertEqual(plan.sizes[2], conv.workspace)
-        self.assertGreaterEqual(plan.ranges[1][1], plan.ranges[2][0])
-        self.assertFalse(plan.overlaps())
-
     def test_glm_planning_and_execution_do_not_share_cached_sizes(self):
         from snowllm.ops import glm5_next
-        with patch.object(_capi.lib, 'snowllm_glm_hc_norm_proj_workspace_bytes',
+        with patch.object(_workspace, 'glm_hc_norm_proj',
                           side_effect=lambda n: 8192 if n == 7 else n * 4):
             self.check_capacity(glm5_next.hc_norm_proj_workspace_bytes, 8, 7)
             with ops.dry_load():
@@ -195,11 +347,17 @@ class WorkspaceBoundTests(unittest.TestCase):
     def test_glm_storage_and_live_projections_reserve_the_same_peak(self):
         from snowllm.ops import glm5_next as glm
 
-        def native(weight, rows, n, k, output, plan):
+        def native(*args):
+            if _capi.ABI_VERSION >= 102:
+                jobs, count, rows, k, mode, heads, plan = args
+                self.assertEqual((count, mode, heads), (1, 0, 0))
+                n = jobs[0].n
+            else:
+                weight, rows, n, k, output, plan = args
             plan[:] = (n, k, 1024 if rows == 3 else 0, rows)
             return 0
 
-        p = SimpleNamespace(n=4, k=8, dense=torch.empty(4, 8, dtype=torch.bfloat16, device='cuda'))
+        p = SimpleNamespace(n=4, k=8, dense=st.empty(4, 8, dtype=st.bfloat16, device='cuda'))
         glm._projection_plan.cache_clear()
         self.addCleanup(glm._projection_plan.cache_clear)
         with patch.object(_capi.lib, 'snowllm_glm_projection_plan', side_effect=native):
@@ -219,7 +377,7 @@ class WorkspaceBoundTests(unittest.TestCase):
             return dflash._G.hidden + fmt if rows == 3 else rows
 
         with patch.object(dflash, '_G', _capi.DraftShape()), \
-                patch.object(_capi.lib, 'snowllm_draft_mlp_activation_workspace_bytes', side_effect=native):
+                patch.object(_workspace, 'draft_mlp_activation', side_effect=native):
             for hidden in (2048, 2560):
                 dflash._G.hidden = hidden
                 self.assertEqual(query(4, True, 6), 4)
@@ -233,7 +391,7 @@ class WorkspaceBoundTests(unittest.TestCase):
         from snowllm.ops.sampling import sample_workspace_bytes
         sample_workspace_bytes.cache_clear()
         self.addCleanup(sample_workspace_bytes.cache_clear)
-        with patch.object(_capi.lib, 'snowllm_sampling_workspace_bytes',
+        with patch.object(_workspace, 'sampling',
                           side_effect=lambda m, v, k: v if m == 3 else m):
             self.assertEqual(sample_workspace_bytes(4, 128, 8, reserve=True), 128)
             self.assertEqual(sample_workspace_bytes(4, 128, 8), 4)
@@ -296,7 +454,7 @@ class WorkspaceBoundTests(unittest.TestCase):
             self.assertEqual(ple._ple_workspace(conv), 12)
 
     def test_split_attention_does_not_inherit_another_plans_scratch(self):
-        with patch.object(_capi.lib, 'snowllm_dsv4_attention_scratch_bytes',
+        with patch.object(_workspace, 'dsv4_attention',
                           side_effect=lambda m, compressed: (0, 100, 50, 0)[m]), ops.dry_load():
             self.assertEqual(ops.dsv4_attention_scratch_bytes(2, True), 100)
             self.assertEqual(ops.dsv4_attention_scratch_bytes(3, True), 0)
@@ -307,11 +465,13 @@ class WorkspaceBoundTests(unittest.TestCase):
 
         # Keep dispatch, tensor views and launch-time checks at their exact sizes.
         exact = {
-            ('attention_full', 'paged_attention_uses_prepared', 'paged_attention_scratch_bytes'),
-            ('attention_full', 'dsv4_o_proj', 'dsv4_o_proj_scratch_bytes'),
+            ('attention_full', 'paged_attention_uses_prepared', 'paged_attention'),
+            ('attention_full', 'dsv4_o_proj', 'dsv4_o_proj'),
             ('glm5_next', 'projection_fanout', 'glm_projection_fanout_workspace_bytes'),
             ('glm5_next', 'hc_projection', 'glm_hc_projection_workspace_bytes'),
-            ('gemma4_attention', 'supports_verify', 'gemma4_verify_workspace'),
+            ('gemma4_attention', 'supports_verify', 'gemma4_verify'),
+            # The cache constructor only checks whether the workspace query is available.
+            ('expert_cache', '__init__', 'moe_cache'),
             ('inkling', 'expert_linear', 'inkling_bf16_plan_ints'),
             ('inkling', 'kquant_expert_linear', 'inkling_bf16_plan_ints'),
             ('gemm', 'ple_prepared_bytes', 'ple_prepared_bytes'),
@@ -321,6 +481,7 @@ class WorkspaceBoundTests(unittest.TestCase):
             ('reader', 'readv_host', 'file_reader_readv_workspace_bytes'),
             ('reader', 'row_workspace_bytes', 'file_reader_readv_workspace_bytes'),
         }
+        exact.update({('_workspace', '_exact', 'workspace_bytes'), ('_workspace', 'extend', 'workspace_bytes')})
         suffixes = ('_scratch_bytes', '_workspace_bytes', '_workspace_size', '_ws_bytes', '_workspace_floats',
                     '_plan_ints', '_plan_elems', '_prepared_bytes', '_partials_bytes', '_retain_bytes',
                     '_verify_workspace', '_oproj_workspace')
@@ -338,52 +499,53 @@ class WorkspaceBoundTests(unittest.TestCase):
                         continue
                     for n in ast.walk(fn):
                         if isinstance(n, ast.Attribute):
+                            if isinstance(n.value, ast.Name) and n.value.id == '_workspace':
+                                missing.add((path.stem, fn.name, n.attr))
+                                continue
                             symbol = n.attr
                         elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                               and n.func.id == 'getattr' and isinstance(n.args[1], ast.Constant)):
                             symbol = n.args[1].value
-                        elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                              and n.func.id == '_sparse_entry' and isinstance(n.args[0], ast.Constant)):
-                            symbol = 'snowllm_glm_sparse_' + n.args[0].value
                         else:
                             continue
-                        if symbol.startswith('snowllm_') and symbol.endswith(suffixes):
+                        if symbol == 'snowllm_workspace_bytes' or (symbol.startswith('snowllm_') and symbol.endswith(suffixes)):
                             missing.add((path.stem, fn.name, symbol.removeprefix('snowllm_')))
         self.assertEqual(missing, exact)
 
 
 class ActivationWorkspaceTests(unittest.TestCase):
     def test_dspark_short_and_ragged_blocks_use_the_unprepared_plan(self):
-        runner = QwenRunner.__new__(QwenRunner)
+        runner = object.__new__(Runner)
+        runner.runtime = PagedRuntime()
         runner.model = SimpleNamespace(mtp=None)
         runner._plan_short_drafts = runner.plan_activations = True
         runner._forward_eager = lambda batch: batch
 
         def batch(widths, prefill=False):
             return synthetic_batch(widths, 1, is_prefill=prefill, chunk_decode=True,
-                                   tensor=lambda _, values, dtype: torch.tensor(values, dtype=dtype))
+                                   tensor=lambda _, values, dtype: st.tensor(values, dtype=dtype))
 
-        runner._probe_batch = lambda rows, prefill: batch([rows // 2] * 2, prefill)
+        runner.runtime._probe_batch = lambda r, rows, prefill: batch([rows // 2] * 2, prefill)
         with patch.object(ops, 'paged_attention_uses_prepared',
                           side_effect=lambda b, width, varlen: width > 4 and not varlen):
             plans = {}
-            for probe in runner._activation_cases(32, 18):
+            for probe in runner.runtime._activation_cases(runner, 32, 18):
                 planned = probe.run()
                 if not planned.is_prefill:
-                    self.assertEqual(probe.key, runner._decode_plan_key(planned))
+                    self.assertEqual(probe.key, runner.runtime._decode_plan_key(runner, planned))
                     plans[planned.varlen_decode] = probe.key
             self.assertNotEqual(plans[True], plans[False])
-            self.assertEqual(runner._decode_plan_key(batch([1])), plans[True])
-            self.assertEqual(runner._decode_plan_key(batch([9])), plans[False])
+            self.assertEqual(runner.runtime._decode_plan_key(runner, batch([1])), plans[True])
+            self.assertEqual(runner.runtime._decode_plan_key(runner, batch([9])), plans[False])
             ragged = batch([3, 9])
             ragged.varlen_decode = True
-            self.assertEqual(runner._decode_plan_key(ragged), plans[True])
+            self.assertEqual(runner.runtime._decode_plan_key(runner, ragged), plans[True])
             runner._plan_short_drafts = False
-            self.assertEqual(runner._decode_plan_key(batch([1])), plans[False])
+            self.assertEqual(runner.runtime._decode_plan_key(runner, batch([1])), plans[False])
 
     def check_workspace(self, retain, planned, graph, post_bytes):
         arena = ops.Arena()
-        external = torch.empty(256, dtype=torch.bfloat16, device='cuda')
+        external = st.empty(256, dtype=st.bfloat16, device='cuda')
         key = ('workspace',)
 
         def forward():
@@ -391,7 +553,7 @@ class ActivationWorkspaceTests(unittest.TestCase):
             arena.reset()
             value = arena.new(256)
             with arena.frame():
-                scratch = arena.flat(4096, torch.uint8)
+                scratch = arena.flat(4096, st.uint8)
                 scratch.fill_(3)
             value.fill_(7)
             if not retain:
@@ -402,7 +564,8 @@ class ActivationWorkspaceTests(unittest.TestCase):
         arena.plan(key, 256, forward)
         plan = arena.planner.plans[key]
         peak = max(arena.high, plan.high)
-        runner = object.__new__(QwenRunner)
+        runner = object.__new__(Runner)
+        runner.runtime = PagedRuntime()
         runner.arena, runner.plan_activations = arena, planned
         allocated = runner._freeze_arena(post_bytes)
         if retain:
@@ -415,19 +578,19 @@ class ActivationWorkspaceTests(unittest.TestCase):
             nonlocal output
             output = forward()
             with arena.frame():
-                post = arena.flat(post_bytes, torch.uint8)
+                post = arena.flat(post_bytes, st.uint8)
                 post.fill_(29)
 
         step()
-        torch.cuda.synchronize()
+        st.cuda.synchronize()
         if graph:
-            capture = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(capture):
+            capture = st.cuda.CUDAGraph()
+            with st.cuda.graph(capture):
                 step()
             arena.buf.zero_()
             capture.replay()
-            torch.cuda.synchronize()
-        torch.testing.assert_close(output, torch.full_like(output, 7), atol=0, rtol=0)
+            st.cuda.synchronize()
+        reference.assert_close(output, reference.full_like(output, 7), atol=0, rtol=0)
         arena.release()
 
     def test_transient_workspace_can_be_reused(self):
@@ -446,7 +609,7 @@ class ActivationWorkspaceTests(unittest.TestCase):
 
     def check_replanning(self, retain):
         arena = ops.Arena()
-        external = torch.empty(256, dtype=torch.bfloat16, device='cuda')
+        external = st.empty(256, dtype=st.bfloat16, device='cuda')
         key = ('replan',)
 
         def forward():
@@ -454,7 +617,7 @@ class ActivationWorkspaceTests(unittest.TestCase):
             arena.reset()
             value = arena.new(256)
             with arena.frame():
-                arena.flat(4096, torch.uint8).fill_(3)
+                arena.flat(4096, st.uint8).fill_(3)
             value.fill_(7)
             if not retain:
                 ops.copy_rows(external.view(1, -1), value.view(1, -1))
@@ -468,8 +631,8 @@ class ActivationWorkspaceTests(unittest.TestCase):
         self.assertTrue(changed)
         if changed:
             output = forward()
-            arena.flat(1024, torch.uint8).fill_(29)
-            torch.testing.assert_close(output, torch.full_like(output, 7), atol=0, rtol=0)
+            arena.flat(1024, st.uint8).fill_(29)
+            reference.assert_close(output, reference.full_like(output, 7), atol=0, rtol=0)
 
     def test_replanning_reuses_transient_space(self):
         self.check_replanning(False)
@@ -482,7 +645,7 @@ class ActivationWorkspaceTests(unittest.TestCase):
             for graph in (False, True):
                 with self.subTest(retain=retain, graph=graph):
                     arena = ops.Arena()
-                    external = torch.empty(256, dtype=torch.bfloat16, device='cuda')
+                    external = st.empty(256, dtype=st.bfloat16, device='cuda')
                     key = ('registered',)
 
                     def forward():
@@ -490,7 +653,7 @@ class ActivationWorkspaceTests(unittest.TestCase):
                         arena.reset()
                         value = arena.new(256)
                         with arena.frame():
-                            arena.flat(4096, torch.uint8).fill_(3)
+                            arena.flat(4096, st.uint8).fill_(3)
                         value.fill_(7)
                         if not retain:
                             ops.copy_rows(external.view(1, -1), value.view(1, -1))
@@ -499,7 +662,7 @@ class ActivationWorkspaceTests(unittest.TestCase):
 
                     def stage(size):
                         with arena.frame():
-                            arena.flat(size, torch.uint8).fill_(29)
+                            arena.flat(size, st.uint8).fill_(29)
 
                     plan_activations(arena, [ProbeGroup([ActivationProbe(key, 256, forward)])])
                     tail, plans = arena.tail_high, dict(arena.planner.plans)
@@ -508,7 +671,8 @@ class ActivationWorkspaceTests(unittest.TestCase):
                     plan_activations(arena, [ProbeGroup(stages)])
                     self.assertEqual(arena.tail_high, tail)
                     self.assertEqual(arena.planner.plans, plans)
-                    runner = object.__new__(QwenRunner)
+                    runner = object.__new__(Runner)
+                    runner.runtime = PagedRuntime()
                     runner.arena, runner.plan_activations = arena, True
                     runner._freeze_arena()
                     output = None
@@ -521,24 +685,25 @@ class ActivationWorkspaceTests(unittest.TestCase):
 
                     run()
                     if graph:
-                        capture = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(capture):
+                        capture = st.cuda.CUDAGraph()
+                        with st.cuda.graph(capture):
                             run()
                         arena.buf.zero_()
                         capture.replay()
-                    torch.cuda.synchronize()
-                    torch.testing.assert_close(output, torch.full_like(output, 7), atol=0, rtol=0)
+                    st.cuda.synchronize()
+                    reference.assert_close(output, reference.full_like(output, 7), atol=0, rtol=0)
 
     def test_budget_probe_preserves_runtime_state(self):
-        runner = object.__new__(QwenRunner)
+        runner = object.__new__(Runner)
+        runner.runtime = PagedRuntime()
         original = runner.arena = ops.Arena()
-        hidden = runner.last_hidden = torch.ones(256, dtype=torch.bfloat16, device='cuda')
+        hidden = runner.last_hidden = st.ones(256, dtype=st.bfloat16, device='cuda')
         runner.n_eager_forwards, runner.n_draft_eager = 7, 9
         runner.draft_workspace = None
         runner.max_num_seqs,runner.T = 1,1
         runner.geo = SimpleNamespace(vocab_size=8)
         runner._act = {}
-        runner._act_statics = lambda _: 0
+        runner.resources = SimpleNamespace(output_bytes=lambda rows: 0)
 
         @contextlib.contextmanager
         def scope(rows):
@@ -547,20 +712,20 @@ class ActivationWorkspaceTests(unittest.TestCase):
                 runner.arena.reset()
                 runner.last_hidden = runner.arena.new(rows)
                 with runner.arena.frame():
-                    runner.arena.flat(4096, torch.uint8)
+                    runner.arena.flat(4096, st.uint8)
                 runner.n_eager_forwards += 1
                 runner.n_draft_eager += 1
                 runner.arena.end_plan()
                 return runner.last_hidden
             yield ActivationReservation([ProbeGroup([ActivationProbe(('budget',), rows, forward)])])
 
-        runner._activation_scope = scope
-        before = torch.cuda.memory_allocated()
+        runner.runtime._activation_scope = lambda r, rows: scope(rows)
+        before = st.cuda.memory_allocated()
         self.assertGreater(runner.act_bytes_for(256), 0)
         self.assertIs(runner.arena, original)
         self.assertIs(runner.last_hidden, hidden)
         self.assertEqual((runner.n_eager_forwards, runner.n_draft_eager), (7, 9))
-        self.assertEqual(before, torch.cuda.memory_allocated())
+        self.assertEqual(before, st.cuda.memory_allocated())
         self.assertIsNone(ops.drying())
 
 

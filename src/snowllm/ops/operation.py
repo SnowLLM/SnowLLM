@@ -3,7 +3,8 @@ from array import array
 import functools
 import sys
 
-from .trace import tracing
+from .trace import planning, tracing
+from ._workspace import Query
 
 _workspace_bounds = {}
 
@@ -23,7 +24,7 @@ def geometry_cache(fn):
     @functools.wraps(fn)
     def call(*args, **kwargs):
         # A cached plan may contain a capacity while execution needs the exact size.
-        return cached((_geometry_key(), tracing() is not None), *args, **kwargs)
+        return cached((_geometry_key(), planning()), *args, **kwargs)
 
     call.cache_clear = cached.cache_clear
     call.cache_info = cached.cache_info
@@ -32,14 +33,19 @@ def geometry_cache(fn):
 
 def workspace_capacity(key, rows, query, *args, reserve=False):
     # A plan can serve any shorter walk, even across a change in kernel dispatch.
-    if rows <= 1 or (not reserve and tracing() is None):
+    if rows <= 1 or (not reserve and not planning()):
         return query(rows, *args)
-    key = _geometry_key(), key, args
+    namespace = query.cache_key() if type(query) is Query else _geometry_key()
+    key = namespace, key, args
     sizes = _workspace_bounds.get(key)
     if sizes is None:
         sizes = _workspace_bounds[key] = array('q', [0])
-    for width in range(len(sizes), rows + 1):
-        sizes.append(max(sizes[-1], query(width, *args)))
+    if len(sizes) <= rows:
+        if type(query) is Query:
+            query.extend(sizes, rows, args)
+        else:
+            for width in range(len(sizes), rows + 1):
+                sizes.append(max(sizes[-1], query(width, *args)))
     return sizes[rows]
 
 
@@ -53,6 +59,9 @@ def operator(fn):
         with trace.operation(fn.__module__.rsplit('.',1)[-1]+'.'+fn.__name__,
                              reads=values,writes=values):
             result = fn(*args, **kwargs)
-            trace._ops[-1]['uses'].update(trace._tags(result))
+            # The caller can pass a nested result straight to a native kernel.
+            tags = trace._tags(result)
+            for op in trace._ops[-2:]:
+                op['uses'].update(tags)
             return result
     return call

@@ -3,6 +3,7 @@
 
 from ._common import (
     KV_BLOCK_SIZES,
+    residual_io_available,
     geo,
     geometry_id,
     geometry_name,
@@ -286,7 +287,11 @@ from .norm import (
     rmsnorm_residual,
 )
 from .rope import (
+    RopeTable,
     base_inv_freq,
+    direct_inv_freq,
+    rope_table,
+    rope_table_from_config,
     vision_rope_table,
     dsv4_rope_cos_sin,
     dsv4_rope_tail,
@@ -313,6 +318,8 @@ from .trace import (
     own,
     pack,
     record,
+    planning,
+    simulating,
     tracing,
 )
 from .vision import (
@@ -325,6 +332,7 @@ from .vision import (
     vision_gemm_scratch_bytes,
     vision_gemm_workspace_bytes,
     vision_layernorm,
+    vision_norm_gelu,
     vision_rope_qk,
 )
 

@@ -3,8 +3,7 @@
 
 import sys
 
-import torch
-
+from snowllm import tensor as st
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
 
@@ -23,9 +22,9 @@ GIB = 1 << 30
 
 
 def mem(tag: str) -> None:
-    free, total = torch.cuda.mem_get_info()
-    print(f"  {tag:<22} torch alloc {torch.cuda.memory_allocated() / GIB:6.2f} GiB   "
-          f"reserved {torch.cuda.memory_reserved() / GIB:6.2f} GiB   "
+    free, total = st.cuda.mem_get_info()
+    print(f"  {tag:<22} Snow tensors {st.cuda.memory_allocated() / GIB:6.2f} GiB   "
+          f"reserved {st.cuda.memory_reserved() / GIB:6.2f} GiB   "
           f"device used {(total - free) / GIB:6.2f} / {total / GIB:.2f} GiB")
 
 

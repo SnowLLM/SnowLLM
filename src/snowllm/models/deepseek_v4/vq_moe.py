@@ -1,19 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-from torch import nn
-import torch
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from snowllm import tensor as st
+from snowllm.tensor import nn
 
 from ... import ops
 from ..._capi import SnowLLMError
-from ...ops.vq_moe import VQExpertWeight, execute_vq, normalized_supported, resident_vq, vq_moe_workspace_bytes
+from ...ops.disk_moe import planning_disk
+from ...ops.vq_moe import (
+    VQExpertWeight,
+    execute_vq,
+    normalized_supported,
+    resident_vq,
+    vq_moe_workspace_bytes,
+)
 from .. import placement
 from ..geometry import V41_MOE_CHUNK
 
+if TYPE_CHECKING:
+    from ...checkpoint.gguf.source import GGUFReader
+    from ...engine.forward_context import Dsv4Context
+    from ...ops.disk_moe import OffloadVQMoE
+    from ...ops.vq_moe import ResidentVQMoE
+    from ..geometry import DeepSeekV4Geometry
+    from ..norm import RMSNormRows
+
 
 class VQMoE(nn.Module):
-    def __init__(self, router, bias, experts, shared_gate, shared_up, shared_down, norm,
-                 *, topk=6, scale=1.5, limit=10.0, normalize=True, chunk_size=0, backend=resident_vq):
+    vision_bias: st.Tensor
+
+    def __init__(self, router: st.Tensor, bias: st.Tensor | None, experts: VQExpertWeight,
+                 shared_gate: st.Tensor, shared_up: st.Tensor, shared_down: st.Tensor, norm: RMSNormRows,
+                 *, topk: int = 6, scale: float = 1.5, limit: float = 10.0, normalize: bool = True,
+                 chunk_size: int = 0, backend: ResidentVQMoE | OffloadVQMoE = resident_vq) -> None:
         super().__init__()
         self.router, self.bias, self.experts = router, bias, experts
         self.shared_gate, self.shared_up, self.shared_down = shared_gate, shared_up, shared_down
@@ -23,11 +46,11 @@ class VQMoE(nn.Module):
         self.backend = backend
 
     @property
-    def cache(self):
+    def cache(self) -> ResidentVQMoE | OffloadVQMoE | None:
         return None if self.backend is resident_vq else self.backend
 
-    def forward(self, ctx, folded):
-        cur = self.norm(ctx, folded, folded)
+    def forward(self, ctx: Dsv4Context, folded: st.Tensor) -> st.Tensor:
+        cur = self.norm(ctx, folded)
         out = ctx.arena.new(cur.shape[0], self.experts.layout.hidden)
         if not cur.shape[0]:
             return out
@@ -36,9 +59,11 @@ class VQMoE(nn.Module):
         parts = [(start, min(start + chunk, hi), image) for lo, hi, image in runs
                  for start in range(lo, hi, chunk)]
         widths = {end - start for start, end, _ in parts}
+        if planning_disk():
+            widths.add(min(self.chunk_size or len(cur), len(cur)))
         with ctx.arena.frame():
             size = max(vq_moe_workspace_bytes(n, self.experts, self.topk) for n in widths)
-            workspace = ctx.arena.flat(size, torch.uint8)
+            workspace = ctx.arena.flat(size, st.uint8)
             for start, end, image in parts:
                 bias = self.vision_bias if image else self.bias
                 execute_vq(self.backend, cur[start:end], self.router, bias, self.experts, self.shared_gate,
@@ -47,7 +72,8 @@ class VQMoE(nn.Module):
         return out
 
 
-def load(rd, prefix, geo, norm, dmap=None, layer=None):
+def load(rd: GGUFReader, prefix: str, geo: DeepSeekV4Geometry, norm: RMSNormRows,
+         dmap: placement.DeviceMap | None = None, layer: int | None = None) -> VQMoE:
     if geo.scoring_func not in ("sqrtsoftplus", "sqrt_softplus"):
         raise SnowLLMError("VQ MoE currently requires sqrt(softplus) routing")
     if geo.moe_num_shared != 1 or geo.is_hashed(layer or 0):
@@ -69,7 +95,7 @@ def load(rd, prefix, geo, norm, dmap=None, layer=None):
             geo.hidden, geo.moe_inter, geo.moe_num_experts):
         raise SnowLLMError(f"{name} dimensions disagree with the model configuration")
 
-    def tensor(name, shape, dtype=torch.bfloat16):
+    def tensor(name: str, shape: tuple[int, ...], dtype: st.dtype = st.bfloat16) -> st.Tensor:
         dst = ops.empty_shaped(shape, dtype)
         return dst.copy_(rd.tensor(name, dtype).reshape(shape))
 
@@ -82,10 +108,10 @@ def load(rd, prefix, geo, norm, dmap=None, layer=None):
             book = layout.normalized_codebook(lambda offset, count: g.read(name, offset, count))
             if book is not None:
                 normalized_book = ops.empty_bytes(len(book))
-                normalized_book.copy_(torch.frombuffer(bytearray(book), dtype=torch.uint8))
+                normalized_book.copy_(st.frombuffer(bytearray(book), dtype=st.uint8))
         router = tensor(prefix + "ffn_gate_inp.weight", (layout.experts, layout.hidden))
         bias_name = prefix + "exp_probs_b.bias"
-        bias = tensor(bias_name, (layout.experts,), torch.float32) if bias_name in g else None
+        bias = tensor(bias_name, (layout.experts,), st.float32) if bias_name in g else None
     with placement.place(dmap, "shared.gate_up", layer):
         gate = tensor(prefix + "ffn_gate_shexp.weight", (layout.intermediate, layout.hidden))
         up = tensor(prefix + "ffn_up_shexp.weight", (layout.intermediate, layout.hidden))

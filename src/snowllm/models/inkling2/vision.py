@@ -1,16 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
 import math
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, cast
 
-import torch
+from snowllm import tensor as st
 
-from ... import ops
+from ... import ops, snow
 from ...errors import SnowLLMError
 from ...ops.allocation import copy_into
-from ..vision_layers import RESIDENT_VISION, VisionBlock, check_vision_room, execute_vision, position_weights
+from ..vision_layers import (
+    RESIDENT_VISION,
+    VisionBlock,
+    check_vision_room,
+    execute_vision,
+    position_weights,
+)
+
+if TYPE_CHECKING:
+    from ...checkpoint.gguf.source import GGUFReader
+    from ..vision_layers import TowerLinear, TowerWeights
 
 
 class InklingVision:
-    def __init__(self, rd, cfg, weights=RESIDENT_VISION):
+    def __init__(self, rd: GGUFReader, cfg: dict[str, int], weights: TowerWeights = RESIDENT_VISION) -> None:
         self.streamed = weights is not RESIDENT_VISION
         g = rd.gguf
         self.hidden = h = cfg["hidden_size"]
@@ -19,7 +33,7 @@ class InklingVision:
         self.merge = cfg["spatial_merge_size"]
         self.side = math.isqrt(cfg["num_position_embeddings"])
         self.out_hidden = cfg["out_hidden_size"]
-        self.eps = g.need("clip.vision.attention.layer_norm_epsilon")
+        self.eps = cast(float, g.need("clip.vision.attention.layer_norm_epsilon"))
         if (g.get("clip.vision.projector_type") != "inkling2v"
                 or (h, heads, self.patch_size, self.merge, self.out_hidden) != (1024, 16, 20, 2, 2304)
                 or g["v.patch_embd.weight"].shape != (h, 3, self.patch_size, self.patch_size)
@@ -31,11 +45,11 @@ class InklingVision:
         if h // heads not in SUPPORTED_HEAD_DIMS or h not in SUPPORTED_LN_HIDDEN:
             raise SnowLLMError("Inkling vision requires SnowLLM-Kernels with 64-wide vision heads and 1024-wide LayerNorm")
 
-        def norm(key):
+        def norm(key: str) -> tuple[st.Tensor, st.Tensor]:
             return rd.tensor(key + ".weight"), rd.tensor(key + ".bias")
 
-        def linear(key, scale=None):
-            def read_weight():
+        def linear(key: str, scale: st.Tensor | None = None) -> TowerLinear:
+            def read_weight() -> st.Tensor:
                 w = rd.tensor(key + ".weight")
                 return (w.float() * scale[:, None]).bfloat16() if scale is not None else w
             bias = rd.tensor(key + ".bias")
@@ -43,7 +57,7 @@ class InklingVision:
                 bias = (bias.float() * scale).bfloat16()
             return weights.linear(read_weight, bias)
 
-        def qkv(prefix, suffix):
+        def qkv(prefix: str, suffix: str) -> st.Tensor:
             tensors = []
             for proj in ("q", "k", "v"):
                 value = rd.tensor(prefix + "attn_" + proj + suffix)
@@ -51,10 +65,10 @@ class InklingVision:
                     # Inkling pairs adjacent rotary channels; the kernel pairs head halves.
                     value = value.reshape(heads, -1, 2, *value.shape[1:]).transpose(1, 2).reshape_as(value)
                 tensors.append(value)
-            return torch.cat(tensors)
+            return snow.cat(tensors)
 
-        self.cls = (rd.tensor("v.class_embd", torch.float32)
-                    + rd.tensor("v.class_position_embd.weight", torch.float32)).bfloat16()
+        self.cls = (rd.tensor("v.class_embd", st.float32)
+                    + rd.tensor("v.class_position_embd.weight", st.float32)).bfloat16()
         self.positions = weights.table(lambda: rd.tensor("v.position_embd.weight"))
         self.patch = weights.linear(lambda: rd.tensor("v.patch_embd.weight").flatten(1), None)
         self.pre_norm = norm("v.pre_ln")
@@ -64,58 +78,55 @@ class InklingVision:
             self.blocks.append(VisionBlock(
                 norm(prefix + "ln1"), norm(prefix + "ln2"),
                 weights.linear(lambda: qkv(prefix, ".weight"), qkv(prefix, ".bias")),
-                linear(prefix + "attn_out", rd.tensor(prefix + "ls1.weight", torch.float32)),
+                linear(prefix + "attn_out", rd.tensor(prefix + "ls1.weight", st.float32)),
                 linear(prefix + "ffn_up"),
-                linear(prefix + "ffn_down", rd.tensor(prefix + "ls2.weight", torch.float32)),
+                linear(prefix + "ffn_down", rd.tensor(prefix + "ls2.weight", st.float32)),
                 activation=2))
         self.fc1 = weights.linear(lambda: rd.tensor("mm.1.weight"), None)
         self.fc2 = weights.linear(lambda: rd.tensor("mm.2.weight"), None)
 
-    def allocate_output(self, rows):
+    def allocate_output(self, rows: int) -> st.Tensor:
         check_vision_room(rows * self.out_hidden * self.cls.element_size())
-        return self.cls.new_empty((rows, self.out_hidden))
+        return snow.empty(rows, self.out_hidden, dtype=self.cls.dtype, device=self.cls.device)
 
-    @torch.inference_mode()
-    def forward(self, patches, rows, cols, out):
+    def forward(self, patches: st.Tensor, rows: int, cols: int, out: st.Tensor | None = None) -> st.Tensor:
         return self.forward_images([(patches, rows, cols)], out)
 
-    @torch.inference_mode()
-    def forward_images(self, images, out):
-        from transformers.vision_utils import get_vision_interpolation_indices_and_weights, get_vision_position_ids
-
-        grid = torch.tensor([[1, h * self.merge, w * self.merge] for _, h, w in images])
-        indices, weights = get_vision_interpolation_indices_and_weights(
-            grid, self.side, mode="bilinear", align_corners=False, spatial_merge_size=self.merge)
-        positions = get_vision_position_ids(grid, self.merge) + 1
+    def forward_images(self, images: Sequence[tuple[st.Tensor, int, int]],
+                       out: st.Tensor | None = None) -> st.Tensor:
+        from .processing import vision_metadata
+        if out is None:
+            out = self.allocate_output(sum(h * w for _, h, w in images))
+        positions, corners, fractions = vision_metadata(images, self.side, self.merge)
         dim = self.hidden // self.heads
-        inv = 10000 ** (-torch.arange(0, dim // 2, 2).float() / (dim // 2))
+        inv = ops.direct_inv_freq(10000., dim // 2)
         lengths = [patches.shape[0] for patches, _, _ in images]
-        tables = [ops.vision_rope_table(pos.flip(-1), inv, cls_token=True)
+        tables = [ops.vision_rope_table(pos, inv, cls_token=True)
                   for pos in positions.split(lengths)]
-        cos, sin = tables[0] if len(tables) == 1 else (torch.cat(parts) for parts in zip(*tables))
+        cos, sin = tables[0] if len(tables) == 1 else (snow.cat(parts) for parts in zip(*tables))
         arena = ops.Arena()
         n = sum(lengths)
         offsets = [0]
         for length in lengths:
             offsets.append(offsets[-1] + length + 1)
-        def upload(t):
+        def upload(t: st.Tensor) -> st.Tensor:
             return copy_into(arena.new(*t.shape, dtype=t.dtype), t)
 
         # Prepare host metadata once for both the shape walk and the execution.
-        corners, fractions = indices.T.int().contiguous(), weights.T.contiguous()
-        cu = torch.tensor(offsets, dtype=torch.int32)
+        cu = snow.tensor(offsets, dtype=st.int32)
 
-        def encode():
+        def encode() -> st.Tensor:
             pixels = arena.new(n, self.patch.k)
             pixels.zero_()
             start = 0
             for patches, _, _ in images:
                 end = start + patches.shape[0]
-                copy_into(pixels[start:end, :patches.shape[1]], patches)
+                with arena.frame():
+                    src = upload(patches)
+                    ops.copy_tensor(pixels[start:end, :src.shape[1]], src)
                 start = end
             inp = arena.new(offsets[-1], self.hidden)
-            projected = inp[1:] if len(images) == 1 else arena.new(n, self.hidden)
-            self.patch.forward(pixels, projected, None)
+            projected = self.patch.forward(pixels, out=inp[1:] if len(images) == 1 else None)
             ops.vision_pos_embed_add(projected, position_weights(self.positions, arena), upload(corners), upload(fractions))
             if len(images) == 1:
                 copy_into(inp[0], self.cls)
@@ -123,19 +134,17 @@ class InklingVision:
                 for i, chunk in enumerate(projected.split(lengths)):
                     copy_into(inp[offsets[i]], self.cls)
                     copy_into(inp[offsets[i] + 1:offsets[i + 1]], chunk)
-            hidden = arena.like(inp)
-            ops.vision_layernorm(inp, *self.pre_norm, hidden, self.eps)
+            hidden = ops.vision_layernorm(inp, *self.pre_norm, eps=self.eps)
             boundaries, c, s = upload(cu), upload(cos), upload(sin)
             for block in self.blocks:
-                block.forward(hidden, boundaries, {"scratch": None}, self.heads, dim, self.eps, c, s)
+                hidden = block.forward(hidden, boundaries, {"scratch": None}, self.heads, dim, self.eps, c, s)
             features = hidden[1:]
             if len(images) > 1:
                 features = arena.new(n, self.hidden)
                 for i, chunk in enumerate(features.split(lengths)):
                     copy_into(chunk, hidden[offsets[i] + 1:offsets[i + 1]])
             merged = features.view(out.shape[0], -1)
-            ff = arena.new(out.shape[0], self.fc1.n)
-            self.fc1.forward(merged, ff, None, act=2)
-            self.fc2.forward(ff, out, None)
+            ff = self.fc1.forward(merged, act=2)
+            return self.fc2.forward(ff, out=out)
 
-        execute_vision(arena, ("inkling_vision",), offsets[-1], encode, self.streamed)
+        return execute_vision(arena, ("inkling_vision",), offsets[-1], encode, self.streamed)

@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-import torch
+from functools import cache
+
+from snowllm import tensor as st
+
+from ... import snow
 
 GRID_MAP = {
     "IQ2_XXS": (0x08, 0x19, 0x2B),
@@ -172,20 +176,19 @@ GRID_HEX = {
 }
 
 
-def grid(name: str, device: torch.device | str) -> torch.Tensor:
+@cache
+def _grid_values(name):
     alphabet = GRID_MAP[name]
     bits = (len(alphabet) - 1).bit_length()
     per_byte = 8 // bits
-    raw = torch.frombuffer(bytearray.fromhex(GRID_HEX[name]), dtype=torch.uint8).to(device)
-    shift = torch.arange(0, 8, 8 // per_byte, dtype=torch.uint8, device=device)
-    code = ((raw[:, None] >> shift) & ((1 << bits) - 1)).reshape(-1).long()
-    alpha = torch.tensor(alphabet, dtype=torch.float32, device=device)
-    return alpha[code].reshape(GRID_SHAPE[name])
+    return tuple(alphabet[(byte >> shift) & ((1 << bits) - 1)]
+                 for byte in bytes.fromhex(GRID_HEX[name]) for shift in range(0, 8, 8 // per_byte))
 
 
-def ksigns(device: torch.device | str) -> torch.Tensor:
-    i = torch.arange(128, dtype=torch.int32, device=device)
-    parity = torch.zeros_like(i)
-    for b in range(7):
-        parity ^= (i >> b) & 1
-    return (i | (parity << 7)).to(torch.uint8)
+def grid(name: str, device: st.device | str) -> st.Tensor:
+    return snow.tensor(_grid_values(name), dtype=st.float32, device=device).view(GRID_SHAPE[name])
+
+
+def ksigns(device: st.device | str) -> st.Tensor:
+    return snow.tensor([i | ((i.bit_count() & 1) << 7) for i in range(128)],
+                        dtype=st.uint8, device=device)

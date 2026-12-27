@@ -1,61 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
-import contextlib
-from contextvars import ContextVar
+from contextlib import contextmanager
 
-import torch
+from .. import snow, tensor as st
+from ..snow.storage import (activate, active_arena, empty, empty_like, zeros, zeros_like)
 from .operation import operator
 
-_active = ContextVar('snowllm_activation_arena',default=None)
+
+@contextmanager
+def scratch_buffer(workspace, size, device, arena=None):
+    if workspace is not None:
+        yield workspace
+        return
+    arena = active_arena() if arena is None else arena
+    if arena is None:
+        yield empty(size, dtype=st.uint8, device=device)
+    else:
+        with arena.frame():
+            yield arena.workspace(size)
 
 
-def active_arena():
-    return _active.get()
-
-
-@contextlib.contextmanager
-def activate(arena):
-    token = _active.set(arena)
-    try:
-        yield
-    finally:
-        _active.reset(token)
-
-
-def empty(*shape, dtype=None, device=None, **kwargs):
-    arena = active_arena()
-    if arena is None or device is None or torch.device(device).type not in ('cuda','meta'):
-        return torch.empty(*shape,dtype=dtype,device=device,**kwargs)
-    if kwargs:
-        raise ValueError(f'unsupported planned allocation options: {tuple(kwargs)}')
-    shape = tuple(shape[0]) if len(shape)==1 and isinstance(shape[0],(list,tuple,torch.Size)) else shape
-    if dtype==torch.uint8 and len(shape)==1:
-        return arena.workspace(shape[0])
-    return arena.new(*shape,dtype=dtype or torch.get_default_dtype())
-
-
-def empty_like(value, *, dtype=None, device=None, **kwargs):
-    arena = active_arena()
-    if arena is None or (device is not None and torch.device(device).type not in ('cuda','meta')):
-        return torch.empty_like(value,dtype=dtype,device=device,**kwargs)
-    if value.device.type not in ('cuda','meta') and device is None:
-        return torch.empty_like(value,dtype=dtype,device=device,**kwargs)
-    if kwargs:
-        raise ValueError(f'unsupported planned allocation options: {tuple(kwargs)}')
-    return arena.new(*value.shape,dtype=dtype or value.dtype)
-
-
-def zeros(*shape, **kwargs):
-    return empty(*shape,**kwargs).zero_()
-
-
-def zeros_like(value, **kwargs):
-    return empty_like(value,**kwargs).zero_()
+def result_tensor(out: st.Tensor | None, source: st.Tensor, *shape: int,
+                  dtype: st.dtype = st.bfloat16, arena=None) -> st.Tensor:
+    if out is not None:
+        return out
+    shape = shape or source.shape
+    if arena is not None:
+        return arena.new(*shape, dtype=dtype)
+    return empty(shape, dtype=dtype, device=source.device)
 
 
 @operator
 def add_into(out, x, y):
     if not out.is_meta:
-        torch.add(x, y, out=out)
+        snow.add(x, y, out=out)
     return out
 
 

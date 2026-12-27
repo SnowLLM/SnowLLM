@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+from . import _workspace
 from .operation import operator, geometry_cache, workspace_capacity
 from .allocation import empty
-import torch
+from snowllm import tensor as st
 
+from .. import snow
 from .._capi import SnowLLMError, check, lib
 from ._common import _chk, _p, _stream
 
@@ -12,10 +14,10 @@ from ._common import _chk, _p, _stream
 @operator
 def uniform_(out, generator):
     n = out.numel()
-    _chk(out, "uniform output", torch.float32, n)
+    _chk(out, "uniform output", st.float32, n)
     if not n:
         return out
-    props = torch.cuda.get_device_properties(out.device)
+    props = st.cuda.get_device_properties(out.device)
     grid = min((n + 255) // 256, props.multi_processor_count * (props.max_threads_per_multi_processor // 256))
     advance = -(-n // (grid * 256 * 4)) * 4
     offset = generator.get_offset()
@@ -28,33 +30,33 @@ def uniform_(out, generator):
 @geometry_cache
 @operator
 def sample_workspace_bytes(batch, vocab, width, *, reserve=False):
-    return workspace_capacity('sampling', batch, lib.snowllm_sampling_workspace_bytes,
+    return workspace_capacity('sampling', batch, _workspace.sampling,
                               vocab, width, reserve=reserve)
 
 
 @operator
-def sample(logits: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor,
-           temperature: torch.Tensor, width: int, generator: torch.Generator | None = None,
-           uniform: torch.Tensor | None = None, out: torch.Tensor | None = None,
-           workspace: torch.Tensor | None = None) -> torch.Tensor:
+def sample(logits: st.Tensor, top_k: st.Tensor, top_p: st.Tensor,
+           temperature: st.Tensor, width: int, generator: st.Generator | None = None,
+           uniform: st.Tensor | None = None, out: st.Tensor | None = None,
+           workspace: st.Tensor | None = None) -> st.Tensor:
     B, V = logits.shape
-    _chk(logits, "logits", torch.float32, B, V)
-    _chk(top_k, "top_k", torch.int32, B)
-    _chk(top_p, "top_p", torch.float32, B)
-    _chk(temperature, "temperature", torch.float32, B)
+    _chk(logits, "logits", st.float32, B, V)
+    _chk(top_k, "top_k", st.int32, B)
+    _chk(top_p, "top_p", st.float32, B)
+    _chk(temperature, "temperature", st.float32, B)
     width = int(width)
     workspace_bytes = sample_workspace_bytes(B, V, width)
     if workspace is None:
-        workspace = empty(workspace_bytes, dtype=torch.uint8, device=logits.device)
-    _chk(workspace, "sampling workspace", torch.uint8)
+        workspace = empty(workspace_bytes, dtype=st.uint8, device=logits.device)
+    _chk(workspace, "sampling workspace", st.uint8)
     if workspace.nbytes < workspace_bytes:
         raise ValueError(f"sampling needs {workspace_bytes} workspace bytes")
     if out is None:
-        out = empty(B, dtype=torch.int64, device="cuda")
-    _chk(out, "sample output", torch.int64, B)
+        out = empty(B, dtype=st.int64, device="cuda")
+    _chk(out, "sample output", st.int64, B)
     if uniform is None:
-        uniform = torch.rand(B, dtype=torch.float32, device="cuda", generator=generator)
-    _chk(uniform, "uniform", torch.float32, B)
+        uniform = snow.rand(B, dtype=st.float32, device="cuda", generator=generator)
+    _chk(uniform, "uniform", st.float32, B)
     if B == 0:
         return out
     check(lib.snowllm_sampling_sample(_p(logits), _p(top_k), _p(top_p), _p(temperature),
@@ -64,11 +66,11 @@ def sample(logits: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor,
 
 
 @operator
-def argmax(logits: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+def argmax(logits: st.Tensor, *, out: st.Tensor | None = None) -> st.Tensor:
     B, V = logits.shape
-    _chk(logits, "logits", torch.float32, B, V)
-    tok = empty(B, dtype=torch.int64, device="cuda") if out is None else out
-    _chk(tok, "argmax output", torch.int64, B)
+    _chk(logits, "logits", st.float32, B, V)
+    tok = empty(B, dtype=st.int64, device="cuda") if out is None else out
+    _chk(tok, "argmax output", st.int64, B)
     check(lib.snowllm_sampling_argmax(_p(logits), _p(tok), B, V, _stream()), "argmax")
     return tok
 
@@ -76,16 +78,16 @@ def argmax(logits: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Te
 @operator
 def probabilities(logits, top_k, top_p, temperature, width, out, indices, workspace):
     rows, vocab = logits.shape
-    _chk(logits, "logits", torch.float32, rows, vocab)
-    _chk(top_k, "top_k", torch.int32, rows)
-    _chk(top_p, "top_p", torch.float32, rows)
-    _chk(temperature, "temperature", torch.float32, rows)
-    _chk(out, "probabilities", torch.float32, rows, width)
-    _chk(indices, "indices", torch.int64, rows, width)
-    _chk(workspace, "sampling workspace", torch.uint8)
+    _chk(logits, "logits", st.float32, rows, vocab)
+    _chk(top_k, "top_k", st.int32, rows)
+    _chk(top_p, "top_p", st.float32, rows)
+    _chk(temperature, "temperature", st.float32, rows)
+    _chk(out, "probabilities", st.float32, rows, width)
+    _chk(indices, "indices", st.int64, rows, width)
+    _chk(workspace, "sampling workspace", st.uint8)
     if workspace.nbytes < sample_workspace_bytes(rows, vocab, width):
         raise SnowLLMError("sampling probability workspace is too small")
-    dense = workspace.view(torch.float32)[:rows * vocab].view(rows, vocab)
+    dense = workspace.view(st.float32)[:rows * vocab].view(rows, vocab)
     check(lib.snowllm_sampling_softmax(_p(logits), _p(dense), rows, vocab, _p(temperature),
                                       _stream()), "sampling_softmax")
     check(lib.snowllm_sampling_topk_topp(_p(dense), _p(out), _p(indices), rows, vocab, width,
@@ -94,8 +96,8 @@ def probabilities(logits, top_k, top_p, temperature, width, out, indices, worksp
 
 @operator
 def mask_tokens(logits, ids):
-    _chk(logits, "logits row", torch.float32, logits.numel())
-    _chk(ids, "banned token ids", torch.int64, ids.numel())
+    _chk(logits, "logits row", st.float32, logits.numel())
+    _chk(ids, "banned token ids", st.int64, ids.numel())
     if not hasattr(lib, "snowllm_sampling_mask_tokens"):
         logits.index_fill_(0, ids, float("-inf"))
         return
@@ -105,8 +107,8 @@ def mask_tokens(logits, ids):
 
 @operator
 def penalties(logits, ids, counts, presence, frequency, repetition):
-    _chk(logits,"penalty logits",torch.float32,logits.numel())
-    _chk(ids,"penalty token IDs",torch.int64,ids.numel())
-    _chk(counts,"penalty counts",torch.int32,ids.numel())
+    _chk(logits,"penalty logits",st.float32,logits.numel())
+    _chk(ids,"penalty token IDs",st.int64,ids.numel())
+    _chk(counts,"penalty counts",st.int32,ids.numel())
     check(lib.snowllm_sampling_penalties(_p(logits),_p(ids),_p(counts),ids.numel(),logits.numel(),
           presence,frequency,repetition,_stream()),"sampling_penalties")

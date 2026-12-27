@@ -114,7 +114,7 @@ class InklingVerifyPolicy:
             width = depth + 2
             if width in self.times:
                 rates[width] = expected / median(self.times[width])
-        return max(rates, key=rates.get)
+        return max(rates, key=rates.__getitem__)
 
     def observe(self, request, rows, kept):
         probe, self.pending = self.pending, None

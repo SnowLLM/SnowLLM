@@ -6,12 +6,16 @@ from ._platform import hip_runtimes
 from .errors import SnowLLMError
 
 
-@functools.cache
-def _runtime():
+def runtime_library():
     paths = hip_runtimes()
     if len(paths) != 1:
-        raise SnowLLMError('host memory mapping requires one loaded HIP runtime')
-    hip = ctypes.CDLL(next(iter(paths)))
+        raise SnowLLMError('Snow memory requires one loaded HIP runtime')
+    return ctypes.CDLL(next(iter(paths)))
+
+
+@functools.cache
+def _runtime():
+    hip = runtime_library()
     signatures = {
         'hipHostRegister': [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint],
         'hipHostGetDevicePointer': [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint],

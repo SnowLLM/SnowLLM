@@ -7,9 +7,11 @@ from unittest.mock import patch
 import httpx
 
 from snowllm.engine.request import Request
-from snowllm.serve import api, generation as gen, responses, state
+from snowllm.serve import api, generation as gen, responses
 from snowllm.serve.state import Alias
 from snowllm.serve.protocol import ResponsesRequest
+
+from _serving import registered_model
 
 TEST_TAGS = ('hip_shim', 'unit')
 
@@ -17,7 +19,7 @@ TEST_TAGS = ('hip_shim', 'unit')
 class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
     async def test_item_reference_rejected_before_prompt_preparation(self):
         transport = httpx.ASGITransport(app=api.app)
-        with patch.object(state, '_STATE', SimpleNamespace(model=None)), patch.object(gen, 'prepare_prompt') as prepare:
+        with registered_model(SimpleNamespace(model=None)), patch.object(gen, 'prepare_prompt') as prepare:
             async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
                 for ref in ({'type': 'item_reference', 'id': 'msg_1'}, {'id': 'msg_1'},
                             {'type': None, 'id': 'msg_1'}):
@@ -70,7 +72,7 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
                                  aliases={'local': Alias(1, 128)}, default_max_tokens=16, sampling={},
                                  think_open_id=None, think_close_id=None)
         tools = [{'type': 'function', 'name': fn} for fn in ('first', 'second')]
-        with patch.object(state, '_STATE', server), \
+        with registered_model(server), \
              patch.object(gen, 'prompt_with_images', return_value=([1], None)):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url='http://test') as client:
                 for parallel, names in ((False, ['first']), (True, ['first', 'second'])):
@@ -152,7 +154,7 @@ class ResponsesOutputTests(unittest.IsolatedAsyncioTestCase):
                                  think_open_id=1, think_close_id=2, model_name="local", sampling={},
                                  aliases={"local": Alias(1, 128)}, default_max_tokens=32)
         transport = httpx.ASGITransport(app=api.app)
-        with patch.object(state, "_STATE", server):
+        with registered_model(server):
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 for prompt, output, channel_map, reason, expected in cases:
                     model.chat_channels = channel_map

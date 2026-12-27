@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 import struct
+from functools import partial
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
+import numpy as np
 
-from snowllm import ops
+from _tensor_reference import array, assert_close, equal, normal_factory
+from snowllm import ops, tensor as st
 from snowllm.checkpoint.gguf.dequant import CHUNK_BLOCKS, dequantize
-from snowllm.models.qwen4exp.qwen4exp_weights import _shared
+from snowllm.models.qwen4exp.weights import _shared
 
 from _test_tags import tags
 
@@ -24,7 +26,7 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
         from snowllm.checkpoint.gguf.names import config
         from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
         from snowllm.models.geometry import Qwen4ExpGeometry
-        from snowllm.models.qwen4exp.qwen4exp_weights import load_moe, validate_config
+        from snowllm.models.qwen4exp.weights import load_moe, validate_config
         with GGUFReader(Path(os.environ['SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'])) as rd:
             cfg = config(rd.gguf)['text_config']
             validate_config(cfg)
@@ -41,29 +43,28 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
                     moe = load_moe(weights, f'model.language_model.layers.{layer}.', geo)
                     for rows in (8192, 8193):
                         with self.subTest(layer=layer, formats=formats, rows=rows):
-                            torch.manual_seed(1743 + layer + rows)
-                            x = torch.randn(rows, geo.hidden, device='cuda').bfloat16() * .1
-                            out = torch.empty_like(x)
-                            ws = torch.empty(ops.inference_moe_workspace_bytes(rows),
-                                             device='cuda', dtype=torch.uint8)
-                            def run():
-                                ops.inference_moe(x, moe.router_w, moe.gate_up_w, moe.down_w,
-                                    moe.shared_gate_up_w, moe.shared_down_w, out, ws)
+                            randn = normal_factory(1743 + layer + rows)
+                            x = randn(rows, geo.hidden, device='cuda').bfloat16() * .1
+                            out = st.empty_like(x)
+                            ws = st.empty(ops.inference_moe_workspace_bytes(rows),
+                                             device='cuda', dtype=st.uint8)
+                            run = partial(ops.inference_moe, x, moe.router_w, moe.gate_up_w, moe.down_w,
+                                          moe.shared_gate_up_w, moe.shared_down_w, out, ws)
                             ops.moe_variant_force(2)
                             run()
                             want = out.clone()
                             ops.moe_variant_force(-1)
                             out.fill_(float('nan'))
                             run()
-                            self.assertTrue(torch.isfinite(out).all().item())
-                            torch.testing.assert_close(out, want, rtol=0, atol=0)
-                            graph = torch.cuda.CUDAGraph()
-                            with torch.cuda.graph(graph):
+                            self.assertTrue(np.isfinite(array(out).astype(np.float32)).all())
+                            assert_close(out, want, rtol=0, atol=0)
+                            graph = st.cuda.CUDAGraph()
+                            with st.cuda.graph(graph):
                                 run()
                             out.fill_(float('nan'))
                             graph.replay()
-                            torch.testing.assert_close(out, want, rtol=0, atol=0)
-                            del graph, x, out, want, ws
+                            assert_close(out, want, rtol=0, atol=0)
+                            del run, graph, x, out, want, ws
                     del moe
             finally:
                 ops.moe_variant_force(-1)
@@ -74,7 +75,7 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
         from snowllm.checkpoint.gguf.names import config
         from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
         from snowllm.models.geometry import Qwen4ExpGeometry
-        from snowllm.models.qwen4exp.qwen4exp_weights import load_moe, validate_config
+        from snowllm.models.qwen4exp.weights import load_moe, validate_config
         with GGUFReader(Path(os.environ['SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'])) as rd:
             cfg = config(rd.gguf)['text_config']
             validate_config(cfg)
@@ -86,24 +87,23 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
                 for rows in (1, 17):
                     with self.subTest(layer=layer, rows=rows):
                         arena, key = ops.Arena(), ('moe', layer, rows)
-                        x = torch.randn(rows, geo.hidden, device='cuda').bfloat16() * .1
-                        out = torch.empty_like(x)
-                        def run():
-                            with arena.frame():
-                                ws = arena.flat(ops.inference_moe_workspace_bytes(rows), torch.uint8)
-                                ops.inference_moe(x, moe.router_w, moe.gate_up_w, moe.down_w,
-                                    moe.shared_gate_up_w, moe.shared_down_w, out, ws)
+                        randn = normal_factory(1743 + layer + rows)
+                        x = randn(rows, geo.hidden, device='cuda').bfloat16() * .1
+                        out = st.empty_like(x)
+                        run = partial(ops.inference_moe, x, moe.router_w, moe.gate_up_w, moe.down_w,
+                                      moe.shared_gate_up_w, moe.shared_down_w, out=out, arena=arena)
                         arena.execute(key, rows, run)
-                        self.assertTrue(torch.isfinite(out).all().item())
-                        self.assertGreater(out.float().norm().item(), 0.)
+                        result = array(out).astype(np.float32)
+                        self.assertTrue(np.isfinite(result).all())
+                        self.assertGreater(np.linalg.norm(result), 0.)
                         want = out.clone()
-                        graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph):
+                        graph = st.cuda.CUDAGraph()
+                        with st.cuda.graph(graph):
                             arena.execute(key, rows, run)
                         out.zero_()
                         graph.replay()
-                        torch.testing.assert_close(out, want, rtol=0, atol=0)
-                        del graph
+                        assert_close(out, want, rtol=0, atol=0)
+                        del run, graph
                 del moe
 
     @tags('checkpoint')
@@ -113,9 +113,9 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
         from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
         from snowllm.engine.forward_context import Qwen4ExpContext
         from snowllm.models.geometry import Qwen4ExpGeometry
-        from snowllm.models.qwen3_5.qwen3_5_weights import Staging, load_full_attn
-        from snowllm.models.qwen4exp.layers import Qwen4ExpFullAttention
-        from snowllm.models.qwen4exp.qwen4exp_weights import _hyper, _indexer, validate_config
+        from snowllm.models.qwen3_5.weights import Staging, load_full_attn
+        from snowllm.models.qwen4exp.layers import HcAttention, Qwen4ExpFullAttention
+        from snowllm.models.qwen4exp.weights import _hyper, _indexer, validate_config
         with GGUFReader(Path(os.environ['SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'])) as rd:
             cfg = config(rd.gguf)['text_config']
             validate_config(cfg)
@@ -133,36 +133,37 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
                         ctx = Qwen4ExpContext(batch=SimpleNamespace(is_prefill=rows > 1),
                             M=rows, eps=geo.eps, path=ops.Path.PREFILL if rows > 1 else ops.Path.DECODE,
                             arena=arena, plan_key=('qwen38-flash-next-q4-fast', layer, rows), geo=geo)
-                        x = torch.randn(rows, geo.hc_count, geo.hidden, device='cuda').bfloat16()
-                        out = torch.empty(rows, geo.qkv_proj_n, device='cuda', dtype=torch.bfloat16)
-                        index = torch.empty(rows, attn.qkv_proj.index_n,
-                                            device='cuda', dtype=torch.bfloat16)
-                        attn._lo = torch.empty(rows, attn.hc.down.n,
-                                               device='cuda', dtype=torch.bfloat16)
-                        mixed = torch.empty(rows, geo.hidden, device='cuda', dtype=torch.bfloat16)
-                        want_lo = torch.empty_like(attn._lo)
+                        randn = normal_factory(1743 + layer + rows)
+                        x = randn(rows, geo.hc_count, geo.hidden, device='cuda').bfloat16()
+                        out = st.empty(rows, geo.qkv_proj_n, device='cuda', dtype=st.bfloat16)
+                        index = st.empty(rows, attn.qkv_proj.index_n,
+                                            device='cuda', dtype=st.bfloat16)
+                        lo = st.empty(rows, attn.hc.down.n,
+                                               device='cuda', dtype=st.bfloat16)
+                        mixed = st.empty(rows, geo.hidden, device='cuda', dtype=st.bfloat16)
+                        want_lo = st.empty_like(lo)
                         ops.inference_hc(x, attn.hc.gamma, attn.hc.down, attn.hc.up, want_lo,
                             mixed, geo.hc_lowrank, geo.eps,
-                            torch.empty(ops.qwen4exp_hc_mix_ws_bytes(rows, geo.hc_count,
-                                geo.hidden, geo.hc_lowrank), dtype=torch.uint8, device='cuda'),
+                            st.empty(ops.qwen4exp_hc_mix_ws_bytes(rows, geo.hc_count,
+                                geo.hidden, geo.hc_lowrank), dtype=st.uint8, device='cuda'),
                             inject=attn.hc.inject_weight)
-                        want, want_index = torch.empty_like(out), torch.empty_like(index)
+                        want, want_index = st.empty_like(out), st.empty_like(index)
                         attn.qkv_proj(ctx, mixed, want, (), want_index)
-                        run = lambda: attn._project(ctx, x, out, (), index)
+                        run = lambda: attn._project(ctx, x, out, (), index, extra=HcAttention(x, lo))
                         arena.execute(ctx.plan_key, rows, run)
-                        torch.testing.assert_close(out, want, rtol=.02, atol=.02)
-                        torch.testing.assert_close(index, want_index, rtol=.02, atol=.02)
-                        torch.testing.assert_close(attn._lo, want_lo, rtol=.02, atol=.02)
-                        eager, eager_index, eager_lo = out.clone(), index.clone(), attn._lo.clone()
-                        graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph):
+                        assert_close(out, want, rtol=.02, atol=.02)
+                        assert_close(index, want_index, rtol=.02, atol=.02)
+                        assert_close(lo, want_lo, rtol=.02, atol=.02)
+                        eager, eager_index, eager_lo = out.clone(), index.clone(), lo.clone()
+                        graph = st.cuda.CUDAGraph()
+                        with st.cuda.graph(graph):
                             arena.execute(ctx.plan_key, rows, run)
                         out.zero_()
                         index.zero_()
                         graph.replay()
-                        self.assertTrue(torch.equal(out, eager))
-                        self.assertTrue(torch.equal(index, eager_index))
-                        self.assertTrue(torch.equal(attn._lo, eager_lo))
+                        self.assertTrue(equal(out, eager))
+                        self.assertTrue(equal(index, eager_index))
+                        self.assertTrue(equal(lo, eager_lo))
                         del graph
 
     @tags('checkpoint')
@@ -170,7 +171,7 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
     def test_complete_checkpoint_planning(self):
         from snowllm.checkpoint.gguf.names import config
         from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
-        from snowllm.models.qwen4exp.qwen4exp_weights import load_weights, validate_config
+        from snowllm.models.qwen4exp.weights import load_weights, validate_config
         with GGUFReader(Path(os.environ['SNOWLLM_QWEN38_FLASH_NEXT_Q4_FAST_GGUF'])) as rd:
             cfg = config(rd.gguf)['text_config']
             validate_config(cfg)
@@ -190,16 +191,16 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
             blocks.append(struct.pack('<eI', scale, high) + low)
             expected.extend(scale * (((low[j % 16] >> (4 * (j // 16))) & 15)
                                       + 16 * ((high >> j) & 1) - 16) for j in range(32))
-        raw = torch.tensor(list(b''.join(blocks)), dtype=torch.uint8)
-        want = torch.tensor(expected, dtype=torch.float32)
+        raw = st.tensor(list(b''.join(blocks)), dtype=st.uint8)
+        want = st.tensor(expected, dtype=st.float32)
         for device in ('cpu', 'cuda'):
-            for dtype in (torch.float32, torch.bfloat16):
+            for dtype in (st.float32, st.bfloat16):
                 with self.subTest(device=device, dtype=dtype):
                     got = dequantize(raw.to(device), 'Q5_0', want.numel(), dtype)
-                    self.assertTrue(torch.equal(got.cpu(), want.to(dtype)))
+                    self.assertTrue(equal(got.cpu(), want.to(dtype)))
             count = CHUNK_BLOCKS // 32 + 1
             got = dequantize(raw.repeat(count).to(device), 'Q5_0', want.numel() * count)
-            self.assertTrue(torch.equal(got.cpu(), want.bfloat16().repeat(count)))
+            self.assertTrue(equal(got.cpu(), want.bfloat16().repeat(count)))
 
     def test_shared_slabs_use_matching_metadata_or_bf16(self):
         for gate_fmt, down_fmt in (('Q5_0', 'IQ4_NL'), ('IQ4_XS', 'Q5_0'),
@@ -209,7 +210,7 @@ class Qwen38FlashNextQ4FastTests(unittest.TestCase):
                 w = SimpleNamespace(
                     quant_names=lambda key: [formats[key.split('.')[-2]]],
                     blocks=lambda key: [key],
-                    read=lambda key: torch.zeros(32, 32, dtype=torch.bfloat16))
+                    read=lambda key: st.zeros(32, 32, dtype=st.bfloat16))
                 with patch.object(ops, 'moe_kquant_shuffle_gate_up', return_value='quant_gu') as qgu, \
                      patch.object(ops, 'moe_kquant_shuffle_down', return_value='quant_down') as qdn, \
                      patch.object(ops, 'moe_shuffle_gate_up', return_value='bf16_gu') as bgu, \

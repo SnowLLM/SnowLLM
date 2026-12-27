@@ -3,23 +3,64 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-import torch
+import numpy as np
 
 import _harness
-from snowllm import ops
+from _tensor_reference import array, assert_close, randn, softmax
+from snowllm import ops, tensor as st
 from snowllm.defaults import SPEC_MAX_STEP_ROWS
 from snowllm.engine import draft_block
 from snowllm.engine.block_manager import BlockAllocator, TableMirror
-from snowllm.engine.prefix_cache import WindowPages
+from snowllm.engine.prefix_cache import BlockPages, WindowPages, WithDraft
 from snowllm.engine.request import Request, SamplingParams
 from snowllm.engine.resources import draft_cache_policy, draft_pool_bytes
-from snowllm.engine.runner import BaseRunner
-from snowllm.engine.spec_decode import DFlashDecoder
+from snowllm.engine.paged import PagedRuntime
+from snowllm.engine.runner import Runner
+from snowllm.engine.speculative.dflash import DFlashDecoder
 
 TEST_TAGS = ('gpu', 'unit')
 
 
 class DraftWindowTests(unittest.TestCase):
+    def test_target_and_draft_prefix_ownership(self):
+        for window, start in ((0, 0), (32, 2)):
+            with self.subTest(window=window):
+                target, draft = BlockAllocator(4, 16), BlockAllocator(4, 16)
+                pages = WithDraft(BlockPages(target, 16), draft, 16, window)
+                source = SimpleNamespace(blocks=target.alloc(4), draft_blocks=draft.alloc(4))
+                entry = pages.retain(pages.prefix(pages.at(source, 64, 0), 64))
+                target.release(source.blocks)
+                draft.release(source.draft_blocks)
+                self.assertEqual(len(draft.free), start)
+                restored = SimpleNamespace()
+                owned = pages.own(target, entry, [], restored)
+                pages.release(entry)
+                self.assertEqual(owned, source.blocks)
+                self.assertEqual(restored.draft_start, start)
+                self.assertEqual(restored.draft_blocks, [-1] * start + source.draft_blocks[start:])
+                target.release(owned)
+                draft.release(restored.draft_blocks[start:])
+                for pool in (target, draft):
+                    self.assertEqual(sorted(pool.free), list(range(4)))
+                    self.assertEqual(pool.ref, [0] * 4)
+
+    def test_dflash_rope_frequency_rounds_after_reciprocal(self):
+        from snowllm.models.qwen3_5.dflash_draft import DFlashDraft
+
+        for theta, head_size in ((1e7, 128), (1e6, 256)):
+            with self.subTest(theta=theta, head_size=head_size):
+                geo = SimpleNamespace(rope_theta=theta, head_size=head_size, eps=1e-6)
+                with ops.dry_load() as plan:
+                    probe = DFlashDraft({}, [], geo, ops.Arena(), 16)
+                    self.assertTrue(probe.inv_freq.is_meta)
+                    peak = plan.peak_device
+                draft = DFlashDraft({}, [], geo, ops.Arena(), 16)
+                reference = [1. / theta ** (i / head_size) for i in range(0, head_size, 2)]
+                self.assertTrue(draft.inv_freq.is_cuda)
+                self.assertEqual(draft.inv_freq.dtype, st.float32)
+                self.assertEqual(peak, draft.inv_freq.nbytes)
+                np.testing.assert_array_equal(array(draft.inv_freq), np.asarray(reference, dtype=np.float32))
+
     def test_dflash_block_width(self):
         geo = SimpleNamespace(dspark=False)
         for width in (0, 1, 4, 6, 7, 8, SPEC_MAX_STEP_ROWS):
@@ -45,37 +86,38 @@ class DraftWindowTests(unittest.TestCase):
         page, length = 16, 131075
         blocks = (length + page - 1) // page
         device = 'cuda'
-        rng = torch.Generator(device=device).manual_seed(913)
-        table = torch.randperm(blocks, device=device, generator=rng, dtype=torch.int32)[None]
-        ends = torch.tensor([length], dtype=torch.int32, device=device)
-        positions = torch.arange(length, dtype=torch.int32, device=device)
-        slots = ops.resolve_slots(table, torch.zeros_like(positions), positions, page)
+        rng = np.random.default_rng(913)
+        table = st.from_numpy(rng.permutation(blocks).astype(np.int32)[None]).cuda()
+        ends = st.tensor([length], dtype=st.int32, device=device)
+        positions = st.arange(length, dtype=st.int32, device=device)
+        slots = ops.resolve_slots(table, st.zeros_like(positions), positions, page)
         def inputs(shape):
-            return torch.randn(shape, device=device, dtype=torch.bfloat16, generator=rng)
+            return randn(shape, device=device, dtype=st.bfloat16, generator=rng)
         k, v = (inputs((length, 2, 256)) for _ in range(2))
         q = inputs((8, 8, 256))
-        pools = [torch.empty(blocks * page * 2 * 256, device=device, dtype=k.dtype)
+        pools = [st.empty(blocks * page * 2 * 256, device=device, dtype=k.dtype)
                  for _ in range(2)]
         draft.reshape_and_cache(k.flatten(1), v.flatten(1), *pools, slots, page)
         partitions = draft.paged_attn_num_slots(1)
-        scratch = torch.empty(draft.paged_attn_workspace_size(partitions, 8),
-                              dtype=torch.uint8, device=device)
+        scratch = st.empty(draft.paged_attn_workspace_size(partitions, 8),
+                              dtype=st.uint8, device=device)
+        k_ref, v_ref = array(k), array(v)
         for decoder.window in (0, 2048):
             tables, lens = decoder._window(table, ends)
             start = (blocks - decoder.window // page) * page
-            visible = positions if decoder.window == 0 else torch.cat((positions[:64], positions[start:]))
-            self.assertEqual(lens.item(), visible.numel())
-            out = torch.empty_like(q)
+            visible = np.arange(length) if decoder.window == 0 else np.r_[:64, start:length]
+            self.assertEqual(lens.item(), visible.size)
+            out = st.empty_like(q)
             plan = draft.paged_attn_plan(lens, partitions, page)
             draft.paged_attn(q, lens, *pools, out, tables, plan, partitions, scratch,
                              256**-.5, 8, page)
             for head in range(2):
                 rows = slice(4*head, 4*head + 4)
-                query = q[:, rows].float().reshape(-1, 256)
-                scores = (query @ k[visible.long(), head].float().T) * 256**-.5
-                expected = scores.softmax(-1) @ v[visible.long(), head].float()
-                torch.testing.assert_close(out[:, rows].float(), expected.view(8, 4, 256),
-                                           atol=4e-4, rtol=.01)
+                query = array(q)[:, rows].astype(np.float32).reshape(-1, 256)
+                scores = (query @ k_ref[visible, head].astype(np.float32).T) * 256**-.5
+                expected = softmax(scores) @ v_ref[visible, head].astype(np.float32)
+                assert_close(array(out)[:, rows].astype(np.float32), expected.reshape(8, 4, 256),
+                             atol=4e-4, rtol=.01)
 
     def test_compact_dflash2_queries_keep_their_positions_in_the_checkpoint_tile(self):
         from test_dflash_sampling import geometry
@@ -83,39 +125,39 @@ class DraftWindowTests(unittest.TestCase):
         d.select(geo)
         B, trained, width, page = 2, 8, 5, 16
         heads, kv_heads, dim = geo.num_heads, geo.num_kv_heads, geo.head_size
-        ends = torch.tensor([7, 35], device="cuda", dtype=torch.int32)
-        tables = torch.tensor([[3, 0, 1], [4, 2, 5]], device="cuda", dtype=torch.int32)
+        ends = st.tensor([7, 35], device="cuda", dtype=st.int32)
+        tables = st.tensor([[3, 0, 1], [4, 2, 5]], device="cuda", dtype=st.int32)
         partitions = d.paged_attn_num_slots(B)
         plan = d.paged_attn_plan(ends, partitions, page)
-        ws = torch.empty(d.paged_attn_workspace_size(partitions, trained), device="cuda", dtype=torch.uint8)
-        generator = torch.Generator(device="cuda").manual_seed(73)
+        ws = st.empty(d.paged_attn_workspace_size(partitions, trained), device="cuda", dtype=st.uint8)
+        generator = np.random.default_rng(73)
         def rand(*shape):
-            return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+            return randn(shape, device="cuda", dtype=st.bfloat16, generator=generator)
         k, v = rand(6*page, kv_heads, dim), rand(6*page, kv_heads, dim)
-        pools = torch.empty_like(k), torch.empty_like(v)
-        slots = torch.arange(6*page, device="cuda", dtype=torch.int32)
+        pools = st.empty_like(k), st.empty_like(v)
+        slots = st.arange(6*page, device="cuda", dtype=st.int32)
         d.reshape_and_cache(k.flatten(1), v.flatten(1), *pools, slots, page)
         query = rand(B, width, heads, dim)
         tile = rand(B, trained, heads, dim)
         tile[:, -width:].copy_(query)
-        out = torch.empty_like(tile)
+        out = st.empty_like(tile)
         window = 9
         for causal in (False, True):
             d.paged_attn(tile.flatten(0, 1), ends, *pools, out, tables, plan, partitions, ws,
                          dim**-.5, trained, page, window=window, causal=causal)
             for b, end in enumerate(ends.tolist()):
-                pos = torch.arange(end, device="cuda")
-                physical = tables[b, pos // page].long() * page + pos % page
-                keys, values = (x[physical].float().repeat_interleave(heads // kv_heads, dim=1)
+                pos = np.arange(end)
+                physical = array(tables)[b, pos // page] * page + pos % page
+                keys, values = (np.repeat(array(x)[physical].astype(np.float32), heads // kv_heads, axis=1)
                                 for x in (k, v))
                 anchor = pos[-width:, None]
                 allow = abs(anchor - pos) < window
                 if causal:
                     allow &= pos <= anchor
-                scores = torch.einsum("qhd,khd->qhk", query[b].float(), keys) * dim**-.5
-                probs = scores.masked_fill(~allow[:, None, :], -torch.inf).softmax(-1)
-                expected = torch.einsum("qhk,khd->qhd", probs, values)
-                torch.testing.assert_close(out[b, -width:].float(), expected, atol=.01, rtol=.025)
+                scores = np.einsum("qhd,khd->qhk", array(query)[b].astype(np.float32), keys) * dim**-.5
+                probs = softmax(np.where(allow[:, None, :], scores, -np.inf))
+                expected = np.einsum("qhk,khd->qhd", probs, values)
+                assert_close(array(out)[b, -width:].astype(np.float32), expected, atol=.01, rtol=.025)
 
     def test_window_growth_releases_only_unreferenced_history(self):
         decoder = self.decoder()
@@ -203,36 +245,37 @@ class DraftWindowTests(unittest.TestCase):
         r = Request([0]*400, SamplingParams())
         pages = WindowPages(decoder.blocks, 16, 32)
         mirror = TableMirror(1, 32, allow_holes=True)
-        storage = torch.full((decoder.blocks.total*16, 1), -1, dtype=torch.int64, device='cuda')
+        storage = st.full((decoder.blocks.total*16, 1), -1, dtype=st.int64, device='cuda')
         cached = None
         for lo in range(0, 256, 64):
             self.assertTrue(decoder.grow(r, 64))
             table = mirror([r.draft_blocks])
-            positions = torch.arange(lo, lo+64, dtype=torch.int32, device='cuda')
-            slots = ops.resolve_slots(table, torch.zeros_like(positions), positions, 16)
+            positions = st.arange(lo, lo+64, dtype=st.int32, device='cuda')
+            slots = ops.resolve_slots(table, st.zeros_like(positions), positions, 16)
             ops.copy_rows(storage, positions.long().view(-1, 1), dst_index=slots)
             r.num_prefilled = lo+64
             if not lo:
                 cached = pages.retain(pages.prefix(r.draft_blocks, 48))
-            window, lengths = ops.paged_window_view(table, torch.tensor([lo+64], device='cuda'), 0, 32, 16,
+            window, lengths = ops.paged_window_view(table, st.tensor([lo+64], device='cuda'), 0, 32, 16,
                                                    end_offset=-1)
-            selected = ops.resolve_slots(window, torch.zeros(32, dtype=torch.int32, device='cuda'),
-                                         torch.arange(32, dtype=torch.int32, device='cuda'), 16)
-            torch.testing.assert_close(storage[selected.long(), 0], torch.arange(lo+32, lo+64, device='cuda'))
+            selected = ops.resolve_slots(window, st.zeros(32, dtype=st.int32, device='cuda'),
+                                         st.arange(32, dtype=st.int32, device='cuda'), 16)
+            np.testing.assert_array_equal(array(storage)[array(selected), 0], np.arange(lo+32, lo+64))
         branch = Request([0]*200, SamplingParams(), num_prefilled=48)
         branch.draft_blocks = pages.own(decoder.blocks, cached, [], branch)
         self.assertEqual(branch.draft_start, 1)
         self.assertTrue(decoder.grow(branch, 1))
         selected = ops.resolve_slots(mirror([branch.draft_blocks]),
-            torch.zeros(32, dtype=torch.int32, device='cuda'), torch.arange(16, 48, dtype=torch.int32, device='cuda'), 16)
-        torch.testing.assert_close(storage[selected.long(), 0], torch.arange(16, 48, device='cuda'))
+            st.zeros(32, dtype=st.int32, device='cuda'), st.arange(16, 48, dtype=st.int32, device='cuda'), 16)
+        np.testing.assert_array_equal(array(storage)[array(selected), 0], np.arange(16, 48))
         decoder.release(r)
         decoder.release(branch)
         pages.release(cached)
         self.assertFalse(any(decoder.blocks.ref))
 
     def test_pool_budget_depends_on_window_prefill_concurrency_and_prefix_slots(self):
-        r = object.__new__(BaseRunner)
+        r = object.__new__(Runner)
+        r.runtime = PagedRuntime()
         r.draft_geo = SimpleNamespace(num_layers=5, num_sliding_layers=5, sliding_window=2048, kv_dim=1024)
         r.block_size, r.num_spec, r.T = 16, 3, 4
         r.max_num_seqs, r.max_prefill_tokens = 4, 8192
@@ -241,7 +284,9 @@ class DraftWindowTests(unittest.TestCase):
             r.draft_window, r.draft_sink_blocks = draft_cache_policy(r.draft_geo, 0, 64, 16, context)
             base = r._draft_pool_blocks(context//16)
             self.assertEqual(base, 4*130+512)
-            checkpoint = r._draft_checkpoint_bytes()
+            r.prefix_memory_ratio = .1
+            r.resources = SimpleNamespace(checkpoint_bytes=lambda count: 0)
+            checkpoint = r._checkpoint_bytes(1)
             for slots in (0, 8, 12):
                 total = r._draft_pool_blocks(context//16, prefix_slots=slots)
                 self.assertEqual(draft_pool_bytes(r.draft_geo, total, 16),

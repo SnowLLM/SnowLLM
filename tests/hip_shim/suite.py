@@ -19,15 +19,14 @@ hip.shim_expect.restype = None
 hip.shim_argmax.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64), ctypes.c_uint]
 hip.shim_argmax.restype = None
 
-import torch
-from snowllm import _capi, ops
+from snowllm import _capi, ops, tensor as st
 from snowllm.engine import Engine, SamplingParams
 from snowllm.engine.resources import ResourceSet
-from snowllm.engine.runner import BaseRunner
+from snowllm.engine.runner import Runner, runtime_for
 from snowllm.ops.metadata import _copy_descriptor, _copy_workspace_size
 
 
-class SyntheticRunner(BaseRunner):
+class SyntheticRunner(Runner):
     slots_per_request = 1
     num_spec = 0
     T = 1
@@ -36,6 +35,7 @@ class SyntheticRunner(BaseRunner):
     def __init__(self, model, num_kv_blocks, max_blocks_per_seq, max_num_seqs,
                  *, max_prefill_tokens, **kwargs):
         self.model, self.geo = model, model.geo
+        self.runtime = runtime_for(model)
         self.max_num_seqs = self.dummy_slot = max_num_seqs
         self.block_size = ops.KV_BLOCK_SIZES[0]
         self.max_blocks_per_seq = max_blocks_per_seq
@@ -50,7 +50,7 @@ class SyntheticRunner(BaseRunner):
     def forward(self, batch):
         self.history.append((batch.is_prefill, list(batch.host_ids)))
         self.inputs.used()
-        return torch.empty(len(batch.host_seq_lens), self.geo.vocab_size, device='cuda')
+        return st.empty(len(batch.host_seq_lens), self.geo.vocab_size, device='cuda')
 
 
 class ControlFlow(unittest.TestCase):
@@ -58,30 +58,44 @@ class ControlFlow(unittest.TestCase):
         _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
 
     def test_unexpected_launch_fails(self):
-        code = "import torch; torch.empty(16, device='cuda').fill_(7)"
-        child = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, timeout=60)
+        setup = "from snowllm import ops, tensor as st\nx = st.empty(8, 4, device='cuda')\n"
+        for op in ('ops.copy_rows(st.empty_like(x), x)', 'x.fill_(7)'):
+            with self.subTest(op=op):
+                child = subprocess.run([sys.executable, '-B', '-c', setup + op],
+                                       capture_output=True, timeout=60)
+                self.assertEqual(child.returncode, -signal.SIGABRT, child.stderr)
+                self.assertIn(b'unexpected HIP kernel submission', child.stderr)
+
+    def test_copy_past_device_allocation_fails(self):
+        program = ("from snowllm import tensor as st\n"
+                   "x = st.empty(8, dtype=st.uint8, device='cuda')\n"
+                   "st.cuda.memcpy(x.data_ptr() + 1, x.data_ptr(), x.nbytes)\n")
+        child = subprocess.run([sys.executable, '-B', '-c', program], capture_output=True, timeout=60)
         self.assertEqual(child.returncode, -signal.SIGABRT, child.stderr)
-        self.assertIn(b'unexpected HIP kernel submission', child.stderr)
+        self.assertIn(b'HIP copy exceeds allocation', child.stderr)
 
     def test_device_budget(self):
-        free, total = torch.cuda.mem_get_info()
+        free, total = st.cuda.mem_get_info()
         self.assertGreater(free, 0)
         size = 4096
         ptr = ctypes.c_void_p()
         self.assertEqual(hip.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(size)), 0)
         try:
-            self.assertEqual(torch.cuda.mem_get_info(), (free - size, total))
+            self.assertEqual(st.cuda.mem_get_info(), (free - size, total))
             refused = ctypes.c_void_p()
             self.assertNotEqual(hip.hipMalloc(ctypes.byref(refused), ctypes.c_size_t(free)), 0)
             self.assertFalse(refused.value)
-            self.assertEqual(torch.cuda.mem_get_info(), (free - size, total))
+            self.assertEqual(st.cuda.mem_get_info(), (free - size, total))
         finally:
             self.assertEqual(hip.hipFree(ptr), 0)
-        self.assertEqual(torch.cuda.mem_get_info(), (free, total))
+        self.assertEqual(st.cuda.mem_get_info(), (free, total))
+        with self.assertRaises(st.OutOfMemoryError):
+            st.empty(free + 1, dtype=st.uint8, device='cuda')
+        self.assertEqual(st.cuda.mem_get_info(), (free, total))
 
     def test_copy_dispatch(self):
-        x = torch.empty(8, 4, device='cuda')
-        y = torch.empty_like(x)
+        x = st.empty(8, 4, device='cuda')
+        y = st.empty_like(x)
         for dst, src, submissions, scratch in ((x, x, 0, 0), (y, x, 1, 0),
                                                (x[1:], x[:-1], 2, 7 * 4 * x.element_size())):
             with self.subTest(submissions=submissions):
@@ -92,7 +106,7 @@ class ControlFlow(unittest.TestCase):
 
     def engine(self):
         model = SimpleNamespace(geo=SimpleNamespace(vocab_size=64), config={})
-        with patch('snowllm.engine._runner_for', return_value=SyntheticRunner):
+        with patch('snowllm.engine.Runner', SyntheticRunner):
             return Engine(model, num_kv_blocks=16, max_num_seqs=2, max_model_len=64,
                           prefill_chunk=4, stop_token_ids=[63], enforce_eager=True, seed=1)
 
@@ -144,8 +158,8 @@ class ControlFlow(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    if not torch.version.hip or torch.cuda.device_count() != 1:
-        raise RuntimeError('expected ROCm PyTorch with one simulated device')
+    if st.cuda.device_count() != 1 or st.cuda.get_device_name() != 'SnowLLM CPU control-flow test':
+        raise RuntimeError('expected one simulated HIP device')
     suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(not result.wasSuccessful() or bool(result.skipped) or not result.testsRun)

@@ -6,11 +6,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .. import ops
-from ..defaults import CKPT_EVERY, DEFAULT_PREFIX_MEMORY_RATIO
+from ..defaults import CKPT_EVERY
 
 from .cache import CheckpointLayout, StateRows
-from .forward_context import Batch
-from .forward_context import i32 as _i32
 
 if TYPE_CHECKING:
     from ..models.qwen3_5.layers import GatedDeltaNet
@@ -18,7 +16,8 @@ if TYPE_CHECKING:
     from .block_manager import BlockAllocator
     from .request import Request
 
-Pair = tuple[object, list[int]]
+Window = tuple[int, list[int]]
+Pair = tuple[object, Window]
 
 
 def copy_window(source, snapshot, start, count, restore, copy):
@@ -101,17 +100,17 @@ class HistoryPages:
         self.history = history
         self.align = history.align
 
-    def retain(self, held: dict[int, list[int]]) -> dict[int, list[int]]:
-        return self.history.retain(held)
+    def retain(self, blocks: dict[int, list[int]]) -> dict[int, list[int]]:
+        return self.history.retain(blocks)
 
-    def release(self, held: dict[int, list[int]]) -> None:
-        self.history.release(held)
+    def release(self, blocks: dict[int, list[int]]) -> None:
+        self.history.release(blocks)
 
     def at(self, r: "Request", m: int, slot: int) -> dict[int, list[int]]:
         return self.history.prefix(slot, m)
 
-    def prefix(self, held: dict[int, list[int]], n_tokens: int) -> dict[int, list[int]]:
-        return held
+    def prefix(self, blocks: dict[int, list[int]], n_tokens: int) -> dict[int, list[int]]:
+        return blocks
 
     def count(self, held: list[dict[int, list[int]]]) -> int:
         return len({(r, b) for h in held for r, bs in h.items() for b in bs})
@@ -127,9 +126,9 @@ class HistoryPages:
         return fresh
 
 
-class WindowPages(BlockPages):
-    def __init__(self, alloc, block_size, window, sink_blocks=0):
-        super().__init__(alloc, block_size)
+class WindowPages:
+    def __init__(self, alloc: "BlockAllocator", block_size: int, window: int, sink_blocks: int = 0):
+        self.alloc, self.align = alloc, block_size
         self.window = window
         self.sink_blocks = sink_blocks
 
@@ -137,8 +136,8 @@ class WindowPages(BlockPages):
         lead = min(first, self.sink_blocks)
         return pages[:lead] + [-1] * (first - lead) + pages[lead:]
 
-    def prefix(self, blocks, n_tokens):
-        first = max(0, n_tokens - self.window) // self.align
+    def prefix(self, blocks: list[int] | Window, n_tokens: int) -> Window | None:
+        first = max(0, n_tokens - self.window) // self.align if self.window else 0
         last = n_tokens // self.align
         offset, pages = blocks if isinstance(blocks, tuple) else (0, blocks)
         held_sinks = min(offset, self.sink_blocks)
@@ -151,14 +150,14 @@ class WindowPages(BlockPages):
         selected = pages[:min(first, self.sink_blocks)] + pages[first-skip:last-skip]
         return (first, selected) if all(b >= 0 for b in selected) else None
 
-    def retain(self, blocks):
+    def retain(self, blocks: Window) -> Window:
         first, pages = blocks
         return first, self.alloc.retain(pages)
 
-    def release(self, blocks):
+    def release(self, blocks: Window) -> None:
         self.alloc.release(blocks[1])
 
-    def own(self, alloc, blocks, fresh, r):
+    def own(self, alloc, blocks: Window, fresh, r: "Request") -> list[int]:
         first, pages = blocks
         r.draft_start = first
         return self._table(first, self.alloc.retain(pages))
@@ -168,7 +167,7 @@ class WithDraft:
     def __init__(self, inner: Pages, alloc: "BlockAllocator",
                  block_size: int, window: int = 0, sink_blocks: int = 0) -> None:
         self.inner = inner
-        self.draft = WindowPages(alloc, block_size, window, sink_blocks) if window else BlockPages(alloc, block_size)
+        self.draft = WindowPages(alloc, block_size, window, sink_blocks)
         self.align = math.lcm(inner.align, block_size)
         self.is_ring = inner.is_ring
 
@@ -183,7 +182,7 @@ class WithDraft:
 
     def at(self, r: "Request", m: int, slot: int) -> Pair | None:
         got = self.inner.at(r, m, slot)
-        return None if got is None else (got, r.draft_blocks)
+        return None if got is None else (got, (0, r.draft_blocks))
 
     def prefix(self, blocks: Pair, n_tokens: int) -> Pair | None:
         target, draft = blocks
@@ -206,16 +205,15 @@ class WithDraft:
 
 
 class Residue:
+    replay_draft = False
     mid_walk = True
+    checkpoint_indices = False
 
     def prefill_rows(self, first: int, rows: int) -> int:
         return rows
 
     def bytes_each(self) -> int:
         return 0
-
-    def arm(self, b: Batch, marks: list[int], idx: list[int], lo: int) -> None:
-        pass
 
     def save(self, i: int, slot: int, m: int, r: "Request") -> bool:
         return True
@@ -233,6 +231,8 @@ class NoResidue(Residue):
 
 
 class RecurrentResidue(Residue):
+    checkpoint_indices = True
+
     def __init__(self, states) -> None:
         self.dev = [dev for dev, _ in states]
         self.ckpt = [ckpt for _, ckpt in states]
@@ -240,11 +240,6 @@ class RecurrentResidue(Residue):
 
     def bytes_each(self) -> int:
         return self.layout.bytes_each()
-
-    def arm(self, b: Batch, marks: list[int], idx: list[int], lo: int) -> None:
-        b.ckpt_at = _i32([[m - lo for m in marks]])
-        b.ckpt_slots = _i32([idx])
-        b.ckpt_n = len(marks)
 
     def load(self, i: int, slot: int, raw_blocks: list[int] | None = None,
              held: object = None) -> None:
@@ -268,8 +263,9 @@ class Qwen4ExpResidue(LinearResidue):
 class SnapshotResidue(Residue):
     mid_walk = False
 
-    def __init__(self, cache, buffer, align):
+    def __init__(self, cache, buffer, align, *, replay_draft=False):
         self.cache, self.buf, self.align = cache, buffer, align
+        self.replay_draft = replay_draft
         self.meta, self.at = {}, {}
 
     def bytes_each(self):

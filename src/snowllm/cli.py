@@ -2,17 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 import argparse
+from functools import partial, wraps
+from inspect import signature
 import os
 import pathlib
 import re
 import sys
 import time
+import weakref
 from typing import TYPE_CHECKING
 
 from . import term
 from ._version import __version__
 from ._platform import release_device_cache
-from .defaults import DEFAULT_GPU_UTIL, DEFAULT_PREFILL_CHUNK, DEFAULT_PROFILER_DIR
+from .defaults import (DEFAULT_CONTEXT_TARGET, DEFAULT_DSPARK_P_MIN, DEFAULT_GPU_UTIL,
+                       DEFAULT_MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK, DEFAULT_PREFIX_MEMORY_RATIO,
+                       DEFAULT_PROFILER_DIR)
 from .telemetry import enabled as telemetry_enabled
 from .memory_report import current as memory_report, startup_report
 
@@ -95,33 +100,42 @@ def _log_mtp_tip(engine) -> None:
 
 def _start_with_placement_retry(load, start, kv):
     import gc
-    import torch
+    from snowllm import tensor as st
 
     from . import device_alloc
-    from .errors import CapacityError, is_fatal_gpu_error
+    from .errors import CapacityError, fatal_gpu_message
     from .models.placement import LoadPlacement
     from .ops._common import capture_host_mappings, release_unused_host_mappings
 
     automatic = (kv.get('memory_auto') and not kv.get('fixed_weight_map')
                  and (kv.get('host_offload_allowed') or kv.get('max_disk_bytes')))
+    layouts = {}
     while True:
         device_alloc.clear_rejection()
         model = None
-        attempt = LoadPlacement()
+        attempt = LoadPlacement(layouts=layouts)
         with capture_host_mappings(reuse=True) as mappings:
             if automatic:
                 kv['_load_placement'] = attempt
             try:
                 model = load()
-                return model, start(model)
-            except (CapacityError, torch.OutOfMemoryError) as exc:
-                if is_fatal_gpu_error(str(exc)):
+                startup = getattr(model, '_startup_storage', None)
+                if startup is None:
+                    return model, start(model)
+                with st.core.device_storage(startup.provide):
+                    result = start(model)
+                del model._startup_storage
+                return model, result
+            except (CapacityError, st.OutOfMemoryError) as exc:
+                if fatal_gpu_message(exc):
                     raise
-                rejection = device_alloc.take_rejection() if isinstance(exc, torch.OutOfMemoryError) else None
+                rejection = device_alloc.take_rejection() if isinstance(exc, st.OutOfMemoryError) else None
                 error = rejection or exc
                 required = 0
                 if isinstance(error, CapacityError):
                     required = error.gpu_shortfall
+                elif hasattr(exc, 'placement_shortfall'):
+                    required = exc.placement_shortfall
                 elif not device_alloc.routing():
                     required = getattr(exc, 'requested_device_bytes', 0)
                 retry = automatic and required > 0 and attempt.next_target(model, kv, required)
@@ -140,11 +154,78 @@ def _start_with_placement_retry(load, start, kv):
         if store is not None:
             store.close()
         del model, store
+        startup = None
         gc.collect()
         release_unused_host_mappings(mappings)
         device_alloc.trim()
 
 
+def _scheduled_build(factory):
+    parameters = signature(factory)
+
+    @wraps(factory)
+    def wrapped(*args, **kwargs):
+        bound = parameters.bind(*args, **kwargs)
+        scheduler = bound.arguments.get('scheduler')
+        if scheduler is not None:
+            return scheduler.build(partial(factory, *args, **kwargs))
+        from .execution import ExecutionScheduler
+        scheduler = ExecutionScheduler()
+        bound.arguments['scheduler'] = scheduler
+        try:
+            state = scheduler.build(partial(factory, *bound.args, **bound.kwargs))
+            state.engine._owns_scheduler = True
+            return state
+        except BaseException:
+            scheduler.shutdown()
+            raise
+
+    return wrapped
+
+
+def _process_config(limits, host_alloc):
+    from dataclasses import asdict
+    budget = asdict(limits)
+    if limits.max_gpu_mem_util is None and limits.max_gpu_mem_gib is None:
+        budget['max_gpu_mem_util'] = DEFAULT_GPU_UTIL
+    return dict(budget=budget, host_alloc=host_alloc)
+
+
+def _clear_build_frames(exc):
+    import traceback
+    from .errors import fatal_gpu_message
+
+    fatal = fatal_gpu_message(exc)
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        traceback.clear_frames(exc.__traceback__)
+        exc = exc.__cause__ or exc.__context__
+    return fatal
+
+
+def _mapped_build(factory):
+    @wraps(factory)
+    def wrapped(*args, **kwargs):
+        from .ops._common import capture_host_mappings, release_unused_host_mappings
+
+        with capture_host_mappings(reuse=True) as mappings:
+            try:
+                state = factory(*args, **kwargs)
+            except BaseException as exc:
+                if mappings and not _clear_build_frames(exc):
+                    import gc
+                    gc.collect()
+                    release_unused_host_mappings(mappings)
+                raise
+            state.engine._host_mappings = mappings
+            state.engine._state_ref = weakref.ref(state)
+            return state
+    return wrapped
+
+
+@_scheduled_build
+@_mapped_build
 @startup_report
 def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks: int | None,
           default_max_tokens: int | None, seed: int | None, profile_dir: str | None,
@@ -196,14 +277,18 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     device_alloc.configure(limits, host=host_alloc)
     from .engine.async_engine import AsyncEngine
     from .engine import Engine
-    from .engine.dspark_decode import DEFAULT_DSPARK_P_MIN
-    from .engine.prefix_cache import DEFAULT_PREFIX_MEMORY_RATIO
     from .checkpoint.reader import read_bytes
     from .serve.state import ServerState, model_aliases
     from .checkpoint import loader
     from ._capi import SnowLLMError
     from . import ops
     from ._platform import device_mem_info, windows_pagefile_info
+    from .tensor import cuda
+    graph_bytes = cuda.warmup_device(graphs=not enforce_eager and not host_alloc)
+    from .engine.startup import windows_driver_costs
+    driver_costs = (0, 0) if host_alloc else windows_driver_costs(
+        graphs=not enforce_eager,
+        disk=bool(limits.disk_limit() or moe_cache_experts or 'disk' in (device_map or '')))
     free, physical = device_mem_info()
     gpu_memory_utilization = 1. if host_alloc else limits.gpu_utilization(physical)
     limits.host_limit(host_total())
@@ -228,10 +313,9 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
 
     _log(f"loading {root.name} ...")
     t0 = time.time()
-    from .engine import plan_draft, draft_num_spec, _dspark
+    from .engine import plan_draft, draft_num_spec
     draft = plan_draft(dflash, candidate_search=dflash_adaptive)
     draft.check_host_capacity()
-    draft_kv = dict(draft_resident=draft.device_bytes) if _dspark(draft.geo) else {}
     kv = dict(ctx=max_model_len, slots=max_num_seqs, max_images=limit_mm_per_prompt,
               util=gpu_memory_utilization,
               chunk=prefill_chunk, batch_prefill=batch_prefill, reserve=draft.load_peak_bytes,
@@ -240,18 +324,22 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
               draft_pinned_bytes=draft.pinned_bytes,
               taps=draft.geo.tap_layers if dflash else (), draft_geo=draft.geo,
               draft_workspace=draft.workspace,
+              driver_costs=driver_costs,
+              graphs=not enforce_eager, graph_bytes=graph_bytes,
               prefix_ratio=prefix_memory_ratio, kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
               num_spec=draft_num_spec(draft.geo, dflash_block) if dflash else num_spec,
               host_taken=draft.host_load_peak_bytes, blocks=num_kv_blocks,
               dflash_block=dflash_block,
               dflash_p_min=DEFAULT_DSPARK_P_MIN if dflash_p_min is None else dflash_p_min,
               dspark_adaptive=dspark_adaptive, dflash_adaptive=dflash_adaptive,
+              mtp_adaptive=mtp_adaptive, mtp_prompt_lookup=mtp_prompt_lookup, mtp_tool_draft=mtp_tool_draft,
               mtp_window=mtp_window, mtp_sinks=mtp_sinks,
               offload_ratio=offload_ratio,
               memory_auto=memory_auto,
               host_offload_allowed=limits.host_offload_enabled,
               max_disk_bytes=limits.disk_limit(),
-              **draft_kv)
+              draft_resident=draft.device_bytes,
+              draft_scratch_bytes=draft.weights.scratch_bytes if draft.weights else 0)
 
     def load():
         return loader.load(root, device_map=device_map, moe_cache_experts=moe_cache_experts,
@@ -315,38 +403,41 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                 account=exact_stats or stats_interval > 0 or telemetry_enabled(), exact_stats=exact_stats,
                 gpu_memory_utilization=kv['util'],
                 prefix_memory_ratio=prefix_memory_ratio, draft_plan=draft,
-                defer_capture=getattr(scheduler, 'defer_capture', False))
+                defer_capture=scheduler.defer_capture)
         _log_mtp_tip(engine)
-        from ._platform import device_mem_info
+        from ._platform import device_memory_snapshot
         release_device_cache()
-        free, total = device_mem_info()
+        memory = device_memory_snapshot()
+        room = memory.allowance(limits.gpu_limit(memory.total))
         if dspark_adaptive and getattr(model.geo, "v41", False):
             # V4.1 has no captured target graphs, so post-profile weight moves are safe.
             from .models.placement import ensure_room
-            while total-free > limits.gpu_limit(total) and ensure_room(
-                    model, total-free-limits.gpu_limit(total)):
+            while room < 0 and ensure_room(model, -room):
                 release_device_cache()
-                free, total = device_mem_info()
-        if total-free > limits.gpu_limit(total):
+                memory = device_memory_snapshot()
+                room = memory.allowance(limits.gpu_limit(memory.total))
+        if room < 0:
             if memory_report() is not None:
-                memory_report().shortfall(total-free-limits.gpu_limit(total))
+                memory_report().shortfall(-room)
             engine.runner._discard_pools()
             from .capacity import memory_shortage
-            raise memory_shortage(total-free-limits.gpu_limit(total))
-        return engine, free, total, t1
+            raise memory_shortage(-room)
+        return engine, memory.resident, memory.total, t1
 
-    model, (engine, free, total, t1) = device_alloc.run(_start_with_placement_retry, load, start, kv)
+    model, (engine, device_used, total, t1) = device_alloc.run(_start_with_placement_retry, load, start, kv)
     store = getattr(model, 'moe_offload_plan', None)
     report = memory_report()
     if report is not None and report.values:
-        report.ready(weights=model.device_map.device_bytes + draft.device_bytes,
+        padding = sum(n for group, n in getattr(model, '_weight_padding', {}).items()
+                      if group is None or not model.device_map.on_host(*group))
+        report.ready(weights=model.device_map.device_bytes + padding + draft.device_bytes,
                      host_weights=model.device_map.host_bytes + draft.host_bytes, workspace=engine.runner.act_bytes,
-                     snapshot_count=engine.runner.prefix_slots, device_used=total-free)
+                     snapshot_count=engine.runner.prefix_slots, device_used=device_used, runner=engine.runner)
         if host_alloc:
             report.values['host_allocated'] = allocation.allocated_bytes()
     if host_alloc:
         _log(f'Host allocation: {allocation.allocated_bytes() / (1 << 30):.3f} GiB in tensor pools; '
-             f'physical VRAM in use {(total-free) / (1 << 20):.1f} MiB (driver/runtime included)')
+             f'physical VRAM in use {device_used / (1 << 20):.1f} MiB (driver/runtime included)')
     dmap = getattr(model, 'device_map', None)
     actual_offload = dmap.host_bytes / dmap.total_bytes if dmap and dmap.total_bytes else 0.
     if host_offload is not None:
@@ -356,8 +447,8 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
          f'context {engine.max_model_len} tokens per request (input + output), '
          f'offload {actual_offload:.4%}, '
          f'{max_num_seqs} concurrent requests; chunk {engine.prefill_chunk}')
-    import torch
-    gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
+    from snowllm import tensor as st
+    gpu = st.cuda.get_device_properties(st.cuda.current_device())
     engine.runtime_config = dict(model_path=str(root.resolve()), moe_cache_experts=moe_cache_experts, moe_cache_mode=moe_cache_mode,
                                  stats_exact=engine.exact_stats, device_map=device_map or 'auto',
                                  vision_placement=(('disk' if getattr(model.visual, 'streamed', False) else 'gpu')
@@ -397,7 +488,7 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
                                  dflash_adaptive=getattr(engine.dflash, "adaptive_verification", False),
                                  enforce_eager=enforce_eager, prefill_chunk=engine.prefill_chunk)
     blocks = engine.blocks.total
-    graph_status = ('pending shared workspace initialization' if getattr(scheduler, 'defer_capture', False)
+    graph_status = ('pending shared workspace initialization' if scheduler.defer_capture
                     and not enforce_eager else engine.graph_sizes or 'off (eager)')
     _log(f"decode graphs: {graph_status} "
          f"(engine init + capture {time.time() - t1:.1f}s total)")
@@ -459,7 +550,10 @@ def build(model_path: str, max_num_seqs: int, max_model_len: int, num_kv_blocks:
     _log(f"served: {', '.join(f'{n} (factor {a.factor}, ctx {a.ctx})' for n, a in aliases.items())}")
     if profile_dir:
         _log(f"profiling armed -> {profile_dir} (POST /start_profile, /stop_profile)")
+    state.engine.process_config = _process_config(limits, host_alloc)
     state.engine.memory = dict(report.values) if report is not None else {}
+    state.engine.memory.update(graph_bytes=engine.runner.budget.retained_bytes,
+                               driver_graph_bytes=engine.runner.budget.driver_bytes)
     return state
 
 
@@ -469,10 +563,6 @@ class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter,
 
 
 def parser() -> argparse.ArgumentParser:
-    from .defaults import (DEFAULT_DSPARK_P_MIN, DEFAULT_CONTEXT_TARGET,
-                           DEFAULT_MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK,
-                           DEFAULT_PREFIX_MEMORY_RATIO)
-
     p = argparse.ArgumentParser(
         prog="snowllm",
         usage="snowllm webui [options]\n       snowllm PATH|RECIPE [options]\n       "
@@ -621,7 +711,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--enforce-eager", action="store_true", help='Disable GPU graph execution.')
     profile_dir = os.environ.get("SNOWLLM_TORCH_PROFILER_DIR")
     g.add_argument("--enable-profiler", action="store_true", default=bool(profile_dir),
-                   help='Enable torch profiling controlled by POST /start_profile and /stop_profile.')
+                   help='Enable host execution span profiling controlled by POST /start_profile and /stop_profile.')
     g.add_argument("--profiler-dir", "--profile-dir", dest="profile_dir", action=_ProfilerDirectory,
                    default=profile_dir or DEFAULT_PROFILER_DIR, metavar="DIR",
                    help='Directory for traces captured via profiling endpoints.')
@@ -764,12 +854,12 @@ def prepare(argv, *, managed=False):
     return p, a, model, recipe
 
 
+@_scheduled_build
 def build_prepared(a, model, recipe, scheduler=None):
     if getattr(a, 'target', 'gpu') != 'gpu':
         from .errors import NPU_UNAVAILABLE
         raise ValueError(NPU_UNAVAILABLE)
     mineru = None
-    owns_scheduler = False
     if recipe and getattr(recipe, 'runtime', 'llm') == 'mineru':
         from .weight_map import WeightMap
         explicit = WeightMap.parse(a.device_map)
@@ -780,10 +870,6 @@ def build_prepared(a, model, recipe, scheduler=None):
         from .mineru.runtime import MinerURuntime
         from .capacity import MemoryBudget
         a.device_map = 'off'
-        if scheduler is None:
-            from .execution import ExecutionScheduler
-            scheduler = ExecutionScheduler()
-            owns_scheduler = True
         limits = MemoryBudget(a.max_gpu_mem_util, a.max_host_mem_util, a.max_host_mem_gib,
                               max_gpu_mem_gib=a.max_gpu_mem_gib)
     try:
@@ -794,13 +880,10 @@ def build_prepared(a, model, recipe, scheduler=None):
         state = _build_prepared(a, model, recipe, scheduler)
         if mineru is not None:
             mineru.bind(state)
-            state.engine._owns_scheduler = owns_scheduler
         return state
     except BaseException:
         if mineru is not None:
             mineru.close()
-        if owns_scheduler:
-            scheduler._worker.shutdown(wait=True)
         raise
 
 
@@ -837,10 +920,6 @@ def _build_prepared(a, model, recipe, scheduler=None):
 
 def inference_app(p):
     from .serve.api import app
-    from ._rocm import torch_device_error
-
-    if error := torch_device_error():
-        p.exit(2, f'snowllm: {error}\n')
     return app
 
 

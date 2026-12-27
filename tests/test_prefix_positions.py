@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import torch
+from snowllm import tensor as st
 
 from snowllm.engine import Engine, Request, SamplingParams
 from snowllm.engine.block_manager import BlockAllocator, StateSlots
@@ -16,18 +16,47 @@ TEST_TAGS = ('hip_shim', 'unit')
 
 
 class PrefixPositionTests(unittest.TestCase):
+    def test_compressed_history_reservation_commit_and_release(self):
+        from snowllm.engine.cache import CacheStorage, PagedHistory, RequestState
+        from snowllm.engine.prefix_cache import HistoryPages, WithDraft
+        from snowllm.engine.runner import Runner
+        from snowllm.models.deepseek_v4.compression import Compression
+        from snowllm.models.deepseek_v4.runtime import DeepSeekRuntime
+
+        runner = object.__new__(Runner)
+        runner.runtime = DeepSeekRuntime()
+        runner.geo = SimpleNamespace(v41=False, compress_ratios=(2,), is_indexed=lambda i: False)
+        runner.block_size, runner.draft_window, runner.draft_sink_blocks = 2, 0, 0
+        runner.prefix_slots, runner.checkpoint_buffer = 1, None
+        history, state = PagedHistory({2: 2}, 2), RequestState()
+        plan = Compression(runner.geo, 8, 2, 1, 3, 16, history, state, {})
+        runner.cache = CacheStorage([], 2, slabs=object(), history=history, state=state, plan=plan)
+        pages = runner.prefix_store(self.engine.blocks, BlockAllocator(4, 2)).pages
+        self.assertIsInstance(pages, WithDraft)
+        self.assertIsInstance(pages.inner, HistoryPages)
+        self.assertTrue(runner.reserve_history(0, 8, covered=4))
+        self.assertEqual(len(history.held[2][0]), 1)
+        self.assertTrue(runner.reserve_history(0, 8))
+        self.assertFalse(runner.reserve_history(0, 12))
+        plan.n_comp[2][0] = 4
+        runner.commit([Request([1] * 6, SamplingParams(), slot=0, out=[2])])
+        self.assertEqual(plan.n_comp[2][0], 3)
+        runner.release(0)
+        self.assertEqual(plan.n_comp[2][0], 0)
+        self.assertEqual(len(history.blocks[2].free), 2)
+
     def setUp(self):
         e = self.engine = Engine.__new__(Engine)
-        e.runner = SimpleNamespace(block_size=2, prefetch_ple=False, admit=lambda *args: True,
+        e.runner = SimpleNamespace(block_size=2, prefetch_ple=False, reserve_history=lambda *args: True,
                                    forward=lambda batch: None)
         e.blocks = BlockAllocator(8, 2)
-        e.slots = StateSlots(1, 1, 1)
+        e.slots = StateSlots(1, 1)
         e.cache = PrefixCache(PrefixStore(BlockPages(e.blocks, 2), NoResidue(), 4))
         e.dflash = e.spec = None
         e.running = []
         e._active_factor = 1.
         e.prefill_chunk = 4
-        e._prefill = lambda spans: SimpleNamespace(input_ids=torch.arange(spans[0][1], spans[0][2]),
+        e._prefill = lambda spans, **kw: SimpleNamespace(input_ids=st.arange(spans[0][1], spans[0][2]),
                                                  need_logits=False)
 
     def prefill(self, mrope):
@@ -42,7 +71,7 @@ class PrefixPositionTests(unittest.TestCase):
         return r.cached_tokens
 
     def test_positioned_prompt_does_not_read_or_publish_token_only_state(self):
-        positions = torch.tensor([[0, 1, 1, 2, 3]]).expand(3, -1)
+        positions = st.tensor([[0, 1, 1, 2, 3]]).expand(3, -1)
         self.assertEqual(self.prefill(positions), 0)
         self.assertFalse(self.engine.cache.entries)
         self.assertEqual(self.prefill(None), 0)
@@ -51,13 +80,13 @@ class PrefixPositionTests(unittest.TestCase):
 
     def batching(self, slots, tokens, *requests):
         e = self.engine
-        e.slots = StateSlots(slots, 1, slots)
+        e.slots = StateSlots(slots, 1)
         e.max_num_seqs, e.runner.max_prefill_tokens = slots, tokens
         e.batch_prefill, e.num_spec, e.n_batched_prefills = True, 0, 0
         e.prefill_chunk = 8
         e.runner.tunable_rope = False
         e.runner.release = lambda slot: None
-        e._prefill = lambda spans: SimpleNamespace(input_ids=torch.tensor(
+        e._prefill = lambda spans, **kw: SimpleNamespace(input_ids=st.tensor(
             [t for r, lo, hi in spans for t in r.prompt[lo:hi]]), need_logits=True)
         def emit(logits, batch):
             for r in batch:
@@ -88,7 +117,7 @@ class PrefixPositionTests(unittest.TestCase):
         first = Request([1, 2, 3, 4], SamplingParams())
         other = Request([6, 7, 8, 9], SamplingParams())
         e = self.batching(2, 8, first, other)
-        e.runner.admit = lambda r, length, covered: r is first
+        e.runner.reserve_history = lambda slot, length, covered: slot == first.slot
         self.assertEqual(e._step(), ("prefill", 4, 0))
         self.assertEqual(e.n_batched_prefills, 0)
         self.assertEqual(e.cache.lookup(first.prompt + [5], 5).tokens, first.prompt)
@@ -155,7 +184,7 @@ class PrefixPositionTests(unittest.TestCase):
     def test_refused_cached_pool_can_retry_cold_in_the_same_slot(self):
         e = self.engine
         self.prefill(None)
-        e.runner.admit = lambda slot, length, covered: not covered
+        e.runner.reserve_history = lambda slot, length, covered: not covered
         e.runner.release = lambda slot: None
         r = Request([1, 2, 3, 4, 6], SamplingParams())
         self.assertTrue(e._admit(r))

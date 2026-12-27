@@ -9,14 +9,19 @@ import httpx
 
 from snowllm.engine.async_engine import AsyncEngine
 from snowllm.engine.request import Request, SamplingParams
-from snowllm.serve import api, generation as gen, state
+from snowllm.execution import ExecutionScheduler
+from snowllm.serve import api, generation as gen
 from snowllm.serve.state import Alias
+
+from _serving import registered_model
 
 TEST_TAGS = ('hip_shim', 'unit')
 
 
 class CompletionStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_cancellation_is_reported_by_all_generation_routes(self):
+        scheduler = ExecutionScheduler()
+        self.addAsyncCleanup(scheduler.close)
         chat = {'messages': [{'role': 'user', 'content': 'Hi'}]}
         routes = [('responses', {'input': 'Hi'}), ('messages', {**chat, 'model': 'local', 'max_tokens': 8}),
                   ('chat/completions', chat), ('completions', {'prompt': 'Hi'})]
@@ -37,11 +42,13 @@ class CompletionStreamTests(unittest.IsolatedAsyncioTestCase):
                                  default_max_tokens=8, tokenizer=tokenizer, sampling={},
                                  think_open_id=None, think_close_id=None)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url='http://test') as client:
-            with patch.object(state, '_STATE', server), patch.object(gen, 'prompt_with_images', return_value=([1], None)):
+            with registered_model(server), patch.object(gen, 'prompt_with_images', return_value=([1], None)):
                 for route, body in routes:
                     for stream in (False, True):
                         with self.subTest(route=route, stream=stream):
-                            engine = AsyncEngine(SimpleNamespace(add=add, waiting=[], running=[], stop_token_ids=()))
+                            native = SimpleNamespace(add=add, waiting=[], running=[], stop_token_ids=(),
+                                                     runner=SimpleNamespace(model=object()))
+                            engine = AsyncEngine(native, scheduler=scheduler)
                             server.engine = engine
                             try:
                                 reply = await client.post('/v1/' + route, json={**body, 'stream': stream})
@@ -68,7 +75,7 @@ class CompletionStreamTests(unittest.IsolatedAsyncioTestCase):
         state = SimpleNamespace(processor=None, limit_mm_per_prompt=1)
         transport = httpx.ASGITransport(app=api.app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
-            with patch.object(gen, 'serving', return_value=state):
+            with registered_model(state):
                 for image in ({}, {'image_url': 'url'}, {'image_url': {}},
                               {'image_url': {'url': 1}}, {'image_url': {'url': ''}}):
                     with self.subTest(image=image):
@@ -89,7 +96,7 @@ class CompletionStreamTests(unittest.IsolatedAsyncioTestCase):
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app),
                                      base_url='http://test') as client:
-            with patch.object(api, 'serving', return_value=state), patch.object(gen, 'serving', return_value=state), \
+            with registered_model(state), \
                  patch.object(gen, 'generate', generate), patch.object(gen, 'thinking_open', return_value=False), \
                  patch.object(gen, 'prompt_with_images', return_value=([1], None)):
                 for route, data in (('completions', {'prompt': 'Hi'}),

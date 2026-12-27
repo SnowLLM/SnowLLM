@@ -4,12 +4,12 @@
 import pathlib
 from collections.abc import Callable, KeysView
 
-import torch
+from snowllm import tensor as st
 
-from ... import device_alloc, ops
-from ..._capi import SnowLLMError, check, lib
+from ... import ops, snow
+from ..._capi import SnowLLMError, check, lib, read_device_range
 from ..._platform import release_device_cache
-from ..reader import FileReader, TensorMapping, note_bytes
+from ..reader import FileReader, TensorMapping, cast_weight, note_bytes
 from . import GGUF, part_number
 from .sequential import _ACTIVE
 from .files import SIDECARS, models_in, gguf_dir, find_gguf, gguf_files
@@ -131,7 +131,7 @@ def vision_state(rd: "GGUFReader") -> TensorMapping:
             names[f"{VISION_PREFIX}blocks.{i}.{hf}"] = f"v.blk.{i}.{name}"
     def read(key):
         if key == patch:
-            return torch.stack([rd.tensor(VISION_PATCH if i == 0 else f"{VISION_PATCH}.{i}")
+            return snow.stack([rd.tensor(VISION_PATCH if i == 0 else f"{VISION_PATCH}.{i}")
                                 for i in range(temporal_slices(g))], dim=2)
         return rd.tensor(names[key])
     return TensorMapping(names, read)
@@ -144,10 +144,10 @@ class GGUFReader(FileReader):
         qwen4exp_names.projection_views(self.gguf)
         self.path = str(path).encode()
         self._paths = [str(p).encode() for p in self.gguf.parts]
-        self._slab: torch.Tensor | None = None
+        self._slab: st.Tensor | None = None
         super().__init__(queue_depth, chunk_bytes, num_buffers)
 
-    def raw(self, name: str, out: torch.Tensor | None = None) -> torch.Tensor:
+    def raw(self, name: str, out: st.Tensor | None = None) -> st.Tensor:
         t = self.gguf[name]
         dry = ops.drying()
         reads = _ACTIVE.get()
@@ -158,10 +158,11 @@ class GGUFReader(FileReader):
             from ...ops.disk_moe import gguf_load_buffer
             out = gguf_load_buffer(name, t.nbytes)
         if dry is not None and out is None:
-            return dry.meta((t.nbytes,), torch.uint8)
+            return dry.meta((t.nbytes,), st.uint8)
         if out is None:
-            buf = device_alloc.allocate(torch.empty, t.nbytes, dtype=torch.uint8, device="cuda")
-        elif out.numel() != t.nbytes or out.dtype is not torch.uint8:
+            buf = snow.empty(t.nbytes, dtype=st.uint8, device="cuda")
+        elif (out.numel() != t.nbytes or out.dtype is not st.uint8 or not out.is_contiguous()
+              or (dry is None and not out.is_cuda)):
             raise SnowLLMError(f"{name}: destination is {out.numel()} {out.dtype} bytes, "
                                f"want {t.nbytes} uint8")
         else:
@@ -173,9 +174,9 @@ class GGUFReader(FileReader):
             return buf
         dest = 0
         for path, offset, size in self.gguf.ranges(name):
-            check(lib.snowllm_file_reader_read(self._r, str(path).encode(), offset, size,
+            check(read_device_range(self._r, str(path).encode(), offset, size,
                                                buf.data_ptr() + dest,
-                                               torch.cuda.current_stream().cuda_stream),
+                                               st.cuda.current_stream().cuda_stream),
                   f"file_reader_read({name})")
             dest += size
         note_bytes(t.nbytes)
@@ -183,9 +184,9 @@ class GGUFReader(FileReader):
 
     def reserve_transient(self, nbytes: int) -> None:
         self._slab = None if nbytes <= 0 else \
-            device_alloc.allocate(torch.empty, int(nbytes), dtype=torch.uint8, device="cuda")
+            snow.empty(int(nbytes), dtype=st.uint8, device="cuda")
 
-    def transient(self, *names: str) -> list[torch.Tensor]:
+    def transient(self, *names: str) -> list[st.Tensor]:
         if self._slab is None:
             return [self.raw(n) for n in names]
         want = sum(self.gguf[n].nbytes for n in names)
@@ -206,13 +207,26 @@ class GGUFReader(FileReader):
             if ops.drying() is None:
                 release_device_cache()
 
-    def tensor(self, name: str, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    def tensor(self, name: str, dtype: st.dtype = st.bfloat16, *, out=None) -> st.Tensor:
         t = self.gguf[name]
+        if out is not None:
+            if out.shape != t.shape or out.dtype != dtype or not out.is_contiguous():
+                raise SnowLLMError(f"{name}: expected a contiguous {t.shape} {dtype} destination")
+            if t.quant.dtype_name == dtype.name:
+                self.raw(name, out=out.view(-1).view(st.uint8))
+                return out
         if t.quant.name == "FP8_32X32":
-            return fp8_32x32(self.raw(name), t.shape, dtype)
+            return fp8_32x32(self.raw(name), t.shape, dtype, out=out)
         if t.quant.name in ("I32", "I64"):
-            return self.raw(name).view(getattr(torch, t.quant.torch_dtype)).view(t.shape).to(dtype)
-        return dequantize(self.raw(name), t.quant.name, t.numel, dtype).view(t.shape)
+            src = self.raw(name).view(getattr(st, t.quant.dtype_name)).view(t.shape)
+            if out is None:
+                if src.dtype == dtype:
+                    return src
+                out = snow.empty(t.shape, dtype=dtype, device=src.device)
+            return out.copy_(src)
+        dst = None if out is None else out.view(-1)
+        value = dequantize(self.raw(name), t.quant.name, t.numel, dtype, out=dst)
+        return value.view(t.shape) if out is None else out
 
     def keys(self) -> KeysView[str]:
         return self.gguf.tensors.keys()
@@ -281,8 +295,17 @@ class GGUFWeightSource:
         n = self._names(key)[0][0]
         return self._rd(n).gguf[n].shape[0]
 
-    def read(self, key: str, out: torch.Tensor | None = None) -> torch.Tensor:
+    def read(self, key: str, out: st.Tensor | None = None) -> st.Tensor:
         names, kind = self._names(key)
+        if kind in ("", "rows") and out is not None and out.dtype == st.bfloat16 and out.is_contiguous():
+            tensors = [self._rd(n).gguf[n] for n in names]
+            if sum(t.numel for t in tensors) != out.numel():
+                raise SnowLLMError(f"{key}: destination has the wrong element count")
+            flat, start = out.view(-1), 0
+            for name, tensor in zip(names, tensors):
+                self._rd(name).tensor(name, out.dtype, out=flat[start:start + tensor.numel].view(tensor.shape))
+                start += tensor.numel
+            return out
         if kind == "pair" and out is not None:
             half = out.shape[1] // 2
             for name, dst in zip(names, (out[:, :half], out[:, half:])):
@@ -291,7 +314,7 @@ class GGUFWeightSource:
 
         parts = [self._one(n, key, kind) for n in names]
         v = (parts[0] if len(parts) == 1
-             else torch.cat(parts, dim=0 if kind == "rows" else 1))
+             else snow.cat(parts, dim=0 if kind == "rows" else 1))
         if out is None:
             return v
         if out.numel() != v.numel():
@@ -300,20 +323,20 @@ class GGUFWeightSource:
         out.copy_(v.view(out.shape))
         return out
 
-    def read_dequant(self, key: str) -> torch.Tensor:
+    def read_dequant(self, key: str) -> st.Tensor:
         return self.read(key)
 
-    def read_f32(self, key: str) -> torch.Tensor:
+    def read_f32(self, key: str) -> st.Tensor:
         names, kind = self._names(key)
-        parts = [self._convention(self._rd(n).tensor(n, torch.float32), kind) for n in names]
-        v = torch.cat(parts, dim=1) if len(parts) > 1 else parts[0]
-        return v.contiguous()
+        parts = [self._convention(self._rd(n).tensor(n, st.float32), kind) for n in names]
+        v = snow.cat(parts, dim=1) if len(parts) > 1 else parts[0]
+        return cast_weight(v)
 
     def quant_names(self, key: str) -> list[str]:
         names, _ = self._names(key)
         return [self._rd(n).gguf[n].quant.name for n in names]
 
-    def concat(self, dst: torch.Tensor, prefix: str, names: list[str]) -> int:
+    def concat(self, dst: st.Tensor, prefix: str, names: list[str]) -> int:
         off = 0
         for n in names:
             rows = self.rows(prefix + n)
@@ -335,14 +358,14 @@ class GGUFWeightSource:
         one = KQUANT_ID.get(fmts.pop())
         return one if one in self.GEMM_FORMATS else None
 
-    def blocks(self, key: str) -> list[torch.Tensor]:
+    def blocks(self, key: str) -> list[st.Tensor]:
         names, _ = self._names(key)
         return [self._rd(n).raw(n) for n in names]
 
 
     PROJ_FORMATS = (3, 4, 5, 6, 8, 20, 21, 23, 50, 51)
 
-    def _blocks_one(self, name: str, kind: str) -> torch.Tensor | None:
+    def _blocks_one(self, name: str, kind: str) -> st.Tensor | None:
         raw = self._rd(name).raw(name)
         rows, _ = self._rd(name).gguf[name].shape
         if kind in ("", "vperm_t"):
@@ -351,12 +374,10 @@ class GGUFWeightSource:
             b = raw.view(rows, -1)
             if kind == "vperm":
                 return unpermute(b, self.n_key, self.n_value).reshape(-1)
-            head = 2 * self.key_dim
-            return torch.cat([b[:head].reshape(-1),
-                              unpermute(b[head:], self.n_key, self.n_value).reshape(-1)])
+            return self._qkv(b).view(-1)
         return None
 
-    def kquant_concat(self, keys: list[str]) -> tuple[torch.Tensor, int] | None:
+    def kquant_concat(self, keys: list[str]) -> tuple[st.Tensor, int] | None:
         out, fmt = [], None
         for key in keys:
             names, kind = self._names(key)
@@ -369,7 +390,7 @@ class GGUFWeightSource:
                     return None
                 fmt = one
                 out.append(b)
-        return (out[0] if len(out) == 1 else torch.cat(out)), fmt
+        return (out[0] if len(out) == 1 else snow.cat(out)), fmt
 
     def routed_format(self, key: str):
         names, _ = self._names(key)
@@ -395,28 +416,33 @@ class GGUFWeightSource:
                 raise SnowLLMError(f"{r.gguf.path.name} has no tensor {n!r} (for {key})")
         return names, kind
 
-    def _one(self, name: str, key: str, kind: str) -> torch.Tensor:
+    def _one(self, name: str, key: str, kind: str) -> st.Tensor:
         wide = kind in ("gamma", "a_log")
-        v = self._rd(name).tensor(name, torch.float32 if wide else torch.bfloat16)
+        v = self._rd(name).tensor(name, st.float32 if wide else st.bfloat16)
         v = self._convention(v, kind)
         for suffix, shape in RESHAPE.items():
             if key.endswith(suffix):
                 v = v.reshape(shape)
-        return v.to(torch.bfloat16).contiguous()
+        return cast_weight(v, st.bfloat16)
 
-    def _convention(self, v: torch.Tensor, kind: str) -> torch.Tensor:
+    def _qkv(self, v):
+        head = 2 * self.key_dim
+        out = snow.empty(v.shape, dtype=v.dtype, device=v.device)
+        out[:head].copy_(v[:head])
+        unpermute(v[head:], self.n_key, self.n_value, out=out[head:])
+        return out
+
+    def _convention(self, v: st.Tensor, kind: str) -> st.Tensor:
         if kind == "gamma":
-            return v - 1.0
+            return v.sub_(1.0)
         if kind == "a_log":
-            return unpermute(torch.log(-v), self.n_key, self.n_value)
+            return unpermute(v.neg_().log_(), self.n_key, self.n_value)
         if kind == "vperm":
             return unpermute(v, self.n_key, self.n_value)
         if kind == "vperm_t":
             return unpermute(v, self.n_key, self.n_value, dim=1)
         if kind == "qkv":
-            head = v[:2 * self.key_dim]
-            tail = unpermute(v[2 * self.key_dim:], self.n_key, self.n_value)
-            return torch.cat([head, tail], dim=0)
+            return self._qkv(v)
         return v
 
 

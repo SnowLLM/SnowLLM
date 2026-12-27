@@ -7,7 +7,6 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import asdict
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse, Response
@@ -28,23 +27,20 @@ log = logging.getLogger(__name__)
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    registry = getattr(_app.state, 'registry', None)
-    if registry is not None:
-        try:
-            if _app.state.initial_model is not None:
-                source, options = _app.state.initial_model
-                await registry.load(source, options)
+    registry = _app.state.registry
+    try:
+        async with contextlib.AsyncExitStack() as sessions:
+            if registry.records:
+                state = registry.records[registry.default].state
+                state.engine.start()
+                await sessions.enter_async_context(model_session(state, _app.state))
+                await sessions.enter_async_context(update_session())
+            elif initial := getattr(_app.state, 'initial_model', None):
+                await registry.load(*initial)
             yield
-        finally:
-            await registry.close()
-        return
-    serving().engine.start()
-    async with model_session(serving(), _app.state), update_session():
-        try:
-            yield
-        finally:
-            with contextlib.suppress(Exception):
-                await serving().engine.close()
+    finally:
+        await registry.close()
+        del _app.state.registry
 
 
 app = FastAPI(title="SnowLLM", lifespan=_lifespan)
@@ -61,31 +57,26 @@ async def _template_error(_raw: Request, e: TemplateError) -> JSONResponse:
 
 @app.get("/health")
 async def health() -> dict:
-    registry = getattr(app.state, 'registry', None)
-    if registry is not None:
-        snapshot = registry.snapshot()
-        default = registry.records.get(registry.default)
-        telemetry = {}
-        if telemetry_enabled() and default and default.state and default.status == 'ready':
-            runtime = default.state.engine.engine.runtime_config
-            telemetry['telemetry'] = model_snapshot(default.state, runtime.get('gpu_arch'))
-        return {"status": "failed" if snapshot['worker_error'] else "ok", **snapshot, **telemetry}
-    return {"status": "ok", "runtime_config": getattr(serving().engine.engine, "runtime_config", None),
-            **({"telemetry": model_snapshot(serving(), app.state.telemetry_arch)}
-               if getattr(app.state, "telemetry_enabled", False) else {}),
-            **asdict(serving().engine.stats())}
+    registry = app.state.registry
+    snapshot = registry.snapshot()
+    default = registry.records.get(registry.default)
+    details = {}
+    if default and default.state and default.status == 'ready':
+        row = next(row for row in snapshot['models'] if row['id'] == registry.default)
+        runtime = row['runtime_config'] or {}
+        details.update(runtime_config=runtime, **row['engine'])
+        if telemetry_enabled():
+            details['telemetry'] = model_snapshot(default.state, runtime.get('gpu_arch'))
+    return {"status": "failed" if snapshot['worker_error'] else "ok", **snapshot, **details}
 
 
 @app.get("/metrics")
 async def metrics(format: str = "prometheus"):
-    registry = getattr(app.state, 'registry', None)
-    if registry is None:
-        snapshot = {"engine": asdict(serving().engine.stats()), "gpus": gpu_sensors()}
-    else:
-        snapshot = registry.snapshot()
-        snapshot['gpus'] = gpu_sensors()
-        selected = next((row for row in snapshot['models'] if row['id'] == registry.default), None)
-        snapshot['engine'] = (selected.get('engine') or {}) if selected else {}
+    registry = app.state.registry
+    snapshot = registry.snapshot()
+    snapshot['gpus'] = gpu_sensors()
+    selected = next((row for row in snapshot['models'] if row['id'] == registry.default), None)
+    snapshot['engine'] = (selected.get('engine') or {}) if selected else {}
     if format == "json":
         return snapshot
     return Response(prometheus(snapshot), media_type="text/plain; version=0.0.4")
@@ -94,15 +85,11 @@ async def metrics(format: str = "prometheus"):
 @app.post("/start_profile")
 async def start_profile() -> dict:
     try:
-        registry = getattr(app.state, "registry", None)
-        if registry is None:
-            await serving().engine.start_profile()
-        else:
-            record = registry.acquire()
-            try:
-                await record.state.engine.start_profile()
-            finally:
-                record.active -= 1
+        record = app.state.registry.acquire()
+        try:
+            await record.state.engine.start_profile()
+        finally:
+            record.active -= 1
     except RuntimeError as e:
         raise HTTPException(400, str(e))
     return {"status": "profiling"}
@@ -111,9 +98,9 @@ async def start_profile() -> dict:
 @app.post("/stop_profile")
 async def stop_profile() -> dict:
     try:
-        registry = getattr(app.state, "registry", None)
+        registry = app.state.registry
         engine = next((scheduler.profiler_owner for scheduler in registry.schedulers.values()
-                       if scheduler.profiler_owner is not None), None) if registry else serving().engine
+                       if scheduler.profiler_owner is not None), None)
         if engine is None:
             raise RuntimeError("no profile is running")
         out = await engine.stop_profile()
@@ -124,11 +111,9 @@ async def stop_profile() -> dict:
 
 @app.get("/v1/models")
 async def models() -> dict:
-    registry = getattr(app.state, 'registry', None)
-    states = ([record.state for record in registry.records.values()
-               if record.status == 'ready'
-               and not registry.schedulers[record.target].failed]
-              if registry else [serving()])
+    registry = app.state.registry
+    states = [record.state for record in registry.records.values()
+              if record.status == 'ready' and not registry.schedulers[record.target].failed]
     rows = []
     for st in states:
         thinking = thinking_capabilities(st.tokenizer, required=getattr(st.model, "thinking_required", False))

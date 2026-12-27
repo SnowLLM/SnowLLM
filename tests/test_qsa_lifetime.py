@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import torch
+from snowllm import tensor as st
 
 from snowllm import ops
 from snowllm.models.qwen4exp.layers import Qwen4ExpFullAttention
@@ -61,14 +61,14 @@ class QsaLifetimeTests(unittest.TestCase):
     def check_index_query_lifetime(self, prefill, fmt):
         arena = ops.Arena()
         # A CPU backing buffer exercises the production arena without GPU allocation.
-        arena.buf = torch.empty(8192, dtype=torch.uint8, device='cpu')
-        q = torch.empty(2, 2, 8, dtype=torch.bfloat16, device='cpu')
-        proj = torch.empty(2, 32, dtype=torch.bfloat16, device='cpu')
-        out = torch.empty_like(q)
-        cu = torch.tensor([0, 2], dtype=torch.int32, device='cpu')
-        lengths = torch.tensor([2], dtype=torch.int32, device='cpu')
-        qmap = torch.tensor([[0, 0]], dtype=torch.int32, device='cpu')
-        table = torch.tensor([[0]], dtype=torch.int32, device='cpu')
+        arena.buf = st.empty(8192, dtype=st.uint8, device='cpu')
+        q = st.empty(2, 2, 8, dtype=st.bfloat16, device='cpu')
+        proj = st.empty(2, 32, dtype=st.bfloat16, device='cpu')
+        out = st.empty_like(q)
+        cu = st.tensor([0, 2], dtype=st.int32, device='cpu')
+        lengths = st.tensor([2], dtype=st.int32, device='cpu')
+        qmap = st.tensor([[0, 0]], dtype=st.int32, device='cpu')
+        table = st.tensor([[0]], dtype=st.int32, device='cpu')
         batch = SimpleNamespace(is_prefill=prefill, cu_seqlens=cu,
             block_tables=table, seq_lens=lengths, q_block_map=qmap, batch_size=1,
             total_q_blocks=1, tokens_per_req=2, varlen_attn=False)
@@ -78,7 +78,7 @@ class QsaLifetimeTests(unittest.TestCase):
             qsa_lens=[(0, 2, 0, 0, cu, lengths, 1, qmap)] if prefill else None,
             qsa=SimpleNamespace(weights=None, comp=None, cells=None),
             qsa_seq_of_row=qmap, qsa_max_blocks=16)
-        module = torch.nn.Module()
+        module = st.nn.Module()
         module.indexer = SimpleNamespace(pool=None, heads=4, dim=8, ratio=4, topk=4)
         module.compact_table = table
         module.plan = module.plan_ws = None
@@ -99,14 +99,13 @@ class QsaLifetimeTests(unittest.TestCase):
 
         with dummy_run(lifetimes='uses') as trace:
             index_q = arena.new(16, 4, 8)
-            module._q_index = index_q
             with trace.operation('index_query_producer', writes=(index_q,)):
                 pass
             with patch.object(ple.lib, 'snowllm_qsa_attention_scratch_bytes', return_value=4096), \
                  patch.object(ple.lib, 'snowllm_qsa_attention', side_effect=native), \
                  patch.object(ple, '_stream', return_value=0), \
-                 patch.object(torch.cuda, 'current_stream', side_effect=AssertionError('GPU access')):
-                Qwen4ExpFullAttention._attend(module, ctx, q, (q, q), out, proj)
+                 patch.object(st.cuda, 'current_stream', side_effect=AssertionError('GPU access')):
+                Qwen4ExpFullAttention._attend(module, ctx, q, (q, q), out, proj, index_q=index_q)
         self.assertEqual(len(calls), 1)
         index_tag, = trace._tags(index_q)
         workspace_tag, = [tag for tag, _, size, _ in trace.owned if size == 4096]

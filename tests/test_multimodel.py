@@ -802,6 +802,40 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.disposed, ['new'])
         self.assertFalse(self.registry.records)
 
+    async def test_routing_releases_parsed_body_before_replaying_chunks(self):
+        import json
+        import weakref
+        from unittest.mock import patch
+
+        class Body(dict):
+            pass
+
+        await self.registry.load('a', [])
+        messages = iter([{'type': 'http.request', 'body': b'{"model":', 'more_body': True},
+                         {'type': 'http.request', 'body': b'"a"}'}])
+        refs = []
+        loads = json.loads
+
+        def parse(data):
+            body = Body(loads(data))
+            refs.append(weakref.ref(body))
+            return body
+
+        async def receive():
+            return next(messages)
+
+        async def handler(scope, replay, send):
+            self.assertIsNone(refs[0]())
+            self.assertEqual(serving().model_name, 'a')
+            self.assertEqual((await replay())['body'], b'{"model":')
+            self.assertEqual((await replay())['body'], b'"a"}')
+
+        app = Starlette()
+        app.state.registry = self.registry
+        scope = dict(type='http', app=app, path='/v1/completions', method='POST')
+        with patch('snowllm.serve.routing.json.loads', parse):
+            await ModelRouting(handler)(scope, receive, None)
+
     async def test_routing_binds_entire_stream_and_releases_lease(self):
         await self.registry.load('a', [])
         await self.registry.load('b', [])

@@ -7,19 +7,19 @@ from unittest.mock import Mock, patch
 
 from snowllm.models import placement
 from snowllm.engine.resources import PoolPlan
-from snowllm.engine.runner import BaseRunner, CapacityError
+from snowllm.engine.runner import Runner, CapacityError
 
 TEST_TAGS = ('hip_shim', 'unit', 'planner')
 
 
 class PlacementTests(unittest.TestCase):
     def test_measured_relocation_preserves_draft_reader_room(self):
-        import torch
+        from snowllm import tensor as st
         import weakref
         from snowllm.ops._common import _host_buffer_size
 
-        weights = [torch.empty(128, dtype=torch.uint8) for _ in range(2)]
-        refs = [(weakref.ref(t), 'dense', i) for i, t in enumerate(weights)]
+        weights = [st.empty(128, dtype=st.uint8) for _ in range(2)]
+        refs = [(weakref.ref(t.untyped_storage()), 'dense', i) for i, t in enumerate(weights)]
         refs.append(refs[0])
         initial = placement.DeviceMap(frozenset(), {'dense': 256}, per_layer={'dense': {0: 128, 1: 128}})
         reader = 48 << 20
@@ -110,6 +110,22 @@ class PlacementTests(unittest.TestCase):
             _, target, _ = loader._memory_device_map({'num_experts_per_tok': 2}, kv, build, {}, {}, 0)
         self.assertEqual(target, 32)
         self.assertEqual(build.call_args.kwargs, {'offload': 32})
+
+    def test_disk_graph_probe_runs_once_across_placement_candidates(self):
+        from snowllm.checkpoint import loader
+        from snowllm import tensor as st
+        store = SimpleNamespace(host_staging_bytes=0, disk_weight_bytes=48, disk_saved_bytes=40,
+                                graph_native=True, specs={3: None, 5: None})
+        build = Mock(return_value=SimpleNamespace(moe_offload_plan=store))
+        for result, expected in ((23, 23), (st.OutOfMemoryError('probe'), 0)):
+            kv = dict(max_disk_bytes=100, minimum_disk_savings=32, graphs=True)
+            with (self.subTest(expected=expected), patch.object(loader, 'dry_need', side_effect=[0, 2, 0]),
+                  patch.object(placement, 'auto_budget', return_value=0),
+                  patch('snowllm.engine.startup.estimate_disk_offload_graph_bytes', side_effect=[result]) as probe):
+                _, target, _ = loader._memory_device_map({'num_experts_per_tok': 2}, kv, build, {}, {}, 0)
+            probe.assert_called_once_with(2)
+            self.assertEqual(kv['disk_graph_bytes'], expected)
+            self.assertEqual(target, 42)
 
     def test_active_disk_plan_skips_ineffective_host_floor(self):
         from snowllm.cli import _start_with_placement_retry
@@ -222,14 +238,6 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(plan.host, frozenset(('experts',)))
         self.assertEqual(plan.host_bytes, 16)
 
-    def test_fragmented_cache_cannot_back_a_contiguous_slab(self):
-        from snowllm.engine.runner import _reusable_slab_bytes
-        parts = [dict(size=80, state='inactive'), dict(size=80, state='inactive'),
-                 dict(size=160, state='active_awaiting_free')]
-        segments = [dict(device=0, stream=0, segment_type='small', blocks=parts)]
-        self.assertEqual(_reusable_slab_bytes((160,), segments, 0, 0), 0)
-        self.assertEqual(_reusable_slab_bytes((80, 80, 80), segments, 0, 0), 160)
-
     def test_host_only_retry_replans_before_loading(self):
         from snowllm.cli import _start_with_placement_retry
         from snowllm.errors import CapacityError
@@ -243,7 +251,7 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(kv['minimum_host_savings'], 140)
 
     def test_failed_device_buffer_replans_only_when_its_size_is_known(self):
-        import torch
+        from snowllm import tensor as st
         from snowllm.cli import _start_with_placement_retry
         model = SimpleNamespace(_automatic_placement=True, _initial_host_bytes=100,
                                 device_map=SimpleNamespace(host_bytes=100))
@@ -251,19 +259,19 @@ class PlacementTests(unittest.TestCase):
             with self.subTest(size=size), patch('snowllm.models.placement.host_budget', return_value=140), \
                  patch('snowllm._platform.release_device_cache'):
                 kv = {'memory_auto': True, 'host_offload_allowed': True}
-                error = torch.OutOfMemoryError('allocating device buffer')
+                error = st.OutOfMemoryError('allocating device buffer')
                 error.requested_device_bytes = size
                 start = Mock(side_effect=[error, 'ready'])
                 if size:
                     _start_with_placement_retry(lambda: model, start, kv)
                     self.assertEqual(kv['minimum_host_savings'], 124)
                 else:
-                    with self.assertRaises(torch.OutOfMemoryError):
+                    with self.assertRaises(st.OutOfMemoryError):
                         _start_with_placement_retry(lambda: model, start, kv)
                     start.assert_called_once()
 
     def test_rejected_segment_during_load_releases_partial_weights_then_replans(self):
-        import torch
+        from snowllm import tensor as st
         import weakref
         from snowllm import device_alloc, ops
         from snowllm.cli import _start_with_placement_retry
@@ -279,10 +287,10 @@ class PlacementTests(unittest.TestCase):
         def build(_):
             if ops.drying() is not None:
                 return SimpleNamespace()
-            partial = torch.empty(1, device='cpu')
+            partial = st.empty(1, device='cpu')
             refs.append(weakref.ref(partial))
             _common._mapping_attempt.get().append('partial')
-            raise torch.OutOfMemoryError('segment rejected')
+            raise st.OutOfMemoryError('segment rejected')
 
         def load():
             order.append('load')
@@ -327,14 +335,14 @@ class PlacementTests(unittest.TestCase):
         build.assert_called_once()
 
     def test_native_diagnostics_override_tensor_bytes_without_unsafe_retry(self):
-        import torch
+        from snowllm import tensor as st
         from snowllm.cli import _start_with_placement_retry
         for settings, short in (({}, 0), ({'fixed_weight_map': 'none'}, 64), ({'memory_auto': False}, 64)):
             kv = dict(memory_auto=True, host_offload_allowed=True, max_disk_bytes=400)
             kv.update(settings)
             model = SimpleNamespace(_automatic_placement=True, _initial_host_bytes=0,
                                     device_map=SimpleNamespace(host_bytes=0), config={'num_experts_per_tok': 2})
-            oom = torch.OutOfMemoryError('segment rejected')
+            oom = st.OutOfMemoryError('segment rejected')
             oom.requested_device_bytes = 80
             start = Mock(side_effect=oom)
             failure = CapacityError('WDDM budget', gpu_shortfall=short)
@@ -348,24 +356,24 @@ class PlacementTests(unittest.TestCase):
                 self.assertNotIn('_load_placement', kv)
 
     def test_guarded_oom_needs_a_segment_diagnostic(self):
-        import torch
+        from snowllm import tensor as st
         from snowllm.cli import _start_with_placement_retry
         kv = dict(memory_auto=True, host_offload_allowed=True)
         model = SimpleNamespace(_automatic_placement=True, _initial_host_bytes=0,
                                 device_map=SimpleNamespace(host_bytes=0))
-        oom = torch.OutOfMemoryError('unknown cause')
+        oom = st.OutOfMemoryError('unknown cause')
         oom.requested_device_bytes = 80
         start = Mock(side_effect=oom)
         with patch('snowllm.device_alloc.routing', return_value=True), \
              patch.object(placement, 'host_budget', return_value=200):
-            with self.assertRaisesRegex(torch.OutOfMemoryError, 'unknown cause'):
+            with self.assertRaisesRegex(st.OutOfMemoryError, 'unknown cause'):
                 _start_with_placement_retry(lambda: model, start, kv)
         start.assert_called_once()
 
     def test_sticky_launch_failure_does_not_use_stale_rejection(self):
-        import torch
+        from snowllm import tensor as st
         from snowllm.cli import _start_with_placement_retry
-        for error in (RuntimeError, torch.OutOfMemoryError):
+        for error in (RuntimeError, st.OutOfMemoryError):
             load = Mock(side_effect=error('HIP error 719: unspecified launch failure'))
             with self.subTest(error=error), patch('snowllm.device_alloc.clear_rejection'), \
                  patch('snowllm.device_alloc.take_rejection') as take, patch('snowllm.device_alloc.trim') as trim:
@@ -406,6 +414,7 @@ class PlacementTests(unittest.TestCase):
                                    device_map=SimpleNamespace(host_bytes=0), mtp=None)
 
         with patch('snowllm.capacity.configure'), patch('snowllm._platform.device_mem_info', return_value=(1024, 1024)), \
+             patch('snowllm.tensor.cuda.warmup_device', return_value=0), \
              patch('snowllm.checkpoint.loader.load_tokenizer', return_value=(None, [])), \
              patch('snowllm.checkpoint.loader.load', side_effect=load), patch('snowllm.device_alloc.trim'), \
              patch.object(placement, 'host_budget', return_value=100), \
@@ -414,6 +423,23 @@ class PlacementTests(unittest.TestCase):
                 cli.build('fixture', 1, 256, None, None, None, None, num_spec=3, max_host_mem_util=0.5)
         self.assertEqual(requests, [(True, 3), (True, 3)])
         self.assertEqual(engine.call_args.kwargs['num_spec'], 0)
+
+    def test_engine_rejects_dxgi_overage_at_full_utilization(self):
+        from snowllm import cli
+        from snowllm._platform import DeviceMemory
+
+        memory = DeviceMemory(1024, 512, 0, 800, 801, mapped=289)
+        with (patch('snowllm.capacity.configure'), patch('snowllm.device_alloc.configure'),
+              patch('snowllm._platform.device_mem_info', return_value=(1024, 1024)),
+              patch('snowllm._platform.device_memory_snapshot', return_value=memory),
+              patch('snowllm.tensor.cuda.warmup_device', return_value=0),
+              patch('snowllm.checkpoint.loader.load_tokenizer', return_value=(None, [])),
+              patch('snowllm.checkpoint.loader.load', return_value=SimpleNamespace()),
+              patch('snowllm.engine.Engine') as engine):
+            with self.assertRaises(CapacityError) as error:
+                cli.build('fixture', 1, 256, None, None, None, None, max_gpu_mem_util=1.)
+        self.assertEqual(error.exception.gpu_shortfall, 1)
+        engine.return_value.runner._discard_pools.assert_called_once()
 
     def test_measured_initial_host_placement_survives_smaller_dry_estimate(self):
         from snowllm.checkpoint import loader
@@ -438,66 +464,28 @@ class PlacementTests(unittest.TestCase):
             _start_with_placement_retry(load, Mock(side_effect=CapacityError('GPU', gpu_shortfall=40)), kv)
         self.assertEqual(load.call_count, 2)
 
-    def test_pool_reuses_cached_tensor_blocks_without_offloading_more_weights(self):
-        runner = object.__new__(BaseRunner)
+    def test_pool_checks_measured_capacity_after_each_move(self):
+        runner = object.__new__(Runner)
         runner.model, runner.ctx_cap = object(), 160
-        runner._allowance = lambda: 100
-        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=20,
-                        slab_sizes=lambda n: (96, 64))
-        snapshot = [dict(device=0, stream=0, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=100, state='inactive')]),
-                    dict(device=0, stream=0, segment_pool_id=(1, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')]),
-                    dict(device=1, stream=0, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')]),
-                    dict(device=0, stream=1, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')])]
-        with patch('snowllm.engine.runner.torch.cuda.empty_cache'), \
-             patch('snowllm.engine.runner.retain_device_cache', return_value=False), \
-             patch('snowllm.engine.runner.torch.cuda.current_device', return_value=0), \
-             patch('snowllm.engine.runner.torch.cuda.current_stream', return_value=SimpleNamespace(cuda_stream=0)), \
-             patch('snowllm.engine.runner.torch.cuda.memory_snapshot', return_value=snapshot), \
-             patch('snowllm.host_alloc.enabled', return_value=False), \
-             patch('snowllm.engine.runner.prepare_gpu_commit'), \
-             patch.object(placement, 'ensure_room') as move:
+        runner._allowance = Mock(side_effect=[100, 120, 180])
+        plan = PoolPlan(lambda n: n * 16, minimum=10, requested=10, future_bytes=20)
+        with patch('snowllm.engine.runner.prepare_gpu_commit') as prepare, \
+             patch.object(placement, 'ensure_room', return_value=True) as move:
             self.assertEqual(runner._pool_capacity(plan), (10, 0))
-            move.assert_not_called()
+        self.assertEqual([args[0][1] for args in move.call_args_list], [80, 60])
+        prepare.assert_called_once_with(180)
 
-    def test_pool_cache_credit_cannot_cover_driver_overhead_or_host_allocations(self):
-        runner = object.__new__(BaseRunner)
+    def test_pool_capacity_counts_driver_overhead_and_host_allocations(self):
+        runner = object.__new__(Runner)
         runner.model, runner.ctx_cap = object(), 160
-        runner._allowance = lambda: 0
-        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=1,
-                        slab_sizes=lambda n: (160,))
-        for host, future in ((False, 1), (True, 0)):
-            plan.future_bytes = future
-            with self.subTest(host=host), \
-                 patch('snowllm.engine.runner.torch.cuda.empty_cache'), \
-                 patch('snowllm.engine.runner.retain_device_cache', return_value=False), \
-                 patch('snowllm.engine.runner.torch.cuda.current_device', return_value=0), \
-                 patch('snowllm.engine.runner.torch.cuda.current_stream', return_value=SimpleNamespace(cuda_stream=0)), \
-                 patch('snowllm.engine.runner.torch.cuda.memory_snapshot', return_value=[
-                     dict(device=0, stream=0, segment_pool_id=(0, 0), segment_type='small', blocks=[dict(size=1000, state='inactive')])]), \
-                 patch('snowllm.host_alloc.enabled', return_value=host), \
+        runner._allowance = lambda: 160
+        plan = PoolPlan(lambda n: n * 16, minimum=10, requested=10, future_bytes=1)
+        for host in (True, False):
+            with self.subTest(host=host), patch('snowllm.host_alloc.enabled', return_value=host), \
                  patch.object(placement, 'ensure_room', return_value=False):
-                with self.assertRaises(CapacityError):
+                with self.assertRaises(CapacityError) as exc:
                     runner._pool_capacity(plan)
-
-    def test_pool_ignores_cache_owned_by_other_devices_streams_and_graphs(self):
-        runner = object.__new__(BaseRunner)
-        runner.model, runner.ctx_cap = object(), 160
-        runner._allowance = lambda: 100
-        plan = PoolPlan(lambda n: n*16, minimum=10, requested=10, future_bytes=20,
-                        slab_sizes=lambda n: (96, 64))
-        for device, stream, pool in ((1, 0, (0, 0)), (0, 1, (0, 0)), (0, 0, (1, 0))):
-            snapshot = [dict(device=device, stream=stream, segment_pool_id=pool,
-                             segment_type='small', blocks=[dict(size=1000, state='inactive')])]
-            with self.subTest(device=device, stream=stream, pool=pool), \
-                 patch('snowllm.engine.runner.torch.cuda.empty_cache'), \
-                 patch('snowllm.engine.runner.retain_device_cache', return_value=False), \
-                 patch('snowllm.engine.runner.torch.cuda.current_device', return_value=0), \
-                 patch('snowllm.engine.runner.torch.cuda.current_stream', return_value=SimpleNamespace(cuda_stream=0)), \
-                 patch('snowllm.engine.runner.torch.cuda.memory_snapshot', return_value=snapshot), \
-                 patch('snowllm.host_alloc.enabled', return_value=False), \
-                 patch.object(placement, 'ensure_room', return_value=False):
-                with self.assertRaises(CapacityError):
-                    runner._pool_capacity(plan)
+                self.assertEqual(exc.exception.gpu_shortfall, int(not host))
 
 
 if __name__ == '__main__':

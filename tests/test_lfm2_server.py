@@ -57,10 +57,10 @@ async def main():
     report = dict(model=root.name, mode=mode, context=context, slots=4, prefill_chunk=512,
                   timestamp=datetime.now(timezone.utc).isoformat(), cases=[])
     completed = False
-    async_engine.start()
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                base_url="http://asgi", timeout=1800) as http:
+    async with (app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                  base_url="http://asgi", timeout=1800) as http):
         async def post(label, path="/v1/chat/completions", **body):
             start = time.perf_counter()
             r = await http.post(path, json={"model": serving().model_name, **body})
@@ -243,7 +243,6 @@ async def main():
             report["accept_hist"] = list(engine.dflash.accept_hist) if engine.dflash else []
             completed = True
         finally:
-            await async_engine.close()
             report["passed"] = completed and check.ok
             output = os.environ.get("SNOWLLM_LFM_REPORT")
             if output:

@@ -13,7 +13,7 @@ def main():
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     root = Path(
-        os.environ.get("SNOWLLM_MINERU_DIR", "~/models/MinerU-4.1")
+        os.environ.get("SNOWLLM_MINERU_DIR", "~/models/MinerU-4.1-ONNX")
     ).expanduser()
     image = Image.new("RGB", (576, 256), "white")
     font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
@@ -45,10 +45,12 @@ def main():
     del reference, device_inputs, output
     gc.collect()
     torch.cuda.empty_cache()
+    from _tensor_reference import assert_close
     from snowllm.checkpoint import loader
     from snowllm.engine import Engine, SamplingParams
     from snowllm.models.multimodal import prepare
 
+    processor = loader.load_processor(root, processor.tokenizer)
     model = loader.load(
         root, mtp=False, kv=dict(ctx=2048, slots=1, util=0.9, chunk=128)
     )
@@ -67,7 +69,7 @@ def main():
         multimodal = prepare(model, processor, messages, [image])
         repeated = prepare(model, processor, messages, [image])
         assert probe.call_count == 1, probe.call_count
-        torch.testing.assert_close(multimodal["embeds"], repeated["embeds"])
+        assert_close(multimodal["embeds"], repeated["embeds"])
     del repeated
     request = engine.add(
         multimodal.pop("prompt"),

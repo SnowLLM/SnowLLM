@@ -10,9 +10,11 @@ import httpx
 
 from snowllm.checkpoint.loader import sampling_defaults, sampling_profiles
 from snowllm.engine.request import Request
-from snowllm.serve import api, generation, state
+from snowllm.serve import api, generation
 from snowllm.serve.state import Alias
 from snowllm.serve.protocol import CompletionRequest
+
+from _serving import registered_model
 
 TEST_TAGS = ('hip_shim', 'unit')
 
@@ -124,7 +126,7 @@ class SamplingHTTPTests(unittest.IsolatedAsyncioTestCase):
             ("chat/completions", chat, standard),
             ("completions", {"prompt": "Hi"}, standard),
         ]
-        with patch.object(state, "_STATE", server):
+        with registered_model(server):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
                 for path, body, expected in cases:
                     with self.subTest(path=path, body=body):

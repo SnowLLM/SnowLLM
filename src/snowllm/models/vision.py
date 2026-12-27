@@ -5,16 +5,23 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypedDict
 
-import torch
+from snowllm import tensor as st
 
-from .. import ops
-from ..ops.allocation import active_arena
+from .. import ops, snow
 from .._capi import SnowLLMError
+from ..ops.allocation import active_arena, copy_into
 from .geometry import pad_gemm_n
-from .vision_layers import RESIDENT_VISION, VisionBlock, check_vision_room, execute_vision, position_weights
-
+from .vision_layers import (
+    RESIDENT_VISION,
+    VisionBlock,
+    check_vision_room,
+    execute_vision,
+    position_weights,
+)
 
 ROPE_THETA = 10000.0
 LN_EPS = 1e-6
@@ -73,44 +80,44 @@ class VisionGeometry:
         return math.isqrt(self.num_pos)
 
 
-def _seg_lengths(grid_thw: torch.Tensor) -> list[int]:
+def _seg_lengths(grid_thw: st.Tensor) -> list[int]:
     out: list[int] = []
     for t, h, w in grid_thw.tolist():
         out.extend([int(h) * int(w)] * int(t))
     return out
 
 
-def _position_ids(grid_thw: torch.Tensor, merge: int) -> torch.Tensor:
+def _position_ids(grid_thw: st.Tensor, merge: int) -> st.Tensor:
     m = merge
     parts = []
     for t, h, w in grid_thw.tolist():
         t, h, w = int(t), int(h), int(w)
-        hpos = torch.arange(h).unsqueeze(1).expand(h, w)
-        wpos = torch.arange(w).unsqueeze(0).expand(h, w)
+        hpos = snow.arange(h).unsqueeze(1).expand(h, w)
+        wpos = snow.arange(w).unsqueeze(0).expand(h, w)
         bs = (h // m, m, w // m, m)
         hpos = hpos.reshape(bs).transpose(1, 2).flatten()
         wpos = wpos.reshape(bs).transpose(1, 2).flatten()
-        parts.append(torch.stack([hpos, wpos], dim=-1).repeat(t, 1))
-    return torch.cat(parts, dim=0)
+        parts.append(snow.stack([hpos, wpos], dim=-1).repeat(t, 1))
+    return snow.cat(parts, dim=0)
 
 
-def _rope_cos_sin(grid_thw: torch.Tensor, device: torch.device | str,
-                  g: VisionGeometry) -> tuple[torch.Tensor, torch.Tensor]:
+def _rope_cos_sin(grid_thw: st.Tensor, device: st.device | str,
+                  g: VisionGeometry) -> tuple[st.Tensor, st.Tensor]:
     dim = g.head_dim // 2
     inv_freq = ops.base_inv_freq(ROPE_THETA, dim)
-    pos = _position_ids(grid_thw, g.spatial_merge).to(torch.float32)
+    pos = _position_ids(grid_thw, g.spatial_merge).to(st.float32)
     cos, sin = ops.vision_rope_table(pos, inv_freq)
-    return cos.to(device).contiguous(), sin.to(device).contiguous()
+    return snow.to_device(cos, device).contiguous(), snow.to_device(sin, device).contiguous()
 
 
-def _bilinear_pos_inputs(grid_thw: torch.Tensor, side: int,
-                         m: int) -> tuple[torch.Tensor, torch.Tensor]:
-    idx_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
-    w_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
+def _bilinear_pos_inputs(grid_thw: st.Tensor, side: int,
+                         m: int) -> tuple[st.Tensor, st.Tensor]:
+    idx_parts: list[list[st.Tensor]] = [[] for _ in range(4)]
+    w_parts: list[list[st.Tensor]] = [[] for _ in range(4)]
     for t, h, w in grid_thw.tolist():
         t, h, w = int(t), int(h), int(w)
-        h_grid = torch.linspace(0, side - 1, h)
-        w_grid = torch.linspace(0, side - 1, w)
+        h_grid = st.linspace(0, side - 1, h)
+        w_grid = st.linspace(0, side - 1, w)
         h_floor = h_grid.int()
         w_floor = w_grid.int()
         h_ceil = (h_floor + 1).clamp(max=side - 1)
@@ -131,19 +138,19 @@ def _bilinear_pos_inputs(grid_thw: torch.Tensor, side: int,
             (h_frac[:, None] * (1 - w_frac)[None, :]).flatten(),
             (h_frac[:, None] * w_frac[None, :]).flatten(),
         ]
-        h_idx = torch.arange(h).view(h // m, m)
-        w_idx = torch.arange(w).view(w // m, m)
+        h_idx = snow.arange(h).view(h // m, m)
+        w_idx = snow.arange(w).view(w // m, m)
         reorder = (h_idx[:, :, None, None] * w + w_idx[None, None, :, :]).transpose(1, 2).flatten()
         reorder = reorder.repeat(t)
         for i in range(4):
             idx_parts[i].append(corners[i][reorder])
             w_parts[i].append(weights[i][reorder])
-    indices = torch.stack([torch.cat(p) for p in idx_parts]).to(torch.int32)
-    weights = torch.stack([torch.cat(p) for p in w_parts]).to(torch.float32)
+    indices = snow.stack([snow.cat(p) for p in idx_parts]).to(st.int32)
+    weights = snow.stack([snow.cat(p) for p in w_parts]).to(st.float32)
     return indices, weights
 
 
-def prepare_vision_inputs(pixel_values, grid_thw, g, *, admit=None):
+def _vision_grid(pixel_values: st.Tensor, grid_thw: st.Tensor, g: VisionGeometry) -> st.Tensor:
     if grid_thw.dim() != 2 or grid_thw.shape[1] != 3:
         raise SnowLLMError("vision grid_thw must be an [images,3] tensor")
     grid_thw = grid_thw.cpu()
@@ -156,31 +163,54 @@ def prepare_vision_inputs(pixel_values, grid_thw, g, *, admit=None):
         raise SnowLLMError("vision pixel_values has the wrong patch shape")
     if sum(t * h * w for t, h, w in grids) != pixel_values.shape[0]:
         raise SnowLLMError("vision grid patch count does not match pixel_values")
-    if admit is not None:
-        sizes = [pixel_values.shape[0] * g.head_dim * 4] * 2
-        sizes.append((sum(t for t, _, _ in grids) + 1) * 4)
-        if not pixel_values.is_cuda or pixel_values.dtype != torch.bfloat16:
-            sizes.append(pixel_values.numel() * 2)
-        admit(sum((size + 511) // 512 * 512 for size in sizes))
-    x = pixel_values.to(torch.bfloat16).cuda()
+    return grid_thw
 
-    cos, sin = _rope_cos_sin(grid_thw, "cuda", g)
+
+def _boundaries(grid_thw: st.Tensor, device: st.device | str) -> st.Tensor:
     cu = [0]
     for length in _seg_lengths(grid_thw):
         cu.append(cu[-1] + length)
-    cu = torch.tensor(cu, dtype=torch.int32, device=x.device)
-    return x, grid_thw, cos, sin, cu
+    return snow.tensor(cu, dtype=st.int32, device=device)
+
+
+def prepare_vision_inputs(pixel_values: st.Tensor, grid_thw: st.Tensor, g: VisionGeometry, *,
+                          admit: Callable[[int], None] | None = None) -> tuple[st.Tensor, st.Tensor, st.Tensor, st.Tensor, st.Tensor]:
+    grid_thw = _vision_grid(pixel_values, grid_thw, g)
+    if admit is not None:
+        sizes = [pixel_values.shape[0] * g.head_dim * 4] * 2
+        sizes.append((sum(t for t, _, _ in grid_thw.tolist()) + 1) * 4)
+        if not pixel_values.is_cuda or pixel_values.dtype != st.bfloat16:
+            sizes.append(pixel_values.numel() * 2)
+        admit(sum((size + 511) // 512 * 512 for size in sizes))
+    x = snow.to_device(pixel_values, dtype=st.bfloat16)
+
+    cos, sin = _rope_cos_sin(grid_thw, "cuda", g)
+    return x, grid_thw, cos, sin, _boundaries(grid_thw, x.device)
+
+
+if TYPE_CHECKING:
+    from ..checkpoint.vision_cache import StreamedTable
+    from .vision_layers import TowerLinear, TowerWeights
+
+    class Merger(TypedDict):
+        norm_w: st.Tensor
+        norm_b: st.Tensor
+        fc1: TowerLinear
+        fc2: TowerLinear
 
 
 class VisionModel:
-    def __init__(self, patch, pos_embed, blocks, merger, geo, *, streamed=False):
+    def __init__(self, patch: TowerLinear, pos_embed: st.Tensor | StreamedTable, blocks: list[VisionBlock],
+                 merger: Merger, geo: VisionGeometry, *, streamed: bool = False) -> None:
         self.geo = geo
         self.streamed = streamed
         self.patch, self.pos_embed = patch, pos_embed
         self.blocks, self.merger = blocks, merger
-        self._cache: dict[str, torch.Tensor] = {}
+        self._cache: dict[str, st.Tensor] = {}
 
-    def execute_plan(self, key, rows, walk, *, arena=None, admit=True, family=None, probe=None):
+    def execute_plan(self, key: tuple, rows: int, walk: Callable[[], st.Tensor], *,
+                     arena: ops.Arena | None = None, admit: bool = True, family: tuple | None = None,
+                     probe: Callable[[], st.Tensor] | None = None) -> st.Tensor:
         key = (*key, rows)
         if getattr(self, 'streamed', False):
             return execute_vision(ops.Arena(), key, rows, walk, True,
@@ -194,6 +224,7 @@ class VisionModel:
             if arena is None:
                 return capacity.execute(key, rows, walk, admit=memory, family=family, probe=probe)
             plan = capacity.prepare(key, rows, walk)
+            assert plan is not None
             arena.planner.install(key, plan)
             return ops.Arena.execute(arena, key, rows, walk, admit=memory, lifetimes='references')
         plans = self.__dict__.setdefault('_plans', {})
@@ -210,40 +241,40 @@ class VisionModel:
         return result
 
     def _buf(self, name: str, rows: int, cols: int,
-             dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+             dtype: st.dtype = st.bfloat16) -> st.Tensor:
         arena = active_arena()
         if arena is not None:
             return arena.new(rows,cols,dtype=dtype,name='vision:'+name)
         n = rows * cols
         b = self._cache.get(name)
         if b is None or b.numel() < n or b.dtype != dtype:
-            b = torch.empty(n, dtype=dtype, device="cuda")
+            b = snow.empty(n, dtype=dtype, device="cuda")
             self._cache[name] = b
         return b[:n].view(rows, cols)
 
-    def _byte_buf(self, name: str, nbytes: int) -> torch.Tensor:
+    def _byte_buf(self, name: str, nbytes: int) -> st.Tensor:
         arena = active_arena()
         if arena is not None:
             return arena.workspace(nbytes,'workspace:vision:'+name)
         b = self._cache.get(name)
         if b is None or b.numel() < nbytes:
-            b = torch.empty(int(nbytes), dtype=torch.uint8, device="cuda")
+            b = snow.empty(int(nbytes), dtype=st.uint8, device="cuda")
             self._cache[name] = b
         return b[:nbytes]
 
     @classmethod
-    def from_hf_state(cls, sd: dict[str, torch.Tensor], vision_config: dict,
-                      prefix: str = "model.visual.", weights=RESIDENT_VISION) -> "VisionModel":
+    def from_hf_state(cls, sd: dict[str, st.Tensor], vision_config: dict,
+                      prefix: str = "model.visual.", weights: TowerWeights = RESIDENT_VISION) -> "VisionModel":
         geo = VisionGeometry.from_config(vision_config)
         HIDDEN, PATCH_IN = geo.hidden, geo.patch_in
 
-        def g(name: str) -> torch.Tensor:
-            return sd[prefix + name].to(torch.bfloat16).cuda()
+        def g(name: str) -> st.Tensor:
+            return snow.to_device(sd[prefix + name], dtype=st.bfloat16)
 
-        def linear(name):
+        def linear(name: str) -> TowerLinear:
             return weights.linear(lambda: g(name + ".weight"), g(name + ".bias"))
 
-        def norm(name):
+        def norm(name: str) -> tuple[st.Tensor, st.Tensor]:
             return g(name + ".weight"), g(name + ".bias")
 
         patch = weights.linear(lambda: g("patch_embed.proj.weight").reshape(HIDDEN, PATCH_IN),
@@ -259,44 +290,47 @@ class VisionModel:
 
         mp = "merger."
         fc1, fc2 = linear(mp + "linear_fc1"), linear(mp + "linear_fc2")
-        merger = {
+        merger: Merger = {
             "norm_w": g(mp + "norm.weight"), "norm_b": g(mp + "norm.bias"),
             "fc1": fc1, "fc2": fc2,
         }
         return cls(patch, pos_embed, blocks, merger, geo, streamed=weights is not RESIDENT_VISION)
 
-    @torch.no_grad()
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    def forward(self, pixel_values: st.Tensor, grid_thw: st.Tensor) -> st.Tensor:
         g = self.geo
-        OUT_HIDDEN, MERGE_UNIT = g.out_hidden, g.merge_unit
-        admit = check_vision_room if self.streamed else None
-        x, grid_thw, cos, sin, cu = prepare_vision_inputs(pixel_values, grid_thw, g, admit=admit)
-        M = x.shape[0]
+        grid_thw = _vision_grid(pixel_values, grid_thw, g)
+        M = pixel_values.shape[0]
+        x = pixel_values if pixel_values.is_cuda else pixel_values.to(st.bfloat16).contiguous()
+        cos, sin = _rope_cos_sin(grid_thw, "cpu", g)
+        cu = _boundaries(grid_thw, "cpu")
         indices, weights = _bilinear_pos_inputs(grid_thw, g.grid_side, g.spatial_merge)
-        if admit:
-            admit(indices.nbytes + weights.nbytes + M // MERGE_UNIT * OUT_HIDDEN * 2)
-        indices, weights = indices.to(x.device), weights.to(x.device)
-        out = torch.empty(M // MERGE_UNIT,OUT_HIDDEN,dtype=torch.bfloat16,device=x.device)
-        return self.execute_plan(('vision',cu.numel()),M,
-            lambda: self._forward_gpu(x,indices,weights,cos,sin,cu,out))
+        if self.streamed:
+            check_vision_room(M // g.merge_unit * g.out_hidden * 2)
+        out = snow.empty(M // g.merge_unit, g.out_hidden, dtype=st.bfloat16, device="cuda")
+        stage = x.device != out.device or x.dtype != out.dtype or not x.is_contiguous()
+        return self.execute_plan(('vision', cu.numel(), stage), M,
+            lambda: self._forward_gpu(x, indices, weights, cos, sin, cu, out, stage))
 
-    def _forward_gpu(self,x,indices,weights,cos,sin,cu,out):
+    def _forward_gpu(self, x: st.Tensor, indices: st.Tensor, weights: st.Tensor, cos: st.Tensor, sin: st.Tensor,
+                     cu: st.Tensor, out: st.Tensor, stage: bool) -> st.Tensor:
         g = self.geo
-        HIDDEN = g.hidden
-        MERGE_IN,MERGE_UNIT,OUT_HIDDEN,PATCH_IN = g.merge_in,g.merge_unit,g.out_hidden,g.patch_in
+        MERGE_IN, MERGE_UNIT = g.merge_in, g.merge_unit
         M = x.shape[0]
-        hidden = self._buf("hidden", M, HIDDEN)
-        self.patch.forward(x, hidden, None)
-        ops.vision_pos_embed_add(hidden, position_weights(self.pos_embed, active_arena()), indices.to(x.device), weights.to(x.device))
-
+        arena = active_arena()
+        assert arena is not None
+        patches = copy_into(arena.like(x, st.bfloat16), x) if stage else x
+        hidden = self.patch.forward(patches)
+        with arena.frame():
+            ids = copy_into(arena.like(indices), indices)
+            coeff = copy_into(arena.like(weights), weights)
+            ops.vision_pos_embed_add(hidden, position_weights(self.pos_embed, arena), ids, coeff)
+        cos, sin, cu = (copy_into(arena.like(t), t) for t in (cos, sin, cu))
         buffers = dict(scratch=None, tile_map=ops.vision_attention_tile_map(cu,M))
         for blk in self.blocks:
-            blk.forward(hidden, cu, buffers, g.num_heads, g.head_dim, LN_EPS, cos, sin)
+            hidden = blk.forward(hidden, cu, buffers, g.num_heads, g.head_dim, LN_EPS, cos, sin)
 
         mg = self.merger
-        mnorm = self._buf("mnorm", M, HIDDEN)
-        ops.vision_layernorm(hidden, mg["norm_w"], mg["norm_b"], mnorm, LN_EPS)
+        mnorm = ops.vision_layernorm(hidden, mg["norm_w"], mg["norm_b"], eps=LN_EPS)
         merged_in = mnorm.reshape(M // MERGE_UNIT, MERGE_IN)
-        h = self._buf("mh", M // MERGE_UNIT, MERGE_IN)
-        mg["fc1"].forward(merged_in, h, None, act=2)
-        return mg["fc2"].forward(h, out, None)
+        h = mg["fc1"].forward(merged_in, act=2)
+        return mg["fc2"].forward(h, out=out)

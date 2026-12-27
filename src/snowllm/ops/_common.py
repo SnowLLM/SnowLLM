@@ -11,21 +11,12 @@ import os
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 
-from .. import _capi, _hip_memory, device_alloc
+from .. import _capi, _hip_memory
 from .._capi import SnowLLMError, check, lib
 from .._platform import (WINDOWS, WINDOWS_PAGEFILE_HINT, pinned_tensor_bytes,
-                         prepare_gpu_commit, prepare_host_commit)
+                         prepare_host_commit)
 
-try:
-    import torch
-except ModuleNotFoundError as e:
-    if e.name != "torch":
-        raise
-    raise SnowLLMError(
-        "snowllm needs torch, and it must be a ROCm build -- `pip install torch` from PyPI gives a "
-        "CUDA/CPU one whose device pointers are not valid in these kernels. Install the ROCm wheel "
-        "for your ROCm version first (see the project README), then snowllm."
-    ) from e
+from snowllm import tensor as st
 
 
 class Path(enum.IntEnum):
@@ -47,7 +38,7 @@ _capi.assert_single_hip_runtime()
 
 
 def _stream() -> int:
-    stream = torch.cuda.current_stream().cuda_stream
+    stream = st.cuda.current_stream().cuda_stream
     from .trace import tracing
     from .allocation import active_arena
     trace = tracing()
@@ -62,7 +53,7 @@ def synchronize() -> None:
     _capi.synchronize(_stream())
 
 
-def _p(t: torch.Tensor | None) -> int:
+def _p(t: st.Tensor | None) -> int:
     return 0 if t is None else t.data_ptr()
 
 
@@ -71,7 +62,7 @@ class WeightArgs:
         self.args = list(args)
         # Keep optional pointer slots in ABI order even when their value is null.
         self._slots = tuple(i for i, arg in enumerate(args)
-                            if arg is None or isinstance(arg, torch.Tensor))
+                            if arg is None or isinstance(arg, st.Tensor))
         self.t = tuple(args[i] for i in self._slots)
         self.refresh_weight_pointers()
 
@@ -80,7 +71,7 @@ class WeightArgs:
             self.args[i] = _p(tensor)
 
 
-def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _overlaps(a: st.Tensor, b: st.Tensor) -> bool:
     if a.device.type == "meta" or b.device.type == "meta" or not a.numel() or not b.numel():
         return False
     def span(t):
@@ -88,13 +79,13 @@ def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
     return _p(a) < _p(b) + span(b) and _p(b) < _p(a) + span(a)
 
 
-def _chk_dense(t: torch.Tensor, name: str) -> None:
+def _chk_dense(t: st.Tensor, name: str) -> None:
     if not t.is_contiguous():
         raise SnowLLMError(f"{name}: the kernel indexes it as memory, and {tuple(t.stride())} is "
                            f"not the stride of a dense {tuple(t.shape)}")
 
 
-def _chk(t: torch.Tensor, name: str, dtype: torch.dtype, *shape: int) -> None:
+def _chk(t: st.Tensor, name: str, dtype: st.dtype, *shape: int) -> None:
     if t.dtype != dtype:
         raise SnowLLMError(f"{name}: expected {dtype}, got {t.dtype}")
     if not t.is_cuda and not (_dry is not None and t.device.type == "meta"):
@@ -105,7 +96,7 @@ def _chk(t: torch.Tensor, name: str, dtype: torch.dtype, *shape: int) -> None:
         raise SnowLLMError(f"{name}: expected shape {shape}, got {tuple(t.shape)}")
 
 
-def _chk_rows(t: torch.Tensor, name: str, dtype: torch.dtype) -> None:
+def _chk_rows(t: st.Tensor, name: str, dtype: st.dtype) -> None:
     if t.dtype != dtype:
         raise SnowLLMError(f"{name}: expected {dtype}, got {t.dtype}")
     if not t.is_cuda and not (_dry is not None and t.device.type == "meta"):
@@ -115,7 +106,49 @@ def _chk_rows(t: torch.Tensor, name: str, dtype: torch.dtype) -> None:
                            f"{tuple(t.shape)} stride {t.stride()}")
 
 
-def _chk_norm_x(t: torch.Tensor, dtype: torch.dtype) -> None:
+residual_io_available = _capi.ABI_VERSION >= 103
+
+
+def _residual_args(x: st.Tensor, residual: st.Tensor | None,
+                   dst: st.Tensor | None = None) -> tuple[int, ...]:
+    if residual is None:
+        if dst is not None:
+            raise SnowLLMError("residual_out requires an input residual")
+        return (0, 0, 0, 0) if residual_io_available else (0,)
+    if dst is None:
+        dst = residual
+    if not residual_io_available:
+        if dst is not residual:
+            raise SnowLLMError("separate residual output requires ABI 103")
+        _chk(residual, "residual", st.bfloat16, *x.shape)
+        return (_p(residual),)
+    _check_residual_rows(x, residual, dst)
+    return _p(residual), _p(dst), residual.stride(0), dst.stride(0)
+
+
+def _check_residual_rows(x: st.Tensor, src: st.Tensor, dst: st.Tensor) -> None:
+    _check_residual(x, src, "residual")
+    if dst is not src:
+        _check_residual(x, dst, "residual_out")
+
+
+def _check_residual(x: st.Tensor, t: st.Tensor, name: str) -> None:
+    _chk_rows(t, name, st.bfloat16)
+    if t.shape != x.shape or t.stride(0) < x.shape[1]:
+        raise SnowLLMError(f"{name} must have non-overlapping rows matching {x.shape}")
+
+
+def _projection_norm(x: st.Tensor, residual: st.Tensor | None, gamma: st.Tensor | None,
+                     residual_out: st.Tensor | None = None) -> tuple[int, ...]:
+    if gamma is None:
+        if residual_out is not None:
+            raise SnowLLMError("residual_out requires normalization")
+        return (*_residual_args(x, None), 0)
+    _chk(gamma, "gamma", st.bfloat16, x.shape[1])
+    return (*_residual_args(x, residual, residual_out), _p(gamma))
+
+
+def _chk_norm_x(t: st.Tensor, dtype: st.dtype) -> None:
     if t.dtype != dtype:
         raise SnowLLMError(f"x: expected {dtype}, got {t.dtype}")
     if not t.is_cuda and not (_dry is not None and t.device.type == "meta"):
@@ -185,7 +218,7 @@ def capture_host_mappings(*, reuse=False):
 
 @contextlib.contextmanager
 def mapped_weights():
-    from ..errors import is_fatal_gpu_error
+    from ..errors import fatal_gpu_message
     parent = _mapping_attempt.get()
     with capture_host_mappings() as owned:
         fatal = False
@@ -193,7 +226,7 @@ def mapped_weights():
             with host_memory():
                 yield
         except BaseException as exc:
-            fatal = is_fatal_gpu_error(str(exc))
+            fatal = fatal_gpu_message(exc)
             raise
         finally:
             if not fatal:
@@ -204,10 +237,10 @@ def mapped_weights():
 
 def release_unused_host_mappings(owned):
     global _host_pinned
-    dead = [item for item in owned if item[0].expired()]
+    dead = [item for item in owned if item[0]() is None]
     if not dead:
         return
-    torch.cuda.synchronize()
+    st.cuda.synchronize()
     for item in dead:
         _, owner, span, size = item
         buf, base = owner
@@ -217,12 +250,6 @@ def release_unused_host_mappings(owned):
         buf.close()
         _host_pinned -= size
         owned.remove(item)
-
-
-class _Mapped:
-    def __init__(self, ptr: int, n: int) -> None:
-        self.__cuda_array_interface__ = {"data": (ptr, False), "shape": (n,), "typestr": "|u1",
-                                         "strides": None, "version": 3}
 
 
 class _THPBuffer:
@@ -281,7 +308,7 @@ def _host_buffer(n: int) -> tuple[mmap.mmap | _THPBuffer, int, int]:
     return buf, base, size
 
 
-def _register(n: int) -> torch.Tensor:
+def _register(n: int) -> st.Tensor:
     buf, base, size = _host_buffer(n)
     skip = -base % HOST_ALIGN
     try:
@@ -290,7 +317,7 @@ def _register(n: int) -> torch.Tensor:
         buf.close()
         raise
     try:
-        tensor = torch.as_tensor(_Mapped(mapped + skip, n), device="cuda")
+        tensor = st.from_pointer(mapped + skip, (n,), st.uint8, "cuda", owner=buf, mapped_host=True)
     except BaseException:
         try:
             _hip_memory.unregister(base)
@@ -302,18 +329,17 @@ def _register(n: int) -> torch.Tensor:
     _mapped.append(owner)
     _ranges.append(span)
     if (owned := _mapping_attempt.get()) is not None:
-        from torch.multiprocessing.reductions import StorageWeakRef
-        owned.append((StorageWeakRef(tensor.untyped_storage()), owner, span, size))
+        owned.append((weakref.ref(tensor.untyped_storage()), owner, span, size))
     return tensor
 
 
-def host_mapped(t: torch.Tensor) -> bool:
+def host_mapped(t: st.Tensor) -> bool:
     from .. import host_alloc
     p = t.data_ptr()
     return any(lo <= p < hi for lo, hi in _ranges) or host_alloc.contains(p)
 
 
-def _pinned(fn: Callable[..., torch.Tensor], n: int) -> torch.Tensor:
+def _pinned(fn: Callable[..., st.Tensor], n: int) -> st.Tensor:
     global _host_pinned
     n = int(n)
     from ..capacity import check_host
@@ -325,14 +351,14 @@ def _pinned(fn: Callable[..., torch.Tensor], n: int) -> torch.Tensor:
         got = _register(n)
     except SnowLLMError:
         raise
-    except (RuntimeError, OSError, ValueError, torch.AcceleratorError) as e:
+    except (RuntimeError, OSError, ValueError, st.AcceleratorError) as e:
         raise SnowLLMError(
             f"a device-mapped weight of {n / (1 << 20):.1f} MiB would not pin, with "
             f"{_host_pinned / (1 << 30):.2f} GiB already pinned. The host is out of room. Lower "
             f"--max-model-len so less has to move, name fewer groups or layers on --device-map, "
             f"or free system RAM.") from e
     _host_pinned += _host_buffer_size(n)
-    return got.zero_() if fn is torch.zeros else got
+    return got.zero_() if fn is st.zeros else got
 
 
 class DryLoad:
@@ -342,6 +368,8 @@ class DryLoad:
         self._refs: list = []
         self._next = 0
         self.placement: tuple[str, int | None] | None = None
+        self.weight_trace = None
+        self.projection_formats = set()
         self._placements: dict[int, tuple[str, int | None]] = {}
         self._storage_tags: dict[int, int] = {}
         self._storages: dict[int, int] = {}
@@ -350,7 +378,6 @@ class DryLoad:
         self._peak_device = 0
         self._peak_host = 0
         self._device = self._host = self._pinned_host = self._mapped_host = 0
-        self.device_events: list[tuple[int, int]] | None = None
 
     def _account(self, tag: int, n: int, host: bool, sign: int) -> None:
         if host:
@@ -361,19 +388,8 @@ class DryLoad:
                 self._mapped_host += sign * reserved
         else:
             self._device += sign * n
-            events = self.device_events
-            if events is not None and n:
-                # A view re-notes its storage and meta() can immediately reclassify it as host.
-                if events and events[-1] == (tag, -sign * n):
-                    events.pop()
-                else:
-                    events.append((tag, sign * n))
 
-    def device_allocations(self, exclude):
-        skipped = {self._tag[id(t)] for t in exclude if t is not None}
-        return [(tag, n) for tag, n in self.device_events if tag not in skipped]
-
-    def note(self, t: torch.Tensor, host: bool = False, *, host_padding: bool = True) -> torch.Tensor:
+    def note(self, t: st.Tensor, host: bool = False, *, host_padding: bool = True) -> st.Tensor:
         storage = t.untyped_storage()
         key = storage._cdata
         tag = self._storage_tags.get(key)
@@ -381,6 +397,8 @@ class DryLoad:
             # meta() can mark the new storage as host after this initial note.
             self._peak_device = max(self._peak_device, self.device)
             tag, self._next = self._next, self._next + 1
+            if self.weight_trace is not None:
+                self.weight_trace.events.append((tag, self.placement, storage.nbytes(), self._device))
             self._storage_tags[key] = tag
             self._storages[tag] = key
             self._aliases[tag] = set()
@@ -401,6 +419,8 @@ class DryLoad:
             self._tag[id(t)] = tag
             self._aliases[tag].add(id(t))
             self._refs.append(weakref.ref(t, functools.partial(self._died, tag, id(t))))
+        if host and self.weight_trace is not None:
+            self.weight_trace.host.add(tag)
         if host and self.placement is not None:
             if tag not in self._placements:
                 self._mapped_host += (_host_buffer_size(storage.nbytes())
@@ -413,20 +433,31 @@ class DryLoad:
         self._tag.pop(key, None)
         self._aliases[tag].discard(key)
         if not self._aliases[tag]:
+            if self.weight_trace is not None:
+                self.weight_trace.events.append((tag, None, -self._live[tag][0], self._device))
             self._aliases.pop(tag)
             self._account(tag, *self._live.pop(tag), -1)
             self._host_padding.pop(tag)
             self._placements.pop(tag, None)
             self._storage_tags.pop(self._storages.pop(tag))
 
-    def meta(self, shape: Sequence[int], dtype: torch.dtype,
-             host: bool = False, *, host_padding: bool = True) -> torch.Tensor:
-        return self.note(torch.empty(tuple(int(s) for s in shape), dtype=dtype, device="meta"),
-                         host, host_padding=host_padding)
+    def meta(self, shape: Sequence[int], dtype: st.dtype,
+             host: bool = False, *, host_padding: bool = True, movable=False) -> st.Tensor:
+        t = self.note(st.empty(tuple(int(s) for s in shape), dtype=dtype, device="meta"),
+                      host, host_padding=host_padding)
+        if movable and self.weight_trace is not None and self.placement is not None:
+            self.weight_trace.movable.add(self._tag[id(t)])
+        return t
 
     @property
     def device(self) -> int:
         return self._device
+
+    def device_sizes(self, since=0, *, exclude=None, parent=None):
+        skip = self._tag.get(id(exclude))
+        return tuple(n for tag, (n, host) in self._live.items()
+                     if tag >= since and tag != skip and n and not host
+                     and (parent is None or self._storages[tag] not in parent._storage_tags))
 
     @property
     def peak_device(self) -> int:
@@ -457,41 +488,10 @@ class DryLoad:
         return out
 
 
-def _wants_cuda(x: object) -> bool:
-    return isinstance(x, (str, torch.device)) and torch.device(x).type == "cuda"
-
-
-class _DryMode(torch.overrides.TorchFunctionMode):
-    def __init__(self, dry: DryLoad) -> None:
-        super().__init__()
-        self.dry = dry
-
-    def _to_device(self, t: torch.Tensor) -> torch.Tensor:
-        out = t.to("meta")
-        return out if out is not t or id(t) in self.dry._tag else t.clone()
-
-    def __torch_function__(self, func: Callable, types: tuple, args: tuple = (),
-                           kwargs: dict | None = None) -> object:
-        kwargs = dict(kwargs or {})
-        if func is torch.Tensor.cuda:
-            out = self._to_device(args[0])
-        else:
-            moving = _wants_cuda(kwargs.get("device")) or (
-                func is torch.Tensor.to and any(_wants_cuda(a) for a in args[1:]))
-            if _wants_cuda(kwargs.get("device")):
-                kwargs["device"] = "meta"
-            if func is torch.Tensor.to:
-                args = args[:1] + tuple("meta" if _wants_cuda(a) else a for a in args[1:])
-            out = func(*args, **kwargs)
-            if moving and func is torch.Tensor.to and out is args[0]:
-                out = self._to_device(args[0])
-        if isinstance(out, torch.Tensor) and out.device.type == "meta":
-            self.dry.note(out)
+    def operation(self, name, args, out):
         from .trace import tracing
-        trace = tracing()
-        if trace is not None:
-            trace.torch_call(func,args,kwargs,out)
-        return out
+        if (trace := tracing()) is not None:
+            trace.tensor_call(args, out)
 
 
 _dry: DryLoad | None = None
@@ -506,67 +506,95 @@ def dry_alloc() -> Iterator[DryLoad]:
     global _dry
     was, _dry = _dry, DryLoad()
     try:
-        with _DryMode(_dry):
+        with st.observe(_dry):
             yield _dry
     finally:
         _dry = was
 
 
-def _device_bytes(allocate: Callable, n: int) -> torch.Tensor:
-    if torch.version.hip:
-        prepare_gpu_commit(n)
+def _device_bytes(allocate: Callable, n: int) -> st.Tensor:
+    from ..snow.storage import buffer
     try:
-        return _observe(device_alloc.allocate(allocate, int(n), dtype=torch.uint8, device="cuda"))
-    except torch.OutOfMemoryError as exc:
+        tensor = buffer(int(n))
+        return _observe(tensor.zero_() if allocate is st.zeros else tensor)
+    except st.OutOfMemoryError as exc:
         if WINDOWS:
-            error = torch.OutOfMemoryError(f"{exc}\n{WINDOWS_PAGEFILE_HINT}")
+            error = st.OutOfMemoryError(f"{exc}\n{WINDOWS_PAGEFILE_HINT}")
             error.requested_device_bytes = int(n)
             raise error from exc
         exc.requested_device_bytes = int(n)
         raise
 
 
-def zero_bytes(n: int) -> torch.Tensor:
+def zero_bytes(n: int) -> st.Tensor:
     from .allocation import active_arena
     arena = active_arena()
     if arena is not None and not _host_alloc:
         return arena.workspace(int(n)).zero_()
     if _dry is not None:
-        return _dry.meta((int(n),), torch.uint8, _host_alloc)
+        return _dry.meta((int(n),), st.uint8, _host_alloc, movable=True)
     if _host_alloc:
-        return _observe(_pinned(torch.zeros, n))
-    return _device_bytes(torch.zeros, n)
+        return _observe(_pinned(st.zeros, n))
+    return _device_bytes(st.zeros, n)
 
 
-def empty_bytes(n: int) -> torch.Tensor:
+def empty_bytes(n: int) -> st.Tensor:
     from .allocation import active_arena
     arena = active_arena()
     if arena is not None and not _host_alloc:
         return arena.workspace(int(n))
     if _dry is not None:
-        return _dry.meta((int(n),), torch.uint8, _host_alloc)
+        return _dry.meta((int(n),), st.uint8, _host_alloc, movable=True)
     if _host_alloc:
-        return _observe(_pinned(torch.empty, n))
-    return _device_bytes(torch.empty, n)
+        return _observe(_pinned(st.empty, n))
+    return _device_bytes(st.empty, n)
 
 
-def empty_shaped(shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+def empty_shaped(shape: Sequence[int], dtype: st.dtype) -> st.Tensor:
+    from .allocation import active_arena
+    arena = active_arena()
+    if arena is not None and not _host_alloc:
+        return arena.new(*shape, dtype=dtype)
     if _dry is not None:
-        return _dry.meta(shape, dtype, _host_alloc)
+        return _dry.meta(shape, dtype, _host_alloc, movable=True)
     n = 1
     for s in shape:
         n *= int(s)
-    storage = empty_bytes(n * torch.empty((), dtype=dtype).element_size())
+    storage = empty_bytes(n * dtype.itemsize)
     return _observe(storage.view(dtype).view(*shape))
 
 
-def empty_shaped_like(t: torch.Tensor) -> torch.Tensor:
+def empty_shaped_like(t: st.Tensor) -> st.Tensor:
     return empty_shaped(t.shape, t.dtype)
 
 
-def _shuffle(w: torch.Tensor, base: str) -> torch.Tensor:
+_BF16, _FP8, _FP8_SCALE = -1, -2, -3
+_PHYSICAL, _PROJECTION, _DRAFT = 1, 2, 3
+
+
+def _pack_matrix(base, src, out, n, k, fmt=_BF16, meta=None, *, mode=_PHYSICAL, draft=None):
+    if _capi.ABI_VERSION >= 98:
+        check(lib.snowllm_pack_weight(_p(src), None, _p(out), _p(meta), None, n, k, fmt, -1,
+                                      mode, _stream()), "pack_weight")
+        return
+    args = [] if draft is None else [int(draft)]
+    if meta is not None:
+        args.append(fmt)
+    args.extend((_p(src), _p(out)))
+    if meta is not None:
+        args.append(_p(meta))
+    if mode == _PHYSICAL and base != 'lm_head_kquant_shuffle_weight':
+        args.extend((n, k))
+    check(getattr(lib, "snowllm_" + base)(*args, _stream()), base)
+
+
+def _shuffle(w: st.Tensor, base: str, k: int | None = None) -> st.Tensor:
+    k = w.shape[-1] if k is None else k
+    if k <= 0 or w.numel() % k:
+        raise SnowLLMError(f"{base}: invalid weight width {k}")
     buf = empty_bytes(lib.snowllm_shuffle_bytes(w.numel() * w.element_size()))
-    check(getattr(lib, "snowllm_" + base)(_p(w), _p(buf), _stream()), base)
+    _pack_matrix(base, w, buf, w.numel() // k, k, _FP8 if w.dtype is st.uint8 else _BF16,
+                 mode=_PROJECTION)
     return buf
 
 
@@ -595,28 +623,44 @@ def geo() -> _capi.BuildGeometry:
 
 
 class KQuantProjWeight:
-    def __init__(self, quant: torch.Tensor, meta: torch.Tensor, fmt: int) -> None:
+    def __init__(self, quant: st.Tensor, meta: st.Tensor, fmt: int) -> None:
         self.quant, self.meta, self.fmt = quant, meta, fmt
+        if _dry is not None:
+            _dry.projection_formats.add(fmt)
+
+    @property
+    def _snowllm_tensors(self):
+        return self.quant, self.meta
 
 
-def _proj_shuffle_kquant(blocks: torch.Tensor, fmt: int, n: int, k: int,
+def _kquant_sizes(fmt, n, k):
+    if _capi.ABI_VERSION < 99:
+        return (lib.snowllm_kquant_quant_bytes(fmt, n, k), lib.snowllm_kquant_meta_bytes(fmt, n, k),
+                lib.snowllm_kquant_gguf_bytes(fmt, n, k))
+    sizes = (ctypes.c_int64 * 3)()
+    check(lib.snowllm_kquant_weight_sizes(fmt, n, k, sizes), "kquant_weight_sizes")
+    return tuple(sizes)
+
+
+def _proj_shuffle_kquant(blocks: st.Tensor, fmt: int, n: int, k: int,
                          base: str) -> KQuantProjWeight:
-    _chk(blocks, base, torch.uint8)
-    want = lib.snowllm_kquant_gguf_bytes(fmt, n, k)
+    _chk(blocks, base, st.uint8)
+    codes, metadata, want = _kquant_sizes(fmt, n, k)
     if blocks.numel() != want:
         raise SnowLLMError(f"{base}: expected {want} bytes of GGUF blocks for a [{n}, {k}] weight "
                            f"at format {fmt}, got {blocks.numel()}")
-    quant = empty_bytes(lib.snowllm_kquant_quant_bytes(fmt, n, k))
-    meta = empty_bytes(lib.snowllm_kquant_meta_bytes(fmt, n, k))
-    check(getattr(lib, "snowllm_" + base)(fmt, _p(blocks), _p(quant), _p(meta), _stream()), base)
+    quant = empty_bytes(codes)
+    meta = empty_bytes(metadata)
+    _pack_matrix(base, blocks, quant, n, k, fmt, meta, mode=_PROJECTION)
     if base in ('linear_in_proj_qz_shuffle_w_kquant', 'qkv_proj_shuffle_w_kquant'):
         from .flash import flash_prepare_weight
         quant, meta, fmt = flash_prepare_weight(1, quant, meta, fmt, n, k)
     return KQuantProjWeight(quant, meta, fmt)
 
 
-def _passthru(sym: str) -> Callable[..., int]:
-    fn = getattr(lib, "snowllm_" + sym)
+def _passthru(sym: str, fn=None) -> Callable[..., int]:
+    if fn is None:
+        fn = getattr(lib, "snowllm_" + sym)
     if sym.endswith(('_scratch_bytes', '_workspace_bytes', '_ws_bytes', '_plan_elems')):
         def query(rows, *args, reserve=False):
             from .operation import workspace_capacity

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from .wire import pack, unpack
+from .wire import PROTOCOL, pack, unpack
 
 
 class ModelClient:
@@ -19,8 +19,8 @@ class ModelClient:
             response = self.http.get(self.url + '/v1/inference', params=self.params)
             response.raise_for_status()
             self.description = response.json()
-            if self.description.get('protocol') != 1:
-                raise ValueError('unsupported SnowLLM auxiliary inference protocol')
+            if self.description.get('protocol') != PROTOCOL:
+                raise ValueError(f'MinerU needs auxiliary protocol {PROTOCOL}. Upgrade both server and adapter')
             self.model = self.description['model']
             self.params = {'model': self.model}
             self.components = self.description['components']
@@ -38,62 +38,13 @@ class ModelClient:
         response.raise_for_status()
         return unpack(response.content)
 
-    def load(self, path, architecture='PPOCRModel', **options):
-        name = Path(path).name
-        matches = [component for component, spec in self.components.items()
-                   if Path(spec['checkpoint']).name == name and spec['architecture'] == architecture]
-        if len(matches) != 1:
-            raise ValueError(f'unsupported remote checkpoint: {name}')
-        component = matches[0]
-        spec = self.components[component]
-        if any(spec['options'].get(key, False) != value for key, value in options.items() if key != 'config'):
-            raise ValueError(f'remote model options do not match {component}')
-        config = options.get('config', {})
-        return RemoteModel(self, component, config=config)
-
-
-class RemoteModel:
-    def __init__(self, client, component, *, config=None):
-        self.client, self.component = client, component
-        self.spec = client.components[component]
-        self.config = config or {}
-        if 'head_channels' in self.spec:
-            self.head = SimpleNamespace(weight=SimpleNamespace(shape=(self.spec['head_channels'],)))
-
-    def to(self, device):
-        if str(device) != 'cpu':
-            raise ValueError('remote model adapters only accept CPU tensors')
-        return self
-
-    def eval(self):
-        return self
-
-    def __call__(self, value=None, *, pixel_values=None):
-        import numpy as np
-        import torch
-
-        if value is None:
-            value = pixel_values
-        values = {'input': value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value}
-        if self.component == 'layout' and 'class_thresholds' in self.config:
-            values['class_thresholds'] = np.asarray(self.config['class_thresholds'], dtype=np.float32)
-        result = self.client.infer(self.component, values)
-        result = {name: bool(value) if value.ndim == 0 and value.dtype.kind == 'b'
-                  else torch.from_numpy(value) for name, value in result.items()}
-        if self.spec['kind'] == 'namespace':
-            return SimpleNamespace(**result)
-        if self.spec['kind'] == 'dict':
-            return result
-        ordered = tuple(result[name] for name in self.spec['outputs'])
-        return ordered if self.spec['kind'] == 'tuple' else ordered[0]
-
 
 class RemoteSession:
-    def __init__(self, client, path, **options):
+    def __init__(self, client, path):
         matches = [name for name, spec in client.components.items()
                    if Path(spec['checkpoint']).name == Path(path).name]
-        if len(matches) != 1 or not matches[0].startswith('table_'):
-            raise ValueError(f'unsupported remote table model: {Path(path).name}')
+        if len(matches) != 1:
+            raise ValueError(f'unsupported remote ONNX model: {Path(path).name}')
         self.client, self.component = client, matches[0]
         self.spec = client.components[self.component]
 
@@ -111,6 +62,6 @@ class RemoteSession:
 
     def run(self, output_names, input_feed, run_options=None):
         if set(input_feed) != set(self.spec['inputs']):
-            raise ValueError('remote table input names do not match the model')
-        result = self.client.infer(self.component, {'input': input_feed[self.spec['inputs'][0]]})
+            raise ValueError('remote ONNX input names do not match the model')
+        result = self.client.infer(self.component, input_feed)
         return [result[name] for name in output_names or self.spec['outputs']]

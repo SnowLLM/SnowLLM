@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the wheels into a stock ROCm PyTorch container and test them there.
+# Install the wheels into a ROCm container and test them there.
 #
 # Usage: scripts/docker-test.sh [command...]     (default: the smoke test)
 #        scripts/docker-test.sh --build          # rebuild the image, then run
@@ -69,15 +69,15 @@ fi
 
 read -r -d '' SMOKE <<'PY' || true
 import sys
+from importlib.util import find_spec
 
+import numpy as np
 import snowllm
 import snowllm_kernels
-from snowllm import _capi
+from snowllm import _capi, tensor as st
 
-import torch
-
-print(f"snowllm {snowllm.__version__}, snowllm-kernels {snowllm_kernels.__version__}, "
-      f"torch {torch.__version__}")
+assert find_spec("triton") is None
+print(f"snowllm {snowllm.__version__}, snowllm-kernels {snowllm_kernels.__version__}")
 print(f"library        {snowllm_kernels.LIB} ({snowllm_kernels.LIB.stat().st_size:,} B)")
 print(f"C ABI          {snowllm.ABI_VERSION}")
 
@@ -85,9 +85,9 @@ hip = sorted({l.rsplit(" ", 1)[-1].strip() for l in open("/proc/self/maps") if "
 print(f"HIP runtime    {hip[0] if hip else '(none mapped)'}")
 _capi.assert_single_hip_runtime()
 
-if not torch.cuda.is_available():
-    sys.exit("FAIL  torch sees no device -- was the GPU passed in (--device /dev/kfd /dev/dri)?")
-dev = torch.cuda.get_device_properties(0)
+if not st.cuda.is_available():
+    sys.exit("FAIL  HIP sees no device -- was the GPU passed in (--device /dev/kfd /dev/dri)?")
+dev = st.cuda.get_device_properties(0)
 print(f"device         {dev.name} ({dev.gcnArchName}, {dev.total_memory >> 20} MB)")
 
 _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
@@ -97,16 +97,16 @@ print(f"compiled for   hidden={g.hidden} heads={g.num_heads}/{g.num_kv_heads} "
 
 from snowllm import ops
 
-torch.manual_seed(0)
+rng = np.random.default_rng(0)
 M, H, EPS = 4, g.hidden, 1e-6
-x = torch.randn(M, H, device="cuda", dtype=torch.bfloat16)
-gamma = (1 + 0.02 * torch.randn(H, device="cuda")).to(torch.bfloat16)
-out = torch.empty_like(x)
+x = st.from_numpy(rng.standard_normal((M, H)).astype(st.bfloat16)).cuda()
+gamma = st.from_numpy((1 + 0.02 * rng.standard_normal(H)).astype(st.bfloat16)).cuda()
+out = st.empty_like(x)
 ops.rmsnorm(x, gamma, out, EPS)
 
-xf = x.float()
-ref = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS) * gamma.float()
-rel = ((out.float() - ref).norm() / ref.norm()).item()
+xf = x.float().cpu().numpy()
+ref = xf / np.sqrt((xf**2).mean(-1, keepdims=True) + EPS) * gamma.float().cpu().numpy()
+rel = np.linalg.norm(out.float().cpu().numpy() - ref) / np.linalg.norm(ref)
 ok = rel < 1e-2
 print(f"rmsnorm {M}x{H}   rel={rel:.2e}   {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else "FAIL  the kernel ran but did not compute rmsnorm")

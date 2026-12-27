@@ -2,19 +2,23 @@
 from types import SimpleNamespace
 import unittest
 
-import torch
+from snowllm import tensor as st
 
 from snowllm import ops, _capi
+from snowllm.engine.runner import Runner
 from snowllm.engine.cache import PagedHistory, PageWindow, RequestState
 from snowllm.engine.forward_context import i32
 from snowllm.engine.inputs import synthetic_batch
-from snowllm.engine.dsv4_runner import Dsv4Runner
-from snowllm.engine.cache_resources import Dsv4Resources
+from snowllm.models.deepseek_v4.runtime import DeepSeekRuntime
+from snowllm.models.deepseek_v4.runtime import Dsv4Resources
 from snowllm.engine.prefix_cache import HistoryPages, SnapshotResidue
 from snowllm.engine.resources import Resource
 from snowllm.models.deepseek_v4.compression import Compression
 from snowllm.models.deepseek_v4.engram import Tables
 from snowllm.models.deepseek_v4.pools import create_cache
+
+import _tensor_reference as ref
+
 
 TEST_TAGS = ('gpu', 'unit')
 
@@ -34,26 +38,26 @@ class DeepSeek41CacheTests(unittest.TestCase):
 
         reference, actual = make_plan(), make_plan()
         messages = actual.messages = actual.create_inputs(128)
-        table = torch.arange(16, device='cuda', dtype=torch.int32).view(1, -1)
-        pos = torch.arange(16*page, device='cuda')
+        table = st.arange(16, device='cuda', dtype=st.int32).view(1, -1)
+        pos = st.arange(16*page, device='cuda')
         mapping = pos.int()
         for start, n in ((0, 128), (128, 13), (141, 6), (144, 1)):
             rows = slice(start, start+n)
             args = (pos[rows], pos[rows], [start], [n], [0], table, mapping[rows])
             expected = reference.batch(*args, spec=n <= 6)
-            before = torch.cuda.memory_stats()['allocation.all.allocated']
+            before = st.cuda.allocation_count()
             host = capacity._host_reserved
             with messages.reading(reuse=True):
                 result = actual.batch(*args, spec=n <= 6)
-                self.assertEqual(torch.cuda.memory_stats()['allocation.all.allocated'], before)
+                self.assertEqual(st.cuda.allocation_count(), before)
                 self.assertEqual(capacity._host_reserved, host)
                 for ratio, plan in result.plans.items():
                     for name, value in vars(expected.plans[ratio]).items():
-                        if isinstance(value, torch.Tensor):
+                        if isinstance(value, st.Tensor):
                             got = getattr(plan, name)
                             if name == 'table':
                                 got = got[:, :value.shape[1]]
-                            self.assertTrue(torch.equal(got, value), (start, ratio, name))
+                            self.assertTrue(ref.equal(got, value), (start, ratio, name))
             for target in (reference, actual):
                 target.commit(0, start+min(n, 3) if n <= 6 else start+n)
 
@@ -123,10 +127,11 @@ class DeepSeek41CacheTests(unittest.TestCase):
         state = RequestState()
         plan = Compression(SimpleNamespace(v41=True), 16, 16, 1, 6, 128,
                            SimpleNamespace(blocks={}), state, {})
-        runner = object.__new__(Dsv4Runner)
+        runner = object.__new__(Runner)
+        runner.runtime = DeepSeekRuntime()
         runner.geo = SimpleNamespace(v41=True)
         runner.model = SimpleNamespace(engram=tables)
-        runner._ctx = lambda b: SimpleNamespace(batch=b, M=2, modality_runs=(), cache=SimpleNamespace(plan=plan))
+        runner.runtime.context = lambda r, b: SimpleNamespace(batch=b, M=2, modality_runs=(), cache=SimpleNamespace(plan=plan))
         self.assertTrue(runner.graphs_enabled)
 
         def batch(first, ids):
@@ -134,15 +139,15 @@ class DeepSeek41CacheTests(unittest.TestCase):
                                    is_prefill=False, plans={}, engram_inputs=())
 
         warm = batch(0, [1, 2])
-        messages = runner._freeze_graph_inputs(warm)
-        inputs = GraphInputs(runner._graph_values(warm), messages)
-        result = torch.empty_like(warm.engram_inputs[0])
-        graph = torch.cuda.CUDAGraph()
-        with capture_graph(graph, pool=torch.cuda.graph_pool_handle()):
+        messages = runner.runtime._freeze_graph_inputs(runner, warm)
+        inputs = GraphInputs(runner.runtime._graph_values(runner, warm), messages)
+        result = st.empty_like(warm.engram_inputs[0])
+        graph = st.cuda.CUDAGraph()
+        with capture_graph(graph, pool=st.cuda.graph_pool_handle()):
             ops.copy_tensor(result, warm.engram_inputs[0])
         plan.commit(0, 1)
         for first, ids in [(1, [3, 4]), (2, [5, 6])]:
-            inputs.replay(graph, runner._graph_values(batch(first, ids)))
+            inputs.replay(graph, runner.runtime._graph_values(runner, batch(first, ids)))
             tokens = [1, 3][:first] + ids
             expected, _ = tables.hash_tokens(tokens)
             self.assertEqual(result.flatten().tolist(), expected[-2][0] + expected[-1][0])
@@ -175,12 +180,12 @@ class DeepSeek41CacheTests(unittest.TestCase):
                 v[0] = 2
         for i, part in enumerate(cache.snapshots.parts):
             if isinstance(part, PageWindow):
-                values = torch.arange(raw_blocks, device='cuda')[:, None]
+                values = st.arange(raw_blocks, device='cuda')[:, None]
                 part.tensor.copy_(values.expand_as(part.tensor))
             else:
                 part.tensor.fill_(i + 1)
         ced = cache.plan.ced
-        ced.positions[0] = torch.arange(position - window, position, device='cuda')
+        ced.positions[0] = st.arange(position - window, position, device='cuda')
         residue_buffer = Resource(lambda slabs: cache.snapshots.allocate(2, slabs, packed=True))
         planned = residue_buffer.bytes_for()
         buffer = residue_buffer.allocate()
@@ -199,7 +204,7 @@ class DeepSeek41CacheTests(unittest.TestCase):
         cache.history.release(held)
         self.assertTrue(cache.snapshots.save(0, buffer[1], blocks=new, position=position))
         for got, want in zip(cache.snapshots.views(buffer[1]), expected):
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
+            ref.assert_close(got, want, rtol=0, atol=0)
         source = synthetic_batch([1], len(new), block_tables=i32([new]),
                                  seq_lens=[position], host_seq_lens=[position])
         address = ced.mapping.data_ptr()
@@ -215,7 +220,8 @@ class DeepSeek41CacheTests(unittest.TestCase):
         residue.drop(0)
         self.assertFalse(residue.meta)
         self.assertFalse(residue.at)
-        runner = object.__new__(Dsv4Runner)
+        runner = object.__new__(Runner)
+        runner.runtime = DeepSeekRuntime()
         runner.geo, runner.cache, runner.checkpoint_buffer = geo, cache, buffer
         runner.prefix_slots = 2
         store = runner.prefix_store(None, object())

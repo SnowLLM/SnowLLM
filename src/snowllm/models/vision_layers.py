@@ -1,90 +1,94 @@
 # SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
 
-import torch
+from snowllm import tensor as st
 
-from .. import ops
-from ..ops.allocation import active_arena
+from .. import ops, snow
+from ..ops.allocation import active_arena, result_tensor, scratch_buffer
 from .geometry import pad_gemm_n
+from .projection import pack_bf16
+
+_R = TypeVar("_R")
+
+if TYPE_CHECKING:
+    from ..checkpoint.vision_cache import StreamedLinear, StreamedTable, _TowerWeights
 
 
 class VisionLinear(NamedTuple):
-    weight: torch.Tensor
-    bias: torch.Tensor
+    weight: st.Tensor
+    bias: st.Tensor | None
     n: int
     k: int
 
     @classmethod
-    def pack(cls, weight, bias, *, pad=True):
-        n, k = weight.shape
-        np, kp = (pad_gemm_n(n), pad_gemm_n(k)) if pad else (n, k)
-        if (np, kp) != (n, k):
-            padded = torch.zeros(np, kp, dtype=torch.bfloat16, device=weight.device)
-            padded[:n, :k].copy_(weight)
-            weight = padded
-        if np != n and bias is not None:
-            padded = torch.zeros(np, dtype=torch.bfloat16, device=bias.device)
-            padded[:n].copy_(bias)
+    def pack(cls, weight: st.Tensor, bias: st.Tensor | None, *, pad: bool = True) -> VisionLinear:
+        rows, columns = weight.shape
+        shape = (pad_gemm_n(rows), pad_gemm_n(columns)) if pad else (rows, columns)
+        packed, n, k, _ = pack_bf16(weight, shape=shape)
+        if n != rows and bias is not None:
+            padded = snow.zeros(n, dtype=st.bfloat16, device=bias.device)
+            padded[:rows].copy_(bias)
             bias = padded
-        return cls(ops.gemm_bf16_shuffle_b(weight.contiguous(), np, kp), bias, np, kp)
+        return cls(packed, bias, n, k)
 
-    def forward(self, x, out, scratch, act=0, residual=None):
-        arena = active_arena()
-        if arena is not None:
-            scratch = arena.workspace(ops.vision_gemm_workspace_bytes(x.shape[0],self.n,self.k))
-        ops.vision_gemm_bias_act(x, self.weight, scratch, out, self.bias, residual,
-                                 x.shape[0], self.n, self.k, act)
+    def forward(self, x: st.Tensor, out: st.Tensor | None = None, scratch: st.Tensor | None = None, act: int = 0,
+                residual: st.Tensor | None = None, *, arena: ops.Arena | None = None) -> st.Tensor:
+        out = result_tensor(out, x, x.shape[0], self.n, arena=arena)
+        need = ops.vision_gemm_workspace_bytes(x.shape[0], self.n, self.k) if scratch is None else 0
+        with scratch_buffer(scratch, need, x.device, arena) as ws:
+            ops.vision_gemm_bias_act(x, self.weight, ws, out, self.bias, residual,
+                                     x.shape[0], self.n, self.k, act)
         return out
 
 
 @dataclass
 class VisionBlock:
-    norm1: tuple[torch.Tensor, torch.Tensor]
-    norm2: tuple[torch.Tensor, torch.Tensor]
-    qkv: VisionLinear
-    proj: VisionLinear
-    fc1: VisionLinear
-    fc2: VisionLinear
+    norm1: tuple[st.Tensor, st.Tensor]
+    norm2: tuple[st.Tensor, st.Tensor]
+    qkv: TowerLinear
+    proj: TowerLinear
+    fc1: TowerLinear
+    fc2: TowerLinear
     activation: int = 1
 
-    def attention(self, x, cu, buffers, heads, dim, eps, cos=None, sin=None):
+    def attention(self, x: st.Tensor, cu: st.Tensor | None, buffers: Mapping[str, st.Tensor | None], heads: int,
+                  dim: int, eps: float, cos: st.Tensor | None = None, sin: st.Tensor | None = None) -> st.Tensor:
         m = x.shape[0]
-        arena = active_arena()
-        if arena is None:
-            ln,qkv,attn = (buffers[name][:m] for name in ("norm","qkv","attention"))
-        else:
-            ln = arena.like(x)
+        ln = qkv = attn = None
+        if active_arena() is None:
+            buffers = cast(Mapping[str, st.Tensor], buffers)
+            ln, qkv, attn = (buffers[name][:m] for name in ("norm", "qkv", "attention"))
         scratch = buffers["scratch"]
-        ops.vision_layernorm(x, *self.norm1, ln, eps)
-        if arena is not None:qkv = arena.new(m,self.qkv.n)
-        self.qkv.forward(ln, qkv, scratch)
-        if arena is not None:attn = arena.new(m,self.proj.k)
-        ops.vision_attention(qkv, cos, sin, cu, attn, heads, dim, tile_map=buffers.get("tile_map"))
-        self.proj.forward(attn, x, scratch, residual=x)
+        ln = ops.vision_layernorm(x, *self.norm1, eps=eps, out=ln)
+        qkv = self.qkv.forward(ln, out=qkv, scratch=scratch)
+        attn = ops.vision_attention(qkv, cos, sin, cu, num_heads=heads, head_dim=dim,
+                                    tile_map=buffers.get("tile_map"), out=attn)
+        return self.proj.forward(attn, out=x, scratch=scratch, residual=x)
 
-    def forward(self, x, cu, buffers, heads, dim, eps, cos=None, sin=None):
-        self.attention(x, cu, buffers, heads, dim, eps, cos, sin)
-        m = x.shape[0]
-        arena = active_arena()
-        if arena is None:
+    def forward(self, x: st.Tensor, cu: st.Tensor | None, buffers: Mapping[str, st.Tensor | None], heads: int,
+                dim: int, eps: float, cos: st.Tensor | None = None, sin: st.Tensor | None = None) -> st.Tensor:
+        x = self.attention(x, cu, buffers, heads, dim, eps, cos, sin)
+        ln = ff = None
+        if active_arena() is None:
+            buffers = cast(Mapping[str, st.Tensor], buffers)
+            m = x.shape[0]
             ln = buffers["norm"][:m]
             ff = buffers["ff"].view(-1)[:m*self.fc1.n].view(m,self.fc1.n)
-        else:
-            ln = arena.like(x)
         scratch = buffers["scratch"]
-        ops.vision_layernorm(x, *self.norm2, ln, eps)
-        if arena is not None:ff = arena.new(m,self.fc1.n)
-        self.fc1.forward(ln, ff, scratch, act=self.activation)
-        self.fc2.forward(ff, x, scratch, residual=x)
+        ln = ops.vision_layernorm(x, *self.norm2, eps=eps, out=ln)
+        ff = self.fc1.forward(ln, out=ff, scratch=scratch, act=self.activation)
+        return self.fc2.forward(ff, out=x, scratch=scratch, residual=x)
 
 
-def check_vision_room(required):
+def check_vision_room(required: int) -> None:
     from .. import capacity, host_alloc
     from .._platform import device_memory_snapshot, release_device_cache
 
-    def available():
+    def available() -> int:
         if host_alloc.enabled():
             return host_alloc.memory_info()[0]
         memory = device_memory_snapshot()
@@ -100,26 +104,32 @@ def check_vision_room(required):
 
 class ResidentVisionWeights:
     @staticmethod
-    def linear(read, bias, *, pad=True):
+    def linear(read: Callable[[], st.Tensor], bias: st.Tensor | None, *, pad: bool = True) -> VisionLinear:
         return VisionLinear.pack(read(), bias, pad=pad)
 
     @staticmethod
-    def table(read):
+    def table(read: Callable[[], st.Tensor]) -> st.Tensor:
         return read()
+
+
+if TYPE_CHECKING:
+    TowerLinear = VisionLinear | StreamedLinear
+    TowerWeights = ResidentVisionWeights | _TowerWeights
 
 
 RESIDENT_VISION = ResidentVisionWeights()
 
 
-def position_weights(table, arena):
-    return table if isinstance(table, torch.Tensor) else table.materialize(arena)
+def position_weights(table: st.Tensor | StreamedTable, arena: ops.Arena | None) -> st.Tensor:
+    return table if isinstance(table, st.Tensor) else table.materialize(arena)
 
 
-def execute_vision(arena, key, rows, walk, streamed, admit=check_vision_room):
+def execute_vision(arena: ops.Arena, key: tuple, rows: int, walk: Callable[[], _R], streamed: bool,
+                   admit: Callable[[int], None] | None = check_vision_room) -> _R:
     if not streamed:
         return arena.execute(key, rows, walk, admit=admit)
-    from ..checkpoint.reader import FileReader
     from .._platform import release_device_cache
+    from ..checkpoint.reader import FileReader
     try:
         with FileReader(1, 1 << 20, 2) as arena.vision_reader:
             return arena.execute(key, rows, walk, admit=admit)

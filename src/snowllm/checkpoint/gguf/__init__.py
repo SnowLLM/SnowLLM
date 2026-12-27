@@ -41,8 +41,8 @@ def model_dir(path: pathlib.Path) -> pathlib.Path:
 
 
 class Quant:
-    def __init__(self, name: str, block: int, size: int, torch_dtype: str | None = None) -> None:
-        self.name, self.block, self.size, self.torch_dtype = name, block, size, torch_dtype
+    def __init__(self, name: str, block: int, size: int, dtype_name: str | None = None) -> None:
+        self.name, self.block, self.size, self.dtype_name = name, block, size, dtype_name
 
     def nbytes(self, numel: int) -> int:
         if numel % self.block:

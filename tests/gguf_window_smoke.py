@@ -2,8 +2,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import torch
-
+from snowllm import tensor as st
 from snowllm.checkpoint.gguf.sequential import SequentialReads, layout
 
 
@@ -28,7 +27,7 @@ def main():
         try:
             for key, ranges in requests:
                 expected = b''.join(data[p][offset:offset+n] for p, offset, n in ranges)
-                out = torch.empty(len(expected) + 2, dtype=torch.uint8, device='cuda')
+                out = st.empty(len(expected) + 2, dtype=st.uint8, device='cuda')
                 out.fill_(244)
                 assert reads.copy(key, out[1:-1])
                 outputs.append((out, b'\xf4' + expected + b'\xf4'))
@@ -39,7 +38,7 @@ def main():
         reads = reader([('bad', [(a, 80174, 7)])])
         try:
             try:
-                reads.copy('bad', torch.empty(7, dtype=torch.uint8, device='cuda'))
+                reads.copy('bad', st.empty(7, dtype=st.uint8, device='cuda'))
             except OSError:
                 pass
             else:

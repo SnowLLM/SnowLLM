@@ -5,15 +5,17 @@ from contextvars import ContextVar
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import torch
+from .. import tensor as st
 
 from .. import ops, term
 from .._capi import SnowLLMError
-from .._platform import gpu_mem_info, device_mem_info, release_device_cache, retain_device_cache
+from .._platform import gpu_memory_snapshot, device_memory_snapshot, release_device_cache, retain_device_cache
 from .host_io import HostArena, copy_message, host_view
 
 
-_expert_capture = ContextVar('expert_capture', default=None)
+GraphInputKey = str | tuple[int | str, str | int]
+
+_expert_capture: ContextVar["ExpertGraph | None"] = ContextVar('expert_capture', default=None)
 
 
 class ExpertGraph:
@@ -22,7 +24,7 @@ class ExpertGraph:
         self.steps = []
 
     def _begin_segment(self):
-        self.segment = torch.cuda.CUDAGraph()
+        self.segment = st.cuda.CUDAGraph()
         self.segment.capture_begin(pool=self.pool, capture_error_mode=self.mode)
 
     def capture_begin(self, pool, capture_error_mode="global"):
@@ -52,7 +54,7 @@ class ExpertGraph:
             for run in self.steps:
                 run()
             if getattr(self.store, 'graph_native', False):
-                torch.cuda.current_stream().synchronize()
+                st.cuda.current_stream().synchronize()
                 self.store.check_graph()
 
 
@@ -62,20 +64,18 @@ def expert_capture(store):
 
 
 @functools.cache
-def _capture_stream(device):
-    return torch.cuda.Stream(device=device)
+def _capture_stream(stream, device):
+    return stream(device=device)
 
 
 @contextlib.contextmanager
-def capture_graph(graph, *, pool, preserve_cache=False):
+def capture_graph(graph, *, pool=None, preserve_cache=False):
     if not preserve_cache and not retain_device_cache():
-        with torch.cuda.graph(graph, pool=pool):
+        with st.cuda.graph(graph, pool=pool):
             yield
         return
-    # Lazy captures reuse the public path to avoid per-shape full GC and cache flushing.
-    torch.cuda.synchronize()
-    from .. import device_alloc
-    with device_alloc.suspend(), torch.cuda.stream(_capture_stream(torch.cuda.current_device())):
+    st.cuda.synchronize()
+    with st.cuda.stream(_capture_stream(st.cuda.Stream, st.cuda.current_device())):
         graph.capture_begin(pool=pool)
         try:
             yield
@@ -95,30 +95,31 @@ class GraphBudget:
         self.driver_bytes = 0
 
     @staticmethod
-    def _in_use() -> int:
+    def _snapshot():
         release_device_cache()
-        free, total = gpu_mem_info()
-        return total - free
+        return gpu_memory_snapshot()
+
+    def _in_use(self) -> int:
+        return self._snapshot().resident
 
     def room(self, gpu_util: float, have: int, estimate=None) -> bool:
-        self._used = self._in_use()
-        self._reserved = torch.cuda.memory_reserved()
-        free, physical = device_mem_info()
-        self._driver_used = physical - free
-        total = gpu_mem_info()[1]
         from ..host_alloc import enabled
-        if enabled():
-            free, physical = device_mem_info()
-            self._driver_used = physical - free
+        host = enabled()
+        memory = self._snapshot()
+        physical = device_memory_snapshot() if host else memory
+        self._used = memory.resident
+        self._reserved = st.cuda.memory_reserved()
+        self._driver_used = physical.resident
+        if host:
             from ..capacity import budget
-            room = min(free, budget.gpu_limit(physical) - self._driver_used)
+            room = physical.allowance(budget.gpu_limit(physical.total))
             if room < self.driver_measured:
                 self.full = True
                 print(f'{term.stamp()} graphs stop at {have}: driver needs another '
                       f'{self.driver_measured >> 20} MiB of VRAM; uncaptured shapes run eager.', flush=True)
                 return False
         required = self.measured if estimate is None else estimate
-        if self._used + required <= int(total * gpu_util):
+        if required <= memory.allowance(int(memory.total * gpu_util)):
             return True
         if not self.full:
             self.full = True
@@ -129,23 +130,25 @@ class GraphBudget:
         return False
 
     def charge(self, gpu_util=None):
-        used = self._in_use()
-        retained = max(0, used - self._used)
-        free, physical = device_mem_info()
-        physical_used = physical - free
         from ..host_alloc import enabled
+        host = enabled()
+        memory = self._snapshot()
+        physical = device_memory_snapshot() if host else memory
+        # DXGI can lower the budget without any change to the memory held by a graph.
+        retained = max(0, memory.resident - self._used)
+        driver_growth = physical.resident - self._driver_used
         if gpu_util is not None:
             from ..capacity import budget
-            if (used > int(gpu_mem_info()[1] * gpu_util) or
-                    (enabled() and physical_used > budget.gpu_limit(physical))):
+            if (memory.allowance(int(memory.total * gpu_util)) < 0 or
+                    (host and physical.allowance(budget.gpu_limit(physical.total)) < 0)):
                 self.full = True
                 return False
         self.measured = max(self.measured, retained)
         self.retained_bytes += retained
-        reserved = max(0, torch.cuda.memory_reserved() - self._reserved)
-        self.driver_bytes += max(0, physical_used - self._driver_used - reserved)
-        if enabled():
-            self.driver_measured = max(self.driver_measured, physical_used - self._driver_used)
+        reserved = max(0, st.cuda.memory_reserved() - self._reserved)
+        self.driver_bytes += max(0, driver_growth - reserved)
+        if host:
+            self.driver_measured = max(self.driver_measured, driver_growth)
         return True
 
 
@@ -204,14 +207,17 @@ class GraphInputs:
         self.block_table = None
 
     @staticmethod
-    def batch_values(batch, fields):
+    def batch_values(batch, fields) -> dict[GraphInputKey, st.Tensor]:
         return {name: value for name in fields
-                if isinstance(value := getattr(batch, name, None), torch.Tensor)}
+                if isinstance(value := getattr(batch, name, None), st.Tensor)}
 
     @staticmethod
     def freeze_batch(batch, fields):
         messages = HostArena()
-        for name, value in GraphInputs.batch_values(batch, fields).items():
+        for name in fields:
+            value = getattr(batch, name, None)
+            if not isinstance(value, st.Tensor):
+                continue
             cpu = host_view(value)
             cpu = value.cpu() if cpu is None else cpu
             copied = messages.tensor(name, cpu.reshape(-1).tolist(), value.dtype)
@@ -223,7 +229,7 @@ class GraphInputs:
         table_copy = None
         for name, target in self.tensors.items():
             source = values.get(name)
-            if not isinstance(source, torch.Tensor) or source.dtype != target.dtype:
+            if not isinstance(source, st.Tensor) or source.dtype != target.dtype:
                 raise SnowLLMError(f"graph input {name!r} is missing or has a different dtype")
             # Physical page tables may use fewer columns than the captured capacity.
             if name == "block_tables" and source.ndim == target.ndim == 2:
@@ -238,7 +244,7 @@ class GraphInputs:
         scope = (self.messages.reading(reuse=True) if self.messages is not None
                  else contextlib.nullcontext())
         with scope:
-            if table_copy is not None and not self.block_table.copy(*table_copy):
+            if table_copy is not None and self.block_table is not None and not self.block_table.copy(*table_copy):
                 copies.append(table_copy)
             gpu_dst, gpu_src = [], []
             for target, source in copies:
@@ -249,8 +255,8 @@ class GraphInputs:
                         target.copy_(source)
                         continue
                     # Row copies preserve FP16 bits through the existing 16-bit storage path.
-                    if target.dtype == torch.float16:
-                        target, source = target.view(torch.bfloat16), source.view(torch.bfloat16)
+                    if target.dtype == st.float16:
+                        target, source = target.view(st.bfloat16), source.view(st.bfloat16)
                     gpu_dst.append(target)
                     gpu_src.append(source)
                 else:
@@ -262,11 +268,11 @@ class GraphInputs:
 
 @dataclass
 class CapturedGraph:
-    graph: torch.cuda.CUDAGraph
+    graph: st.cuda.CUDAGraph | ExpertGraph
     inputs: GraphInputs
     output: object
-    hidden: torch.Tensor | None = None
-    workspace: torch.Tensor | None = None
+    hidden: st.Tensor | None = None
+    workspace: st.Tensor | None = None
 
     def replay(self, values):
         self.inputs.replay(self.graph, values)

@@ -1,43 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
+from . import _workspace
 import ctypes
 from pathlib import Path
 
-import torch
+from snowllm import tensor as st
 
-from .._capi import SnowLLMError, check, lib
+from .. import snow
+from .._capi import ABI_VERSION, SnowLLMError, check, lib
 from .._platform import pinned_tensor_bytes
 from ..expert_lru import ExpertLRU, cache_config, offload_config
 from ..checkpoint.expert_cache import ExpertDiskCache, align
 from . import moe
 from ._common import _p, _stream, drying, empty_bytes, host_memory, zero_bytes
 from .inference import _weight, _weights
-from .trace import tracing
+from .trace import planning
 from .operation import operator, workspace_capacity
 from .allocation import activate
 
+_SHARED, _REDUCE, _ROUTED, _SHARED_REDUCE = range(4)
+
 
 def _sizes(fmt, count, role):
-    kind, code = fmt
-    names = ('quant', 'meta') if kind == 'kquant' else ('p0', 'p1', 'p2')
-    return tuple(int(getattr(lib, f'snowllm_moe_{kind}_{role}_{p}_bytes')(code, count))
-                 for p in names)
-
-
-def _weight_from(fmt, role, planes, count):
-    kind, code = fmt
-    if kind == 'kquant':
-        return moe.KQuantExpertWeight(*planes, code)
-    stride = getattr(lib, f'snowllm_moe_lowbit_{role}_stride')(count)
-    return moe.LowBitExpertWeight(*planes, stride, code)
+    return moe._expert_sizes(*fmt, count, role)[0]
 
 
 def _layout(fmt, count, role):
+    sizes, stride = moe._expert_sizes(*fmt, count, role)
     segments, at = [], 0
-    for size in _sizes(fmt, count, role):
+    for size in sizes:
         at = -(-at // 512) * 512
         segments.append((at, size))
         at += size
-    return segments, at
+    return segments, at, stride
 
 
 def _spill_layout(gu, dn, count, mode):
@@ -49,12 +43,15 @@ def _spill_layout(gu, dn, count, mode):
 
 
 def allocate_weight(fmt, count, role, buffer=None):
-    segments, size = _layout(fmt, count, role)
+    segments, size, stride = _layout(fmt, count, role)
     buffer = zero_bytes(size) if buffer is None else buffer
     if buffer.numel() < size:
         raise SnowLLMError('expert shuffle buffer is smaller than its planned layout')
     planes = [buffer[at:at + size] if size else None for at, size in segments]
-    return _weight_from(fmt, role, planes, count)
+    kind, code = fmt
+    if kind == 'kquant':
+        return moe.KQuantExpertWeight(*planes, code)
+    return moe.LowBitExpertWeight(*planes, stride, code)
 
 
 def _specs(rd, geo):
@@ -102,8 +99,8 @@ class ExpertStore:
     def __init__(self, rd, geo, capacity=0, mode='all', offload=None, device_map=None):
         if offload is None and not 1 <= capacity <= geo.moe_num_experts:
             raise SnowLLMError(f'moe_cache_experts must be 1..{geo.moe_num_experts}')
-        if not all(hasattr(lib, 'snowllm_moe_cache_' + name)
-                   for name in ('route', 'copy', 'execute', 'workspace_bytes')):
+        if _workspace.moe_cache is None or not all(
+                hasattr(lib, 'snowllm_moe_cache_' + name) for name in ('route', 'copy', 'execute_phase')):
             raise SnowLLMError('MoE LRU needs SnowLLM-Kernels with expert-cache entry points')
         if not hasattr(lib, 'snowllm_file_reader_readv'):
             raise SnowLLMError('MoE LRU needs SnowLLM-Kernels with batched file reading')
@@ -127,7 +124,7 @@ class ExpertStore:
         self.disk_cache = ExpertDiskCache.from_env()
         self.buffers = {m: _buffers(self.specs, m, self.disk_cache is not None)
                         for m in (('all', 'down') if mode == 'auto' else (mode,))}
-        self.wide_prefill = hasattr(lib, 'snowllm_moe_disk_batch_down')
+        self.wide_prefill = ABI_VERSION >= 101 or hasattr(lib, 'snowllm_moe_disk_batch_down')
         self.resident_bytes = sum(sum(_sizes(gu, self.experts, 'gate_up')) +
                                   sum(_sizes(dn, self.experts, 'down'))
                                   for gu, dn, _ in specs.values())
@@ -160,8 +157,6 @@ class ExpertStore:
         raw, scratch = self.buffers[mode]
         spill = self.spill_bytes(mode, capacity)
         self.disk_weight_bytes = self.disk_saved_bytes + raw * min(capacity, self.topk) + scratch + spill
-        if mode == 'all' and not hasattr(lib, 'snowllm_moe_cache_execute_phase'):
-            raise SnowLLMError('MoE LRU needs SnowLLM-Kernels with shared expert phases')
         if mode == 'down' and not all(hasattr(lib, 'snowllm_moe_cache_' + name)
                                       for name in ('gate_up', 'down')):
             raise SnowLLMError('down LRU needs SnowLLM-Kernels with split expert execution')
@@ -180,7 +175,7 @@ class ExpertStore:
                 for role, fmt, sources in roles:
                     if mode == 'down' and role == 'gate_up':
                         continue
-                    segments, size = _layout(fmt, 1, role)
+                    segments, size, _ = _layout(fmt, 1, role)
                     source_info = []
                     for path, start, length in sources:
                         if path not in identities:
@@ -223,27 +218,27 @@ class ExpertStore:
             check_host(self.host_staging_bytes, host_pinned_bytes())
             reserve_host(nbytes, mapped=True)
             self._host_reservation = weakref.finalize(self, release_host, nbytes, mapped=True)
-        self.host_ids = torch.empty(self.rows, self.all, dtype=torch.int32,
+        self.host_ids = snow.empty(self.rows, self.all, dtype=st.int32,
                                     pin_memory=drying() is None)
-        self.host_map = torch.empty(self.experts + 1, dtype=torch.int32,
+        self.host_map = snow.empty(self.experts + 1, dtype=st.int32,
                                     pin_memory=drying() is None)
         self.host_ids_array = (ctypes.c_int32 * self.host_ids.numel()).from_address(self.host_ids.data_ptr())
         self.host_map_array = (ctypes.c_int32 * self.host_map.numel()).from_address(self.host_map.data_ptr())
         self.host_packed = None
         if host_packed:
             dry = drying()
-            self.host_packed = (dry.meta((host_packed,), torch.uint8, host=True) if dry is not None
-                                else torch.empty(host_packed, dtype=torch.uint8, pin_memory=True))
+            self.host_packed = (dry.meta((host_packed,), st.uint8, host=True) if dry is not None
+                                else snow.empty(host_packed, dtype=st.uint8, pin_memory=True))
         if drying() is None:
-            self.io_stream = torch.cuda.Stream()
-            self.route_ready = torch.cuda.Event()
-            self.io_ready = torch.cuda.Event()
-            self.hits_done = torch.cuda.Event()
+            self.io_stream = st.cuda.Stream()
+            self.route_ready = st.cuda.Event()
+            self.io_ready = st.cuda.Event()
+            self.hits_done = st.cuda.Event()
             from ..checkpoint.reader import FileReader
             self._file_reader = FileReader(*reader_config)
             from concurrent.futures import ThreadPoolExecutor
             self.proxy = ThreadPoolExecutor(max_workers=1, thread_name_prefix='expert-reader',
-                initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),))
+                initializer=st.cuda.set_device, initargs=(st.cuda.current_device(),))
             self.reader = self._file_reader._r
 
     def spill_bytes(self, mode, count):
@@ -329,15 +324,14 @@ class ExpertStore:
                 self.scratch[:_layout(fmt, 1, role)[1]].zero_()
             data = (temp.quant, temp.meta) if fmt[0] == 'kquant' else (temp.p0, temp.p1, temp.p2)
             inputs = raw if self.mode == 'down' else raw[:2] if role == 'gate_up' else raw[2:]
-            check(getattr(lib, f'snowllm_moe_{fmt[0]}_shuffle_{role}')(
-                fmt[1], *map(_p, inputs), *map(_p, data), 1, _stream()), 'shuffle cached expert')
+            moe._pack_expert(fmt[0], role, inputs, data, 1, fmt[1])
             self._copy(temp, target, role, slot, capacity)
             if self.disk_cache is not None and expert is not None:
                 size = _layout(fmt, 1, role)[1]
                 record = align(size)
                 self.host_packed[:record].zero_()
                 self.host_packed[:size].copy_(self.scratch[:size], non_blocking=True)
-                torch.cuda.current_stream().synchronize()
+                st.cuda.current_stream().synchronize()
                 self.disk_cache.publish(layer, role, expert,
                     memoryview(self.host_packed.numpy())[:record])
 
@@ -394,7 +388,10 @@ class CachedExperts:
         return self.gate_up
 
     def workspace_bytes(self, rows):
-        return workspace_capacity('moe_cache', rows, lib.snowllm_moe_cache_workspace_bytes)
+        from .disk_moe import expert_workspace_bytes, planning_disk
+        if planning_disk():
+            return expert_workspace_bytes(rows)
+        return workspace_capacity('moe_cache', rows, _workspace.moe_cache)
 
     def _wide(self, needed, hidden, shared_gate, shared_down, out, workspace):
         store = self.store
@@ -414,16 +411,16 @@ class CachedExperts:
                 store.host_map_array[expert] = slot
             args = (_p(store.host_map), _p(out), _p(workspace), rows, capacity)
             if down:
-                check(lib.snowllm_moe_cache_down(weights, *args, phase == 1, _stream()), 'project cached down experts')
+                check(lib.snowllm_moe_cache_down(weights, *args, phase == _REDUCE, _stream()), 'project cached down experts')
             else:
                 check(lib.snowllm_moe_cache_execute_phase(weights, _p(hidden), *args, phase, _stream()),
                       'project cached experts')
 
         store.route_ready.record(store.stream)
-        execute(self.weights, store.capacity, hits, 0)
+        execute(self.weights, store.capacity, hits, _SHARED)
         store.hits_done.record(store.stream)
         try:
-            with activate(None), torch.cuda.stream(store.io_stream):
+            with activate(None), st.cuda.stream(store.io_stream):
                 if cold:
                     store.io_stream.wait_event(store.route_ready)
                     store.load_many(self.layer, list(cold.items()), self.spill_gate, self.spill_down, width)
@@ -442,11 +439,11 @@ class CachedExperts:
         if cold:
             spill = _weights((self.spill_gate, None), (self.spill_down, None),
                              (shared_gate, None), (shared_down, None))
-            execute(spill, width, cold, 2 if missing else 1)
+            execute(spill, width, cold, _ROUTED if missing else _REDUCE)
         if missing or not cold:
             if cold:
                 store.stream.synchronize()
-            execute(self.weights, store.capacity, missing, 1)
+            execute(self.weights, store.capacity, missing, _REDUCE)
 
     @operator
     def forward(self, hidden, router, shared_gate, shared_down, out, workspace,
@@ -470,11 +467,11 @@ class CachedExperts:
                                     (shared_gate, None), (shared_down, None))
             self.weights_key = key
         weights = self.weights
-        trace = tracing() is not None
+        trace = planning()
         if not trace:
             if store.reader is None:
                 raise SnowLLMError('the MoE expert store is closed')
-            stream = torch.cuda.current_stream()
+            stream = st.cuda.current_stream()
             if store.stream is not None and stream != store.stream:
                 store.stream.synchronize()
             store.stream = stream
@@ -516,13 +513,13 @@ class CachedExperts:
                         for expert in computed:
                             store.host_map_array[expert] = self.lru.resident[expert]
                         check(lib.snowllm_moe_cache_execute_phase(weights, _p(hidden), _p(store.host_map),
-                            _p(out), _p(workspace), rows, store.capacity, 0, _stream()),
+                            _p(out), _p(workspace), rows, store.capacity, _SHARED, _stream()),
                             'execute cache hits and shared expert')
                         shared_computed = True
                         store.hits_done.record(store.stream)
                         try:
                             # IO uses independently reserved cache and staging buffers.
-                            with activate(None), torch.cuda.stream(store.io_stream):
+                            with activate(None), st.cuda.stream(store.io_stream):
                                 store.load_many(self.layer, pending, self.gate_up, self.down)
                                 store.io_ready.record(store.io_stream)
                         except BaseException:
@@ -538,7 +535,7 @@ class CachedExperts:
                             store.io_stream.wait_stream(store.stream)
                         else:
                             store.io_stream.wait_event(store.route_ready)
-                        with activate(None), torch.cuda.stream(store.io_stream):
+                        with activate(None), st.cuda.stream(store.io_stream):
                             store.load_many(self.layer, pending, self.gate_up, self.down)
                             store.io_ready.record(store.io_stream)
                         store.stream.wait_event(store.io_ready)
@@ -551,9 +548,15 @@ class CachedExperts:
                     if expert not in computed:
                         store.host_map_array[expert] = slot
             args = (weights,) if down_only else (weights, _p(hidden))
-            execute = lib.snowllm_moe_cache_down if down_only else lib.snowllm_moe_cache_execute
-            if shared_computed:
+            finish = index == len(groups) - 1
+            if down_only:
+                execute, phase = lib.snowllm_moe_cache_down, int(finish)
+            elif ABI_VERSION < 101 and not shared_computed:
+                execute, phase = lib.snowllm_moe_cache_execute, int(finish)
+            else:
                 execute = lib.snowllm_moe_cache_execute_phase
+                # An overlapped load already ran the shared experts.
+                phase = (_REDUCE if shared_computed else _SHARED_REDUCE) if finish else _ROUTED
             check(execute(*args, _p(store.host_map), _p(out), _p(workspace), rows,
-                store.capacity, int(index == len(groups) - 1), _stream()),
+                store.capacity, phase, _stream()),
                 'execute cached experts')

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextvars import ContextVar
 
 from starlette.responses import JSONResponse
@@ -56,7 +56,7 @@ class ModelRouting:
                 and dict(scope.get('headers', [])).get(b'x-snowllm-benchmark', b'') != lease.owner.encode()):
             return await JSONResponse({'detail': 'a benchmark has exclusive use of inference'},
                                       status_code=503)(scope, receive, send)
-        if registry is None or not path.startswith('/v1/') or path == '/v1/models':
+        if not path.startswith('/v1/') or path == '/v1/models':
             return await self.app(scope, receive, send)
 
         def error(status, exc):
@@ -73,8 +73,11 @@ class ModelRouting:
                 body = {'detail': str(exc)}
             return JSONResponse(body, status_code=status)
 
+        if registry is None:
+            return await error(503, 'no model registry is ready')(scope, receive, send)
+
         tensors = path == '/v1/inference' or path.startswith('/v1/inference/')
-        chunks = []
+        chunks = deque()
         if not tensors:
             while True:
                 message = await receive()
@@ -89,6 +92,8 @@ class ModelRouting:
             else:
                 body = json.loads(b''.join(item.get('body', b'') for item in chunks) or b'{}')
                 name = body.get('model') if isinstance(body, dict) else None
+                # The handler parses the replayed body and may stream for minutes.
+                del body, message
             record = registry.acquire(name)
         except (ValueError, TypeError) as exc:
             return await error(400, exc)(scope, receive, send)
@@ -98,7 +103,7 @@ class ModelRouting:
             return await error(503, exc)(scope, receive, send)
 
         async def replay():
-            return chunks.pop(0) if chunks else await receive()
+            return chunks.popleft() if chunks else await receive()
 
         usage = getattr(scope['app'].state, 'request_usage', None)
         task_id = dict(scope.get('headers', [])).get(b'x-snowllm-task-id', b'').decode('latin1')

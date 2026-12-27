@@ -29,23 +29,43 @@ class SharedWorkspace:
         finally:
             _current.reset(token)
 
-    def bind(self, arena, nbytes, allocate):
-        if nbytes > self.nbytes or self.buffer is None:
-            if self.before_resize is not None:
+    @staticmethod
+    def _attach(arena, buffer):
+        arena.buf = buffer
+        if arena.planner.buf is not None:
+            arena.planner.buf = buffer
+
+    def reserve(self, nbytes, allocate, *, validate=None):
+        grow = self.buffer is None or nbytes > self.nbytes
+        if grow:
+            if self.arenas and self.before_resize is not None:
                 self.before_resize()
-            buffer = allocate(nbytes)
-            self.buffer, self.nbytes = buffer, nbytes
-            self.generation += 1
-            for other in self.arenas:
-                other.buf = buffer
-                if other.planner.buf is not None:
-                    other.planner.buf = buffer
+            self.release_unused()
+        buffer = allocate(nbytes) if grow else self.buffer
+        # A successful allocation can still fail its first GPU access.
+        if validate is not None:
+            validate(buffer)
+        if not grow:
+            return buffer
+        self.buffer, self.nbytes = buffer, nbytes
+        self.generation += 1
+        for arena in self.arenas:
+            self._attach(arena, buffer)
+        return buffer
+
+    def bind(self, arena, nbytes, allocate, *, validate=None):
+        buffer = self.reserve(nbytes, allocate, validate=validate)
         self.arenas.add(arena)
-        arena.buf = self.buffer
-        return self.buffer
+        self._attach(arena, buffer)
+        return buffer
 
     def release(self, arena):
-        self.arenas.discard(arena)
+        if arena in self.arenas:
+            self.arenas.discard(arena)
+            self._attach(arena, None)
+            self.release_unused()
+
+    def release_unused(self):
         if not self.arenas:
             self.buffer, self.nbytes = None, 0
 
@@ -53,5 +73,7 @@ class SharedWorkspace:
         return dict(bytes=self.nbytes, generation=self.generation)
 
     def close(self):
-        self.buffer, self.nbytes = None, 0
+        for arena in self.arenas:
+            self._attach(arena, None)
         self.arenas.clear()
+        self.release_unused()

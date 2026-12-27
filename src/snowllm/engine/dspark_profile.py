@@ -4,15 +4,16 @@ import contextlib
 import statistics
 import time
 
-import torch
+from snowllm import tensor as st
 
 from .. import ops, term
+from ..defaults import SPEC_MAX_STEP_ROWS
 from .dspark_schedule import StepCost
 from .forward_context import i32, positions
 from .inputs import synthetic_batch
 from .block_manager import slot_mapping
 from .request import Request, SamplingParams
-from .spec_decode import DFlashDecoder, SPEC_MAX_STEP_ROWS
+from .speculative.dflash import DFlashDecoder
 
 
 def elapsed(run, *, warmup=False):
@@ -21,23 +22,23 @@ def elapsed(run, *, warmup=False):
         return 0.
     samples = []
     for _ in range(3):
-        torch.cuda.synchronize()
+        st.cuda.synchronize()
         start = time.perf_counter()
         run()
-        torch.cuda.synchronize()
+        st.cuda.synchronize()
         samples.append(time.perf_counter() - start)
     return statistics.median(samples)
 
 
-@torch.no_grad()
 def profile(decoder, *, warmup=False):
     runner = decoder.runner
-    shapes = decoder.decode_shapes(min(runner.max_num_seqs, SPEC_MAX_STEP_ROWS))
+    max_batch = min(runner.max_num_seqs, SPEC_MAX_STEP_ROWS)
+    shapes = decoder.decode_shapes(max_batch)
     checkpoint_draft = isinstance(decoder, DFlashDecoder)
     action = 'warming up DSpark verification' if warmup else 'profiling DSpark verification costs'
     print(f'{term.stamp()} {action} ({len(shapes)} shapes) ...', flush=True)
     try:
-        for B in range(1, min(runner.max_num_seqs, SPEC_MAX_STEP_ROWS) + 1):
+        for B in range(1, max_batch + 1):
             page = runner.block_size
             raw_blocks = runner.num_kv_blocks if checkpoint_draft else runner.cache.plan.raw_blocks
             pages = min(raw_blocks, decoder.blocks.total) // B
@@ -72,7 +73,7 @@ def profile(decoder, *, warmup=False):
                             state_indices=list(range(lo, hi)), last_row=[(hi-lo)*c-1],
                             is_prefill=True, need_logits=False, total_q_blocks=total, q_block_map=qmap)
                     else:
-                        warm = runner._warm_prefill(lo, c, bt[lo:hi].contiguous())
+                        warm = runner.runtime._warm_prefill(runner, lo, c, bt[lo:hi].contiguous())
                     runner.forward(warm)
                     decoder._write_ctx((hi-lo)*c,
                         [i for i in range(lo, hi) for _ in range(c)],
@@ -87,7 +88,7 @@ def profile(decoder, *, warmup=False):
                         roll_forward=runner.roll_forward, chunk_decode=True, total_q_blocks=total, q_block_map=qmap,
                         varlen_decode=runner.roll_forward and B > 1)
                 else:
-                    warm = runner._warm_decode(B, 1, c, bt)
+                    warm = runner.runtime._warm_decode(runner, B, 1, c, bt)
                 runner.forward(warm)
                 def draft_step():
                     decoder._write_ctx(B, list(range(B)), [c]*B, [c]*B, draft_bt)
@@ -104,8 +105,9 @@ def profile(decoder, *, warmup=False):
                             state = None if checkpoint_draft else runner.cache.state
                             saved = [state.save(slot) for slot in range(B)] if state is not None else []
                             def run():
-                                for slot, metadata in enumerate(saved):
-                                    state.load(slot, metadata)
+                                if state is not None:
+                                    for slot, metadata in enumerate(saved):
+                                        state.load(slot, metadata)
                                 return case.run()
                             eager[rows] = elapsed(run, warmup=warmup)
                             record = runner.graphs.get(case.key)
@@ -121,7 +123,7 @@ def profile(decoder, *, warmup=False):
                     decoder.release(r)
                     runner.release(r.slot)
         if warmup:
-            torch.cuda.synchronize()
+            st.cuda.synchronize()
     finally:
         decoder.scheduler.reset()
         decoder.tables.forget()

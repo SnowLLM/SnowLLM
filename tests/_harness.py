@@ -7,7 +7,7 @@ import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    import torch
+    from snowllm import tensor as st
     from transformers import PreTrainedTokenizerBase
 
 BF16 = "Qwen3.6-35B-A3B"
@@ -68,7 +68,14 @@ def stop_tokens(ckpt: pathlib.Path) -> tuple[int, ...]:
     return tuple(_tokenizer_and_stops(ckpt)[1])
 
 
-def rel(got: "torch.Tensor", want: "torch.Tensor") -> float:
+def rel(got: "st.Tensor", want: "st.Tensor") -> float:
+    from snowllm import tensor as st
+    if isinstance(got, st.Tensor) or isinstance(want, st.Tensor):
+        import numpy as np
+        def array(t):
+            return t.cpu().float().numpy() if hasattr(t, "cpu") else np.asarray(t, dtype=np.float32)
+        g, w = array(got), array(want)
+        return float(np.linalg.norm(g - w) / max(np.linalg.norm(w), 1e-9))
     g, w = got.float(), want.float()
     return ((g - w).norm() / w.norm().clamp_min(1e-9)).item()
 
@@ -83,13 +90,23 @@ class Checks:
         print(f"  {name:<{self.width}} {'PASS' if cond else 'FAIL'}  {detail}")
         return bool(cond)
 
-    def close(self, name: str, got: "torch.Tensor", want: "torch.Tensor",
+    def close(self, name: str, got: "st.Tensor", want: "st.Tensor",
               tol: float) -> bool:
         e = rel(got, want)
         return self(name, e < tol, f"rel L2 {e:.5f}  (tol {tol})")
 
-    def exact(self, name: str, got: "torch.Tensor", want: "torch.Tensor",
+    def exact(self, name: str, got: "st.Tensor", want: "st.Tensor",
               detail: str = "") -> bool:
+        from snowllm import tensor as st
+        if isinstance(got, st.Tensor) or isinstance(want, st.Tensor):
+            import numpy as np
+            def array(t):
+                return t.cpu().numpy() if isinstance(t, st.Tensor) else np.asarray(t)
+            g, w = array(got), array(want)
+            same = np.array_equal(g, w)
+            if not same:
+                detail = f"shape or values differ, got {g.shape}, expected {w.shape}"
+            return self(name, same, detail)
         same = got.equal(want)
         if not same:
             detail = f"max |delta| {(got.float() - want.float()).abs().max().item():.3e}"

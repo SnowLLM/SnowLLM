@@ -11,22 +11,25 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from snowllm.models.qwen4exp import ple_io
+from snowllm.models import embedding_table
 from snowllm.models.qwen4exp.ple import PleTable
+
+import _tensor_reference as ref
+
 
 TEST_TAGS = ('gpu', 'unit')
 
 
 class PleRowIOTests(unittest.TestCase):
     def test_dense_iq4_gather_uses_the_same_bf16_values_from_host_and_device_rows(self):
-        import torch
+        from snowllm import tensor as st
         from snowllm import ops
         from snowllm.engine.host_io import MappedBuffer
-        if not ops.ple_iq4nl_available() or not torch.cuda.is_available():
+        if not ops.ple_iq4nl_available() or not st.cuda.is_available():
             self.skipTest("requires the native IQ4_NL row conversion")
         table = PleTable.__new__(PleTable)
         table.quant, table.rows, table.file_stream = 'IQ4_NL', 16, None
-        table._staging, table._copied = MappedBuffer(torch.uint8), torch.cuda.Event()
+        table._staging, table._copied = MappedBuffer(st.uint8), st.cuda.Event()
         rows = np.tile(np.arange(16, dtype=np.int64), (3, 1))
         rng = np.random.default_rng(9)
         for width in (128, 160):
@@ -35,11 +38,31 @@ class PleRowIOTests(unittest.TestCase):
             blocks = rng.integers(256, size=(rows.size * width // 32, 18), dtype=np.uint8)
             blocks[:, :2] = rng.normal(size=(len(blocks), 1)).astype(np.float16).view(np.uint8)
             reference = table.gather(rows, raw=blocks)
-            out = torch.empty_like(reference)
-            for raw in (blocks, torch.from_numpy(blocks).cuda()):
+            out = st.empty_like(reference)
+            for raw in (blocks, st.from_numpy(blocks).cuda()):
                 self.assertIs(table.gather(rows, raw=raw, out=out), out)
-                self.assertTrue(torch.equal(out.view(torch.int16), reference.view(torch.int16)))
+                self.assertTrue(ref.equal(out.view(st.int16), reference.view(st.int16)))
         table.close()
+
+    def test_engram_iq4_plan_and_replay_use_direct_conversion(self):
+        from snowllm import ops, tensor as st
+
+        arena = ops.Arena()
+        blocks = np.random.default_rng(21).integers(256, size=(2 * 24 * 8, 18), dtype=np.uint8)
+        blocks[:, :2] = np.array([0.125], np.float16).view(np.uint8)
+        source = st.from_numpy(blocks).cuda()
+        expected = st.empty((2, 6144), dtype=st.bfloat16, device="cuda")
+        ops.ple_iq4nl_to_bf16(source.view(-1), expected)
+
+        def forward():
+            raw = arena.copy(source).view(48, 144)
+            out = arena.new(2, 6144)
+            embedding_table.decode_rows(raw, "IQ4_NL", out)
+            return out
+
+        with patch("snowllm.checkpoint.gguf.dequant.dequantize", side_effect=AssertionError("extra tile")):
+            actual = arena.execute(("engram",), 2, forward)
+        self.assertTrue(ref.equal(actual, expected))
 
     def test_page_hints_cover_exactly_the_requested_file_pages(self):
         for width in (90, mmap.PAGESIZE + 23):
@@ -50,7 +73,7 @@ class PleRowIOTests(unittest.TestCase):
                 path.write_bytes(bytes(offset) + data.tobytes())
                 dll = Mock()
                 with patch.object(ctypes, "WinDLL", create=True, return_value=dll):
-                    reader = ple_io.MappedPleRows(path, offset, count, width)
+                    reader = embedding_table.MappedRows(path, offset, count, width)
                 pages = []
                 def advisory(handle, n, address, flags):
                     spans = (ctypes.c_size_t * (2 * n)).from_address(address)
@@ -88,9 +111,9 @@ class PleRowIOTests(unittest.TestCase):
             gguf = Mock()
             gguf.ranges.return_value = pieces
             gguf.read.side_effect = lambda name, offset, size: raw[offset:offset + size]
-            with patch.object(ctypes, "WinDLL", create=True), patch.object(ple_io, "_row_reader", ple_io.MappedPleRows), \
-                 patch.object(ple_io, "host_buffer", bytearray):
-                reader = ple_io.open_ple_rows(gguf, "ple", len(data), width)
+            with patch.object(ctypes, "WinDLL", create=True), patch.object(embedding_table, "os", SimpleNamespace(name="nt")), \
+                 patch.object(embedding_table, "host_buffer", bytearray):
+                reader = embedding_table.open_embedding_rows(gguf, "ple", len(data), width)
                 ids = np.array([9, 3, 5, 0, 9, 4], dtype=np.int64)
                 try:
                     self.assertEqual(bytes(reader.read(ids)), data[ids].tobytes())
@@ -98,12 +121,40 @@ class PleRowIOTests(unittest.TestCase):
                 finally:
                     reader.close()
 
+            self._check_prepared_split(gguf, data)
+            path.write_bytes(b"")
+            with self.assertRaisesRegex(embedding_table.SnowLLMError, "truncated"):
+                embedding_table.open_embedding_rows(gguf, "ple", len(data), width)
+
+    def _check_prepared_split(self, gguf, data):
+        from snowllm import capacity
+
+        ids = np.resize(np.array([3, 4, 9, 0, 3, 5, 6], np.int64), 4103)
+        dst = bytearray(ids.size * data.shape[1])
+        reader = embedding_table.open_embedding_rows(gguf, "engram", *data.shape, merge_gap=16384)
+        try:
+            before = capacity._host_reserved
+            reader.prepare_rows(ids.size)
+            self.assertEqual(capacity._host_reserved - before, reader.workspace_bytes(ids.size))
+            with patch.object(capacity, 'reserve_host', side_effect=AssertionError("late allocation")), \
+                    patch.object(gguf, "read", side_effect=AssertionError("uncached edge")):
+                self.assertIs(reader.submit(memoryview(ids), destination=dst).result(timeout=5), dst)
+                self.assertEqual(dst, data[ids].tobytes())
+                with self.assertRaisesRegex(embedding_table.SnowLLMError, "capacity"):
+                    reader.read(np.resize(ids, ids.size + 1), dst)
+                for row in (-1, len(data)):
+                    ids[0] = row
+                    with self.assertRaises(IndexError):
+                        reader.read(ids, dst)
+        finally:
+            reader.close()
+
     def test_lookahead_uses_shared_row_reader(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "table"
             path.write_bytes(bytes(range(64)))
             table = PleTable.__new__(PleTable)
-            table.reader = ple_io.RowTable(path, 16, (0,), (4,))
+            table.reader = embedding_table.RowTable(path, 16, (0,), (4,))
             table._pending = None
             table.geo = SimpleNamespace(ngram_size=2, ple_heads=2, ple_eos_token_id=0,
                                         ngram_multipliers=(1, 3), ngram_vocab_sizes=(8, 8),
@@ -121,12 +172,12 @@ class PleRowIOTests(unittest.TestCase):
         table = PleTable.__new__(PleTable)
         rows = np.array([[2, 0], [2, 1]], dtype=np.int64)
         future = Future()
-        table._pending = rows, future
+        table._pending = embedding_table.PendingRows(rows, future)
         future.set_result(b'abcd')
         self.assertIsNone(table.take_prefetched(rows[::-1]))
         self.assertEqual(table.take_prefetched(rows).tobytes(), b'abcd')
         future = Future()
         future.set_exception(MemoryError())
-        table._pending = rows, future
+        table._pending = embedding_table.PendingRows(rows, future)
         self.assertIsNone(table.take_prefetched(rows))
         self.assertIsNone(table._pending)

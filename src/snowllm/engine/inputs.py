@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build scheduler batches independently of their input storage."""
-import torch
+from snowllm import tensor as st
 
-from .. import ops
+from .. import ops, snow
 from .block_manager import block_tables
 from .forward_context import Batch, i32, i64
 
 
-def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan_query_tiles=True):
+def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan_query_tiles=True,
+                  checkpoints=()):
     ids, pos, mapping, states, lens, resuming = [], [], [], [], [], []
     cu = [0]
     embed_rows, embeds = [], []
@@ -23,17 +24,24 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
         lens.append(hi)
         states.append(slots.name(r, 1)[0])
         resuming.append(int(lo > 0))
-        selected = [k for k, row in enumerate(r.embed_rows) if lo <= row < hi]
-        if selected:
-            embed_rows.extend(base + r.embed_rows[k] - lo for k in selected)
-            if selected[-1] - selected[0] + 1 == len(selected):
-                embeds.append(r.embeds[selected[0]:selected[-1] + 1])
-            else:
-                embeds.append(r.embeds[i64(selected)])
+        start = None
+        for k, row in enumerate(r.embed_rows):
+            if lo <= row < hi:
+                embed_rows.append(base + row - lo)
+                if start is None:
+                    start = k
+            elif start is not None:
+                embeds.append(r.embeds[start:k])
+                start = None
+        if start is not None:
+            embeds.append(r.embeds[start:len(r.embed_rows)])
 
     last = [end - 1 for end in cu[1:]]
     lengths = [hi - lo for _, lo, hi in spans]
     d_embed_rows = None
+    ckpt_at = ckpt_slots = None
+    if checkpoints and (inputs is None or len(spans) != 1 or len(checkpoints[0]) != len(checkpoints[1])):
+        raise ValueError("checkpoint indices require a single staged prefill with matching slots")
     if inputs is not None:
         from ..ops.attention_full import prefill_q_host_map
         if visual:
@@ -42,8 +50,10 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
         else:
             positions = pos * 3
         total, queries = prefill_q_host_map(lengths) if plan_query_tiles else (0, ())
-        d_ids, d_pos, d_last, d_embed_rows, d_map, d_lens, d_states, d_cu, d_resume, qmap = inputs(
-            (ids, positions, last, embed_rows), (mapping, lens, states, cu, resuming, queries))
+        d_ids, d_pos, d_last, d_embed_rows, d_map, d_lens, d_states, d_cu, d_resume, qmap, *ckpt = inputs(
+            (ids, positions, last, embed_rows), (mapping, lens, states, cu, resuming, queries, *checkpoints))
+        if ckpt:
+            ckpt_at, ckpt_slots = (part.view(1, -1) for part in ckpt)
         if not plan_query_tiles:
             qmap = None
         positions = d_pos.view(3, -1)
@@ -51,7 +61,7 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
     else:
         d_ids, d_last = i64(ids), i64(last)
         if visual:
-            positions = torch.empty(3, len(ids), dtype=torch.int64, device="cuda")
+            positions = snow.empty(3, len(ids), dtype=st.int64, device="cuda")
             for at, (r, lo, hi) in zip(cu, spans):
                 positions[:, at:at + hi - lo] = r.prefill_positions(lo, hi)
         else:
@@ -65,23 +75,30 @@ def prefill_batch(spans, slots, block_size, inputs=None, prev_context=0, *, plan
     if len(embeds) > 1:
         dest = getattr(inputs, 'embeds', None)
         if dest is None:
-            batch_embeds = torch.cat(embeds)
+            batch_embeds = snow.cat(embeds)
         else:
             batch_embeds = dest[:len(embed_rows)]
             if len(batch_embeds) != len(embed_rows):
                 raise ValueError('image batch exceeds the planned prefill capacity')
-            torch.cat(embeds, out=batch_embeds)
+            snow.cat(embeds, out=batch_embeds)
     return Batch(
         input_ids=d_ids, positions=positions, slot_mapping=d_map, block_tables=tables,
         seq_lens=d_lens, is_prefill=True, num_tokens=len(ids), state_indices=d_states,
         last_row=d_last, cu_seqlens=d_cu, has_state=d_resume if any(resuming) else None,
         total_q_blocks=total, q_block_map=qmap,
+        ckpt_at=ckpt_at, ckpt_slots=ckpt_slots, ckpt_n=ckpt_at.size(1) if ckpt_at is not None else 0,
         host_ids=ids, host_seq_lens=lens, host_cu_seqlens=cu,
         need_logits=all(hi == r.prefill_len and not r.replay for r, _, hi in spans),
         embeds=batch_embeds,
         embed_rows=(d_embed_rows if inputs is not None else i64(embed_rows)) if embed_rows else None,
         prev_ids=([list(r.prefill_src[max(0, lo - prev_context):lo]) for r, lo, _ in spans]
                   if prev_context else None))
+
+
+def _probe_input(name, values, dtype):
+    # Probe inputs belong to the scheduler, outside the forward plan.
+    with snow.storage.activate(None):
+        return snow.tensor(values, dtype=dtype, device='cuda')
 
 
 def synthetic_batch(lengths, table_width, *, tensor=None, **fields):
@@ -91,25 +108,25 @@ def synthetic_batch(lengths, table_width, *, tensor=None, **fields):
         cu.append(cu[-1]+n)
     B, M = len(lengths), cu[-1]
     if tensor is None:
-        tensor = lambda name, values, dtype: torch.tensor(values, dtype=dtype, device='cuda')
+        tensor = _probe_input
     defaults = {
-        'input_ids': ([0]*M, torch.int64),
-        'positions': ([0]*(3*M), torch.int64),
-        'slot_mapping': ([0]*M, torch.int32),
-        'block_tables': ([0]*(B*table_width), torch.int32),
-        'seq_lens': ([max(1, n) for n in lengths], torch.int32),
-        'state_indices': ([0]*B, torch.int32),
-        'cu_seqlens': (cu, torch.int32),
+        'input_ids': ([0]*M, st.int64),
+        'positions': ([0]*(3*M), st.int64),
+        'slot_mapping': ([0]*M, st.int32),
+        'block_tables': ([0]*(B*table_width), st.int32),
+        'seq_lens': ([max(1, n) for n in lengths], st.int32),
+        'state_indices': ([0]*B, st.int32),
+        'cu_seqlens': (cu, st.int32),
     }
     for name, (values, dtype) in defaults.items():
         value = fields.get(name, values)
-        if value is not None and not isinstance(value, torch.Tensor):
+        if value is not None and not isinstance(value, st.Tensor):
             value = tensor(name, value, dtype)
         fields[name] = value
-    for name, dtype in (('num_accepted', torch.int32), ('last_row', torch.int64),
-                        ('has_state', torch.int32)):
+    for name, dtype in (('num_accepted', st.int32), ('last_row', st.int64),
+                        ('has_state', st.int32)):
         value = fields.get(name)
-        if value is not None and not isinstance(value, torch.Tensor):
+        if value is not None and not isinstance(value, st.Tensor):
             fields[name] = tensor(name, value, dtype)
     fields['positions'] = fields['positions'].view(3, M)
     fields['block_tables'] = fields['block_tables'].view(B, table_width)
@@ -121,7 +138,6 @@ def synthetic_batch(lengths, table_width, *, tensor=None, **fields):
 
 def history_batch(tokens, positions, firsts, lengths, slots, table, mapping, *,
                   min_table_width=0, messages=None, last_row=None, is_prefill=True):
-    from .block_manager import i32_row
     cu = [0]
     for n in lengths:
         cu.append(cu[-1]+n)
@@ -130,20 +146,20 @@ def history_batch(tokens, positions, firsts, lengths, slots, table, mapping, *,
         messages.begin()
         seqs = [i for i, n in enumerate(lengths) for _ in range(n)]
         seqs.extend([len(lengths)-1]*(tokens.numel()-len(seqs)))
-        seq = messages.tensor('row_sequences', seqs, torch.int32)
-        cumulative = messages.tensor('cumulative_lengths', cu, torch.int32)
-        lens = messages.tensor('lengths', ends, torch.int32)
-        states = messages.tensor('state_slots', slots, torch.int32)
+        seq = messages.tensor('row_sequences', seqs, st.int32)
+        cumulative = messages.tensor('cumulative_lengths', cu, st.int32)
+        lens = messages.tensor('lengths', ends, st.int32)
+        states = messages.tensor('state_slots', slots, st.int32)
         total, qmap = messages.q_plan('query_blocks', lengths)
     else:
         ranges = [(i, 0, n) for i, n in enumerate(lengths)]
         ranges.append((len(lengths)-1, 0, tokens.numel()-sum(lengths)))
-        seq = ops.metadata_ranges([(torch.int32, ranges)])[0]
+        seq = ops.metadata_ranges([(st.int32, ranges)])[0]
         cumulative, lens = i32(cu), i32(ends)
-        states = i32_row(slots).to('cuda')
+        states = i32(slots)
         total, qmap = ops.prefill_q_plan(lengths)
     if table.shape[1] < min_table_width:
-        wide = torch.empty(table.shape[0], min_table_width, dtype=table.dtype, device=table.device)
+        wide = snow.empty(table.shape[0], min_table_width, dtype=table.dtype, device=table.device)
         ops.copy_rows(wide, table)
         table = wide
     return Batch(input_ids=tokens, positions=positions, seq_of_row=seq,

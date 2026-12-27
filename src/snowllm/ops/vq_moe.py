@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+from . import _workspace
 from .operation import operator, workspace_capacity
 import ctypes
 import math
 
-import torch
+from snowllm import tensor as st
 
-from .._capi import SnowLLMError, check, lib
+from .._capi import ABI_VERSION, SnowLLMError, check, lib
 from ..checkpoint.vq import VQBlob
 from ._common import _chk, _p, _stream, drying
 
@@ -25,11 +26,11 @@ def normalized_supported(layout):
 
 
 class VQExpertWeight:
-    def __init__(self, blob: torch.Tensor, layout: VQBlob,
-                 normalized_book: torch.Tensor | None = None) -> None:
-        _chk(blob, "VQ blob", torch.uint8, layout.nbytes)
+    def __init__(self, blob: st.Tensor, layout: VQBlob,
+                 normalized_book: st.Tensor | None = None) -> None:
+        _chk(blob, "VQ blob", st.uint8, layout.nbytes)
         if normalized_book is not None:
-            _chk(normalized_book, "VQ normalized codebook", torch.uint8, 8192 * 8)
+            _chk(normalized_book, "VQ normalized codebook", st.uint8, 8192 * 8)
             if not normalized_supported(layout):
                 raise SnowLLMError("normalized VQ codebook is unsupported for this geometry")
         self.blob, self.layout, self.normalized_book = blob, layout, normalized_book
@@ -40,12 +41,12 @@ def vq_moe_workspace_bytes(rows: int, weight: VQExpertWeight, topk: int) -> int:
     if not isinstance(rows, int) or rows < 0 or not isinstance(topk, int):
         raise SnowLLMError("VQ MoE rows and topk must be non-negative integers")
     layout = weight.layout
-    query = (lib.snowllm_vq_moe_normalized_workspace_bytes
+    query = (_workspace.vq_moe_normalized
              if weight.normalized_book is not None
-             else lib.snowllm_vq_moe_workspace_bytes)
+             else _workspace.vq_moe)
     shape = (layout.hidden, layout.intermediate, layout.experts, topk)
     need = workspace_capacity(('vq_moe', weight.normalized_book is not None, *shape), max(1, rows),
-                              lambda width: query(width, *shape))
+                              query, *shape)
     if need == 0:
         raise SnowLLMError("unsupported VQ MoE shape or topk")
     return need if rows else 0
@@ -58,17 +59,19 @@ class ResidentVQMoE:
 
     @staticmethod
     def launch(config, args, book):
-        launch = lib.snowllm_vq_moe_normalized if book is not None else lib.snowllm_vq_moe
-        tail = (_p(book), _stream()) if book is not None else (_stream(),)
+        launch = lib.snowllm_vq_moe
+        if ABI_VERSION < 101 and book is not None:
+            launch = lib.snowllm_vq_moe_normalized
+        tail = (_p(book), _stream()) if ABI_VERSION >= 101 or book is not None else (_stream(),)
         check(launch(ctypes.byref(config), *args, *tail), "vq_moe")
 
 
 resident_vq = ResidentVQMoE()
 
 
-def fused_moe_vq(hidden: torch.Tensor, router: torch.Tensor, bias: torch.Tensor | None,
-                 experts: VQExpertWeight, shared_gate: torch.Tensor, shared_up: torch.Tensor,
-                 shared_down: torch.Tensor, out: torch.Tensor, workspace: torch.Tensor,
+def fused_moe_vq(hidden: st.Tensor, router: st.Tensor, bias: st.Tensor | None,
+                 experts: VQExpertWeight, shared_gate: st.Tensor, shared_up: st.Tensor,
+                 shared_down: st.Tensor, out: st.Tensor, workspace: st.Tensor,
                  *, topk: int = 6, scale: float = 1.5, limit: float = 10.0,
                  normalize: bool = True, cache=None) -> None:
     execute_vq(cache or resident_vq, hidden, router, bias, experts, shared_gate, shared_up,
@@ -76,24 +79,24 @@ def fused_moe_vq(hidden: torch.Tensor, router: torch.Tensor, bias: torch.Tensor 
 
 
 @operator
-def execute_vq(backend, hidden: torch.Tensor, router: torch.Tensor, bias: torch.Tensor | None,
-                 experts: VQExpertWeight, shared_gate: torch.Tensor, shared_up: torch.Tensor,
-                 shared_down: torch.Tensor, out: torch.Tensor, workspace: torch.Tensor,
+def execute_vq(backend, hidden: st.Tensor, router: st.Tensor, bias: st.Tensor | None,
+                 experts: VQExpertWeight, shared_gate: st.Tensor, shared_up: st.Tensor,
+                 shared_down: st.Tensor, out: st.Tensor, workspace: st.Tensor,
                  *, topk: int = 6, scale: float = 1.5, limit: float = 10.0,
                  normalize: bool = True) -> None:
     g = experts.layout
     if hidden.ndim != 2:
         raise SnowLLMError("VQ MoE hidden must be a matrix")
     rows = hidden.shape[0]
-    _chk(hidden, "VQ MoE hidden", torch.bfloat16, rows, g.hidden)
-    _chk(out, "VQ MoE output", torch.bfloat16, rows, g.hidden)
-    _chk(router, "VQ MoE router", torch.bfloat16, g.experts, g.hidden)
+    _chk(hidden, "VQ MoE hidden", st.bfloat16, rows, g.hidden)
+    _chk(out, "VQ MoE output", st.bfloat16, rows, g.hidden)
+    _chk(router, "VQ MoE router", st.bfloat16, g.experts, g.hidden)
     if bias is not None:
-        _chk(bias, "VQ MoE bias", torch.float32, g.experts)
-    _chk(shared_gate, "VQ MoE shared gate", torch.bfloat16, g.intermediate, g.hidden)
-    _chk(shared_up, "VQ MoE shared up", torch.bfloat16, g.intermediate, g.hidden)
-    _chk(shared_down, "VQ MoE shared down", torch.bfloat16, g.hidden, g.intermediate)
-    _chk(workspace, "VQ MoE workspace", torch.uint8)
+        _chk(bias, "VQ MoE bias", st.float32, g.experts)
+    _chk(shared_gate, "VQ MoE shared gate", st.bfloat16, g.intermediate, g.hidden)
+    _chk(shared_up, "VQ MoE shared up", st.bfloat16, g.intermediate, g.hidden)
+    _chk(shared_down, "VQ MoE shared down", st.bfloat16, g.hidden, g.intermediate)
+    _chk(workspace, "VQ MoE workspace", st.uint8)
     if not math.isfinite(scale) or scale < 0 or not math.isfinite(limit) or limit < 0:
         raise SnowLLMError("VQ MoE scale and limit must be finite and non-negative")
     if not isinstance(normalize, bool):

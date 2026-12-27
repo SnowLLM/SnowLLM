@@ -13,6 +13,8 @@ from snowllm.serve.protocol import ChatRequest, MessagesRequest, ResponsesReques
 from snowllm.serve.state import Alias
 from snowllm.serve.thinking import thinking_capabilities
 
+from _serving import registered_model
+
 TEST_TAGS = ('hip_shim', 'unit')
 
 
@@ -148,7 +150,7 @@ class ThinkingControlsTests(unittest.TestCase):
 class ThinkingHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_listed_image_support_requires_processor_and_prompt_allowance(self):
         st = state()
-        with patch.object(api, "serving", return_value=st):
+        with registered_model(st):
             for processor, limit, expected in ((None, 4, ["text"]), (object(), 0, ["text"]),
                                                (object(), 1, ["text", "image"])):
                 with self.subTest(limit=limit, has_processor=processor is not None):
@@ -166,7 +168,7 @@ class ThinkingHTTPTests(unittest.IsolatedAsyncioTestCase):
                   ("/v1/messages/count_tokens", {"model": "LFM2.5-8B-A1B",
                    "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "disabled"}})]
         prompt = Mock(side_effect=AssertionError("rejected requests must not build a prompt"))
-        with patch.object(gen, "serving", return_value=state()), \
+        with registered_model(state()), \
                 patch.object(api, "serving", return_value=state()), \
                 patch.object(gen, "prompt_with_images", prompt):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as http:

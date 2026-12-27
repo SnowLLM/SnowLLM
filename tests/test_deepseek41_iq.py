@@ -5,9 +5,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-import torch
+import numpy as np
 
-from snowllm import ops
+import _tensor_reference as ref
+from snowllm import ops, tensor as st
 from snowllm._capi import GEO_DEEPSEEK_V41_FLASH, lib
 from snowllm.errors import SnowLLMError
 from snowllm.models.deepseek_v4.engram import Tables
@@ -19,6 +20,9 @@ TEST_TAGS = ('gpu', 'unit', 'numerical')
 class Metadata(dict):
     arch = "deepseek41"
     need = dict.__getitem__
+
+    def ranges(self, name):
+        yield self.path, 64, self[name].nbytes
 
     def file_of(self, name):
         return self.path
@@ -68,25 +72,27 @@ class DeepSeek41IQTests(unittest.TestCase):
         from unittest.mock import Mock
         from snowllm.models.deepseek_v4.layers import MoE
 
-        arena = SimpleNamespace(new=torch.empty, flat=lambda n, dtype: torch.empty(n, dtype=dtype),
+        arena = SimpleNamespace(new=st.empty, flat=lambda n, dtype: st.empty(n, dtype=dtype),
                                 frame=nullcontext)
         ctx = SimpleNamespace(arena=arena, modality_runs=((0, 2, False), (2, 6, True), (6, 7, False)),
-                              batch=SimpleNamespace(input_ids=torch.arange(7)))
-        moe = MoE("text", None, None, None, None, lambda ctx, x, out: x, SimpleNamespace(hidden=1))
+                              batch=SimpleNamespace(input_ids=st.arange(7)))
+        moe = MoE("text", None, None, None, None, lambda ctx, x: x, SimpleNamespace(hidden=1))
         moe.vision_router = "image"
         moe.backend = SimpleNamespace(workspace_bytes={1: 4, 2: 9, 4: 7}.__getitem__, forward=Mock())
-        moe(ctx, torch.zeros(7, 1))
+        moe(ctx, st.zeros(7, 1))
         self.assertEqual([(c.args[1], c.args[5].nbytes, c.args[6].tolist()) for c in moe.backend.forward.call_args_list],
                          [("text", 9, [0, 1]), ("image", 9, [2, 3, 4, 5]), ("text", 9, [6])])
 
     def test_clip_vision_projector(self):
         from snowllm.models.deepseek_v4.vision import DeepSeekV41ClipVision
-        w = torch.arange(2 * 9 * 4).view(2, 36)
-        rd = SimpleNamespace(tensor={"mm.1.weight": w, "mm.2.weight": w}.__getitem__)
-        actual = DeepSeekV41ClipVision.read_projection(rd, "mm.1")
-        expected = w.view(2, 4, 9).transpose(1, 2).reshape(2, 36)
-        torch.testing.assert_close(actual, expected)
-        torch.testing.assert_close(DeepSeekV41ClipVision.read_projection(rd, "mm.2"), w)
+        weights = np.arange(2 * 9 * 4, dtype=np.int64).reshape(2, 36)
+        expected = weights.reshape(2, 4, 9).transpose(0, 2, 1).reshape(2, 36)
+        for device in ("cpu", "cuda"):
+            with self.subTest(device=device):
+                w = st.from_numpy(weights).to(device)
+                rd = SimpleNamespace(tensor={"mm.1.weight": w, "mm.2.weight": w}.__getitem__)
+                ref.assert_close(DeepSeekV41ClipVision.read_projection(rd, "mm.1"), expected)
+                ref.assert_close(DeepSeekV41ClipVision.read_projection(rd, "mm.2"), weights)
 
     def test_embedded_engram_offsets(self):
         with TemporaryDirectory() as directory:
@@ -141,9 +147,10 @@ class DeepSeek41IQTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, "ffn_up_exps"):
             _check_iq_layer(g, geo, 0)
 
-    @unittest.skipUnless(hasattr(lib, "snowllm_moe_compact_iq_bytes"), "requires compact IQ kernels")
+    @unittest.skipUnless(hasattr(lib, "snowllm_moe_compact_iq_role_bytes") or
+                         hasattr(lib, "snowllm_moe_compact_iq_bytes"), "requires compact IQ kernels")
     def test_invalid_expert_input(self):
         ops.select_geometry(GEO_DEEPSEEK_V41_FLASH)
         for name in ("IQ1_S", "IQ2_XS"):
             with self.subTest(name=name), self.assertRaisesRegex(SnowLLMError, "invalid compact IQ"):
-                ops.moe_lowbit_shuffle_down(torch.empty(16, dtype=torch.uint8), ops.LOWBIT_FORMATS[name], 1)
+                ops.moe_lowbit_shuffle_down(st.empty(16, dtype=st.uint8), ops.LOWBIT_FORMATS[name], 1)

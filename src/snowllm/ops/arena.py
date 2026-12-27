@@ -4,23 +4,27 @@
 import contextlib
 import copy
 import itertools
+import operator
 from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    from ..checkpoint.reader import FileReader
 
-from .. import device_alloc
+from snowllm import tensor as st
+
+from ..snow import storage
+from ..snow.control import Capture
 from .._capi import SnowLLMError
 from ._common import dry_alloc
-from .trace import Planner, PlanMismatch, dummy_run, own, pack, tracing
+from .trace import Planner, PlanMismatch, dummy_run, own, pack, planning, tracing
 
 _reports = itertools.count()
 
 
 class Arena:
+    vision_reader: "FileReader | None"
     ALIGN = 512
-    WIDTH = {torch.bfloat16: 2, torch.float32: 4, torch.int32: 4, torch.int64: 8,
-             torch.uint8: 1, torch.int8: 1, torch.float16: 2, torch.float64: 8,
-             torch.int16: 2, torch.bool: 1}
 
     def __init__(self) -> None:
         self.buf = None
@@ -29,6 +33,7 @@ class Arena:
         self.tail_high = 0
         self.planner = Planner()
         self.shared_workspace = None
+        self.operators = set()
         self.required_bytes = 0
 
     def reset(self) -> None:
@@ -54,17 +59,33 @@ class Arena:
         self.planner.buf = self.buf
         return walk()
 
-    def flat(self, n: int, dtype: torch.dtype, sig: tuple = (), *, name: str | None = None) -> torch.Tensor:
-        nbytes = n * self.WIDTH[dtype]
-        placed = self.planner.take(nbytes, sig)
-        if placed is not None:
-            return own(placed.view(dtype), "plan", sig)
+    def _placed(self, n, dtype, sig, shape):
+        width = dtype.itemsize
+        buf = self.planner.buf
+        off = self.planner.take_offset(n * width, sig)
+        # A shared arena may be a slice of a larger allocation. Check the slice before using its storage.
+        if buf.dtype != st.uint8 or buf.stride() != (1,) or off < 0 or off + n * width > buf.shape[0]:
+            raise PlanMismatch('activation placement exceeds the contiguous workspace')
+        start = buf.storage_offset() + off
+        if start % width:
+            raise PlanMismatch(f'activation placement at byte {start} is misaligned for {dtype}')
+        strides = (1,) if len(shape) == 1 else st.core._dense(shape)
+        out = st.Tensor(buf.untyped_storage(), shape, strides, dtype, start // width)
+        return own(out, "plan", sig)
+
+    def flat(self, n: int, dtype: st.dtype, sig: tuple = (), *, name: str | None = None) -> st.Tensor:
+        n = operator.index(n)
+        if n < 0:
+            raise ValueError(f"negative allocation size {n}")
+        if self.planner.active is not None:
+            return self._placed(n, dtype, sig, (n,))
+        nbytes = n * dtype.itemsize
         off, self.at = self.at, self.at + -(-nbytes // self.ALIGN) * self.ALIGN
         self.high = max(self.high, self.at)
-        if self.buf is None or tracing() is not None:
-            out = own(torch.empty(n, dtype=dtype, device="cuda"), name or f"arena@{off}", sig)
+        if self.buf is None or planning():
+            out = own(storage.device_empty((n,), dtype), name or f"arena@{off}", sig)
             trace = tracing()
-            if trace is not None and dtype==torch.uint8 and not sig:
+            if trace is not None and dtype==st.uint8 and not sig:
                 for tag in trace._tags(out):
                     trace.metadata[tag]['kind'] = 'workspace'
             return out
@@ -76,35 +97,42 @@ class Arena:
                 f"against the rows this forward was handed")
         return own(self.buf[off:off + nbytes].view(dtype), f"arena@{off}", sig)
 
-    def new(self, *shape: int, dtype: torch.dtype = torch.bfloat16, name: str | None = None) -> torch.Tensor:
+    def new(self, *shape: int, dtype: st.dtype = st.bfloat16, name: str | None = None) -> st.Tensor:
+        shape = tuple(operator.index(storage.materialize(s)) for s in shape)
         n = 1
         for s in shape:
+            if s < 0:
+                raise ValueError(f"negative dimension in {shape}")
             n *= s
-        out = self.flat(n, dtype, (dtype, len(shape)),name=name).view(shape)
+        sig = (dtype, len(shape))
+        if self.planner.active is not None:
+            return self._placed(n, dtype, sig, shape)
+        out = self.flat(n, dtype, sig, name=name).view(shape)
         trace = tracing()
         if trace is not None:
             for tag in trace._tags(out):
                 trace.metadata[tag]['shape'] = list(shape)
         return out
 
-    def like(self, t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+    def like(self, t: st.Tensor, dtype: st.dtype | None = None) -> st.Tensor:
         return self.new(*t.shape, dtype=dtype or t.dtype)
 
-    def workspace(self, n: int, name: str = 'workspace') -> torch.Tensor:
-        out = self.flat(n,torch.uint8,name=name)
+    def workspace(self, n: int, name: str = 'workspace') -> st.Tensor:
+        n = storage.materialize(n)
+        out = self.flat(n,st.uint8,name=name)
         trace = tracing()
         if trace is not None:
             for tag in trace._tags(out):
                 trace.metadata[tag]['kind'] = 'workspace'
         return out
 
-    def copy(self, t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+    def copy(self, t: st.Tensor, dtype: st.dtype | None = None) -> st.Tensor:
         from .metadata import copy_tensor
         out = self.like(t, dtype)
         copy_tensor(out, t)
         return out
 
-    def dense(self, t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+    def dense(self, t: st.Tensor, dtype: st.dtype | None = None) -> st.Tensor:
         if t.is_contiguous() and (dtype is None or t.dtype == dtype):
             return t
         return self.copy(t, dtype)
@@ -125,8 +153,8 @@ class Arena:
         if workspace < 0:
             raise ValueError('workspace size must be nonnegative')
         trace = tracing()
-        if torch.cuda.is_initialized():
-            physical = torch.cuda.current_stream().cuda_stream
+        if st.cuda.is_initialized():
+            physical = st.cuda.current_stream().cuda_stream
             if trace is not None:
                 trace.check_stream(physical)
             else:
@@ -135,7 +163,7 @@ class Arena:
                  if trace is not None else contextlib.nullcontext())
         # Outputs are allocated before this scope; its new allocations are operator scratch.
         with self.frame(), scope:
-            scratch = self.flat(workspace,torch.uint8,name=f'workspace:{name}') if workspace else None
+            scratch = self.flat(workspace,st.uint8,name=f'workspace:{name}') if workspace else None
             if trace is not None and scratch is not None:
                 for tag in trace._tags(scratch):
                     trace.metadata[tag]['kind'] = 'workspace'
@@ -158,7 +186,7 @@ class Arena:
             raise SnowLLMError('changing lifetime mode requires rebuilding the activation arena and graphs')
         if rows <= 0 or (have is not None and rows <= have.rows and have.lifetimes == lifetimes):
             return False
-        trace, held = self.trace(walk, lifetimes=lifetimes)
+        trace, held = self.trace(walk, lifetimes=lifetimes, rows=rows)
         plan = pack(trace, rows, after=after)
         del held
         if planner.buf is not None and max(plan.high, plan.live_high + after) > planner.buf.numel():
@@ -167,42 +195,108 @@ class Arena:
         planner.install(key, plan)
         self.tail_high = max(self.tail_high,plan.live_high,
                              self.at if lifetimes=='references' else 0)
+        self._report(plan)
+        return True
+
+    def plan_paths(self, paths, *, after=0):
+        trace, _ = self.trace(paths=paths)
+        self.operators.update(trace.calls)
+        if trace.paths:
+            rows = max(path.rows for path in trace.paths)
+            plan = pack(trace, rows, after=max(after, trace.post_bytes))
+            if self.planner.buf is not None and max(plan.high, plan.live_high + plan.after) > self.planner.buf.numel():
+                raise SnowLLMError('workspace paths exceed the frozen activation arena')
+            self.planner.plans.update(plan.entries())
+            self.tail_high = max(self.tail_high, plan.live_high)
+            self._report(plan)
+        if trace.post_bytes:
+            self.high = max(self.high, self.tail_high + trace.post_bytes)
+
+    @staticmethod
+    def _report(plan):
         import os
         destination = os.environ.get('SNOWLLM_MEMORY_TRACE')
         if destination:
             from pathlib import Path
             folder = Path(destination)
             folder.mkdir(parents=True,exist_ok=True)
-            plan.write_report(folder/f'{os.getpid()}-{next(_reports)}-{rows}.json')
-        return True
+            plan.write_report(folder/f'{os.getpid()}-{next(_reports)}-{plan.rows}.json')
 
-    def trace(self, walk, *, lifetimes='references'):
-        # Inference tensors do not retain view bases, which would end allocation lifetimes too early.
+    def trace(self, walk=None, *, lifetimes='references', rows=None, paths=None):
+        with dummy_run(lifetimes=lifetimes) as trace, dry_alloc():
+            if paths is None:
+                return trace, self._capture(trace, walk, rows)
+            for path in paths:
+                if tracing() is not trace:
+                    raise SnowLLMError('an activation probe cannot span a nested dry run')
+                if path.retain_inputs:
+                    self._measure_post(trace, path.run)
+                    continue
+                self.reset()
+                trace.lifetimes = path.lifetimes
+                held = self._capture(trace, path.run, path.rows)
+                trace.close_path(path.key, path.rows)
+                if path.lifetimes == 'references':
+                    self.tail_high = max(self.tail_high, self.at)
+                del held
+                trace.lifetimes = lifetimes
+            return trace, None
+
+    def _capture(self, trace, walk, rows):
         at,high = self.at,self.high
         try:
-            with torch.inference_mode(False), torch.no_grad(), dummy_run(lifetimes=lifetimes) as trace, dry_alloc(), self.activate():
+            with self.activate(), Capture(trace, rows).scope():
                 held = walk()
-                if lifetimes == 'uses':
-                    trace.retain(held)
-                    trace.validate_escapes()
+            if trace.lifetimes == 'uses':
+                trace.retain(held)
+                trace.validate_escapes()
+            return held
         finally:
-            if lifetimes == 'uses':
+            if trace.lifetimes == 'uses':
                 self.at,self.high = at,high
-        return trace, held
+
+    def _measure_post(self, trace, run):
+        # Context writes use linear scratch above the target's retained outputs.
+        self.planner.end()
+        at, high = self.at, self.high
+        self.at = self.high = 0
+        trace.linear = True
+        try:
+            with self.frame():
+                run()
+            trace.post_bytes = max(trace.post_bytes, self.high)
+        finally:
+            trace.linear = False
+            self.at, self.high = at, high
 
     def bytes_after(self, extra: int = 0) -> int:
         return max(self.high, self.planner.high, self.tail_high + extra)
 
-    def freeze(self, planned: int = 0) -> int:
-        self.required_bytes = max(self.required_bytes, self.high, planned)
+    def freeze(self, planned: int = 0, *, validate=None) -> int:
+        required = max(self.required_bytes, self.high, planned)
         if self.shared_workspace is not None:
+            if storage.drying():
+                if self.buf is None or self.buf.is_meta:
+                    self.buf = storage.buffer(required)
+                return required
             from ..host_alloc import enabled
+
+            def allocate(n):
+                if self.buf is not None and not self.buf.is_meta and self.buf.nbytes == n:
+                    return self.buf
+                # A model's persistent storage cannot own the shared workspace.
+                with st.core.device_storage(None):
+                    return storage.buffer(n)
+
+            self.shared_workspace.bind(self, required, allocate, validate=validate)
             self.shared_workspace.allocation = 'host' if enabled() else self.shared_workspace.target.upper()
-            self.shared_workspace.bind(self, self.required_bytes,
-                lambda size: device_alloc.allocate(torch.empty, size, dtype=torch.uint8, device='cuda'))
-            return self.required_bytes
+            self.required_bytes = required
+            return required
         if self.buf is None:
-            self.buf = device_alloc.allocate(torch.empty, max(self.high, planned), dtype=torch.uint8, device="cuda")
+            self.buf = storage.buffer(required)
+        if validate is not None:
+            validate(self.buf)
+        self.required_bytes = required
         return self.buf.numel()
 
     def release(self) -> None:
@@ -229,12 +323,12 @@ class CapacityArena(Arena):
         # These model walks consume scratch on one stream before requesting the next workspace.
         self.workspace_required = max(self.workspace_required, n)
         slot = super().workspace(0, name)
-        if tracing() is not None or not n:
+        if planning() or not n:
             return slot
         if n > self.scratch_bytes:
             if self._admit is not None:
                 self._admit(n)
-            self.scratch = device_alloc.allocate(torch.empty, n, dtype=torch.uint8, device='cuda')
+            self.scratch = storage.buffer(n)
             self.scratch_bytes = n
         return self.scratch[:n]
 
@@ -250,7 +344,7 @@ class CapacityArena(Arena):
             with self.activate():
                 return fn()
 
-        trace, held = self.trace(walk)
+        trace, held = self.trace(walk, rows=rows)
         schema = tuple(trace.calls), tuple(sig for _, _, _, sig in trace.owned)
         previous = self.capacities.get(schema)
         ranges = trace.ranges()
@@ -318,10 +412,10 @@ class CapacityArena(Arena):
         if admit is not None and (grow or scratch):
             admit((required if grow else 0) + (self.workspace_required if scratch else 0))
         if grow:
-            self.buf = device_alloc.allocate(torch.empty, required, dtype=torch.uint8, device='cuda')
+            self.buf = storage.buffer(required)
             self.required_bytes = required
         if scratch:
-            self.scratch = device_alloc.allocate(torch.empty, self.workspace_required, dtype=torch.uint8, device='cuda')
+            self.scratch = storage.buffer(self.workspace_required)
             self.scratch_bytes = self.workspace_required
         self._admit = admit
         self.planner.plans = {key: plan}

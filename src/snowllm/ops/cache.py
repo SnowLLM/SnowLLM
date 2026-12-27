@@ -3,50 +3,54 @@
 
 from .operation import operator
 from .allocation import empty
-import torch
+from snowllm import tensor as st
 
-from .._capi import check, lib
+from .._capi import ABI_VERSION, check, lib
 from ._common import _chk, _p, _stream
 
 
+def _store(k, v, kc, vc, slots, k_stride, v_stride, block, scales):
+    _chk(slots, "slot_mapping", st.int32)
+    args = (_p(k), _p(v), k_stride, v_stride, _p(kc), _p(vc))
+    tail = (_p(slots), slots.numel(), block)
+    if ABI_VERSION >= 101:
+        check(lib.snowllm_reshape_and_cache(*args, *(scales or (0, 0)), *tail, int(bool(scales)),
+                                            _stream()), "reshape_and_cache")
+    else:
+        fn = lib.snowllm_reshape_and_cache_int8 if scales else lib.snowllm_reshape_and_cache
+        check(fn(*args, *scales, *tail, _stream()), "reshape_and_cache")
+
+
 @operator
-def reshape_and_cache(k: torch.Tensor, v: torch.Tensor, k_cache: torch.Tensor,
-                      v_cache: torch.Tensor, slot_mapping: torch.Tensor, k_row_stride: int,
+def reshape_and_cache(k: st.Tensor, v: st.Tensor, k_cache: st.Tensor,
+                      v_cache: st.Tensor | None, slot_mapping: st.Tensor, k_row_stride: int,
                       v_row_stride: int, block_size: int) -> None:
-    M = slot_mapping.numel()
-    _chk(slot_mapping, "slot_mapping", torch.int32)
-    check(lib.snowllm_reshape_and_cache(_p(k), _p(v), k_row_stride, v_row_stride, _p(k_cache),
-                                        _p(v_cache), _p(slot_mapping), M, block_size,
-                                        _stream()), "reshape_and_cache")
+    _store(k, v, k_cache, v_cache, slot_mapping, k_row_stride, v_row_stride, block_size, ())
 
 
 @operator
-def reshape_and_cache_int8(k: torch.Tensor, v: torch.Tensor, k_cache: torch.Tensor,
-                           v_cache: torch.Tensor, k_scale: torch.Tensor, v_scale: torch.Tensor,
-                           slot_mapping: torch.Tensor, k_row_stride: int, v_row_stride: int,
+def reshape_and_cache_int8(k: st.Tensor, v: st.Tensor, k_cache: st.Tensor,
+                           v_cache: st.Tensor, k_scale: st.Tensor, v_scale: st.Tensor,
+                           slot_mapping: st.Tensor, k_row_stride: int, v_row_stride: int,
                            block_size: int) -> None:
-    M = slot_mapping.numel()
-    _chk(slot_mapping, "slot_mapping", torch.int32)
-    _chk(k_cache, "k_cache", torch.int8)
-    _chk(v_cache, "v_cache", torch.int8)
-    _chk(k_scale, "k_scale", torch.bfloat16)
-    _chk(v_scale, "v_scale", torch.bfloat16)
-    check(lib.snowllm_reshape_and_cache_int8(_p(k), _p(v), k_row_stride, v_row_stride, _p(k_cache),
-                                             _p(v_cache), _p(k_scale), _p(v_scale),
-                                             _p(slot_mapping), M, block_size, _stream()),
-          "reshape_and_cache_int8")
+    _chk(k_cache, "k_cache", st.int8)
+    _chk(v_cache, "v_cache", st.int8)
+    _chk(k_scale, "k_scale", st.bfloat16)
+    _chk(v_scale, "v_scale", st.bfloat16)
+    _store(k, v, k_cache, v_cache, slot_mapping, k_row_stride, v_row_stride, block_size,
+           (_p(k_scale), _p(v_scale)))
 
 
 @operator
-def resolve_slots(block_tables: torch.Tensor, row_seq: torch.Tensor, row_pos: torch.Tensor,
-                  block_size: int, *, out: torch.Tensor | None = None) -> torch.Tensor:
+def resolve_slots(block_tables: st.Tensor, row_seq: st.Tensor, row_pos: st.Tensor,
+                  block_size: int, *, out: st.Tensor | None = None) -> st.Tensor:
     M = row_seq.numel()
-    _chk(block_tables, "block_tables", torch.int32)
-    _chk(row_seq, "row_seq", torch.int32)
-    _chk(row_pos, "row_pos", torch.int32)
+    _chk(block_tables, "block_tables", st.int32)
+    _chk(row_seq, "row_seq", st.int32)
+    _chk(row_pos, "row_pos", st.int32)
     if out is None:
-        out = empty(M, dtype=torch.int32, device="cuda")
-    _chk(out, "slot_mapping", torch.int32, M)
+        out = empty(M, dtype=st.int32, device="cuda")
+    _chk(out, "slot_mapping", st.int32, M)
     check(lib.snowllm_resolve_slots(_p(block_tables), block_tables.shape[1], _p(row_seq),
                                     _p(row_pos), _p(out), M, block_size, _stream()),
           "resolve_slots")

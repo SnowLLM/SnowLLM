@@ -7,16 +7,16 @@
   "requires": "0.3.22",
   "family": "MinerU",
   "modalities": ["text", "image"],
-  "precision": "BF16 + original auxiliary weights",
-  "dir": "MinerU-4.1",
-  "bytes": 3222892908,
+  "precision": "BF16 + ONNX auxiliary models",
+  "dir": "MinerU-4.1-ONNX",
+  "bytes": 3186216869,
   "repo": "opendatalab/MinerU2.5-Pro-2605-1.2B",
   "revision": "08aaea840498d49ce16247b6263196cf02814885",
   "include": ["*.json", "*.jinja", "*.txt", "*.safetensors"],
   "sources": [
     {
-      "repo": "opendatalab/MinerU-4_models_torch",
-      "revision": "2b3afb86f4d23fa623f6b2f4b2279ed4ef93a89d",
+      "repo": "opendatalab/MinerU-4_models_onnx",
+      "revision": "de70e917d417d8bdee7b985f9431d52b35efcd23",
       "subdir": "small-models",
       "include": ["Layout/*", "MFR/*", "OCR/*", "Table/*"]
     }

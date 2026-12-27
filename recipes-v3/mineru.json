@@ -29,8 +29,8 @@
       "repo": "opendatalab/MinerU2.5-Pro-2605-1.2B"
     },
     "auxiliary": {
-      "repo": "opendatalab/MinerU-4_models_torch",
-      "revision": "2b3afb86f4d23fa623f6b2f4b2279ed4ef93a89d",
+      "repo": "opendatalab/MinerU-4_models_onnx",
+      "revision": "de70e917d417d8bdee7b985f9431d52b35efcd23",
       "subdir": "small-models",
       "include": [
         "Layout/*",
@@ -42,8 +42,8 @@
   },
   "variants": {
     "bf16-aux": {
-      "precision": "BF16 + original auxiliary weights",
-      "dir": "MinerU-4.1",
+      "precision": "BF16 + ONNX auxiliary models",
+      "dir": "MinerU-4.1-ONNX",
       "modalities": [
         "text",
         "image"
@@ -60,7 +60,7 @@
         "auxiliary"
       ],
       "download_bytes": {
-        "none": 3222892908
+        "none": 3186216869
       }
     }
   },

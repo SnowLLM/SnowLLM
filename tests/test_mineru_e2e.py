@@ -12,7 +12,6 @@ TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
 
 async def main():
     import httpx
-    import torch
     import uvicorn
     from PIL import Image, ImageDraw, ImageFont
     from snowllm.serve.api import app
@@ -21,15 +20,19 @@ async def main():
     registry = ModelRegistry()
     app.state.registry = registry
     app.state.initial_model = None
-    root = Path(os.environ.get('SNOWLLM_MINERU_DIR', '~/models/MinerU-4.1')).expanduser()
+    root = Path(os.environ.get('SNOWLLM_MINERU_DIR', '~/models/MinerU-4.1-ONNX')).expanduser()
     os.environ['SNOWLLM_MODELS'] = str(root.parent)
     options = ['--max-gpu-mem', os.getenv('SNOWLLM_MINERU_GPU_LIMIT_GIB', '12') + 'GiB',
                '--stats-interval', '0']
     await registry.load('b/mineru', options, 'documents')
     assert not any(name == 'mineru' or name.startswith('mineru.') for name in sys.modules)
     state = registry.records['documents'].state
-    assert state.engine.mineru.weight_bytes > 0
-    assert state.engine.memory['auxiliary_weights'] == state.engine.mineru.weight_bytes
+    assert not {'torch', 'triton'}.intersection(sys.modules)
+    assert 'onnxruntime' not in sys.modules
+    assert state.engine.mineru.device_bytes > 0
+    assert state.engine.memory['auxiliary_device'] == state.engine.mineru.device_bytes
+    for spec in state.engine.mineru.describe()['components'].values():
+        assert spec['provider'] == 'SnowLLMHIP'
     address = socket.socket()
     address.bind(('127.0.0.1', 0))
     address.listen()
@@ -117,11 +120,14 @@ async def main():
                             [dict(label='display_formula', bbox=[0, 0, 600, 160])], pixels)
                         assert formulas and formulas[0]['latex']
                         context.seal_model.ocr(pixels)
-                        for component in ('table_cls', 'table_unet', 'table_slanet'):
-                            size = {'table_cls': 224, 'table_unet': 96, 'table_slanet': 96}[component]
-                            inputs = np.random.default_rng(127).random((1, 3, size, size), dtype=np.float32)
-                            outputs = client.infer(component, {'input': inputs})
-                            assert outputs and all(value.size for value in outputs.values())
+                        label, score = context.table_cls_model.predict(pixels)
+                        assert label and 0 <= score <= 1
+                        wired = context.wired_table_model.wired_table_model.table_structure
+                        mask = wired.infer({'img': np.zeros((1, 3, 96, 96), dtype=np.float32)})
+                        assert mask.shape == (96, 96)
+                        wireless = context.wireless_table_model.table_model.table_structure
+                        tags, _, _ = wireless.process(pixels)
+                        assert '<table>' in tags
                         print('PASS remote formula, seal and all table models', flush=True)
                         import subprocess
                         from mineru.parser import MinerUApiParser
@@ -162,6 +168,7 @@ async def main():
                 assert inference.status_code == chat.status_code == 200, chat.text
             await registry.unload('chat')
             print('PASS colocated chat and auxiliary models', flush=True)
+        assert not {'torch', 'triton'}.intersection(sys.modules)
         print('PASS model-only serving, upstream parsing and request leases', flush=True)
     finally:
         server.should_exit = True

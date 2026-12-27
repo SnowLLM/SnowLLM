@@ -3,9 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-import torch
-
-from snowllm import _capi as capi, ops
+from snowllm import _capi as capi, ops, tensor as st
 from snowllm.errors import SnowLLMError
 from snowllm.ops import moe
 
@@ -21,7 +19,7 @@ class CompactIQ(unittest.TestCase):
 
     def test_projection_sizes(self):
         role = capi.lib.snowllm_moe_compact_iq_role_bytes
-        legacy = capi.lib.snowllm_moe_compact_iq_bytes
+        legacy = getattr(capi.lib, "snowllm_moe_compact_iq_bytes", None)
         for geo in (capi.GEO_QWEN36_35B_A3B, capi.GEO_DEEPSEEK_V4_FLASH, capi.GEO_QWEN38_FLASH_NEXT,
                     capi.GEO_GLM53_FLASH, capi.GEO_DEEPSEEK_V41_FLASH, capi.GEO_LFM25_8B_A1B,
                     capi.GEO_QWEN4_35B_A3B, capi.GEO_MINICPM5_MOE):
@@ -36,7 +34,8 @@ class CompactIQ(unittest.TestCase):
                     self.assertEqual(role(fmt, g.moe_num_experts, 0), size * g.moe_num_experts)
                     down = 0 if geo == capi.GEO_QWEN38_FLASH_NEXT else size
                     self.assertEqual(role(fmt, 1, 1), down)
-                    self.assertEqual(legacy(fmt, 1), down)
+                    if legacy is not None:
+                        self.assertEqual(legacy(fmt, 1), down)
                     self.assertEqual(role(fmt, 0, 0), 0)
                     self.assertEqual(role(fmt, g.moe_num_experts + 1, 0), 0)
                     self.assertEqual(role(fmt, 1, 2), 0)
@@ -53,7 +52,7 @@ class CompactIQ(unittest.TestCase):
         if not capi.geometry_name(capi.GEO_QWEN38_FLASH_NEXT):
             self.skipTest("requires Flash Next")
         ops.select_geometry(capi.GEO_QWEN38_FLASH_NEXT)
-        data = torch.empty(2560 * 640 // 256 * 74, dtype=torch.uint8)
+        data = st.empty(2560 * 640 // 256 * 74, dtype=st.uint8)
         moe._check_compact_iq(moe.IQ2_XS, 1, data, data)
         with self.assertRaisesRegex(SnowLLMError, "invalid compact"):
             moe._check_compact_iq(moe.IQ2_XS, 1, data, fused=True)

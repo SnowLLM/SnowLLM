@@ -3,18 +3,20 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-import torch
+from snowllm import tensor as st
 
 from snowllm import _capi, ops
+from snowllm.engine.runner import Runner
 from snowllm.engine import Engine, Request, SamplingParams
 from snowllm.engine.forward_context import DecodeShape
 from snowllm.engine.inputs import synthetic_batch
 from snowllm.engine.prefix_cache import LinearResidue, PrefixCache, PrefixStore
-from snowllm.engine.qwen4exp_runner import Qwen4ExpRunner
-from snowllm.engine.qwen_runner import QwenRunner
+from snowllm.models.qwen4exp.runtime import Qwen4ExpRuntime
+from snowllm.engine.paged import PagedRuntime
 from snowllm.models.qwen4exp.ple import ngram_rows
 
 from _test_tags import tags
+
 
 TEST_TAGS = ('gpu', 'unit', 'planner')
 
@@ -22,16 +24,17 @@ TEST_TAGS = ('gpu', 'unit', 'planner')
 class Qwen4ExpPrefillPlanTest(unittest.TestCase):
     def setUp(self):
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
-        self.runner = Qwen4ExpRunner.__new__(Qwen4ExpRunner)
+        self.runner = object.__new__(Runner)
+        self.runner.runtime = Qwen4ExpRuntime()
         self.runner.max_num_seqs = 4
         self.runner.max_blocks_per_seq = 8
 
     def probe(self, rows):
         def cpu_batch(*args, **kwargs):
             return synthetic_batch(*args, **kwargs,
-                tensor=lambda name, values, dtype: torch.tensor(values, dtype=dtype))
-        with patch('snowllm.engine.qwen4exp_runner.synthetic_batch', cpu_batch):
-            return self.runner._probe_batch(rows, True)
+                tensor=lambda name, values, dtype: st.tensor(values, dtype=dtype))
+        with patch('snowllm.models.qwen4exp.runtime.synthetic_batch', cpu_batch):
+            return self.runner.runtime._probe_batch(self.runner, rows, True)
 
     def test_prefill_covers_ragged_batches(self):
         for rows in (1, 3, 63, 64, 65, 1025, 6145, 8192):
@@ -68,20 +71,20 @@ class Qwen4ExpPrefillPlanTest(unittest.TestCase):
         def batch(lengths, **fields):
             return synthetic_batch(lengths, 4, seq_lens=[100, 200], chunk_decode=True,
                 state_indices=list(range(sum(lengths))),
-                tensor=lambda _, values, dtype: torch.tensor(values, dtype=dtype), **fields)
+                tensor=lambda _, values, dtype: st.tensor(values, dtype=dtype), **fields)
 
-        with patch.object(self.runner, '_feed_ple') as feed:
+        with patch.object(self.runner.runtime, '_feed_ple') as feed:
             for invalid in (batch([1, 3]), batch([2, 3]), batch([1, 3], host_cu_seqlens=None),
                             batch([2, 2], varlen_decode=True)):
                 with self.assertRaisesRegex(ops.SnowLLMError, 'equal verification widths'):
-                    self.runner._prepare_batch(invalid)
+                    self.runner.runtime._prepare_batch(self.runner, invalid)
             wrong_state = batch([2, 2])
             wrong_state.state_indices = wrong_state.state_indices[:2]
             with self.assertRaisesRegex(ops.SnowLLMError, 'snapshot per token'):
-                self.runner._prepare_batch(wrong_state)
+                self.runner.runtime._prepare_batch(self.runner, wrong_state)
             feed.assert_not_called()
-            self.assertEqual(self.runner._prepare_batch(batch([2, 2]))[1], (2, 2))
-            self.assertIsNone(self.runner._prepare_batch(batch([1, 3], is_prefill=True))[1])
+            self.assertEqual(self.runner.runtime._prepare_batch(self.runner, batch([2, 2]))[1], (2, 2))
+            self.assertIsNone(self.runner.runtime._prepare_batch(self.runner, batch([1, 3], is_prefill=True))[1])
 
     def test_decode_ple_gathers_request_histories_together(self):
         geo = SimpleNamespace(ngram_size=3, ple_heads=4, ple_eos_token_id=99,
@@ -89,29 +92,32 @@ class Qwen4ExpPrefillPlanTest(unittest.TestCase):
                               ngram_offsets=(0, 7, 20, 49))
         self.runner.geo, self.runner.ple_mods = geo, [object()]
         ids = [12, 99, 14, 51, 52, 53]
+        output = np.empty((len(ids), geo.ple_heads), dtype=np.int64)
+        self.runner.ple_table = SimpleNamespace(row_ids=lambda count: output[:count])
         for histories in (None, [[], [12], [12, 99], [99, 50], [50, 51], [51, 52]]):
             batch = SimpleNamespace(is_prefill=False, host_ids=ids, prev_ids=histories)
             expected = np.concatenate([ngram_rows([token], histories[i] if histories else None, geo)
                                        for i, token in enumerate(ids)])
-            with patch.object(self.runner, '_ple_layout', return_value=(0, 0, 0)), \
-                    patch.object(self.runner, '_gather') as gather:
-                self.runner._feed_ple(batch)
+            with patch.object(self.runner.runtime, '_ple_layout', return_value=(0, 0, 0)), \
+                    patch.object(self.runner.runtime, '_gather') as gather:
+                self.runner.runtime._feed_ple(self.runner, batch)
                 gather.assert_called_once()
-                rows, lo, hi, prepared = gather.call_args.args
+                _, rows, lo, hi, prepared = gather.call_args.args
                 self.assertEqual((lo, hi, prepared), (0, len(ids), 0))
+                self.assertTrue(np.shares_memory(rows, output))
                 np.testing.assert_array_equal(rows, expected)
 
     def test_unprepared_workspace_and_graphs_use_uniform_decode(self):
         self.runner.attn_q_tokens = 8
-        self.assertEqual(self.runner._unprepared_probe(64), (32, False))
+        self.assertEqual(self.runner.runtime._unprepared_probe(self.runner, 64), (32, False))
         with self.assertRaisesRegex(ops.SnowLLMError, 'common verification width'):
             next(self.runner._graph_cases(DecodeShape(2, 3, True, (1, 3))))
 
     def test_decode_uses_existing_probe(self):
         sentinel = object()
-        with patch.object(QwenRunner, '_probe_batch', return_value=sentinel) as base:
-            self.assertIs(self.runner._probe_batch(12, False), sentinel)
-        base.assert_called_once_with(12, False)
+        with patch.object(PagedRuntime, '_probe_batch', return_value=sentinel) as base:
+            self.assertIs(self.runner.runtime._probe_batch(self.runner, 12, False), sentinel)
+        base.assert_called_once_with(self.runner, 12, False)
 
     def test_prefetch_tracks_loaded_ple_layers(self):
         self.runner.ple_mods = []

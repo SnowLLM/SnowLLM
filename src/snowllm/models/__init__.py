@@ -5,12 +5,29 @@
 import importlib
 from collections.abc import Callable
 from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .deepseek_v4.model import DeepSeekV4ForCausalLM
+    from .deepseek_v4.v41 import DeepSeekV41ForCausalLM
+    from .deepseek_v4.weights import ExpertCachePolicy
+    from .gemma4.model import Gemma4TextModel
+    from .glm5_next.model import Glm5NextForConditionalGeneration
+    from .inkling2.model import InklingTextModel
+    from .lfm2.model import Lfm2MoeForCausalLM
+    from .mineru.qwen2_vl import Qwen2VLForConditionalGeneration
+    from .minicpm5.model import MiniCPM5MoEForCausalLM
+    from .qwen3_5.model import Qwen3_5MoeForCausalLM
+    from .qwen4exp.model import Qwen4ExpForConditionalGeneration
+
+    TargetModel = (
+        DeepSeekV4ForCausalLM | DeepSeekV41ForCausalLM | Gemma4TextModel
+        | Glm5NextForConditionalGeneration | InklingTextModel | Lfm2MoeForCausalLM
+        | MiniCPM5MoEForCausalLM | Qwen2VLForConditionalGeneration
+        | Qwen3_5MoeForCausalLM | Qwen4ExpForConditionalGeneration
+    )
 
 _MODELS = {
-    "PPOCRModel": ("mineru.ppocr", "load_weights"),
-    "MinerUTableModel": ("mineru.table", "load_weights"),
-    "PPFormulaNetModel": ("mineru.pp_formulanet", "load_weights"),
-    "PPDocLayoutV2Model": ("mineru.pp_doclayout_v2", "load_weights"),
     "Qwen2VLForConditionalGeneration": ("mineru.qwen2_vl", "load_weights"),
     "Gemma4ForConditionalGeneration": ("gemma4", None),
     "Gemma4ForCausalLM": ("gemma4", None),
@@ -41,3 +58,13 @@ def resolve(architectures: list[str]) -> tuple[ModuleType, Callable | None]:
             return mod, (getattr(mod, fn) if fn else None)
     from .._capi import SnowLLMError
     raise SnowLLMError(f"no implementation for {architectures}; this build has {supported()}")
+
+
+def expert_cache_policy(module: ModuleType, cfg: dict, kv: dict | None) -> "ExpertCachePolicy | None":
+    policy = getattr(module, "ExpertCachePolicy", None)
+    ratio = (kv or {}).get("dsv41_expert_cache_ratio")
+    result = policy.from_config(cfg, ratio) if policy is not None else None
+    if ratio is not None and result is None:
+        from ..errors import SnowLLMError
+        raise SnowLLMError("--dsv41-expert-cache-ratio requires DeepSeek V4.1 Flash")
+    return result

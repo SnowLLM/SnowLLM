@@ -4,14 +4,15 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-import torch
+from snowllm import tensor as st
 
-from .. import ops
+from .. import ops, snow
 from ..metrics import RequestTiming
 
 if TYPE_CHECKING:
     from .constraints import TokenConstraint
     from .mtp_tool import MtpToolFormat, ToolDraft, ToolHeaders
+    from .prefix_cache import Entry
 
 
 @dataclass
@@ -49,8 +50,6 @@ class Request:
     timing: RequestTiming = field(default_factory=RequestTiming)
 
     blocks: list[int] = field(default_factory=list)
-
-
     draft_blocks: list[int] = field(default_factory=list)
     draft_start: int = 0
     slot: int = -1
@@ -60,24 +59,24 @@ class Request:
     cached_tokens: int = 0
     prefill_start: int = field(default=-1, init=False)
     system_prefix_len: int = 0
-    system_entry: object = field(default=None, repr=False)
-    prefix_entry: object = field(default=None, repr=False)
+    system_entry: "Entry | None" = field(default=None, repr=False)
+    prefix_entry: "Entry | None" = field(default=None, repr=False)
     replay: int = 0
     done: bool = False
     finish_reason: str | None = None
     stop_sequence: str | None = None
 
-    out_counts: torch.Tensor | None = None
-    prompt_seen: torch.Tensor | None = None
+    out_counts: st.Tensor | None = None
+    prompt_seen: st.Tensor | None = None
 
     drafts: list[int] = field(default_factory=list)
     n_accepted: int = 1
 
     rope_factor: float = 1.0
 
-    mrope: torch.Tensor | None = None
+    mrope: st.Tensor | None = None
     pos_delta: int = 0
-    embeds: torch.Tensor | None = None
+    embeds: st.Tensor | None = None
     embed_rows: list[int] = field(default_factory=list)
     whole_image_ranges: tuple[tuple[int, int], ...] = ()
     tool_draft: "MtpToolFormat | ToolHeaders | TokenConstraint | None" = field(default=None, repr=False)
@@ -118,15 +117,17 @@ class Request:
             return self.out[k - n:]
         return self.prompt[max(0, len(self.prompt) - (n - k)):] + self.out
 
-    def prefill_positions(self, lo: int, hi: int) -> torch.Tensor:
+    def prefill_positions(self, lo: int, hi: int) -> st.Tensor:
         if self.mrope is None:
-            positions = torch.arange(lo, hi, dtype=torch.int64)
-            if self.pos_delta and hi > len(self.prompt):
-                positions[max(0, len(self.prompt) - lo):] += self.pos_delta
+            n = len(self.prompt)
+            offset = self.pos_delta if lo >= n else 0
+            positions = snow.arange(lo + offset, hi + offset, dtype=st.int64)
+            if self.pos_delta and lo < n < hi:
+                snow.arange(n + self.pos_delta, hi + self.pos_delta, out=positions[n - lo:])
             return positions.view(1, -1).expand(3, -1)
         n = self.mrope.shape[1]
         if hi <= n:
             return self.mrope[:, lo:hi]
-        tail = (torch.arange(max(lo, n), hi, dtype=torch.int64, device=self.mrope.device)
-                + self.pos_delta).view(1, -1).expand(3, -1)
-        return torch.cat((self.mrope[:, lo:n], tail), dim=1) if lo < n else tail
+        tail = snow.arange(max(lo, n) + self.pos_delta, hi + self.pos_delta,
+                           dtype=st.int64, device=self.mrope.device).view(1, -1).expand(3, -1)
+        return snow.cat((self.mrope[:, lo:n], tail), dim=1) if lo < n else tail

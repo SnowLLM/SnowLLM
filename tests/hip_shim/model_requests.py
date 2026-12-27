@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 import numpy as np
-from suite import hip, ops, torch, _capi
+from suite import hip, ops, st, _capi
 from checkpoint import checkpoint
 from snowllm import cli, _platform
 from snowllm.checkpoint import vision_cache
@@ -19,7 +19,6 @@ from snowllm.checkpoint.gguf.sequential import DirectFiles
 from snowllm.engine.forward_context import PLAN_MAIN, PLAN_MTP
 from snowllm.hub import model_recipes, recipes
 from snowllm.serve import api, state
-from snowllm.serve.registry import ModelRegistry
 
 TEST_TAGS = ('hip_shim', 'e2e', 'planner', 'slow')
 
@@ -32,7 +31,7 @@ hip.shim_clear_readbacks.restype = None
 
 
 def readback(device, value):
-    host = torch.full_like(device, value, device='cpu')
+    host = st.full(device.shape, value, dtype=device.dtype, device='cpu')
     hip.shim_readback(device.data_ptr(), host.data_ptr(), host.nbytes)
 
 
@@ -59,6 +58,12 @@ def read_window(files, spans, bank):
     for span in spans:
         if not (0 <= span.start < span.stop <= span.path.stat().st_size and span.offset + span.length <= bank.nbytes):
             raise ValueError(span)
+
+
+def read_weights(reader, paths, offsets, sizes, destinations, count, stream):
+    for i in range(count):
+        read_weight(reader, paths[i], offsets[i], sizes[i], destinations[i], stream)
+    return 0
 
 
 def read_weight(reader, path, offset, size, ptr, stream):
@@ -123,12 +128,13 @@ class ModelRequests(unittest.TestCase):
               patch.object(vision_cache, 'write_cache', write_cache),
               patch.object(_capi.lib, 'snowllm_file_reader_create', lambda *a: 1),
               patch.object(_capi.lib, 'snowllm_file_reader_destroy', lambda r: None),
-              patch.object(_capi.lib, 'snowllm_file_reader_read', read_weight),
+              patch.object(_capi.lib, 'snowllm_file_reader_readv', read_weights),
               patch.object(_capi.lib, 'snowllm_file_reader_create_host', lambda *a: 1),
               patch.object(_capi.lib, 'snowllm_file_reader_read_rows_host', read_rows)):
             root, name = install(Path(tmp), model, preset)
             parser, args, path, recipe = cli.prepare([name, '--dir', str(root), *extra])
             self.assertIs(cli.inference_app(parser), api.app)
+            allocated = st.cuda.memory_allocated()
             server = cli.build_prepared(args, path, recipe)
             try:
                 self.assertIsNotNone(server.model.visual)
@@ -140,13 +146,27 @@ class ModelRequests(unittest.TestCase):
                 self.assertEqual(engine.max_num_seqs, args.max_num_seqs)
                 self.assertEqual(engine.runner.kv_cache_dtype, 'nvfp4' if 'nvfp4' in preset else 'bf16')
                 self.assertIn(1, engine.graph_sizes)
-                with patch.object(state, '_STATE', server):
-                    asyncio.run(self.requests(server, model))
+                state.install(server)
+                self.assertIs(api.app.state.registry.scheduler, server.engine.scheduler)
+                self.assertEqual(api.app.state.registry.default, server.model_name)
+                asyncio.run(self.requests(server, model))
+                self.assertTrue(server.engine.scheduler.closed)
+                self.assertFalse(hasattr(api.app.state, 'registry'))
+                self.assertEqual(st.cuda.memory_allocated(), allocated)
             finally:
                 hip.shim_clear_readbacks()
-                ModelRegistry._dispose(server)
+                if not server.engine.scheduler.closed:
+                    if hasattr(api.app.state, 'registry'):
+                        asyncio.run(api.app.state.registry.close())
+                        del api.app.state.registry
+                    else:
+                        asyncio.run(server.engine.close())
 
     async def requests(self, server, model):
+        async with api.app.router.lifespan_context(api.app):
+            await self.exercise(server, model)
+
+    async def exercise(self, server, model):
         engine = server.engine.engine
         planner = engine.runner.arena.planner
         buf, served = planner.buf, planner.served
@@ -165,9 +185,13 @@ class ModelRequests(unittest.TestCase):
                 hip.shim_argmax(out.data_ptr(), (ctypes.c_int64 * 1)(17), 1)
             return argmax(logits, out=out)
 
-        async with (api.app.router.lifespan_context(api.app),
-                    httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url='http://test') as client,
+        async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url='http://test') as client,
                     asyncio.timeout(90)):
+            health = await client.get('/health')
+            self.assertEqual(health.status_code, 200, health.text)
+            self.assertEqual(health.json()['runtime_config']['model_path'], engine.runtime_config['model_path'])
+            self.assertEqual((await client.get('/worker/status')).status_code, 404)
+            self.assertEqual((await client.post('/worker/load')).status_code, 404)
             with (patch.object(ops, 'argmax', sample),
                   patch.object(planner, 'begin', wraps=planner.begin) as begin,
                   patch.object(ops, 'mtp_norm_project', wraps=ops.mtp_norm_project) as project):
@@ -184,7 +208,7 @@ class ModelRequests(unittest.TestCase):
                 if engine.spec:
                     begin.assert_any_call(PLAN_MTP)
                     if model == 'qwen4-35b-a3b':
-                        self.assertEqual([(c.args[0].shape[0], c.args[5]) for c in project.call_args_list
+                        self.assertEqual([(c.args[0].shape[0], c.kwargs.get('n_hc', 1)) for c in project.call_args_list
                                           if c.kwargs['prefill']], [(7216, 4), (7216, 1)])
                 self.assertGreater(planner.served, served)
                 self.assertGreater(hip.shim_model_launches(), launches)

@@ -6,9 +6,9 @@ Target = Literal['gpu', 'npu']
 TARGETS = get_args(Target)
 
 
-def normalize_target(value):
+def normalize_target(value: object) -> str:
     value = value.lower() if isinstance(value, str) else None
-    if value not in TARGETS:
+    if value is None or value not in TARGETS:
         raise ValueError('target must be gpu or npu')
     return value
 

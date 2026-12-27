@@ -30,16 +30,24 @@ async def main():
         stats_interval=0,
         served_names=["single"],
     )
-    assert getattr(state.engine, "scheduler", None) is None
-    assert getattr(state.engine, "context", None) is None
+    assert state.engine.context is not None
+    assert state.engine.scheduler.workspace is state.engine.engine.runner.shared_workspace
     assert getattr(app.state, "registry", None) is None
     install(state)
-    state.engine.start()
+    scheduler = state.engine.scheduler
+    registry = app.state.registry
+    assert registry.scheduler is scheduler
+    assert registry.default == state.model_name
     report = {}
-    try:
+    async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://test"
         ) as client:
+            health = await client.get("/health")
+            assert health.status_code == 200, health.text
+            assert health.json()["runtime_config"]["model_path"] == str(root.resolve())
+            assert (await client.get("/worker/status")).status_code == 404
+            assert (await client.post("/worker/load")).status_code == 404
             models = await client.get("/v1/models")
             assert models.status_code == 200, models.text
             assert {row["id"] for row in models.json()["data"]} == set(state.aliases)
@@ -90,14 +98,15 @@ async def main():
             assert response.status_code == 404, response.text
             assert "unlisted-legacy-alias" in response.json()["detail"]
             print(
-                "PASS: standalone executor, three protocols, streaming and unknown model rejection"
+                "PASS: managed executor, three protocols, streaming and unknown model rejection"
             )
             if os.environ.get("SNOWLLM_SINGLE_REPORT"):
                 Path(os.environ["SNOWLLM_SINGLE_REPORT"]).write_text(
                     json.dumps(report, ensure_ascii=False, indent=2)
                 )
-    finally:
-        await state.engine.close()
+    assert scheduler.closed
+    assert not registry.records
+    assert not hasattr(app.state, "registry")
 
 
 if __name__ == "__main__":

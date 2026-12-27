@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
+from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .glm5_next.layers import GlmConfig
 
 from ..checkpoint.gguf.deepseek4 import CSA, HCA, INDEXED_RATIO, SWA
 
@@ -38,7 +43,7 @@ class Glm5NextGeometry:
     linear_conv_k: int
 
     @classmethod
-    def from_config(cls, c):
+    def from_config(cls, c: GlmConfig) -> Glm5NextGeometry:
         return cls(c["hidden_size"], c["vocab_size"], c["num_hidden_layers"], tuple(c["layer_types"]),
                    c["num_attention_heads"], c["num_attention_heads"], c["linear_head_dim"],
                    c["kv_lora_rank"], c["index_head_dim"], c["index_n_heads"], c["index_kpool"],
@@ -348,10 +353,10 @@ class DFlashGeometry:
     sliding_pattern: tuple[bool, ...] = ()
 
     @property
-    def inkling(self):
+    def inkling(self) -> bool:
         return self.target_model_type == "inkling2_loop"
 
-    def sliding(self, layer):
+    def sliding(self, layer: int) -> bool:
         return self.sliding_pattern[layer] if self.sliding_pattern else layer < self.num_sliding_layers
 
     @classmethod

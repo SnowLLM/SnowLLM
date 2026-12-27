@@ -7,22 +7,12 @@ import itertools
 import math
 import weakref
 
-import torch
+from snowllm import tensor as st
 
+from .. import snow
 from .._capi import SnowLLMError
 from .._hip_memory import device_pointer
 from .._platform import pinned_tensor_bytes
-
-
-class _DLTensorPrefix(ctypes.Structure):
-    # DLPack's stable DLTensor prefix: data pointer, DLDevice(type, index).
-    _fields_ = [("data", ctypes.c_void_p), ("device_type", ctypes.c_int32),
-                ("device_id", ctypes.c_int32)]
-
-
-_capsule_pointer = ctypes.pythonapi.PyCapsule_GetPointer
-_capsule_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-_capsule_pointer.restype = ctypes.c_void_p
 
 
 def _mapped_view(host):
@@ -32,13 +22,7 @@ def _mapped_view(host):
     if not host.is_pinned():
         raise SnowLLMError("a shared scheduler buffer must be pinned")
     mapped = device_pointer(host.data_ptr())
-    capsule = torch.utils.dlpack.to_dlpack(host)
-    tensor = _DLTensorPrefix.from_address(_capsule_pointer(capsule, b"dltensor"))
-    # DLPack retains CPU storage ownership while exposing its GPU alias.
-    tensor.data = mapped
-    tensor.device_type = 10 if torch.version.hip else 2  # kDLROCM / kDLCUDA
-    tensor.device_id = torch.cuda.current_device()
-    return torch.from_dlpack(capsule)
+    return st.from_pointer(mapped, host.shape, host.dtype, "cuda", strides=host.stride(), owner=host, mapped_host=True)
 
 
 _mapped_hosts = {}
@@ -52,7 +36,7 @@ def pinned_tensor(shape, dtype):
     nbytes = pinned_tensor_bytes(math.prod(shape) * dtype.itemsize)
     reserve_host(nbytes, mapped=True)
     try:
-        tensor = torch.empty(shape,dtype=dtype,pin_memory=True)
+        tensor = snow.empty(shape,dtype=dtype,pin_memory=True)
     except BaseException:
         release_host(nbytes, mapped=True)
         raise
@@ -91,7 +75,8 @@ def copy_message(dst, src):
 class MappedBuffer:
     def __init__(self, dtype):
         self.dtype, self.capacity = dtype, 0
-        self.host = self.device = None
+        self.host: st.Tensor | None = None
+        self.device: st.Tensor | None = None
 
     def reserve(self, n, *, exact=False):
         if n > self.capacity:
@@ -109,12 +94,13 @@ class MappedBuffer:
             _mapped_hosts[ptr] = weakref.ref(host,retire)
 
     def write(self, values, *, fixed=False):
-        codes = {torch.int64: "q", torch.int32: "i", torch.float32: "f"}
+        codes = {st.int64: "q", st.int32: "i", st.float32: "f"}
         flat = array.array(codes[self.dtype], values)
         n = len(flat)
         if fixed and n > self.capacity:
             raise SnowLLMError("scheduler message exceeds its planned capacity")
         self.reserve(max(n, 1))
+        assert self.host is not None and self.device is not None
         if n and self.host.device.type != 'meta':
             ctypes.memmove(self.host.data_ptr(), flat.buffer_info()[0], n*flat.itemsize)
         return self.device[:n]
@@ -124,7 +110,7 @@ class HostArena:
     def __init__(self, *, fixed=False):
         self.fixed = fixed
         self.buffers = {}
-        self.done = torch.cuda.Event()
+        self.done = st.cuda.Event()
         self.pending = False
         self._stream = None
 
@@ -133,7 +119,7 @@ class HostArena:
             self.done.synchronize()
             self.pending = False
 
-    def tensor(self, name, values, dtype=torch.int64):
+    def tensor(self, name, values, dtype: st.dtype = st.int64):
         key = (name, dtype)
         if key not in self.buffers:
             if self.fixed:
@@ -141,7 +127,7 @@ class HostArena:
             self.buffers[key] = MappedBuffer(dtype)
         return self.buffers[key].write(values, fixed=self.fixed)
 
-    def reserve(self, name, n, dtype=torch.int64):
+    def reserve(self, name, n, dtype: st.dtype = st.int64):
         key = (name, dtype)
         if key not in self.buffers:
             self.buffers[key] = MappedBuffer(dtype)
@@ -151,10 +137,10 @@ class HostArena:
     def q_plan(self, name, lengths, tile=None):
         from ..ops.attention_full import prefill_q_host_map
         total, values = prefill_q_host_map(lengths, tile)
-        return total, self.tensor(name, values, torch.int32)
+        return total, self.tensor(name, values, st.int32)
 
     def used(self):
-        stream = torch.cuda.current_stream()
+        stream = st.cuda.current_stream()
         if self.pending and stream != self._stream:
             # Join earlier readers before replacing their completion event.
             # This wait stays on the GPU; begin() remains the CPU reuse fence.
@@ -171,7 +157,7 @@ class HostArena:
         try:
             yield
         finally:
-            if not torch.cuda.is_current_stream_capturing():
+            if not st.cuda.is_current_stream_capturing():
                 self.used()
 
     def __del__(self):
@@ -182,21 +168,24 @@ class HostArena:
 
 
 class SchedulerInputs(HostArena):
+    embeds: st.Tensor | None = None
+
     def __init__(self, rows, width):
         super().__init__()
         from .block_manager import BlockTableUpdates
         self.rows, self.width = rows, width
-        self.table = MappedBuffer(torch.int32)
+        self.table = MappedBuffer(st.int32)
         self.table.reserve(rows*width)
-        self.table.host.zero_()
+        assert self.table.host is not None and self.table.device is not None
+        self.host = self.table.host.view(rows, width).zero_()
         self.updates = BlockTableUpdates(self.table.device.view(rows, width))
         self.owner, self.length = [None]*rows, [0]*rows
 
     def __call__(self, i64s, i32s):
         self.begin()
         out = []
-        for name, parts, dtype in (("stage64", i64s, torch.int64),
-                                    ("stage32", i32s, torch.int32)):
+        for name, parts, dtype in (("stage64", i64s, st.int64),
+                                    ("stage32", i32s, st.int32)):
             data = self.tensor(name, itertools.chain.from_iterable(parts), dtype)
             at = 0
             for values in parts:
@@ -209,7 +198,7 @@ class SchedulerInputs(HostArena):
                       for i,blocks in enumerate(lists))
         if changed:
             self.begin()
-        host = self.table.host.view(self.rows, self.width)
+        host = self.host
         for i, blocks in enumerate(lists):
             lo = self.length[i] if self.owner[i] is blocks else 0
             if len(blocks) > lo and host.device.type != 'meta':

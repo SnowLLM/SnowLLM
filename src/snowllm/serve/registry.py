@@ -3,18 +3,16 @@ import asyncio
 import gc
 import logging
 import os
-import sys
 import time
-import traceback
 import uuid
 from dataclasses import asdict, dataclass, field
 from collections.abc import Callable
 
-from ..errors import NPU_UNAVAILABLE, is_fatal_gpu_error
+from ..errors import NPU_UNAVAILABLE
 from ..execution import ExecutionScheduler
 from ..loading import LoadBatch, match_model_name, model_name_key
 from ..targets import TARGETS, Target, normalize_target, resolve_target
-from .state import validate_model_id
+from .state import dispose_model, validate_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -61,12 +59,22 @@ class ModelRecord:
             return 'failed'
         return self.phase
 
+    def graph_memory(self, tensors=0, retained=0, driver=0):
+        memory = self.state.engine.memory
+        if 'total' in memory:
+            memory['total'] += tensors - memory.get('graph_tensor_bytes', 0)
+        memory.update(graph_tensor_bytes=tensors, graph_bytes=retained, driver_graph_bytes=driver,
+                      graph_driver_bytes=driver)
+
     def snapshot(self):
         if self.frozen is not None:
             return {**self.frozen, 'state': self.phase, 'active_requests': self.active,
                     'error': self.error or self.frozen['error']}
         engine = self.state.engine if self.state is not None else None
         memory = dict(getattr(engine, 'memory', {}) if engine else {})
+        # A streamed vision buffer is budgeted but does not live in the model block.
+        if external := memory.get('vision_external_bytes'):
+            memory['total'] -= external
         arena = getattr(getattr(getattr(engine, 'engine', None), 'runner', None), 'arena', None)
         if arena is not None and getattr(arena, 'shared_workspace', None) is not None:
             shared = arena.required_bytes
@@ -93,8 +101,11 @@ class ModelRecord:
 
 
 class ModelRegistry:
-    def __init__(self, builder=None, disposer=None, *, backends=None):
-        self.schedulers = {target: ExecutionScheduler(target) for target in TARGETS}
+    def __init__(self, builder=None, disposer=None, *, backends=None, prepared=None):
+        if prepared is not None and (not prepared.engine._owns_scheduler or prepared.engine.scheduler.target != 'gpu'):
+            raise ValueError('the prepared model already belongs to a worker')
+        self.schedulers = {target: (prepared.engine.scheduler if prepared is not None and target == 'gpu'
+                                    else ExecutionScheduler(target)) for target in TARGETS}
         self.scheduler = self.schedulers['gpu']
         for target, scheduler in self.schedulers.items():
             scheduler.workspace.before_resize = lambda target=target: self._invalidate_target(target)
@@ -115,6 +126,13 @@ class ModelRegistry:
         self.process_config = None
         self.closing = False
         self.runtime_overhead = None
+        if prepared is not None:
+            api = prepared.engine
+            name = self.default = prepared.model_name
+            source = api.engine.runtime_config['model_path']
+            self.records[name] = ModelRecord(name, source, [], state=prepared, phase='ready', implicit_id=True)
+            self.process_config = api.process_config
+            api._owns_scheduler = False
 
     def acquire(self, name=None):
         if name is not None and (not isinstance(name, str) or not name):
@@ -407,7 +425,7 @@ class ModelRegistry:
                 engine = record.state.engine.engine
                 if hasattr(engine, 'invalidate_graphs'):
                     engine.invalidate_graphs()
-                record.state.engine.memory.update(graph_bytes=0, driver_graph_bytes=0)
+                record.graph_memory()
         gc.collect()
 
     @staticmethod
@@ -417,8 +435,8 @@ class ModelRegistry:
             record.state.engine.context.activate()
             engine.capture_graphs()
             budget = engine.runner.budget
-            record.state.engine.memory.update(graph_bytes=budget.retained_bytes,
-                                              driver_graph_bytes=budget.driver_bytes)
+            record.graph_memory(getattr(engine.runner, 'graph_tensor_bytes', 0),
+                                budget.retained_bytes, budget.driver_bytes)
 
     async def _initialize_models(self, records):
         first_error = None
@@ -456,7 +474,7 @@ class ModelRegistry:
             raise first_error
 
     def _build(self, source, options, model_id):
-        import torch
+        from snowllm import tensor as st
         from .. import cli, capacity
         from ..host_alloc import enabled
         from .._platform import release_device_cache
@@ -468,13 +486,6 @@ class ModelRegistry:
             p, args, path, recipe = cli.prepare([source, *options], managed=True)
         except SystemExit as exc:
             raise ValueError('invalid model load options') from exc
-        if (args.enable_profiler and sys.platform == 'linux' and torch.version.hip
-                and os.environ.get('HSA_TOOLS_DISABLE_REGISTER') == '1'):
-            raise ValueError(
-                'ROCm profiling requires tool registration at worker startup. '
-                'Unload all models and load the model with profiling enabled first, '
-                'or restart the Web UI with HSA_TOOLS_DISABLE_REGISTER=0.'
-            )
         if recipe and getattr(recipe, 'runtime', 'llm') == 'mineru' and any(
             item.state and getattr(item.state.engine, 'mineru', None) is not None
             for item in self.records.values()
@@ -503,12 +514,7 @@ class ModelRegistry:
             max_gpu_mem_gib=args.max_gpu_mem_gib,
             max_disk_mem_gib=args.max_disk_mem_gib,
         )
-        budget_config = asdict(limits)
-        if budget_config['max_gpu_mem_util'] is None and budget_config['max_gpu_mem_gib'] is None:
-            from ..defaults import DEFAULT_GPU_UTIL
-
-            budget_config['max_gpu_mem_util'] = DEFAULT_GPU_UTIL
-        config = dict(budget=budget_config, host_alloc=args.host_alloc)
+        config = cli._process_config(limits, args.host_alloc)
         if self.process_config is not None and config != self.process_config:
             raise ValueError(
                 'GPU/host memory limits, disk limit and host allocation mode are shared by this worker; use the same settings for all models'
@@ -543,11 +549,11 @@ class ModelRegistry:
             from .._platform import device_mem_info
 
             free, total = device_mem_info()
-            self.runtime_overhead = max(0, total - free - torch.cuda.memory_reserved())
+            self.runtime_overhead = max(0, total - free - st.cuda.memory_reserved())
         from ..ops._common import capture_host_mappings, release_unused_host_mappings
         previous_budget = capacity.budget
-        rng = torch.random.get_rng_state()
-        gpu_rng = torch.cuda.get_rng_state()
+        rng = st.random.get_rng_state()
+        gpu_rng = st.cuda.get_rng_state()
         state = None
         fatal = False
         try:
@@ -561,20 +567,14 @@ class ModelRegistry:
             )
             return state
         except BaseException as exc:
-            # Exception frame locals must not retain a failed builder's weights.
-            error, seen = exc, set()
-            while error is not None and id(error) not in seen:
-                seen.add(id(error))
-                fatal = fatal or is_fatal_gpu_error(str(error))
-                traceback.clear_frames(error.__traceback__)
-                error = error.__cause__ or error.__context__
+            fatal = cli._clear_build_frames(exc)
             if state is not None and not fatal:
                 self._dispose(state)
             raise
         finally:
-            torch.random.set_rng_state(rng)
+            st.random.set_rng_state(rng)
             if not fatal:
-                torch.cuda.set_rng_state(gpu_rng)
+                st.cuda.set_rng_state(gpu_rng)
                 if self.process_config is not None:
                     capacity.configure(previous_budget)
                 gc.collect()
@@ -587,28 +587,7 @@ class ModelRegistry:
 
     @staticmethod
     def _dispose(state):
-        import torch
-        from .. import device_alloc
-
-        engine = state.engine.engine
-        mappings = getattr(state.engine, '_host_mappings', None)
-        torch.cuda.current_stream().synchronize()
-        if getattr(state.engine, 'mineru', None) is not None:
-            state.engine.mineru.close()
-        if hasattr(engine.runner, '_discard_pools'):
-            engine.runner._discard_pools()
-        for obj in (engine, state.engine):
-            for name in list(vars(obj)):
-                if name in ('scheduler', 'context', '_owns_scheduler', 'error'):
-                    continue
-                setattr(obj, name, None)
-        for name in ('model', 'processor', 'tokenizer'):
-            object.__setattr__(state, name, None)
-        gc.collect()
-        if mappings:
-            from ..ops._common import release_unused_host_mappings
-            release_unused_host_mappings(mappings)
-        device_alloc.trim()
+        dispose_model(state.engine, state)
 
     async def _release(self, record):
         state = record.state

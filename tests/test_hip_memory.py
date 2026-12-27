@@ -65,8 +65,9 @@ class HostMemoryTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
-    def tearDown(self):
+    def setUp(self):
         _hip_memory._runtime.cache_clear()
+        self.addCleanup(_hip_memory._runtime.cache_clear)
 
     def test_ambiguous_or_missing_runtimes_are_rejected(self):
         for paths in (set(), {'first', 'second'}):

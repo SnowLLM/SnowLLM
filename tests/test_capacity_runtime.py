@@ -5,10 +5,10 @@ from unittest.mock import patch
 
 import _harness
 from snowllm.engine.resources import PoolPlan
-from snowllm.engine.runner import BaseRunner, CapacityError
-from snowllm.engine.qwen_runner import QwenRunner
-from snowllm.engine.glm5_next_runner import Glm5NextRunner
-from snowllm.engine.dsv4_runner import Dsv4Runner
+from snowllm.engine.runner import Runner, CapacityError
+from snowllm.engine.paged import PagedRuntime
+from snowllm.models.glm5_next.runtime import GlmRuntime
+from snowllm.models.deepseek_v4.runtime import DeepSeekRuntime
 from snowllm.checkpoint import loader
 from snowllm.models import placement
 from snowllm.memory_report import MemoryReport
@@ -88,24 +88,25 @@ def main():
                 else:
                     ck('raising host to 20 GiB resolves an actual host-bound layout',
                        host_gib == 20 and dmap.host_bytes == 19 << 30)
-    runner = object.__new__(BaseRunner)
+    runner = object.__new__(Runner)
+    runner.runtime = PagedRuntime()
     runner._want_blocks, runner.max_blocks_per_seq = None, 25600
     for slots in (1, 4, 16):
         runner.max_num_seqs = slots
         ck(f'{slots} slots share the configured total KV pool', runner._cache_blocks() == 25600)
     runner._want_blocks = 32768
     ck('explicit total KV block count is preserved', runner._cache_blocks() == 32768)
-    for cls in (QwenRunner, Glm5NextRunner, Dsv4Runner):
-        shared = object.__new__(cls)
+    for cls in (PagedRuntime, GlmRuntime, DeepSeekRuntime):
+        shared = object.__new__(Runner)
+        shared.runtime = cls()
         shared.max_blocks_per_seq, shared.ctx_cap, shared.block_size = 10, 160, 16
         shared._want_blocks, shared.prefix_memory_ratio = None, 0.
         shared.plan_activations = True
         shared._cache_bytes = lambda n: n*16
-        shared.resources = SimpleNamespace(cache=SimpleNamespace(slab_sizes=lambda n: (n*16,)))
         for slots in (1, 4, 16):
             shared.max_num_seqs = slots
             plan = shared._pool_plan(0)
-            expected = 160 if cls is Dsv4Runner else 10
+            expected = 160 if cls is DeepSeekRuntime else 10
             ck(f'{cls.__name__} shares total KV capacity across {slots} slots',
                plan.requested == expected)
     runner.model, runner.ctx_cap = SimpleNamespace(), 160
@@ -135,15 +136,15 @@ def main():
     runner._allocate_pools = allocate
     runner._allowance = lambda: 1024-used
     with patch('snowllm.engine.runner.prepare_gpu_commit'), \
-         patch('snowllm.engine.runner.torch.cuda.empty_cache'):
+         patch('snowllm.engine.runner.st.cuda.empty_cache'):
         runner.finish_pools(64)
     ck('measured pool overhead leaves graph room', used+64 <= 1024)
     ck('KV and snapshots follow workload size and a direct budget ratio',
        runner.num_kv_blocks == 8 and runner.prefix_slots == 4)
-    runner._want_chunk, runner.ctx_cap = 'auto', 8192
-    ck('legacy auto chunk preserves the 8K default', runner.candidates() == [8192])
-    runner._want_chunk = 512
-    ck('explicit chunk is preserved', runner.candidates() == [512])
+    runner.ctx_cap = 8192
+    ck('legacy auto chunk preserves the 8K default', runner._prefill_chunk('auto') == 8192)
+    ck('explicit chunk is preserved', runner._prefill_chunk(512) == 512)
+    ck('prefill chunk fits one context', runner._prefill_chunk(16384) == 8192)
     report = MemoryReport(values={'context': 227328})
     kv = dict(ctx=227328, chunk=8192, slots=1)
     with patch('snowllm.memory_report.current', return_value=report), \
@@ -161,7 +162,7 @@ def main():
     from snowllm.models.geometry import Glm5NextGeometry
     planned = SimpleNamespace(geo=object.__new__(Glm5NextGeometry),
         _pool_plan=lambda n: PoolPlan(lambda n: 100+n*16, minimum=8),
-        sparse_state_bytes=lambda: 100, block_size=16, max_prefill_tokens=32,
+        block_size=16, max_prefill_tokens=32,
         resources=SimpleNamespace(linear=[]), act_bytes_for=lambda n: 32,
         fixed_bytes=lambda n: 228, ctx_cap=128, max_num_seqs=1, slots_per_request=1)
     report.suggestion=64
@@ -185,9 +186,9 @@ def main():
     ck('prefix draft KV is separate from recurrent state snapshots',
        report.values['snapshot_each'] == 8 and report.values['snapshots'] == 16
        and report.values['cache'] == 144 and report.values['total'] == 1292)
-    import torch
-    planned.resources.linear = [SimpleNamespace(history=torch.empty(4, 1, dtype=torch.uint8, device='meta'),
-                                               state=torch.empty(4, 7, dtype=torch.uint8, device='meta'))]
+    from snowllm import tensor as st
+    planned.resources.linear = [SimpleNamespace(history=st.empty(4, 1, dtype=st.uint8, device='meta'),
+                                               state=st.empty(4, 7, dtype=st.uint8, device='meta'))]
     planned.slots_per_request = 3
     planned.fixed_bytes = lambda n: 292
     with patch('snowllm.memory_report.current', return_value=report), \

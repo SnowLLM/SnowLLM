@@ -5,8 +5,6 @@ import os
 import subprocess
 import sys
 
-import torch
-
 import _harness
 from snowllm import cli
 from snowllm.engine import SamplingParams
@@ -22,7 +20,6 @@ def main():
     root = _harness.checkpoint("DeepSeek-V4.1-Flash-1017-vq8sh14-q4k-mtpnative",
                                env="SNOWLLM_TEST_DSV41")
     checks = _harness.Checks()
-    torch.set_num_threads(4)
     for mode in sys.argv[1:]:
         print(f'=== V4.1 prefix cache: {mode} ===', flush=True)
         dspark = mode.startswith("dspark")
@@ -97,7 +94,6 @@ def main():
             state.model.runtime_resources.close()
         del engine, cache, state
         gc.collect()
-        torch.cuda.empty_cache()
     return checks.done()
 
 

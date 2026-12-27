@@ -1,89 +1,74 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
+from __future__ import annotations
 
 import math
 from dataclasses import replace
+from typing import NamedTuple, cast
 
-import torch
-from torch import nn
+from snowllm import tensor as st
+from snowllm.tensor import nn
 
 from ... import ops
 from ...engine.forward_context import ForwardContext, Qwen4ExpContext
 from ...trace import span
 from ..geometry import Qwen4ExpGeometry
-from ..projection import pack_bf16, pack_kquant, project
-from ..qwen3_5.layers import DecoderLayerBase, FullAttention, FusedMoE, GatedDeltaNet
+from ..moe import FusedMoE
+from ..projection import Linear
+from ..qwen3_5.layers import (
+    DecoderLayerBase,
+    FullAttentionBase,
+    GatedDeltaNetBase,
+    OProj,
+    QKNormRope,
+    QKVProj,
+)
 
 
-class Dense(nn.Module):
-    def __init__(self, w: torch.Tensor) -> None:
-        super().__init__()
-        self.w, self.n, self.k, self.rows = pack_bf16(w)
-
-    def forward(self, ctx: ForwardContext, x: torch.Tensor, M: int,
-                dtype: torch.dtype = torch.bfloat16,
-                out: torch.Tensor | None = None) -> torch.Tensor:
-        if out is None:
-            out = ctx.arena.new(M, self.n, dtype=dtype)
-        project(ctx, x, self.w, out, self.n, self.k)
-        return out
-
-
-class KQuantDense(nn.Module):
-    def __init__(self, fmt: int, gguf: torch.Tensor, n: int, k: int) -> None:
-        super().__init__()
-        self.fmt, self.n, self.k = fmt, n, k
-        weight = pack_kquant(gguf, fmt, n, k)
-        self.quant, self.meta, self.fmt = ops.flash_prepare_weight(
-            0, weight.quant, weight.meta, fmt, n, k)
-
-
-class HcUp(nn.Module):
-    def __init__(self, weight: torch.Tensor, geo: Qwen4ExpGeometry, fmt: int | None = None) -> None:
-        super().__init__()
-        self.n, self.k = geo.hc_dim, geo.hc_lowrank
-        if fmt is None:
-            weight = weight.to(device="cuda", dtype=torch.bfloat16).contiguous()
-        prepared, meta = ops.qwen4exp_hc_up_prepare(weight, geo.hc_count, geo.hidden, self.k, fmt)
-        if fmt is None:
-            self.w = prepared
-        else:
-            self.quant, self.meta, self.fmt = ops.flash_prepare_weight(
-                2, prepared, meta, fmt, self.n, self.k)
+class HcQuant(NamedTuple):
+    n: int
+    quant: st.Tensor
+    meta: st.Tensor
+    fmt: int
 
 
 class HyperMix(nn.Module):
-    def __init__(self, gamma: torch.Tensor, down: Dense | KQuantDense, up: HcUp,
+    def __init__(self, gamma: st.Tensor, down: Linear[st.Tensor] | HcQuant, up: st.Tensor | HcQuant,
                  has_inject: bool, geo: Qwen4ExpGeometry,
-                 inject_weight: torch.Tensor | None = None) -> None:
+                 inject_weight: st.Tensor | None = None) -> None:
         super().__init__()
         self.gamma, self.down, self.up, self.has_inject = gamma, down, up, has_inject
         self.inject_weight = inject_weight
         self.n_hc, self.hidden, self.lowrank = geo.hc_count, geo.hidden, geo.hc_lowrank
-        kq = isinstance(down, KQuantDense)
-        self.w = ops.HcMixWeights(gamma, down.quant if kq else down.w,
-                                  down.meta if kq else None, up.quant if kq else up.w,
-                                  up.meta if kq else None, down.fmt if kq else 0, down.n,
-                                  geo.hc_lowrank, geo.eps, up.fmt if kq else 0, inject_weight)
+        if isinstance(down, HcQuant) and isinstance(up, HcQuant):
+            self.w = ops.HcMixWeights(gamma, down.quant, down.meta, up.quant, up.meta,
+                                      down.fmt, down.n, geo.hc_lowrank, geo.eps, up.fmt, inject_weight)
+        elif isinstance(down, Linear) and isinstance(up, st.Tensor):
+            self.w = ops.HcMixWeights(gamma, down.weight, None, up, None,
+                                      0, down.n, geo.hc_lowrank, geo.eps, 0, inject_weight)
+        else:
+            raise ValueError("HC up and down must both be quantized or both dense")
 
-    def forward(self, ctx: ForwardContext, streams: torch.Tensor,
-                xn: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def forward(self, ctx: ForwardContext, streams: st.Tensor,
+                xn: st.Tensor | None = None, *, lo: st.Tensor | None = None) -> tuple[st.Tensor, st.Tensor | None]:
         a, M, E, n_hc, lr = ctx.arena, streams.shape[0], self.hidden, self.n_hc, self.lowrank
-        mixed,lo = a.new(M,E),a.new(M,self.down.n)
+        mixed = a.new(M, E)
+        if lo is None:
+            lo = a.new(M, self.down.n)
         with a.frame():
-            ws = a.flat(ops.qwen4exp_hc_mix_ws_bytes(M, n_hc, E, lr), torch.uint8)
+            ws = a.flat(ops.qwen4exp_hc_mix_ws_bytes(M, n_hc, E, lr), st.uint8)
             ops.inference_hc(streams,self.gamma,self.down,self.up,lo,mixed,lr,ctx.eps,ws,xn,self.inject_weight)
         return mixed, lo[:, lr:lr + n_hc] if self.has_inject else None
 
 
 class HcCombine(nn.Module):
-    def forward(self, ctx: Qwen4ExpContext, streams: torch.Tensor, block: torch.Tensor,
-                inject: torch.Tensor, gamma: torch.Tensor | None = None) -> None:
-        if gamma is None or ctx.hc_xn is None:
-            ops.qwen4exp_hc_combine(streams,block,inject,streams)
-            return
-        ops.qwen4exp_hc_combine_norm(streams,block,inject,streams,gamma,ctx.hc_xn,ctx.eps)
-        ctx.xn_live = True
+    def forward(self, ctx: Qwen4ExpContext, streams: st.Tensor, block: st.Tensor,
+                inject: st.Tensor, gamma: st.Tensor | None = None, *,
+                norm_out: st.Tensor | None = None) -> tuple[st.Tensor, st.Tensor | None]:
+        if gamma is None or norm_out is None:
+            return ops.qwen4exp_hc_combine(streams, block, inject, out=streams), None
+        return ops.qwen4exp_hc_combine_norm(
+            streams, block, inject, out=streams, gamma=gamma, xn=norm_out, eps=ctx.eps)
 
 
 class HcHead(nn.Module):
@@ -91,15 +76,21 @@ class HcHead(nn.Module):
         super().__init__()
         self.mix = mix
 
-    def forward(self, ctx: ForwardContext, streams: torch.Tensor,
-                xn: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, ctx: ForwardContext, streams: st.Tensor,
+                xn: st.Tensor | None = None) -> st.Tensor:
         mixed, _ = self.mix(ctx, streams, xn)
         return mixed
 
 
 class Ple(nn.Module):
-    def __init__(self, key: Dense, value: Dense, norm_key: torch.Tensor,
-                 norm_query: torch.Tensor, norm_conv: torch.Tensor, conv_w: torch.Tensor,
+    cache_role = 'ple'
+
+    def allocate_state(self, slabs: ops.Slabs, rows: int, hc_dim: int) -> None:
+        from ...engine.cache import tensor
+        self.state = tensor(slabs, (rows, self.hist, hc_dim), st.bfloat16)
+
+    def __init__(self, key: Linear[st.Tensor], value: Linear[st.Tensor], norm_key: st.Tensor,
+                 norm_query: st.Tensor, norm_conv: st.Tensor, conv_w: st.Tensor,
                  geo: Qwen4ExpGeometry) -> None:
         super().__init__()
         self.key, self.value = key, value
@@ -108,51 +99,61 @@ class Ple(nn.Module):
         self.n_hc, self.hidden = geo.hc_count, geo.hidden
         self.dilation = geo.ngram_size
         self.hist = (geo.ple_conv_k - 1) * geo.ngram_size
-        self.state: torch.Tensor | None = None
-        self.ckpt: torch.Tensor | None = None
+        self.state: st.Tensor | None = None
+        self.ckpt: st.Tensor | None = None
 
-    def forward(self, ctx: ForwardContext, streams: torch.Tensor) -> None:
+    def _project(self, ctx: Qwen4ExpContext, rows: int) -> tuple[st.Tensor, st.Tensor]:
+        a = ctx.arena
+        prepared = getattr(ctx, 'ple_prepared', None)
+        emb = prepared if prepared is not None else cast(st.Tensor, ctx.ple_emb)[:rows]
+        key = a.new(rows, self.key.n)
+        value = a.new(rows, self.value.n)
+        with a.frame():
+            if getattr(ctx, 'ple_fused', False):
+                ws = a.flat(ops.ple_project_workspace_bytes(rows), st.uint8)
+                ops.ple_project(emb, self.key.weight, self.value.weight, key, value, ws, rows, prepared is not None)
+            else:
+                ws = a.flat(ops.gemm_bf16_a_ws_bytes(rows, self.key.k), st.uint8)
+                ops.gemm_bf16_a2(emb, self.key.weight, self.value.weight, key, value, rows,
+                                  self.key.n, self.value.n, self.key.k, ws)
+        return key, value
+
+    def forward(self, ctx: Qwen4ExpContext, streams: st.Tensor, *,
+                query: st.Tensor | None = None) -> st.Tensor:
         a, M, E, n_hc = ctx.arena, streams.shape[0], self.hidden, self.n_hc
         b, C = ctx.batch, n_hc * E
         if b.ple_ready is not None:
-            torch.cuda.current_stream().wait_event(b.ple_ready)
+            st.cuda.current_stream().wait_event(b.ple_ready)
             b.ple_ready = None
         with a.frame():
-            prepared = getattr(ctx,'ple_prepared',None)
-            emb = prepared if prepared is not None else ctx.ple_emb[:M]
-            key_raw, value_raw = a.new(M, self.key.n), a.new(M, self.value.n)
-            with a.frame():
-                if getattr(ctx,'ple_fused',False):
-                    ws=a.flat(ops.ple_project_workspace_bytes(M),torch.uint8)
-                    ops.ple_project(emb,self.key.w,self.value.w,key_raw,value_raw,ws,M,
-                                    prepared is not None)
-                else:
-                    ws = a.flat(ops.gemm_bf16_a_ws_bytes(M, self.key.k), torch.uint8)
-                    ops.gemm_bf16_a2(emb, self.key.w, self.value.w, key_raw, value_raw, M,
-                                     self.key.n, self.value.n, self.key.k, ws)
-            key = a.new(M, n_hc, E)
-            ops.qwen4exp_hc_norm(key_raw.view(M, n_hc, E), self.norm_key, key, ctx.eps)
-            query = a.new(M, n_hc, E)
-            ready = ctx.take_xn()
-            if ready is None:
-                ops.qwen4exp_hc_norm(streams, self.norm_query, query, ctx.eps)
+            key_raw, value_raw = self._project(ctx, M)
+            key = ops.qwen4exp_hc_norm(key_raw.view(M, n_hc, E), self.norm_key, eps=ctx.eps, arena=a)
+            if query is None:
+                query = ops.qwen4exp_hc_norm(streams, self.norm_query, eps=ctx.eps, arena=a)
+            if self.value.n == E:
+                gated = ops.qwen4exp_ple_gate(key, query, value_raw, arena=a)
             else:
-                query = ready
-            gated = a.new(M, n_hc, E)
-            ops.qwen4exp_ple_gate(key, query, value_raw[:, :E].contiguous(), gated)
-            normed = a.new(M, n_hc, E)
-            ops.qwen4exp_hc_norm(gated, self.norm_conv, normed, ctx.eps)
+                # A single padded row also reports contiguous. Keep the same slots at every M.
+                gated = a.like(key)
+                with a.frame():
+                    value = a.copy(value_raw[:, :E])
+                    ops.qwen4exp_ple_gate(key, query, value, gated=gated)
+            normed = ops.qwen4exp_hc_norm(gated, self.norm_conv, eps=ctx.eps, arena=a)
             cu = b.cu_seqlens if b.is_prefill else None
             if b.ckpt_n:
+                assert self.state is not None and self.ckpt is not None
+                assert b.ckpt_at is not None and b.ckpt_slots is not None
                 ops.qwen4exp_ple_state_checkpoint(normed.view(M, C), self.state, b.state_indices,
                                                   cu, ctx.ple_has_state, b.ckpt_at, b.ckpt_slots,
                                                   self.ckpt, self.dilation)
-            ops.ple_step(ctx,normed.view(M,C),self.state,self.conv_w,streams.view(M,C),
-                         gated.view(M,C),streams.view(M,C),self.dilation)
+            hidden = streams.view(M, C)
+            updated = ops.ple_step(ctx, normed.view(M, C), self.state, self.conv_w, hidden,
+                                   gated.view(M, C), out=hidden, dilation=self.dilation)
+        return updated.view(M, n_hc, E)
 
 
 class QsaIndexer(nn.Module):
-    def __init__(self, q_gamma: torch.Tensor, k_gamma: torch.Tensor,
+    def __init__(self, q_gamma: st.Tensor, k_gamma: st.Tensor,
                  geo: Qwen4ExpGeometry) -> None:
         super().__init__()
         self.q_gamma, self.k_gamma = q_gamma, k_gamma
@@ -160,15 +161,17 @@ class QsaIndexer(nn.Module):
         self.ratio, self.budget = geo.index_ratio, geo.index_topk
         self.topk = geo.index_topk // geo.index_ratio
         self.scale = 1.0 / math.sqrt(float(geo.index_head_dim))
-        self.pool: torch.Tensor | None = None
-        self.carry: torch.Tensor | None = None
-        self.carry_pos: torch.Tensor | None = None
+        self.pool: st.Tensor | None = None
+        self.carry: st.Tensor | None = None
+        self.carry_pos: st.Tensor | None = None
 
-    def forward(self, ctx: ForwardContext, qk: torch.Tensor, M: int) -> torch.Tensor:
+    def forward(self, ctx: Qwen4ExpContext, qk: st.Tensor, rope: tuple[st.Tensor, st.Tensor]) -> st.Tensor:
         a, b, qs = ctx.arena, ctx.batch, ctx.qsa
-        q = a.new(M, self.heads, self.dim)
-        ops.qwen4exp_indexer_q(qk, self.q_gamma, ctx.cos[:M], ctx.sin[:M], q, ctx.eps)
+        q = ops.qwen4exp_indexer_q(qk, self.q_gamma, *rope,
+                                    heads=self.heads, eps=ctx.eps, arena=a)
         cu = b.cu_seqlens if b.is_prefill else ctx.qsa_cu_seqlens
+        assert self.carry is not None and self.carry_pos is not None and self.pool is not None
+        assert qs is not None and cu is not None and ctx.inv_freq is not None
         ops.qwen4exp_qsa_produce(qk[:, self.heads * self.dim:], self.carry, self.carry_pos,
                                  qs.resume, qs.snaps, cu, b.seq_lens, qs.pos, b.slot_mapping,
                                  self.k_gamma, ctx.inv_freq, self.pool, self.ratio, ctx.eps,
@@ -182,10 +185,11 @@ class QsaIndexer(nn.Module):
     def scores_stride(self, n_comp: int) -> int:
         return -(-n_comp // ops.COMP_MASK_QUANTUM) * ops.COMP_MASK_QUANTUM
 
-    def select(self, ctx: ForwardContext, q: torch.Tensor, cells: torch.Tensor, n_comp: int,
-               sel: torch.Tensor, cnt: torch.Tensor, scores: torch.Tensor, weights: torch.Tensor,
-               comp: torch.Tensor, seq_of_row: torch.Tensor,
-               table: torch.Tensor | None = None) -> None:
+    def select(self, ctx: ForwardContext, q: st.Tensor, cells: st.Tensor, n_comp: int,
+               sel: st.Tensor, cnt: st.Tensor, scores: st.Tensor, weights: st.Tensor,
+               comp: st.Tensor, seq_of_row: st.Tensor,
+               table: st.Tensor | None = None) -> None:
+        assert self.pool is not None
         ops.dsv4_indexer_scores(q, self.pool[:-1].view(-1, ctx.block_size // self.ratio, self.dim),
                                 ctx.batch.block_tables if table is None else table, weights,
                                 scores, comp, seq_of_row, cells, self.ratio, n_comp,
@@ -194,87 +198,107 @@ class QsaIndexer(nn.Module):
                                    sel, cnt)
 
 
-class Qwen4ExpFullAttention(FullAttention):
-    def __init__(self, qkv: object, qk_norm_rope: object, o_proj: object,
+class HcAttention(NamedTuple):
+    streams: st.Tensor
+    lo: st.Tensor
+    mixed: ops.HcActivation | None = None
+    next_mixed: st.Tensor | ops.HcActivation | None = None
+    next_lo: st.Tensor | None = None
+    xn: st.Tensor | None = None
+    norm_out: st.Tensor | None = None
+
+
+class Qwen4ExpFullAttention(FullAttentionBase[HcAttention]):
+    def __init__(self, qkv: QKVProj, qk_norm_rope: QKNormRope, o_proj: OProj,
                  geo: Qwen4ExpGeometry, indexer: QsaIndexer) -> None:
         super().__init__(qkv, qk_norm_rope, o_proj, geo)
-        self.hc: HyperMix | None = None
-        self._lo: torch.Tensor | None = None
-        self._input_mixed: ops.HcActivation | None = None
-        self._post = None
-        self.post_hc: ops.HcMixWeights | None = None
+        self.hc: HyperMix
+        self.post_hc: ops.HcMixWeights
         self.indexer = indexer
-        self.compact: tuple[torch.Tensor, torch.Tensor] | None = None
-        self.compact_table: torch.Tensor | None = None
-        self.plan: torch.Tensor | None = None
-        self.plan_ws: torch.Tensor | None = None
+        self.compact: tuple[st.Tensor, st.Tensor] | None = None
+        self.compact_table: st.Tensor | None = None
+        self.plan: st.Tensor | None = None
+        self.plan_ws: st.Tensor | None = None
         self.plan_slots = 0
 
-    def forward(self, ctx: ForwardContext, streams: torch.Tensor, out: torch.Tensor,
-                lo: torch.Tensor, mixed=None, next_mixed=None, next_lo=None) -> None:
-        self._lo, self._input_mixed = lo,mixed
-        self._post = (streams,next_mixed,next_lo) if next_mixed is not None else None
-        try:
-            super().forward(ctx,streams,out)
-        finally:
-            self._q_index = None
-            self._lo = self._input_mixed = self._post = None
+    def forward(self, ctx: Qwen4ExpContext, streams: st.Tensor, rope: tuple[st.Tensor, st.Tensor],
+                out: st.Tensor | None = None, *, lo: st.Tensor | None = None,
+                mixed: ops.HcActivation | None = None, next_mixed: st.Tensor | ops.HcActivation | None = None,
+                next_lo: st.Tensor | None = None, xn: st.Tensor | None = None,
+                norm_out: st.Tensor | None = None) -> st.Tensor:
+        if lo is None:
+            lo = ctx.arena.new(ctx.M, self.hc.down.n)
+        extra = HcAttention(streams, lo, mixed, next_mixed, next_lo, xn, norm_out)
+        return self._forward(ctx, streams, out=out, rope=rope, extra=extra)
 
-    def _output(self, ctx, attn_out, proj, out):
-        if self._post is None:
-            super()._output(ctx,attn_out,proj,out)
-            return
-        streams,mixed,lo = self._post
+    def _output(self, ctx: ForwardContext, attn_out: st.Tensor, proj: st.Tensor, out: st.Tensor | None = None, *,
+                extra: HcAttention | None = None) -> st.Tensor:
+        assert extra is not None
+        if extra.next_mixed is None:
+            return super()._output(ctx, attn_out, proj, out)
+        streams = extra.streams
+        if out is None:
+            out = ctx.arena.new(ctx.M, streams.shape[-1])
         with ctx.arena.frame():
-            ws = ctx.arena.flat(ops.hc_output_project_workspace_bytes(ctx.M,self.post_hc,
-                streams.shape[1],streams.shape[2],ctx.batch.is_prefill,ctx.kv_int8),torch.uint8)
-            ops.hc_output_project(attn_out,proj,self.o_proj.w,self.o_proj.scale,streams,
-                self._lo[:,self.hc.lowrank:self.hc.lowrank+self.hc.n_hc],self.post_hc,lo,mixed,
-                out,ws,ctx.batch.is_prefill,ctx.kv_int8,ctx.hc_xn)
+            ws = ctx.arena.flat(ops.hc_output_project_workspace_bytes(ctx.M, self.post_hc,
+                streams.shape[1], streams.shape[2], ctx.batch.is_prefill, ctx.kv_int8), st.uint8)
+            inject = extra.lo[:, self.hc.lowrank:self.hc.lowrank + self.hc.n_hc]
+            ops.hc_output_project(attn_out, proj, self.o_proj.w, self.o_proj.scale, streams,
+                                  inject, self.post_hc, extra.next_lo, extra.next_mixed,
+                                  out, ws, ctx.batch.is_prefill, ctx.kv_int8, extra.norm_out)
+        return out
 
-    def _project(self, ctx: ForwardContext, x: torch.Tensor, proj_buf: torch.Tensor,
-                 norm: tuple, index_out: torch.Tensor | None, *,
-                 query_rows: int | None = None) -> None:
+    def _project(self, ctx: ForwardContext, x: st.Tensor, proj_buf: st.Tensor | None = None,
+                 norm: tuple = (), index_out: st.Tensor | None = None, *,
+                 extra: HcAttention | None = None, query_rows: int | None = None) -> st.Tensor:
+        assert extra is not None
         a = ctx.arena
+        if proj_buf is None:
+            proj_buf = a.new(ctx.M, self.qkv_proj_n)
         with a.frame():
-            if self._input_mixed is not None:
-                ws = a.flat(ops.qkv_proj_scratch_bytes(ctx.M),torch.uint8)
+            if extra.mixed is not None:
+                ws = a.flat(ops.qkv_proj_scratch_bytes(ctx.M), st.uint8)
                 qkv = self.qkv_proj
-                ops.hc_mixed_qkv(self._input_mixed,qkv.w,qkv.scale,qkv.v,qkv.kv,ws,
-                                 proj_buf,qkv.index,index_out)
-                return
+                ops.hc_mixed_qkv(extra.mixed, qkv.w, qkv.scale, qkv.v, qkv.kv, ws,
+                                 proj_buf, qkv.index, index_out)
+                return proj_buf
             if self.qkv_proj.split or self.qkv_proj.kv is not None or not self.qkv_proj.kquant:
-                hc = self.hc
-                mixed = a.new(ctx.M, hc.hidden)
-                ws = a.flat(ops.qwen4exp_hc_mix_ws_bytes(
-                    ctx.M, hc.n_hc, hc.hidden, hc.lowrank), torch.uint8)
-                ops.inference_hc(x, hc.gamma, hc.down, hc.up, self._lo, mixed,
-                                 hc.lowrank, ctx.eps, ws, ctx.take_xn(), hc.inject_weight)
-                self.qkv_proj(ctx, mixed, proj_buf, norm, index_out)
-                return
-            ws = a.flat(ops.qwen4exp_hc_qkv_ws_bytes(ctx.M, self.hc.lowrank), torch.uint8)
-            ops.qwen4exp_hc_qkv_proj_kquant(x, self.hc.w, self._lo, self.qkv_proj.w, ws, proj_buf,
-                                            ctx.path, self.qkv_proj.index, index_out,
-                                            ctx.take_xn(), query_rows=query_rows)
+                mixed, _ = self.hc(ctx, x, extra.xn, lo=extra.lo)
+                return self.qkv_proj(ctx, mixed, out=proj_buf, norm=norm, index_out=index_out)
+            ws = a.flat(ops.qwen4exp_hc_qkv_ws_bytes(ctx.M, self.hc.lowrank), st.uint8)
+            return ops.qwen4exp_hc_qkv_proj_kquant(x, self.hc.w, extra.lo, self.qkv_proj.w,
+                ws, proj_buf, ctx.path, self.qkv_proj.index, index_out, extra.xn, query_rows=query_rows)
 
-    def _index(self, ctx: ForwardContext, index_out: torch.Tensor) -> None:
+    def _index(self, ctx: ForwardContext, index_out: st.Tensor | None, *,
+               rope: tuple[st.Tensor, st.Tensor]) -> st.Tensor:
         with span("qsa_index"):
-            self._q_index = self.indexer(ctx, index_out, ctx.M)
+            assert index_out is not None
+            return self.indexer(cast(Qwen4ExpContext, ctx), index_out, rope)
 
-    def _attend(self, ctx: ForwardContext, q: torch.Tensor, pools: tuple[torch.Tensor, ...],
-                attn_out: torch.Tensor, proj: torch.Tensor) -> None:
+    def _attend(self, ctx: ForwardContext, q: st.Tensor, pools: tuple[st.Tensor, ...],
+                attn_out: st.Tensor | None = None, proj: st.Tensor | None = None, *,
+                index_q: st.Tensor | None = None) -> st.Tensor:
+        assert index_q is not None
         with span("qsa_attn"):
-            ops.qsa_attention(ctx,self,q,self._q_index,pools,attn_out,proj)
+            return ops.qsa_attention(ctx, self, q, index_q, pools, out=attn_out, proj=proj)
 
 
-class Qwen4ExpLinearAttention(GatedDeltaNet):
+class Qwen4ExpLinearAttention(GatedDeltaNetBase):
     def __init__(self, w: ops.LinearAttnWeights) -> None:
         super().__init__(w)
-        self.hc: HyperMix | None = None
-        self.post_hc: ops.HcMixWeights | None = None
+        self.hc: HyperMix
+        self.post_hc: ops.HcMixWeights
 
-    def forward(self, ctx: ForwardContext, streams: torch.Tensor, out: torch.Tensor,
-                lo: torch.Tensor, mixed=None, next_mixed=None, next_lo=None) -> None:
+    def forward(self, ctx: Qwen4ExpContext, streams: st.Tensor, rope: tuple[st.Tensor, st.Tensor],
+                out: st.Tensor | None = None, *, lo: st.Tensor | None = None,
+                mixed: ops.HcActivation | None = None, next_mixed: st.Tensor | ops.HcActivation | None = None,
+                next_lo: st.Tensor | None = None, xn: st.Tensor | None = None,
+                norm_out: st.Tensor | None = None) -> st.Tensor:
+        if lo is None:
+            lo = ctx.arena.new(ctx.M, self.hc.down.n)
+        if out is None:
+            out = ctx.arena.new(ctx.M, streams.shape[-1])
+        assert self.state is not None
         b, (conv, rec) = ctx.batch, self.state
         slots = b.state_indices if b.linear_start is None else b.linear_start
         retain = self.retain if b.roll_forward or b.linear_start is not None else None
@@ -283,64 +307,71 @@ class Qwen4ExpLinearAttention(GatedDeltaNet):
         with span("fused_linear_attn"), ctx.arena.frame():
             if next_mixed is not None:
                 ws = ctx.arena.flat(ops.hc_linear_step_workspace_bytes(ctx.M,self.hc.w,self.post_hc,
-                    streams.shape[1],streams.shape[2],mixed,ctx.path),torch.uint8)
+                    streams.shape[1],streams.shape[2],mixed,ctx.path),st.uint8)
                 ops.hc_linear_step(streams,self.hc.w,lo,mixed,self.post_hc,next_lo,next_mixed,
-                    ctx.hc_xn,self.w,b.cu_seqlens,b.has_state,slots,conv,rec,ws,out,
+                    norm_out,self.w,b.cu_seqlens,b.has_state,slots,conv,rec,ws,out,
                     b.batch_size,ctx.path,b.num_accepted,ckpt,
-                    retain,ctx.take_xn())
-                return
-            ws = ctx.arena.flat(ops.qwen4exp_hc_linear_ws_bytes(ctx.M,self.hc.lowrank),torch.uint8)
-            ops.qwen4exp_hc_linear_attn(streams,self.hc.w,lo,self.w,b.cu_seqlens,b.has_state,
-                slots,conv,rec,ws,out,b.batch_size,ctx.path,b.num_accepted,ckpt,
-                retain,ctx.take_xn())
-
+                    retain,xn)
+                return out
+            ws = ctx.arena.flat(ops.qwen4exp_hc_linear_ws_bytes(ctx.M,self.hc.lowrank),st.uint8)
+            return ops.qwen4exp_hc_linear_attn(
+                streams, self.hc.w, lo, self.w, b.cu_seqlens, b.has_state, slots, conv, rec, ws,
+                out=out, B=b.batch_size, path=ctx.path, num_accepted=b.num_accepted, ckpt=ckpt,
+                retain=retain, xn=xn)
 
 
 class Qwen4ExpDecoderLayer(DecoderLayerBase):
-    def __init__(self, attn: nn.Module, mlp: FusedMoE, attn_hc: HyperMix, mlp_hc: HyperMix,
-                 is_full: bool, layer_idx: int, ple: Ple | None = None) -> None:
+    attn: Qwen4ExpFullAttention | Qwen4ExpLinearAttention
+    mlp: FusedMoE
+
+    def __init__(self, attn: Qwen4ExpFullAttention | Qwen4ExpLinearAttention, mlp: FusedMoE, attn_hc: HyperMix,
+                 mlp_hc: HyperMix, is_full: bool, layer_idx: int, ple: Ple | None = None) -> None:
         super().__init__(attn, mlp, is_full, layer_idx)
         self.attn_hc, self.mlp_hc, self.ple = attn_hc, mlp_hc, ple
         self.combine = HcCombine()
-        self.next_norm: torch.Tensor | None = None
+        self.next_norm: st.Tensor | None = None
         self.next_mix: ops.HcMixWeights | None = None
         attn.hc,attn.post_hc = attn_hc,mlp_hc.w
 
-    def forward(self, ctx: ForwardContext, streams: torch.Tensor, activation=None,
-                lowrank=None, input_ready=False, selected=None) -> bool:
+    def forward(self, ctx: Qwen4ExpContext, streams: st.Tensor, rope: tuple[st.Tensor, st.Tensor],
+                activation: ops.HcActivation | None = None, lowrank: st.Tensor | None = None,
+                input_ready: bool = False, *, xn: st.Tensor | None = None,
+                norm_out: st.Tensor | None = None, selected: tuple[st.Tensor, st.Tensor] | None = None,
+                ) -> tuple[st.Tensor, bool, st.Tensor | None]:
         a = ctx.arena
         if self.ple is not None:
             with span(f"L{self.layer_idx} ple"), a.frame():
-                self.ple(ctx, streams)
-        M,hc = streams.shape[0],self.attn_hc
+                streams = self.ple(ctx, streams, query=xn)
+            xn = None
+        M, hc = streams.shape[0], self.attn_hc
         if activation is None:
             activation = ops.HcActivation(a.new(M, hc.hidden), ctx.path)
         # After attention reads its input, the post-attention mixer reuses the same storage for MoE.
         mixed = (self.mlp.hc_input(activation, M) if selected is None and ctx.batch.is_prefill
                  else activation.storage[:M])
         if lowrank is None:
-            lowrank = a.new(M*max(hc.down.n,self.mlp_hc.down.n))
-        lo = lowrank[:M*hc.down.n].view(M,hc.down.n)
-        post_lo = lowrank[:M*self.mlp_hc.down.n].view(M,self.mlp_hc.down.n)
-        blk = ctx.blk[:M]
-        with span(self._attn_span), a.frame():
-            self.attn(ctx,streams,blk,lo,activation if input_ready else None,mixed,post_lo)
+            lowrank = a.new(M * max(hc.down.n, self.mlp_hc.down.n))
+        lo = lowrank[:M * hc.down.n].view(M, hc.down.n)
+        post_lo = lowrank[:M * self.mlp_hc.down.n].view(M, self.mlp_hc.down.n)
+        with span(self._attn_span):
+            blk = self.attn(ctx, streams, rope=rope, lo=lo, mixed=activation if input_ready else None,
+                            next_mixed=mixed, next_lo=post_lo, xn=xn, norm_out=norm_out)
         if selected is not None:
             # Attention commits KV and carry for all rows. Only accepted rows feed the next proposal.
             rows, destination = selected
             streams = ops.gather_rows(streams, rows, out=destination)
-            mixed = ops.gather_rows(mixed, rows)
+            mixed = ops.gather_rows(cast(st.Tensor, mixed), rows)
             post_lo = ops.gather_rows(post_lo, rows)
             blk = blk[:rows.numel()]
-            ctx = replace(ctx, M=rows.numel(), residual=streams, blk=blk, hc_xn=None, xn_live=False)
+            ctx = replace(ctx, M=rows.numel())
+            norm_out = None
         with span(self._mlp_span), a.frame():
-            self.mlp(ctx,mixed,blk)
-            inject = post_lo[:,self.mlp_hc.lowrank:self.mlp_hc.lowrank+self.mlp_hc.n_hc]
+            blk = self.mlp(ctx, mixed, out=blk)
+            inject = post_lo[:, self.mlp_hc.lowrank:self.mlp_hc.lowrank + self.mlp_hc.n_hc]
             if self.next_mix is not None:
-                next_lo = lowrank[:M*self.next_mix.down_n].view(M,self.next_mix.down_n)
-                ws = a.flat(ops.hc_combine_mix_workspace_bytes(M,self.next_mix,hc.n_hc,hc.hidden),torch.uint8)
-                ops.hc_combine_mix(streams,blk,inject,self.next_mix,next_lo,activation,ws,ctx.hc_xn)
-                ctx.xn_live = False
-                return True
-            self.combine(ctx,streams,blk,inject,self.next_norm)
-        return False
+                next_lo = lowrank[:M * self.next_mix.down_n].view(M, self.next_mix.down_n)
+                ws = a.flat(ops.hc_combine_mix_workspace_bytes(M, self.next_mix, hc.n_hc, hc.hidden), st.uint8)
+                ops.hc_combine_mix(streams, blk, inject, self.next_mix, next_lo, activation, ws, norm_out)
+                return streams, True, None
+            streams, xn = self.combine(ctx, streams, blk, inject, self.next_norm, norm_out=norm_out)
+        return streams, False, xn

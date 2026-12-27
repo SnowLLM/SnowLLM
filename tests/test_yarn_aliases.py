@@ -11,6 +11,8 @@ from snowllm.engine import Engine, SamplingParams
 from snowllm.errors import SnowLLMError
 from snowllm.serve import api, generation, state
 
+from _serving import registered_model
+
 TEST_TAGS = ('hip_shim', 'unit')
 
 
@@ -64,7 +66,7 @@ class YarnAliasTests(unittest.IsolatedAsyncioTestCase):
             tokenizer=SimpleNamespace(decode=lambda ids: 'ok', encode=lambda text: [1]), sampling={},
             think_open_id=None, think_close_id=None, default_max_tokens=8, created=0)
         expected = {'local': 1.5625, 'local-256k': 1., 'local-512k': 2., 'local-1m': 1_000_000 / 262144}
-        with patch.object(state, '_STATE', server), patch.object(generation, 'prompt_with_images', return_value=([1], None)):
+        with registered_model(server), patch.object(generation, 'prompt_with_images', return_value=([1], None)):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url='http://test') as client:
                 models = (await client.get('/v1/models')).json()['data']
                 self.assertEqual({r['id']: r['context_length'] for r in models}, dict.fromkeys(expected, 409600))

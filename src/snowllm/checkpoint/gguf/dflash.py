@@ -3,11 +3,13 @@
 import os
 import pathlib
 
-import torch
+from snowllm import tensor as st
 
+from ... import snow
 from ..._capi import SnowLLMError
 from ...models.geometry import DFlashGeometry
 from . import GGUF, part_number
+from .dequant import pack_q8
 from .files import gguf_files
 from .source import GGUFReader
 
@@ -153,10 +155,10 @@ class GGUFDraftSource:
         """The `fmt` id this build's draft GEMM would take, or None if it must go through bf16."""
         return DRAFT_FORMATS.get(self.g[self._name(key)].quant.name)
 
-    def packed(self, key: str) -> torch.Tensor:
+    def packed(self, key: str) -> st.Tensor:
         return self.rd.raw(self._name(key))
 
-    def dense(self, key: str) -> torch.Tensor:
+    def dense(self, key: str) -> st.Tensor:
         return self.rd.tensor(self._name(key))
 
 
@@ -175,10 +177,10 @@ class DictDraftSource:
     def fmt(self, key: str) -> int | None:
         return None
 
-    def packed(self, key: str) -> torch.Tensor:
+    def packed(self, key: str) -> st.Tensor:
         raise SnowLLMError("a safetensors drafter has no packed weights")
 
-    def dense(self, key: str) -> torch.Tensor:
+    def dense(self, key: str) -> st.Tensor:
         try:
             return self.sd[key]
         except KeyError:
@@ -187,24 +189,13 @@ class DictDraftSource:
 
 class OnLoadQ8DraftSource(DictDraftSource):
     def fmt(self, key: str) -> int | None:
-        return DRAFT_FORMATS["Q8_0"] if self.dense(key).dtype == torch.bfloat16 else None
+        return DRAFT_FORMATS["Q8_0"] if self.dense(key).dtype == st.bfloat16 else None
 
-    def packed(self, key: str) -> torch.Tensor:
+    def packed(self, key: str) -> st.Tensor:
         weight = self.dense(key)
         if weight.ndim != 2 or weight.shape[1] % 32:
             raise SnowLLMError(f"Q8_0 needs rows of complete 32-weight blocks for {key}")
-        blocks = weight.cuda().reshape(-1, 32).float()
-        magnitude = blocks.abs()
-        scale = (magnitude.amax(dim=1, keepdim=True).double() / 127).float()
-        inverse = scale.double().reciprocal().float().masked_fill_(scale == 0, 0)
-        magnitude.mul_(inverse)
-        # GGML uses round-to-nearest with ties away from zero.
-        codes = magnitude.floor()
-        codes.add_(magnitude.sub_(codes) >= 0.5)
-        codes.copysign_(blocks)
-        scale_bytes = scale.half().view(torch.uint8)
-        code_bytes = codes.to(torch.int8).view(torch.uint8)
-        return torch.cat((scale_bytes, code_bytes), dim=1).flatten()
+        return pack_q8(weight, ggml=True, device='cuda')
 
 
 class NeoXSource:
@@ -215,12 +206,14 @@ class NeoXSource:
     def __getattr__(self, name):
         return getattr(self.source, name)
 
-    def dense(self, name: str) -> torch.Tensor:
+    def dense(self, name: str) -> st.Tensor:
         value = self.source.dense(name)
         if name.endswith(("self_attn.q_proj.weight", "self_attn.k_proj.weight",
                           "self_attn.q_norm.weight", "self_attn.k_norm.weight")):
-            pairs = value.reshape(-1, self.head_size // 2, 2, *value.shape[1:])
-            return pairs.transpose(1, 2).reshape(value.shape)
+            pairs = value.view(-1, self.head_size // 2, 2, *value.shape[1:]).transpose(1, 2)
+            out = snow.empty(value.shape, dtype=value.dtype, device=value.device)
+            out.view(pairs.shape).copy_(pairs)
+            return out
         return value
 
 

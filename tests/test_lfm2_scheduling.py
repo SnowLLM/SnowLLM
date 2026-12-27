@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import os
 import sys
 
@@ -49,7 +50,7 @@ def main():
     check("generation recovers after preemption", r.finish_reason == "stop" and
           "Paris" in tok.decode(r.out).split("</think>")[-1], tok.decode(r.out)[-100:])
     print("Scheduling stats:", engine.stats(), flush=True)
-    state.engine._worker.shutdown(wait=True)
+    asyncio.run(state.engine.close())
     return check.done()
 
 

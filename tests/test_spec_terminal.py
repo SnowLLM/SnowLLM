@@ -3,33 +3,106 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import torch
+from snowllm import tensor as st
 
 from snowllm import ops
 from snowllm.engine import Engine
 from snowllm.engine.dflash_sampling import DFlashSampling
-from snowllm.engine.dspark_decode import DSparkDecoder
-from snowllm.engine.qwen4exp_spec import Qwen4ExpSpecDecoder
+from snowllm.engine.speculative.dspark import DSparkDecoder
+from snowllm.engine.paged import PagedRuntime
+from snowllm.models.glm5_next.runtime import GlmRuntime
+from snowllm.models.qwen4exp.runtime import Qwen4ExpRuntime
 from snowllm.engine.request import Request, SamplingParams
 from snowllm.engine.sampler import Sampler
-from snowllm.engine.spec_decode import DFlashDecoder, SpecDecoder, spec_capture_shapes
+from snowllm.engine.speculative.decoder import spec_capture_shapes
+from snowllm.engine.speculative.dflash import DFlashDecoder, DFlashOptions
+from snowllm.engine.speculative.mtp import MtpDecoder
 
 from _test_tags import tags
+
+import numpy as np
+
+
+def one_hot(x, classes):
+    return st.from_numpy(np.eye(classes, dtype=np.float32)[x.cpu().numpy()]).to(device=x.device)
+
 
 TEST_TAGS = ('gpu', 'unit')
 
 
 class SpecTerminalTests(unittest.TestCase):
     @tags('hip_shim')
-    def test_batched_spec_graph_depth(self):
-        from snowllm.engine.gemma4_spec import Gemma4SpecDecoder
-        from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder
+    def test_dflash_block_probes_use_the_prepared_draft_before_freeze(self):
+        from snowllm.engine.capacity import auxiliary_bytes
+        from snowllm.engine.resources import ActivationProbe, ActivationReservation, ProbeGroup
+        from snowllm.engine.runner import Runner
+        from snowllm.models.geometry import Qwen4ExpGeometry
+        from snowllm.models.qwen3_5.dflash_draft import Workspace
 
-        for kind in (SpecDecoder, Glm5NextSpecDecoder, Gemma4SpecDecoder, Qwen4ExpSpecDecoder,
-                     DFlashDecoder, DSparkDecoder):
+        arena = ops.Arena()
+        target = Qwen4ExpGeometry(8, 1, 1, 8, 64, 1, False, 1, 1, 8, 8, 4)
+        geo = SimpleNamespace(dspark=False, inkling=False, dflash2=True, block_size=4, num_layers=0,
+                              selector_top_k=4, tap_layers=(0,), num_taps=1, fc_k=8)
+        prototype = SimpleNamespace(geo=geo, arena=None, pools=None, w={}, context_feature=lambda t: t,
+                                    write_context=lambda *_: arena.workspace(512))
+        options = DFlashOptions(4, dflash_adaptive=True)
+        runner = SimpleNamespace(model=SimpleNamespace(geo=target), geo=target, draft_options=options,
+            runtime=SimpleNamespace(uniform_verification=True, reserve_head=False),
+            context_capacity=SimpleNamespace(per_request=125), block_size=16, max_num_seqs=2,
+            max_prefill_tokens=32, plan_activations=True, draft_window=0, draft_sink_blocks=0,
+            T=4, create_inputs=lambda: (None, None), vision_bytes=0,
+            taps=st.empty(32, 8, device='meta'), arena=arena, num_spec=3, draft_workspace=Workspace(prototype))
+        main = ActivationProbe(('target',), 32, lambda: arena.workspace(1024))
+        allocation = ActivationReservation([ProbeGroup([main])])
+        shapes = []
+
+        def forward(decoder, batch, sampled, width):
+            self.assertEqual(decoder.max_blocks_per_seq, ops.kv_blocks_for(129, 16))
+            self.assertTrue(decoder.noise.is_meta)
+            self.assertIs(decoder.draft.arena, arena)
+            shapes.append((batch, sampled, width))
+            arena.workspace(batch * width * 256)
+
+        with patch.object(DFlashDecoder, '_blocks_forward', forward), patch.object(
+                arena, 'trace', wraps=arena.trace) as trace:
+            Runner._plan_activations(runner, 32, allocation)
+            self.assertGreater(auxiliary_bytes(runner, {'draft_geo': geo}), 0)
+        self.assertEqual(trace.call_count, 1)
+        self.assertCountEqual(shapes, [(2, False, 4), (1, False, 2), (2, False, 2),
+                                       (1, False, 3), (2, False, 3)])
+        plans = arena.planner.plans
+        self.assertIn(main.key, plans)
+        self.assertEqual(len(plans), len(shapes) + 1)
+        self.assertEqual(sorted(p.control.start for p in plans.values()), list(range(len(plans))))
+        self.assertIsNone(prototype.arena)
+        self.assertIsNone(prototype.pools)
+        self.assertIsNone(arena.buf)
+
+    @tags('hip_shim')
+    def test_draft_workspace_shares_batch_bounds_without_merging_graph_shapes(self):
+        decoder = object.__new__(DFlashDecoder)
+        decoder.runner = SimpleNamespace(max_num_seqs=4)
+        decoder.geo = SimpleNamespace(inkling=False, block_size=8)
+        decoder.dspark, decoder.block, decoder.block_history = False, 8, None
+        def plans():
+            return {decoder._workspace_shape(*s) for s in decoder._draft_shapes()}
+        self.assertEqual(plans(), {(4, False, 8)})
+        self.assertEqual(len(list(decoder._draft_shapes(capture=True))), 4)
+        decoder.block_history = {}
+        self.assertEqual(decoder._workspace_shape(1, False, 7), (1, False, 7))
+        self.assertEqual(decoder._workspace_shape(2, False, 7), (4, False, 7))
+        self.assertEqual(decoder._workspace_shape(1, False, 8), (4, False, 8))
+        decoder.dspark, decoder.block_history = True, None
+        self.assertEqual(plans(), {(4, False, 8)})
+        decoder.geo.inkling = True
+        self.assertEqual(plans(), set(decoder._draft_shapes()))
+
+    @tags('hip_shim')
+    def test_batched_spec_graph_depth(self):
+        for kind in (MtpDecoder, DFlashDecoder, DSparkDecoder):
             decoder = object.__new__(kind)
             decoder.adaptive = True
-            if isinstance(decoder, SpecDecoder):
+            if isinstance(decoder, MtpDecoder):
                 decoder.num_spec = 31
             elif isinstance(decoder, DFlashDecoder):
                 decoder.uniform_verification = True
@@ -43,7 +116,7 @@ class SpecTerminalTests(unittest.TestCase):
                     self.assertEqual(widths, set(range(1, 33 if batch == 1 else 9)))
                 self.assertTrue(any(s.B == 4 and s.T == 32 for s in decoder.decode_shapes(4)))
 
-        decoder = object.__new__(SpecDecoder)
+        decoder = object.__new__(MtpDecoder)
         decoder.adaptive = False
         for depth in (7, 8, 31):
             decoder.num_spec = depth
@@ -72,21 +145,28 @@ class SpecTerminalTests(unittest.TestCase):
 
     @tags('hip_shim')
     def test_qwen_state_only_mtp_skips_vocab_projection(self):
-        from snowllm.engine.qwen_runner import QwenRunner
+        from snowllm.engine.paged import PagedRuntime
 
         runner = Mock()
+        runtime = PagedRuntime()
+        runtime._plan_attn = Mock()
+        runtime._draft_hidden = runner._draft_hidden
         runner.model.mtp = SimpleNamespace(shortlist_head=None, shortlist_q2=None)
         head, state = runner._draft_hidden.return_value = (object(), object())
-        for need, tracing in ((False, None), (True, None), (False, object())):
-            with self.subTest(need=need, tracing=tracing is not None):
+        for need, tracing in ((False, False), (True, False), (False, True)):
+            with self.subTest(need=need, tracing=tracing):
                 runner.reset_mock()
                 ctx = SimpleNamespace(batch=SimpleNamespace(need_logits=need, greedy_draft=True))
                 hidden, ids = object(), object()
-                with patch.object(ops, 'tracing', return_value=tracing):
-                    logits, updated = QwenRunner._execute_draft(runner, ctx, hidden, ids)
-                runner._draft_hidden.assert_called_once_with(ctx, hidden, ids)
+                def walk():
+                    return runtime.draft(runner, ctx, hidden, ids)
+                if tracing:
+                    _, (logits, updated) = ops.Arena().trace(walk)
+                else:
+                    logits, updated = walk()
+                runner._draft_hidden.assert_called_once_with(runner, ctx, hidden, ids)
                 self.assertIs(updated, state)
-                if need or tracing is not None:
+                if need or tracing:
                     runner.model.lm_head.assert_called_once_with(head, runner.draft_logits)
                     self.assertIs(logits, runner.model.lm_head.return_value)
                 else:
@@ -95,38 +175,43 @@ class SpecTerminalTests(unittest.TestCase):
 
     @tags('hip_shim')
     def test_sampled_qwen_draft_uses_full_head_even_with_q2(self):
-        from snowllm.engine.qwen_runner import QwenRunner
+        from snowllm.engine.paged import PagedRuntime
 
         runner = Mock()
+        runtime = PagedRuntime()
+        runtime._plan_attn = Mock()
+        runtime._draft_hidden = runner._draft_hidden
         runner.model.mtp = SimpleNamespace(shortlist_head=None, shortlist_q2=object())
         head, state = runner._draft_hidden.return_value = (object(), object())
         ctx = SimpleNamespace(batch=SimpleNamespace(need_logits=True, greedy_draft=False))
         with patch.object(ops, 'mtp_head_q2') as screen:
-            logits, updated = QwenRunner._execute_draft(runner, ctx, object(), object())
+            logits, updated = runtime.draft(runner, ctx, object(), object())
         screen.assert_not_called()
         runner.model.lm_head.assert_called_once_with(head, runner.draft_logits)
         self.assertIs(logits, runner.model.lm_head.return_value)
         self.assertIs(updated, state)
 
     def test_plain_decode_fallback_writes_shifted_mtp_cache_for_surviving_request(self):
+        from snowllm import _capi
+        _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
         from snowllm.engine.block_manager import Staging, StateSlots, TableMirror
-        from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder
 
-        for cls in (SpecDecoder, Qwen4ExpSpecDecoder, Glm5NextSpecDecoder):
+        for cls in (PagedRuntime, Qwen4ExpRuntime, GlmRuntime):
             with self.subTest(decoder=cls.__name__):
                 engine = Engine.__new__(Engine)
                 engine.max_model_len = 8
                 engine.mtp_adaptive = False
                 engine.dflash = None
-                engine.slots = StateSlots(2, 3, 6)
+                engine.slots = StateSlots(2, 3)
                 engine.stage, engine.tables = Staging(), TableMirror(2, 2)
                 runner = engine.runner = SimpleNamespace(
                     block_size=4, prev_context=0, max_num_seqs=2, max_prefill_tokens=8,
-                    dummy_slot=6, geo=SimpleNamespace(hidden=16), model=Mock())
-                runner.gather_hidden = lambda hidden, rows: hidden[rows]
+                    dummy_slot=6, T=3, runtime=cls(), geo=SimpleNamespace(hidden=16), model=Mock())
                 engine.sampler = Sampler((), seed=31)
                 engine.sampler.reserve(2, 16)
-                engine.spec = cls(runner, engine.sampler, engine.slots, engine.tables, engine.stage, num_spec=2)
+                engine.spec = MtpDecoder(runner, engine.sampler, engine.slots, engine.tables, engine.stage, num_spec=2)
+                runner.plan_activations = True
+                runner.head_hidden = st.empty(2, dtype=st.int64, device="cuda")
                 near = Request([1] * 6, SamplingParams(max_new_tokens=2, temperature=0),
                                out=[2], blocks=[2, 3], num_prefilled=6)
                 live = Request([1, 2], SamplingParams(max_new_tokens=5, temperature=0),
@@ -136,15 +221,15 @@ class SpecTerminalTests(unittest.TestCase):
                 engine.running = [near, live]
                 engine._decodable_batch = lambda rows: list(engine.running)
                 engine._retire_finished = lambda: engine.running.remove(near)
-                cache = torch.full((16, 2), -1, device="cuda", dtype=torch.long)
+                cache = st.full((16, 2), -1, device="cuda", dtype=st.int64)
 
                 def forward(b):
                     runner.last_hidden = b.input_ids.clone()
-                    return torch.nn.functional.one_hot(b.input_ids + 1, 16).float()
+                    return one_hot(b.input_ids + 1, 16).float()
 
                 def mtp(hidden, next_ids, b):
-                    cache[b.slot_mapping.long()] = torch.stack((hidden, next_ids), dim=1)
-                    if cls is Glm5NextSpecDecoder:
+                    cache.index_copy_(0, b.slot_mapping.long(), st.stack((hidden, next_ids), dim=1))
+                    if cls is GlmRuntime:
                         self.assertEqual(b.positions[0].tolist(), [2])
                         self.assertEqual(b.state_indices.tolist(), [live.slot])
                     else:
@@ -170,16 +255,16 @@ class SpecTerminalTests(unittest.TestCase):
         decoder.sampling = None
         decoder.propose = Mock()
         decoder.stage, decoder.tables = Staging(), TableMirror(1, 1)
-        decoder.slots = StateSlots(1, 1, 1)
+        decoder.slots = StateSlots(1, 1)
         req = Request([1], SamplingParams(temperature=0), out=[2], blocks=[0])
         decoder.slots.take(req)
-        decoder.runner.forward.return_value = torch.arange(16, device="cuda").float().view(1, -1)
+        decoder.runner.forward.return_value = st.arange(16, device="cuda").float().view(1, -1)
         decoder.verify_step([req], 1)
         batch = decoder.runner.forward.call_args.args[0]
         self.assertFalse(batch.roll_forward)
         self.assertFalse(batch.chunk_decode)
         self.assertIsNone(batch.num_accepted)
-        decoder.runner.linear_advance.assert_not_called()
+        decoder.runner.runtime.linear_advance.assert_not_called()
         self.assertEqual(req.out, [2, 15])
 
     def test_dflash_verification_width_is_shared_and_uses_prior_acceptance(self):
@@ -238,6 +323,7 @@ class SpecTerminalTests(unittest.TestCase):
         decoder.uniform_verification = decoder.adaptive = True
         decoder.width, decoder.block = 5, 4
         decoder.verify_hist = [0] * decoder.width
+        decoder.accept_hist = []
         a, b = (Request([4, 8], SamplingParams(), out=[12], blocks=[0],
                         drafts=drafts, slot=i) for i, drafts in enumerate(([13], [23, 24, 25])))
         decoder.scheduler = Mock()
@@ -247,18 +333,18 @@ class SpecTerminalTests(unittest.TestCase):
         self.assertEqual(lengths, [2, 2])
         self.assertTrue(all(not shape.lengths for shape in decoder.decode_shapes(2)))
         decoder.runner = Mock(block_size=16, prev_context=2, roll_forward=False,
-                              plan_query_tiles=False, taps=torch.arange(10))
+                              plan_query_tiles=False, taps=st.arange(10))
         decoder.slots = Mock()
         decoder.slots.name.side_effect = lambda r, n: [r.slot*5+j for j in range(n)]
         decoder.tables = Mock()
-        decoder.stage = lambda a, b: [torch.tensor(v, dtype=torch.int64) for v in (*a, *b)]
+        decoder.stage = lambda a, b: [st.tensor(v, dtype=st.int64) for v in (*a, *b)]
         decoder.sampling = None
         decoder.sampler = object.__new__(Sampler)
         decoder.sampler.stop_token_ids = set()
-        decoder.sampler.sample = Mock(return_value=torch.tensor([13, 30, 77, 80]))
+        decoder.sampler.sample = Mock(return_value=st.tensor([13, 30, 77, 80]))
         decoder.propose = Mock()
-        decoder.d_accept = torch.empty(2, dtype=torch.int64)
-        with patch.object(ops, 'spec_accept', side_effect=lambda *a, out: out.copy_(torch.tensor([2, 1]))):
+        decoder.d_accept = st.empty(2, dtype=st.int64)
+        with patch.object(ops, 'spec_accept', side_effect=lambda *a, out: out.copy_(st.tensor([2, 1]))):
             decoder.verify_step([a, b], lengths)
         batch, = decoder.runner.forward.call_args.args
         self.assertEqual(batch.host_ids, [12, 13, 12, 23])
@@ -281,21 +367,23 @@ class SpecTerminalTests(unittest.TestCase):
             ([8, 9, 10], [8, 9], 8, set(), (), None, 3, [8, 9, 10], None, True),
         ]
         for tokens, drafts, cap, eos, stops, closing, accepted, output, reason, propose in cases:
-            for kind, limit in ((SpecDecoder, None), (Qwen4ExpSpecDecoder, None), (Qwen4ExpSpecDecoder, 2)):
-                with self.subTest(kind=kind, tokens=tokens, cap=cap, eos=eos, stops=stops):
-                    decoder = object.__new__(kind)
+            for linear, limit in ((False, None), (True, None), (True, 2)):
+                with self.subTest(linear=linear, limit=limit, tokens=tokens, cap=cap, eos=eos, stops=stops):
+                    decoder = object.__new__(MtpDecoder)
+                    decoder.adaptive_sources = decoder.probe_margin = linear
+                    decoder.max_native_depth = None
                     decoder.runner = Mock(block_size=16, prev_context=0)
                     decoder.slots = Mock()
                     decoder.slots.name.return_value = [12, 13, 14]
                     def prepare(b):
                         self.assertTrue(b.verify)
-                        if kind is Qwen4ExpSpecDecoder:
+                        if linear:
                             b.linear_table = decoder.runner.linear_table
                     decoder.runner.forward.side_effect = prepare
                     decoder.tables = Mock()
                     decoder.messages = Mock()
                     decoder.messages.q_plan.return_value = (1, None)
-                    decoder.stage = lambda groups, others: [torch.tensor(row) for row in (*groups, *others)]
+                    decoder.stage = lambda groups, others: [st.tensor(row) for row in (*groups, *others)]
                     decoder.sampler = object.__new__(Sampler)
                     decoder.sampler.stop_token_ids = eos
                     reads = []
@@ -306,9 +394,9 @@ class SpecTerminalTests(unittest.TestCase):
                     target.tolist.side_effect = read_target
                     decoder.sampler.sample = Mock()
                     decoder.sampler.sample.return_value.view.return_value = target
-                    decoder.d_drafts = torch.empty(1, 2, dtype=torch.int64)
-                    decoder.d_c, decoder.d_pd, decoder.d_accept = torch.zeros(3, 1, dtype=torch.int64)
-                    decoder.d_tokens = torch.empty(3, dtype=torch.int64)
+                    decoder.d_drafts = st.empty(1, 2, dtype=st.int64)
+                    decoder.d_c, decoder.d_pd, decoder.d_accept = st.zeros(3, 1, dtype=st.int64)
+                    decoder.d_tokens = st.empty(3, dtype=st.int64)
                     decoder.propose_first = Mock(side_effect=lambda *args: decoder.d_drafts.fill_(6))
                     decoder.accept_hist = []
                     decoder.verify_hist = [0] * 3
@@ -322,8 +410,8 @@ class SpecTerminalTests(unittest.TestCase):
                     with (patch.object(ops, 'copy_rows', lambda dest, src: dest.copy_(src)),
                           patch.object(ops, 'linear_commit') as commit,
                           patch.object(ops, 'spec_accept', side_effect=lambda *a, out: out.fill_(accepted))):
-                        SpecDecoder.verify_step(decoder, [req], 3, limit)
-                    if kind is Qwen4ExpSpecDecoder:
+                        decoder._verify_step([req], 3, limit)
+                    if linear:
                         commit.assert_called_once()
                         table, slots, kept, width = commit.call_args.args
                         self.assertIs(table, decoder.runner.linear_table)
@@ -338,7 +426,7 @@ class SpecTerminalTests(unittest.TestCase):
                     hinted = (cap <= 4 or closing is not None or any(t in eos or t in stops for t in drafts))
                     self.assertEqual(reads, [0 if hinted else 1])
                     self.assertEqual(req.drafts, [6, 6] if reason is None else [])
-                    if kind is Qwen4ExpSpecDecoder:
+                    if linear:
                         self.assertEqual(decoder.verify_hist[2], 1)
                     if limit:
                         decoder.adaptive.observe.assert_called_once_with([req], 2, [accepted])
@@ -350,19 +438,20 @@ class SpecTerminalTests(unittest.TestCase):
 
         _capi.select_geometry(_capi.GEO_QWEN36_35B_A3B)
         decoder = DSparkDecoder.__new__(DSparkDecoder)
+        decoder.accept_hist = []
         decoder.block = 3
         decoder.init_adaptive(True, 0, True)
         decoder.stage, decoder.tables = Staging(), TableMirror(2, 1)
-        decoder.slots = StateSlots(2, 1, 2)
+        decoder.slots = StateSlots(2, 1)
         decoder.sampler = Sampler((), seed=7)
         decoder.sampler.reserve(6, 16)
         requests = [Request([1], SamplingParams(temperature=0), out=[2], blocks=[i],
                             drafts=drafts) for i, drafts in enumerate(([3], [5, 6, 7]))]
         for req in requests:
             decoder.slots.take(req)
-        target = torch.tensor([3, 4, 5, 9, 8, 8], device="cuda")
+        target = st.tensor([3, 4, 5, 9, 8, 8], device="cuda")
         decoder.runner = SimpleNamespace(block_size=16, roll_forward=False,
-                                         forward=lambda b: torch.nn.functional.one_hot(target, 16).float())
+                                         forward=lambda b: one_hot(target, 16).float())
         _, kept = decoder.verify_prefixes(requests, [2, 4])
         self.assertEqual(kept, [2, 2])
         with patch("builtins.print") as log:
@@ -391,12 +480,13 @@ class SpecTerminalTests(unittest.TestCase):
                 engine.mtp_adaptive = engine._adaptive_sources = False
                 engine.mtp_prompt_lookup = engine.mtp_tool_draft = False
                 decoder = engine.spec = engine.dflash = object.__new__(kind)
+                decoder.accept_hist = []
                 decoder.p_min, decoder.block, decoder.width = .5, 3, 4
                 decoder.init_adaptive(False, decoder.p_min, True)
                 decoder.runner = engine.runner = Mock(block_size=16, prev_context=0, roll_forward=kind is DFlashDecoder)
                 decoder.stage, decoder.tables = Staging(), TableMirror(2, 1)
                 decoder.context_stage = Staging()
-                decoder.slots = StateSlots(2, 1, 2)
+                decoder.slots = StateSlots(2, 1)
                 decoder.sampler = Sampler((), seed=7)
                 decoder.sampler.reserve(8, 16)
                 decoder.propose = decoder._propose_prefixes = Mock()
@@ -409,7 +499,7 @@ class SpecTerminalTests(unittest.TestCase):
                 self.assertEqual([r.drafts for r in requests], [[], [5, 5]])
                 engine._decodable_batch = lambda rows: requests
                 engine._retire_finished = Mock()
-                decoder.runner.forward.side_effect = lambda b: torch.nn.functional.one_hot(b.input_ids, 16).float()
+                decoder.runner.forward.side_effect = lambda b: one_hot(b.input_ids, 16).float()
                 self.assertEqual(engine._decode_or_verify(2), (4, 2))
                 batch = decoder.runner.forward.call_args.args[0]
                 self.assertEqual(batch.host_cu_seqlens, [0, 1, 4])
@@ -417,21 +507,20 @@ class SpecTerminalTests(unittest.TestCase):
                 self.assertEqual(decoder.verify_hist, [1, 0, 1, 0])
 
     def test_native_adaptive_depth_uses_accepted_rows_and_context_limit(self):
-        from snowllm.engine.glm5_next_spec import Glm5NextSpecDecoder
-        for cls in (SpecDecoder, Glm5NextSpecDecoder):
-            decoder = object.__new__(cls)
-            decoder.adaptive, decoder.num_spec = True, 4
-            decoder.verify_hist = [0] * 5
-            decoder.propose_first = Mock()
-            self.assertEqual(decoder.step_rows(2), (1, 2, 3, 4, 5))
-            for k, kept, cap, expected in ((1, [2, 2], 4, 2), (2, [3, 1], 4, 1),
-                                           (2, [3, 3], 2, 2), (1, [2, 2], 0, 0)):
-                tokens = torch.zeros(2, k + 1, dtype=torch.int64)
-                depth, actual = decoder._propose_verified([None, None], None, None, 0, k,
-                    tokens, torch.tensor(kept), None, None, cap)
-                self.assertEqual((depth, actual), (expected, kept))
-                self.assertEqual(decoder.propose_first.call_args.args[4], expected)
-            self.assertEqual(decoder.verify_hist, [0, 4, 4, 0, 0])
+        decoder = object.__new__(MtpDecoder)
+        decoder.adaptive_sources = False
+        decoder.adaptive, decoder.num_spec = True, 4
+        decoder.verify_hist = [0] * 5
+        decoder.propose_first = Mock()
+        self.assertEqual(decoder.step_rows(2), (1, 2, 3, 4, 5))
+        for k, kept, cap, expected in ((1, [2, 2], 4, 2), (2, [3, 1], 4, 1),
+                                       (2, [3, 3], 2, 2), (1, [2, 2], 0, 0)):
+            tokens = st.zeros(2, k + 1, dtype=st.int64)
+            depth, actual = decoder._propose_verified([None, None], None, None, 0, k,
+                tokens, st.tensor(kept), None, None, cap)
+            self.assertEqual((depth, actual), (expected, kept))
+            self.assertEqual(decoder.propose_first.call_args.args[-1], expected)
+        self.assertEqual(decoder.verify_hist, [0, 4, 4, 0, 0])
 
     def test_ragged_draft_uses_live_taps_and_compact_block_table(self):
         for kind in (DFlashDecoder, DSparkDecoder):
@@ -460,16 +549,16 @@ class SpecTerminalTests(unittest.TestCase):
     def test_final_dflash2_skips_forward_and_preserves_generator_position(self):
         decoder = object.__new__(DFlashDecoder)
         decoder.sampling = object.__new__(DFlashSampling)
-        decoder.sampling.uniform = torch.empty(2, 3)
-        decoder.sampling.sampler = Mock(rng=torch.Generator())
-        ref = torch.Generator()
+        decoder.sampling.uniform = st.empty(2, 3)
+        decoder.sampling.sampler = Mock(rng=st.Generator().manual_seed(11))
+        ref = st.Generator().manual_seed(11)
         batch = [Request([1], SamplingParams(temperature=t), done=True) for t in (0, .7)]
         decoder.propose(batch, [1, 2])
-        torch.rand(2, 3, generator=ref)
-        self.assertTrue(decoder.sampling.sampler.rng.get_state().equal(ref.get_state()))
+        st.rand(2, 3, generator=ref)
+        self.assertEqual(decoder.sampling.sampler.rng.get_state(), ref.get_state())
         batch[1].params.temperature = 0
         decoder.propose(batch, [1, 2])
-        self.assertTrue(decoder.sampling.sampler.rng.get_state().equal(ref.get_state()))
+        self.assertEqual(decoder.sampling.sampler.rng.get_state(), ref.get_state())
 
     def test_mixed_fixed_dflash_keeps_graph_shape_and_only_publishes_live_drafts(self):
         decoder = object.__new__(DFlashDecoder)
@@ -501,7 +590,7 @@ class SpecTerminalTests(unittest.TestCase):
             engine._reserve_draft = Mock(return_value=True)
             engine._system_cache_end = Mock(return_value=0)
             engine._prefill_ends = Mock(return_value=(2, 2))
-            engine._prefill = Mock(return_value=Mock(need_logits=True, input_ids=torch.tensor([1, 2])))
+            engine._prefill = Mock(return_value=Mock(need_logits=True, input_ids=st.tensor([1, 2])))
             engine.runner = Mock()
             engine.slots = Mock()
             engine.slots.name.return_value = [0]

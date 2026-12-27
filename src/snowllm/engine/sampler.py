@@ -4,9 +4,9 @@ import array
 import ctypes
 import contextlib
 
-import torch
+from snowllm import tensor as st
 
-from .. import ops
+from .. import ops, snow
 from ..trace import span
 from ..errors import SnowLLMError
 from ..ngram import banned_ngram_tokens
@@ -31,30 +31,28 @@ class Sampler:
         if ops.drying() is None:
             self._init_rng(seed)
         self.inputs = HostArena()
-        self.output = MappedBuffer(torch.int64)
+        self.output = MappedBuffer(st.int64)
 
     def _init_rng(self, seed):
-        self.rng = torch.Generator(device="cuda")
+        self.rng = st.Generator(device="cuda")
         if seed is None:
             self.rng.seed()
         else:
             self.rng.manual_seed(seed)
 
     def _uniform(self, n):
+        out = self.uniforms[:n] if hasattr(self, "uniforms") else snow.empty(n, dtype=st.float32, device="cuda")
         if self.native_rng:
             from ..ops.sampling import uniform_
-            out = self.uniforms[:n] if hasattr(self, "uniforms") else torch.empty(n, dtype=torch.float32, device="cuda")
             return uniform_(out, self.rng)
-        if hasattr(self, "uniforms"):
-            return torch.rand(n, generator=self.rng, out=self.uniforms[:n])
-        return torch.rand(n,dtype=torch.float32,device="cuda",generator=self.rng)
+        return snow.rand(n, generator=self.rng, out=out)
 
     def reserve(self, rows, vocab, *, max_tokens=None, max_requests=None, arena=None):
         self.reserve_device(rows, vocab,arena=arena)
         self.output.reserve(rows)
         self.inputs.fixed = True
-        for name, dtype in (("top_k", torch.int32), ("top_p", torch.float32),
-                            ("temperature", torch.float32)):
+        for name, dtype in (("top_k", st.int32), ("top_p", st.float32),
+                            ("temperature", st.float32)):
             self.inputs.reserve(name, rows, dtype)
         limit = vocab if max_tokens is None else min(vocab, max_tokens)
         requests = rows if max_requests is None else max_requests
@@ -64,19 +62,20 @@ class Sampler:
         # remain distinct until all asynchronous penalty kernels finish.
         self._penalty_rows, self._penalty_requests, self._penalty_limit = rows,requests,limit
         self._penalty_id_bytes = requests*limit*8
-        self._penalty_slab = MappedBuffer(torch.uint8)
+        self._penalty_slab = MappedBuffer(st.uint8)
         penalty_bytes = self._penalty_id_bytes + rows*limit*4
         self._penalty_slab.reserve(max(penalty_bytes, rows*vocab), exact=True)
+        assert self._penalty_slab.device is not None
         storage = self._penalty_slab.device[:penalty_bytes]
-        self._penalty_ids = storage[:self._penalty_id_bytes].view(torch.int64).view(requests,limit)
-        self._penalty_counts = storage[self._penalty_id_bytes:].view(torch.int32).view(rows,limit)
+        self._penalty_ids = storage[:self._penalty_id_bytes].view(st.int64).view(requests,limit)
+        self._penalty_counts = storage[self._penalty_id_bytes:].view(st.int32).view(rows,limit)
 
     def reserve_device(self, rows, vocab, *, arena=None):
-        self.uniforms = torch.empty(rows,dtype=torch.float32,device="cuda")
+        self.uniforms = snow.empty(rows,dtype=st.float32,device="cuda")
         self.arena = arena
         self._workspace_bytes = sample_workspace_bytes(rows,vocab,min(vocab,ops.SAMPLING_MAX_K), reserve=True)
         self.workspace = (None if arena is not None else
-                          torch.empty(self._workspace_bytes,dtype=torch.uint8,device='cuda'))
+                          snow.empty(self._workspace_bytes,dtype=st.uint8,device='cuda'))
 
     @contextlib.contextmanager
     def _workspace_scope(self):
@@ -90,10 +89,10 @@ class Sampler:
 
     def _parameters(self, rows, vocab):
         ks = [r.params.kernel_top_k() for r in rows]
-        top_k = self.inputs.tensor("top_k", ks, torch.int32)
-        top_p = self.inputs.tensor("top_p", [r.params.top_p for r in rows], torch.float32)
+        top_k = self.inputs.tensor("top_k", ks, st.int32)
+        top_p = self.inputs.tensor("top_p", [r.params.top_p for r in rows], st.float32)
         temp = self.inputs.tensor("temperature", [r.params.kernel_temperature() for r in rows],
-                                  torch.float32)
+                                  st.float32)
         return top_k, top_p, temp, min(max(ks), vocab)
 
     def _resolve_greedy_rows(self, logits, rows, ids, values=None):
@@ -116,8 +115,10 @@ class Sampler:
         if penalized:
             self.inputs.used()
             self.inputs.begin()
-        host = self._penalty_slab.host[:logits.numel()].view(logits.shape).numpy()
-        device = self._penalty_slab.device[:logits.numel()].view(torch.bool).view(logits.shape)
+        slab = self._penalty_slab
+        assert slab.host is not None and slab.device is not None
+        host = slab.host[:logits.numel()].view(logits.shape).numpy()
+        device = slab.device[:logits.numel()].view(st.bool).view(logits.shape)
         if ngrams:
             for r, indices in _request_rows(rows, lambda p: p.no_repeat_ngram_size):
                 for depth, i in enumerate(indices):
@@ -178,6 +179,7 @@ class Sampler:
         if self.inputs.fixed and n > self.output.capacity:
             raise SnowLLMError("sampling batch exceeds its planned capacity")
         self.output.reserve(n)
+        assert self.output.device is not None and self.output.host is not None
         out = self.output.device[:n]
         try:
             if rows is None:
@@ -213,6 +215,7 @@ class Sampler:
             raise SnowLLMError('penalty token capacity exceeded')
         data = array.array(code,values)
         if data:
+            assert self._penalty_slab.host is not None
             ctypes.memmove(self._penalty_slab.host.data_ptr()+offset,
                            data.buffer_info()[0],len(data)*data.itemsize)
 
@@ -251,7 +254,9 @@ class Sampler:
         if hasattr(self, "inputs"):
             self.inputs.begin()
 
-    def emit(self, logits: torch.Tensor, batch: list[Request]) -> None:
+    def emit(self, logits: st.Tensor | None, batch: list[Request]) -> None:
+        if logits is None:
+            raise SnowLLMError("Sampling requires model logits")
         for r, tok in zip(batch, self.sample_list(logits, batch)):
             self.append(r, tok)
 

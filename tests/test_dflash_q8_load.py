@@ -5,7 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import torch
+from snowllm import tensor as st
 
 from snowllm.checkpoint.gguf.dflash import DictDraftSource, OnLoadQ8DraftSource, prepare_draft_source
 from snowllm.models.geometry import DFlashGeometry
@@ -51,13 +51,13 @@ class DFlashQ8LoadTests(unittest.TestCase):
         gguf.close.assert_called_once()
 
     def test_zero_blocks_and_signed_rounding(self):
-        weights = torch.zeros(2, 32, dtype=torch.bfloat16)
-        weights[1, :8] = torch.tensor([127, .5, -.5, 1.5, -1.5, 126.5, -126.5, .498046875])
+        weights = st.zeros(2, 32, dtype=st.bfloat16)
+        weights[1, :8] = st.tensor([127, .5, -.5, 1.5, -1.5, 126.5, -126.5, .498046875])
         source = OnLoadQ8DraftSource({"w": weights})
         blocks = source.packed("w").cpu().reshape(2, 34)
-        self.assertEqual(blocks[:, :2].contiguous().view(torch.float16).flatten().tolist(), [0, 1])
+        self.assertEqual(blocks[:, :2].contiguous().view(st.float16).flatten().tolist(), [0, 1])
         self.assertEqual(blocks[0, 2:].tolist(), [0] * 32)
-        self.assertEqual(blocks[1, 2:].view(torch.int8).tolist(), [127, 1, -1, 2, -2, 127, -127, 0] + [0] * 24)
+        self.assertEqual(blocks[1, 2:].view(st.int8).tolist(), [127, 1, -1, 2, -2, 127, -127, 0] + [0] * 24)
 
 
 if __name__ == "__main__":

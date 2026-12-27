@@ -6,18 +6,36 @@ import pathlib
 import time
 import traceback
 from collections.abc import AsyncIterator
-from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
 
-from .. import device_alloc, term
-from ..errors import is_fatal_gpu_error
-from ..execution import ModelExecutionContext
-from ..host_alloc import enter_thread
+from .. import term
+from ..errors import fatal_gpu_message
+from ..execution import ExecutionScheduler, ModelExecutionContext
 from . import Engine, EngineStats, Request, SamplingParams
+
+if TYPE_CHECKING:
+    from typing import TypedDict
+    from typing_extensions import Unpack
+    from weakref import ReferenceType
+
+    from ..mineru.runtime import MinerURuntime
+    from ..serve.state import ServerState
+    from ..tensor import Tensor
+    from .mtp_tool import MtpToolFormat, ToolHeaders
+
+    class RequestOptions(TypedDict, total=False):
+        mrope: Tensor | None
+        pos_delta: int
+        embeds: Tensor | None
+        embed_rows: list[int] | None
+        system_prefix_len: int
+        tool_draft: MtpToolFormat | ToolHeaders | None
+        lookup_passages: tuple[list[int], ...]
 
 
 class AsyncEngine:
     def __init__(self, engine: Engine, profile_dir: str | None = None,
-                 stats_interval: float = 0.0, scheduler=None) -> None:
+                 stats_interval: float = 0.0, *, scheduler: ExecutionScheduler) -> None:
         self.engine = engine
         self.stats_interval = stats_interval
         self._last_stats = (0.0, None)
@@ -26,9 +44,10 @@ class AsyncEngine:
             self.profile_dir.mkdir(parents=True, exist_ok=True)
         self._profiler = None
         self.scheduler = scheduler
-        self.context = ModelExecutionContext(engine, scheduler.target) if scheduler is not None else None
-        self._worker = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="snowllm-engine", initializer=enter_thread)
-                        if scheduler is None else None)
+        self._owns_scheduler = False
+        self._state_ref: "ReferenceType[ServerState] | None" = None
+        self.mineru: "MinerURuntime | None" = None
+        self.context = ModelExecutionContext(engine, scheduler.target)
         self.error = None
         self.accepting = True
         self._live: list[Request] = []
@@ -39,21 +58,19 @@ class AsyncEngine:
         self._aborts: list[tuple[Request, str]] = []
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._close_lock = asyncio.Lock()
 
     def start(self) -> None:
-        if getattr(self, 'mineru', None) is not None and self.mineru.loop is None:
+        if self.mineru is not None and self.mineru.loop is None:
             self.mineru.start()
         if self._task is None:
             self._task = asyncio.create_task(self._run())
 
     async def start_profile(self) -> None:
-        if self.scheduler is not None and self.scheduler.target != 'gpu':
+        if self.scheduler.target != 'gpu':
             raise RuntimeError('profiling is not available for this target')
         if self.profile_dir is None:
             raise RuntimeError("profiling is off; start the server with --enable-profiler")
-        if self.scheduler is None:
-            await self.call(self._profiler_start)
-            return
         if self.scheduler.profiler_owner is not None:
             raise RuntimeError("a profile is already running on this GPU worker")
         self.scheduler.profiler_owner = self
@@ -65,23 +82,16 @@ class AsyncEngine:
             raise
 
     async def stop_profile(self) -> str:
-        if self.scheduler is None:
-            return await self.call(self._profiler_stop)
         return await self.scheduler.run(self._profiler_stop)
 
     def _profiler_start(self) -> None:
-        import torch
-        from functools import partial
+        from ..trace import Profile
         from ..trace_archive import export_profile
-
+        from functools import partial
         if self._profiler is not None:
             raise RuntimeError("a profile is already running")
-        profiler = torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CPU,
-                        torch.profiler.ProfilerActivity.CUDA],
-            with_stack=True,
-            on_trace_ready=partial(export_profile, directory=self.profile_dir),
-        )
+        assert self.profile_dir is not None
+        profiler = Profile(on_trace_ready=partial(export_profile, directory=self.profile_dir))
         profiler.start()
         self._profiler = profiler
 
@@ -92,48 +102,50 @@ class AsyncEngine:
         try:
             p.stop()
         finally:
-            if self.scheduler is not None:
-                self.scheduler.profiler_owner = None
+            self.scheduler.profiler_owner = None
         return str(self.profile_dir)
 
     async def close(self) -> None:
+        async with self._close_lock:
+            if not self.scheduler.closed and self.engine is not None:
+                await self._shutdown()
+
+    async def _shutdown(self) -> None:
         self.accepting = False
-        if getattr(self, 'mineru', None) is not None:
-            await self.mineru.aclose()
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        if self.scheduler is None:
-            try:
-                if self._profiler is not None:
-                    await self.stop_profile()
-            finally:
-                self._worker.shutdown(wait=True)
-                self._fail_all()
-            return
-        if self._profiler is not None:
-            await self.stop_profile()
-        self._fail_all()
-        if getattr(self, 'mineru', None) is not None:
-            await self.call(self.mineru.close)
-        if getattr(self, '_owns_scheduler', False):
-            await self.scheduler.close()
+        try:
+            if self.mineru is not None:
+                await self.mineru.aclose()
+            if self._task:
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
+            if self._profiler is not None and not self.scheduler.failed:
+                await self.stop_profile()
+        finally:
+            self._fail_all()
+            self._aborts.clear()
+            if self._owns_scheduler:
+                try:
+                    state_ref = self._state_ref
+                    if state_ref is not None and not self.scheduler.failed:
+                        from ..serve.state import dispose_model
+                        await self.call(lambda: dispose_model(self, state_ref()))
+                finally:
+                    await self.scheduler.close()
 
     async def call(self, function):
-        if self.scheduler is None:
-            return await asyncio.get_running_loop().run_in_executor(self._worker, device_alloc.run, function)
         return await self.scheduler.run(function, context=self.context)
 
     @property
     def busy(self):
-        return bool(not self.error and (self._live or self.engine.waiting or self.engine.running))
+        return bool(self.engine is not None and not self.error and
+                    (self._live or self.engine.waiting or self.engine.running))
 
     def cancel_all(self):
         self.accepting = False
-        if getattr(self, 'mineru', None) is not None:
+        if self.mineru is not None:
             self.mineru.cancel()
         self.abort_requests()
 
@@ -145,28 +157,28 @@ class AsyncEngine:
         return self.engine.stats()
 
     def submit(self, prompt: list[int], params: SamplingParams, rope_factor: float | None = None,
-               **mm: object) -> Request:
-        if self.error or self.scheduler is not None and self.scheduler.failed:
+               **mm: "Unpack[RequestOptions]") -> Request:
+        if self.error or self.scheduler.failed:
             raise RuntimeError(self.error or self.scheduler.failed)
-        r = self.engine.add(prompt, params, rope_factor=rope_factor, queue=False, **mm)
         if not self.accepting:
-            r.done, r.finish_reason = True, 'abort'
-            return r
+            return Request(prompt=list(prompt), params=params, done=True, finish_reason='abort')
+        r = self.engine.add(prompt, params, rope_factor=rope_factor, queue=False, **mm)
         self._inbox.append(r)
         self._live.append(r)
-        self._queues[id(r)] = asyncio.Queue()
-        self._sent[id(r)] = 0
-        if self.scheduler is not None:
-            self._submitted[id(r)] = time.monotonic()
+        key = id(r)
+        self._queues[key] = asyncio.Queue()
+        self._sent[key] = 0
+        self._submitted[key] = time.monotonic()
         self._wake.set()
         return r
 
     async def stream(self, r: Request) -> AsyncIterator[int]:
-        if r.done and id(r) not in self._queues:
+        key = id(r)
+        if r.done and key not in self._queues:
             for token in r.out:
                 yield token
             return
-        q = self._queues[id(r)]
+        q = self._queues[key]
         try:
             while True:
                 tok = await q.get()
@@ -174,11 +186,11 @@ class AsyncEngine:
                     return
                 yield tok
         finally:
-            if not r.done:
-                self.abort(r)
-            self._queues.pop(id(r), None)
-            if r.done and self.scheduler is not None:
+            if r.done:
                 self._close(r)
+            else:
+                self.abort(r)
+                self._queues.pop(key, None)
 
     def abort(self, r: Request, reason: str = "abort") -> None:
         self._aborts.append((r, reason))
@@ -192,8 +204,9 @@ class AsyncEngine:
             r.finish_reason = r.finish_reason or reason
             if r in self.engine.waiting:
                 self.engine.waiting.remove(r)
-                if id(r) in self._queues:
-                    self._queues[id(r)].put_nowait(None)
+                q = self._queues.get(id(r))
+                if q is not None:
+                    q.put_nowait(None)
                 self._close(r)
         self._aborts.clear()
 
@@ -204,38 +217,37 @@ class AsyncEngine:
                 await self._wake.wait()
                 self._wake.clear()
                 continue
+            queued = time.monotonic()
+            requests = tuple(r for r in self._live if not r.done)
+
+            def step():
+                started = time.monotonic()
+                waited = started - queued
+                self.context.wait_seconds += waited
+                for request in requests:
+                    request.timing.scheduler_wait_seconds += waited
+                try:
+                    self.engine.step()
+                    for request in requests:
+                        if request.slot >= 0:
+                            submitted = self._submitted.pop(id(request), None)
+                            if submitted is not None:
+                                request.timing.queue_seconds = started - submitted
+                finally:
+                    self.context.steps += 1
+                    self.context.execute_seconds += time.monotonic() - started
+
             try:
-                if self.scheduler is None:
-                    await self.call(self.engine.step)
-                else:
-                    queued = time.monotonic()
-                    requests = tuple(r for r in self._live if not r.done)
-                    def step():
-                        started = time.monotonic()
-                        waited = started - queued
-                        self.context.wait_seconds += waited
-                        for request in requests:
-                            request.timing.scheduler_wait_seconds += waited
-                        try:
-                            result = self.engine.step()
-                            for request in requests:
-                                if request.slot >= 0:
-                                    submitted = self._submitted.pop(id(request), None)
-                                    if submitted is not None:
-                                        request.timing.queue_seconds = started - submitted
-                            return result
-                        finally:
-                            self.context.steps += 1
-                            self.context.execute_seconds += time.monotonic() - started
-                    await self.call(step)
+                await self.call(step)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 traceback.print_exc()
-                if self.scheduler is None and not is_fatal_gpu_error(str(exc)):
+                fatal = self.scheduler.failed or fatal_gpu_message(exc)
+                if not fatal and requests and not self.scheduler.closed:
                     self._fail_all()
                     continue
-                self.error = f"{type(exc).__name__}: {exc}"
+                self.error = fatal or f"{type(exc).__name__}: {exc}"
                 self._fail_all()
                 return
             self._dispatch()
@@ -299,14 +311,15 @@ class AsyncEngine:
 
     def _dispatch(self) -> None:
         for r in list(self._live):
-            q = self._queues.get(id(r))
+            key = id(r)
+            q = self._queues.get(key)
             if q is None:
                 self._close(r)
                 continue
-            n = self._sent[id(r)]
+            n = self._sent[key]
             for tok in r.out[n:]:
                 q.put_nowait(tok)
-            self._sent[id(r)] = len(r.out)
+            self._sent[key] = len(r.out)
             if r.done:
                 q.put_nowait(None)
                 self._close(r)
@@ -314,6 +327,7 @@ class AsyncEngine:
     def _close(self, r: Request) -> None:
         if r in self._live:
             self._live.remove(r)
-        self._sent.pop(id(r), None)
-        self._submitted.pop(id(r), None)
-        self._queues.pop(id(r), None)
+        key = id(r)
+        self._sent.pop(key, None)
+        self._submitted.pop(key, None)
+        self._queues.pop(key, None)

@@ -77,6 +77,7 @@ class ContextCapacityTests(unittest.TestCase):
         from snowllm.engine import Engine, SamplingParams
         import asyncio
         from snowllm.engine.async_engine import AsyncEngine
+        from snowllm.execution import ExecutionScheduler
 
         engine = object.__new__(Engine)
         engine.max_model_len = engine._rope_orig_max = 16
@@ -88,7 +89,9 @@ class ContextCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(SnowLLMError, "rope_factor"):
             engine.add([2], params, rope_factor=2.)
         self.assertEqual(list(engine.waiting), [first])
-        api = AsyncEngine(engine)
+        scheduler = ExecutionScheduler()
+        self.addCleanup(scheduler.shutdown)
+        api = AsyncEngine(engine, scheduler=scheduler)
         try:
             second = api.submit([3], params)
             with self.assertRaisesRegex(SnowLLMError, "rope_factor"):

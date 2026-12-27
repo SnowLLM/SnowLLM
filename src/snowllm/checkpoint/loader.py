@@ -9,29 +9,32 @@ import math
 import pathlib
 from typing import TYPE_CHECKING
 
-import torch
+from snowllm import tensor as st
 
 from .. import models, term
-from .._capi import SnowLLMError, lib
+from .._capi import SnowLLMError
 from .._platform import release_device_cache
 from ..capacity import placement_options
+from ..ops.rope import rope_table_from_config
 from ..weight_map import WeightMap
 from .reader import Reader, TensorMapping
 from .sampling import recommended_sampling
-from .tokenizer import is_gguf, load_tokenizer
+from .tokenizer import is_gguf, load_tokenizer as load_tokenizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
-    from ..models.deepseek_v4.deepseek4 import DeepSeekV4ForCausalLM
-    from ..models.glm5_next.layers import Glm5NextForConditionalGeneration
+    from ..models import TargetModel
     from ..models.placement import DeviceMap
-    from ..models.qwen3_5.qwen3_5 import Qwen3_5MoeForCausalLM
     from ..models.vision import VisionModel
+    from ..engine.resources import ActivationLayout
+    from ..engine.startup import StartupLayout
+    from .weight_pool import WeightPlan
 
-    TargetModel = Qwen3_5MoeForCausalLM | DeepSeekV4ForCausalLM | Glm5NextForConditionalGeneration
+
+yarn_rope_table = rope_table_from_config
 
 
 class WeightSource:
@@ -45,77 +48,55 @@ class WeightSource:
         return [k for k in self.rd.keys() if k.startswith(VISUAL_PREFIX)]
 
     def is_fp8(self, key: str) -> bool:
-        return self.rd.spec(key)[0] is torch.uint8
+        return self.rd.spec(key)[0] is st.uint8
 
     def rows(self, key: str) -> int:
         return self.rd.spec(key)[1][0]
 
-    def read(self, key: str, out: torch.Tensor | None = None) -> torch.Tensor:
+    def read(self, key: str, out: st.Tensor | None = None) -> st.Tensor:
         return self.rd.to_device(key, out=out) if out is not None else self.rd.to_device(key)
 
-    def read_dequant(self, key: str) -> torch.Tensor:
+    def read_dequant(self, key: str) -> st.Tensor:
         if self.is_fp8(key):
             return block_dequant(self.rd.to_device(key), self.rd.to_device(key + "_scale_inv"))
         return self.rd.to_device(key)
 
-    def concat(self, dst: torch.Tensor, prefix: str, names: list[str]) -> int:
+    def concat(self, dst: st.Tensor, prefix: str, names: list[str]) -> int:
         off = 0
         for n in names:
             key = prefix + n
             rows = self.rows(key)
             if self.is_fp8(key):
-                dst[off:off + rows] = block_dequant(self.rd.to_device(key),
-                                                    self.rd.to_device(key + "_scale_inv"))
+                block_dequant(self.rd.to_device(key), self.rd.to_device(key + "_scale_inv"),
+                              out=dst[off:off + rows])
             else:
                 self.rd.to_device(key, out=dst[off:off + rows])
             off += rows
         return off
 
-    def concat_fp8(self, dst8: torch.Tensor, dst_s: torch.Tensor, prefix: str,
+    def concat_fp8(self, dst8: st.Tensor, dst_s: st.Tensor, prefix: str,
                    names: list[str]) -> int:
         off = soff = 0
         for n in names:
             key = prefix + n
             rows = self.rows(key)
             self.rd.to_device(key, out=dst8[off:off + rows])
-            s = self.rd.to_device(key + "_scale_inv")
-            dst_s[soff:soff + s.shape[0]] = s
+            scale_key = key + "_scale_inv"
+            scale_dtype, shape, _, _ = self.rd.spec(scale_key)
+            scale = dst_s[soff:soff + shape[0]]
+            if scale_dtype == dst_s.dtype:
+                self.rd.to_device(scale_key, out=scale)
+            else:
+                scale.copy_(self.rd.to_device(scale_key))
             off += rows
-            soff += s.shape[0]
+            soff += shape[0]
         return off
 
 
-def block_dequant(w8: torch.Tensor, scale: torch.Tensor, bn: int = 128,
-                  bk: int = 128) -> torch.Tensor:
-    n, k = w8.shape
-    wf = w8.view(torch.float8_e4m3fn).float()
-    s = scale.float().repeat_interleave(bn, 0).repeat_interleave(bk, 1)[:n, :k]
-    return (wf * s).to(torch.bfloat16).contiguous()
-
-
-def yarn_rope_table(cfg: dict, factor: float, orig_max_pos: int | None = None,
-                    beta_fast: float = 32.0, beta_slow: float = 1.0) -> tuple[torch.Tensor, float]:
-    rp = cfg["rope_parameters"]
-    dr = int(cfg["head_dim"] * rp["partial_rotary_factor"])
-    base = float(rp["rope_theta"])
-    i = torch.arange(0, dr, 2, dtype=torch.float32)
-    if factor <= 1.0:
-        return 1.0 / (base ** (i / dr)), 1.0
-    L = int(orig_max_pos if orig_max_pos is not None else cfg["max_position_embeddings"])
-    pos_freqs = base ** (i / dr)
-    inv_extrap, inv_interp = 1.0 / pos_freqs, 1.0 / (factor * pos_freqs)
-
-    def corr_dim(rot: float) -> float:
-        return (dr * math.log(L / (rot * 2 * math.pi))) / (2 * math.log(base))
-
-    low = max(math.floor(corr_dim(beta_fast)), 0)
-    high = min(math.ceil(corr_dim(beta_slow)), dr - 1)
-    if low == high:
-        high += 0.001
-    ramp = torch.clamp((torch.arange(dr // 2, dtype=torch.float32) - low) / (high - low), 0, 1)
-    ext = 1.0 - ramp
-    inv_freq = inv_interp * (1 - ext) + inv_extrap * ext
-    return inv_freq, 0.1 * math.log(factor) + 1.0
+def block_dequant(w8: st.Tensor, scale: st.Tensor, bn: int = 128,
+                  bk: int = 128, *, out=None) -> st.Tensor:
+    from .gguf.dequant import fp8_blocks
+    return fp8_blocks(w8.view(st.float8_e4m3fn), scale, bn, bk, st.bfloat16, out=out)
 
 
 VISUAL_PREFIX = "model.visual."
@@ -171,20 +152,26 @@ def sampling_defaults(root: pathlib.Path) -> dict[str, float | int]:
     return sampling_profiles(root)[0]
 
 
-PROCESSOR_CONFIGS = ("preprocessor_config.json", "video_preprocessor_config.json")
+def _qwen_processor(root, tok):
+    from transformers import AutoImageProcessor
+    from ..models.qwen4exp.processing import QwenImageProcessor
+    return QwenImageProcessor(tok, AutoImageProcessor.from_pretrained(str(root), backend="pil"))
 
 
 def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
                    vision_head: str | None = None, processor_dir: str | None = None
                    ) -> "ProcessorMixin | PreTrainedTokenizerBase":
-    from transformers import AutoImageProcessor, AutoProcessor, AutoVideoProcessor
-
     if not is_gguf(root):
-        from .tokenizer.qwen4 import Qwen4Tokenizer
-        if isinstance(tok, Qwen4Tokenizer):
-            from ..models.qwen4exp.processing import Qwen4ImageProcessor
-            return Qwen4ImageProcessor(tok, AutoImageProcessor.from_pretrained(str(root)))
-        return AutoProcessor.from_pretrained(str(root))
+        config = root / "config.json"
+        model = json.loads(config.read_text()) if config.is_file() else {}
+        model_type = model.get("model_type", "")
+        if model_type == "minicpmv4_7":
+            from ..models.minicpmv.processing import processor
+            return processor(tok, model["vision_config"], root=root)
+        if model_type.startswith(("qwen2_vl", "qwen3", "qwen4")):
+            return _qwen_processor(root, tok)
+        from transformers import AutoProcessor
+        return AutoProcessor.from_pretrained(str(root), backend="pil")
 
     from .gguf import GGUF, minicpmv, model_dir
     from .gguf.source import find_mmproj
@@ -201,31 +188,20 @@ def load_processor(root: pathlib.Path, tok: "PreTrainedTokenizerBase",
 
     if processor_dir is not None:
         root = root / processor_dir
-    missing = [n for n in PROCESSOR_CONFIGS if not (root / n).is_file()]
-    if missing:
+    path = root / "preprocessor_config.json"
+    if not path.is_file():
         raise SnowLLMError(
-            f"Missing {', '.join(missing)} in {root}. Use --processor-dir to select the "
+            f"Missing {path.name} in {root}. Use --processor-dir to select the "
             "vision processor directory or --vision-head none for text-only inference.")
 
-    import transformers
-    raw = json.loads((root / PROCESSOR_CONFIGS[0]).read_text())
-    name = raw.get("processor_class")
-    if name == "Qwen4VLProcessor":
-        from ..models.qwen4exp.processing import Qwen4ImageProcessor
-        return Qwen4ImageProcessor(tok, AutoImageProcessor.from_pretrained(str(root)))
-    if not name or not hasattr(transformers, name):
-        raise SnowLLMError(f"{root.name}/{PROCESSOR_CONFIGS[0]} names the processor class "
-                           f"{name!r}, which this transformers does not have")
-    return getattr(transformers, name)(
-        image_processor=AutoImageProcessor.from_pretrained(str(root)),
-        video_processor=AutoVideoProcessor.from_pretrained(str(root)),
-        tokenizer=tok, chat_template=getattr(tok, "chat_template", None))
+    name = json.loads(path.read_text()).get("processor_class")
+    if name in ("Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor", "Qwen4VLProcessor"):
+        return _qwen_processor(root, tok)
+    from transformers import AutoProcessor
+    return AutoProcessor.from_pretrained(str(root), tokenizer=tok, backend="pil")
 
 
 def _resolve_weight_map(device_map, cfg, kv, count, target, host_offload):
-    if (kv or {}).get('dsv41_expert_cache_ratio') is not None and (
-            cfg.get('model_type') != 'deepseek_v4' or cfg.get('variant') != 'v41_flash'):
-        raise SnowLLMError('--dsv41-expert-cache-ratio requires DeepSeek V4.1 Flash')
     explicit = WeightMap.parse(device_map)
     if explicit is None:
         if (count and device_map in ('', 'auto') and host_offload is None and kv
@@ -280,6 +256,7 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
     if not arch:
         raise SnowLLMError(f"{root}/config.json names no architectures")
     mod, load_weights = models.resolve(arch)
+    cache_policy = models.expert_cache_policy(mod, cfg, kv)
     if load_weights is None:
         raise SnowLLMError(f"{arch[0]} is served from GGUF only in this build, and {root} is a "
                            f"safetensors tree. Convert it, or point at the GGUF.")
@@ -294,10 +271,10 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
     from .. import ops
     with Reader(root, shard_cache=shard_cache) as rd:
         if kv:
-            kv = dict(kv, reader_bytes=rd._io_bytes)
-        if raw.get("model_type") == "qwen4_moe":
-            from ..models.qwen4exp.safetensors import text_config
-            cfg = text_config(rd, cfg, quant)
+            kv = _with_activation_layouts(kv, reader_bytes=rd._io_bytes)
+        prepare = getattr(mod, "prepare_safetensors_config", None)
+        if prepare is not None:
+            cfg = prepare(rd, cfg, quant, model_type=raw.get("model_type"))
         mod.validate_config(cfg)
         w = WeightSource(rd)
         from ..models.vision_layers import RESIDENT_VISION
@@ -332,9 +309,12 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
                     with rd.individual_tensors():
                         return visual(weights)
                 cache = TowerWeightCache(files, model_type, streamed_visual)
+        if cache is not None and kv:
+            kv['_prepare_vision'] = cache.prepare
         def build(dmap=None, *, offload=None):
-            if cache is not None and ops.drying() is None:
-                cache.prepare()
+            if cache is not None and not kv and ops.drying() is None:
+                with st.core.device_storage(None):
+                    cache.prepare()
             with rd.loading():
                 model = load_weights(w, cfg, want, fp8, mtp, device_map=dmap)
                 model.multimodal_config = raw
@@ -344,7 +324,7 @@ def load(path: str | pathlib.Path, layers: range | None = None, shard_cache: int
                 return model
 
         model = _place_model(build, cfg, kv, device_map, host_offload, moe_cache_experts,
-                             moe_cache_mode, disk_offload)
+                             moe_cache_mode, disk_offload, cache_policy=cache_policy)
     if kv:
         _set_host_reserve(model, kv, loaded=True)
     release_device_cache()
@@ -358,28 +338,46 @@ def _batch_limit(kv):
     return min(chunk, (kv or {}).get('ctx') or chunk)
 
 
-def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, target):
+def _with_activation_layouts(kv, **options):
+    # Offset tables belong to one startup, including retries with a different weight budget.
+    return dict(kv, _activation_layouts=getattr(kv.get('_load_placement'), 'layouts', {}), **options)
+
+
+def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, target, *, cache_policy=None):
+    from ..host_alloc import enabled
     from ..models import placement
     from ..ops.disk_moe import Catalog, Store, building
+    if kv and '_activation_layouts' not in kv:
+        kv = _with_activation_layouts(kv)
     catalog = Catalog()
-    cache_policy = None
-    ratio = (kv or {}).get('dsv41_expert_cache_ratio')
-    if cfg.get('model_type') == 'deepseek_v4' and cfg.get('variant') == 'v41_flash':
-        from ..models.deepseek_v4.v41_cache import V41ExpertCache
-        cache_policy = V41ExpertCache(max(cfg['kv_source_layers']), cfg['sliding_window'],
-                                      ratio=V41ExpertCache.ratio if ratio is None else ratio)
     explicit = WeightMap.parse(device_map)
     requested = bool(count or target or (kv or {}).get('max_disk_bytes') or (explicit and explicit.disk_experts))
-    with building(catalog if requested else None):
-        total, sizes, by = placement.measure_weights(materialize)
+    automatic = _automatic_placement(kv, device_map, host_offload)
+    memory_auto = (kv or {}).get('memory_auto')
+    gpu_first = memory_auto or (device_map in ('', 'none', 'off', 'device', 'auto')
+                                and host_offload is None and (kv or {}).get('offload_ratio') is None)
+    initial = None
+    if gpu_first and not requested and not enabled():
+        print('[planner] measuring model weights and planning KV cache and workspace', flush=True)
+        empty = placement.DeviceMap(frozenset(), {})
+        initial = _plan_load(lambda: materialize(empty), cfg, kv, automatic, measure=True)
+        total, sizes, by = placement.weight_sizes(initial.total, initial.weights.movable_bytes)
+    else:
+        with building(catalog if requested else None):
+            total, sizes, by = placement.measure_weights(materialize)
     unspecified = object()
 
     def build(dmap=None, *, offload=unspecified):
         amount = target if offload is unspecified else offload
         if not count and not amount:
             return materialize(dmap)
+        graph_bytes = 0
+        if memory_auto and not count:
+            graph_bytes = max(kv.get('graph_estimate', 0), kv.get('disk_graph_bytes', 0))
         store = Store(catalog, dmap, cfg.get('num_experts_per_tok', 0), mode, count, amount,
-                      _batch_limit(kv), cache_policy, (kv or {}).get('max_disk_bytes'))
+                      _batch_limit(kv), cache_policy, (kv or {}).get('max_disk_bytes'),
+                      adaptive_layout=bool(memory_auto or automatic),
+                      graph_bytes=graph_bytes)
         try:
             with building(store):
                 model = materialize(dmap)
@@ -390,37 +388,61 @@ def _place_model(materialize, cfg, kv, device_map, host_offload, count, mode, ta
         return model
 
     eligibility = None
-    if (kv or {}).get('memory_auto'):
+    selected = initial
+    if memory_auto:
+        def evaluate(candidate):
+            nonlocal selected
+            selected = _plan_load(candidate, cfg, kv, automatic)
+            return selected.need
+
         dmap, target, eligibility = _memory_device_map(
-            cfg, kv, build, sizes, by, total, disk_candidates=catalog.layers)
+            cfg, kv, build, sizes, by, total, disk_candidates=catalog.layers,
+            initial=initial, evaluate=evaluate)
     else:
         dmap = _device_map(device_map, cfg, kv, build, sizes, by, total_bytes=total,
-                           host_offload=host_offload, disk_candidates=catalog.layers if requested else None)
+                           host_offload=host_offload, disk_candidates=catalog.layers if requested else None,
+                           initial=initial)
+        if dmap is not None and dmap.host_bytes:
+            selected = _plan_load(lambda: build(dmap), cfg, kv, automatic) if initial else None
     if dmap is None:
         dmap = placement.DeviceMap(frozenset(), sizes, per_layer=by, total_bytes=total)
     else:
         dmap = dataclasses.replace(dmap, total_bytes=total)
-    if count or target:
-        from .. import ops
-        with ops.dry_load() as dry:
-            probe = build(dmap)
-            savings = total - dmap.host_bytes - dry.device
-            if target and savings < target:
-                raise SnowLLMError(f'disk placement saves {savings} bytes, requested {target}')
-            dmap = dataclasses.replace(dmap, disk_savings=savings)
-        del probe
-    return _load_placed(build, cfg, kv, dmap, device_map, host_offload=host_offload, eligibility=eligibility)
+    if not dmap.host_bytes and not count and not target and initial is not None:
+        selected = initial
+    disk_target = (target or 0) if count or target else None
+    return _load_placed(build, cfg, kv, dmap, device_map, host_offload=host_offload,
+                        eligibility=eligibility, planned=selected, disk_target=disk_target)
+
+
+def _automatic_placement(kv, device_map, host_offload=None):
+    if not kv or kv.get('fixed_weight_map'):
+        return False
+    if kv.get('memory_auto'):
+        return kv.get('host_offload_allowed', False)
+    return host_offload is None and device_map.strip() == 'auto' and kv.get('offload_ratio') is None
+
+
+def _plan_runtime(kv):
+    from ..host_alloc import enabled
+    from ..workspace import current_workspace
+    # A weights-only loader has no engine to bind the reserved KV and state slots.
+    return bool(kv and kv.get('ctx') and current_workspace() is not None and not enabled())
 
 
 def dry_need(build: "Callable[[], TargetModel]", cfg: dict, kv: dict | None,
-             budget: int) -> int:
+             budget: int, *, device_map='auto') -> int:
     from .. import ops
     from ..engine import carve_out_need
+    from .weight_pool import plan_weights
     if not kv:
         return 0
+    automatic = _automatic_placement(kv, device_map)
+    if _plan_runtime(kv):
+        return _plan_load(build, cfg, kv, automatic).need
     with ops.dry_load() as d:
-        model = build()
-        return carve_out_need(model, cfg, kv, budget, d.device, load_peak=d.peak_device,
+        model, weights = plan_weights(d, build, automatic=automatic)
+        return carve_out_need(model, cfg, kv, budget, weights.device, load_peak=weights.peak_device,
                               host_weights=d.host)
 
 
@@ -480,7 +502,7 @@ def _check_weight_capacity(total, kv, movable):
 def _device_map(spec: str, cfg: dict, kv: dict | None,
                 build: "Callable[[], TargetModel]", sizes: dict[str, int],
                 per_layer: dict[str, dict[int, int]], *, total_bytes=None,
-                disk_candidates=None, host_reserve=0, host_offload=None) -> "DeviceMap | None":
+                disk_candidates=None, host_reserve=0, host_offload=None, initial=None) -> "DeviceMap | None":
     if not spec and host_offload is None:
         return None
     from ..models import placement
@@ -507,7 +529,7 @@ def _device_map(spec: str, cfg: dict, kv: dict | None,
         return dmap
     need = 0
     if spec in ('auto', 'all'):
-        need = dry_need(build, cfg, kv, budget)
+        need = initial.need if initial is not None else dry_need(build, cfg, kv, budget, device_map=spec)
         budget = max(0, _offload_budget(kv) - host_reserve)
     dmap = (placement.plan_moe(sizes, budget, need, per_layer)
             if disk_candidates is not None and spec == 'auto' else
@@ -518,43 +540,11 @@ def _device_map(spec: str, cfg: dict, kv: dict | None,
     return dmap
 
 
-def _disk_allocator_overhead(layout, store, kv):
-    from .. import ops
-    from .._platform import gpu_mem_info, retain_device_cache
-    from ..defaults import DEFAULT_GPU_UTIL
-    from ..host_alloc import enabled
-    if (getattr(store, 'slab', None) is None or ops.drying() is not None or
-            enabled() or retain_device_cache() or not torch.cuda.is_initialized()):
-        return 0
-    # The two expert slabs change with the slot count. Replay only the rest of the load.
-    events = layout.device_allocations((store.slab, store.overflow_slab))
-    release_device_cache()
-    free, total = gpu_mem_info()
-    room = int(total * float(kv.get('util') or DEFAULT_GPU_UTIL)) - (total - free)
-    if layout.peak_device > room:
-        return 0
-    before = torch.cuda.memory_reserved()
-    live = {}
-    try:
-        # Initialize the same device fill used for the cache before measuring free memory again.
-        ops.zero_bytes(1)
-        for tag, n in events:
-            if n > 0:
-                live[tag] = ops.empty_bytes(n)
-            else:
-                del live[tag]
-        release_device_cache()
-        return max(0, torch.cuda.memory_reserved() - before - sum(t.nbytes for t in live.values()))
-    finally:
-        live.clear()
-        release_device_cache()
-
-
-def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(), disk_candidates=None):
+def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(), disk_candidates=None,
+                       initial=None, evaluate=None):
     from .. import ops
     from ..capacity import memory_shortage
     from ..models import placement
-    kv.pop('allocator_overhead', None)
     eligible, by = dict(sizes), {g: dict(v) for g, v in per_layer.items()}
     if cfg.get('model_type') == 'deepseek_v4':
         for group in ('shared', 'shared.gate_up', 'shared.down'):
@@ -563,14 +553,22 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             by[group] = {i: n for i, n in by.get(group, {}).items() if i not in hash_layers}
             eligible[group] = sum(by[group].values())
     empty = placement.DeviceMap(frozenset(), sizes, per_layer=per_layer, total_bytes=total)
-    _check_weight_capacity(total, kv, sum(eligible.values()))
+    if initial is None or cfg.get('model_type') == 'deepseek_v4':
+        _check_weight_capacity(total, kv, sum(eligible.values()))
+    if evaluate is None:
+        def evaluate(candidate):
+            return dry_need(candidate, cfg, kv, 0)
     from ..memory_report import current
     report = current()
     if report is not None:
         report.max_host_offload = placement.max_host_bytes(empty, (eligible, by))
-    print('[planner] planning KV cache and workspace', flush=True)
-    needed = max(dry_need(lambda: build(empty, offload=None), cfg, kv, 0),
-                 kv.get('minimum_host_savings', 0))
+    if initial is None:
+        print('[planner] planning KV cache and workspace', flush=True)
+        needed = evaluate(lambda: build(empty, offload=None))
+    else:
+        needed = initial.need
+    baseline = needed
+    needed = max(needed, kv.get('minimum_host_savings', 0))
     if _host_reserve(kv):
         _check_host_plan(kv, 0)
     fixed = kv.get('fixed_weight_map')
@@ -599,8 +597,11 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             if (layout := ops.drying()) is not None:
                 padding = max(0, layout.mapped_host_bytes - dmap.host_bytes)
             return model
-        print('[planner] checking host placement and workspace', flush=True)
-        remaining = dry_need(placed_build, cfg, kv, 0)
+        if not dmap.host_bytes and (initial is not None or not allow_host and not fixed):
+            remaining = baseline
+        else:
+            print('[planner] checking host weight placement', flush=True)
+            remaining = evaluate(placed_build)
         if dmap.host_bytes:
             if fixed and dmap.host_bytes + padding > host_room:
                 _check_host_plan(kv, dmap.host_bytes + padding)
@@ -618,9 +619,7 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             raise SnowLLMError('this model has no routed experts to offload')
         target = max(target, remaining, disk_floor)
         try:
-            with ops.dry_load() as layout:
-                if 'allocator_overhead' not in kv:
-                    layout.device_events = []
+            with ops.dry_load():
                 probe = build(dmap, offload=target)
                 store = probe.moe_offload_plan
                 stage, weights = store.host_staging_bytes, store.disk_weight_bytes
@@ -635,13 +634,17 @@ def _memory_device_map(cfg, kv, build, sizes, per_layer, total, *, hash_layers=(
             reserve = padding + stage
             continue
         _check_host_plan(kv, dmap.host_bytes + padding, stage)
-        if layout.device_events is not None:
-            kv['allocator_overhead'] = _disk_allocator_overhead(layout, store, kv)
+        if (kv.get('graphs') and 'disk_graph_bytes' not in kv
+                and getattr(store, 'graph_native', False)):
+            from .. import device_alloc
+            from ..engine.startup import estimate_disk_offload_graph_bytes
+            try:
+                kv['disk_graph_bytes'] = estimate_disk_offload_graph_bytes(len(store.specs))
+            except (st.OutOfMemoryError, device_alloc.SegmentError) as exc:
+                device_alloc.check_optional_failure(exc)
+                kv['disk_graph_bytes'] = 0
         del probe
-        if layout.device_events is not None and remaining > 0 and remaining + kv['allocator_overhead'] > saved:
-            # Recompute the target with the initialized driver before tracing this runner.
-            continue
-        shortage = dry_need(lambda: build(dmap, offload=target), cfg, kv, 0)
+        shortage = evaluate(lambda: build(dmap, offload=target))
         if shortage <= 0:
             return dmap, target, (eligible, by)
         # Expert slots are discrete. Advance beyond the savings of the current layout.
@@ -657,57 +660,124 @@ def _check_host_plan(kv, weights, staging=0, *, transient=0):
     check_host(weights + reserve, ops.host_pinned_bytes(), minimum=reserve, pageable=reserve - mapped)
 
 
-def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibility=None):
+@dataclasses.dataclass
+class _LoadPlan:
+    weights: "WeightPlan"
+    device: int
+    total: int
+    host: int
+    mapped: int
+    host_peak: int
+    staging: int
+    disk: int | None
+    need: int = 0
+    activation_layout: "ActivationLayout | None" = None
+    runtime_bytes: int = 0
+    workspace_bytes: int = 0
+    unified: bool = False
+    startup: "StartupLayout | None" = None
+
+
+def _plan_load(build, cfg, kv, automatic, *, measure=False):
     from .. import ops
+    from .weight_pool import plan_weights
+    unified = _plan_runtime(kv)
+    with ops.dry_load() as dry:
+        probe, weights = plan_weights(dry, build, automatic=automatic, unified=unified)
+        store = getattr(probe, 'moe_offload_plan', None)
+        if getattr(store, 'iq_cache', None) is not None:
+            store.iq_cache.check_space()
+        limit = (kv or {}).get('max_disk_bytes')
+        if store is not None and limit is not None and store.disk_weight_bytes > limit:
+            raise SnowLLMError(f'expert placement needs {store.disk_weight_bytes} bytes on disk, '
+                               f'over --max-disk-offload {limit}')
+        # Save weight totals before the runner adds its own meta tensors.
+        plan = _LoadPlan(weights, dry.device, dry.device + dry.host, dry.pinned_host, dry.mapped_host_bytes,
+                         dry.peak_host, getattr(store, 'host_staging_bytes', 0),
+                         store.disk_saved_bytes if store is not None else None, unified=unified)
+        if measure and (kv or {}).get('memory_auto'):
+            _check_weight_capacity(plan.total, kv, sum(weights.movable_bytes.values()))
+        if kv:
+            from ..engine import carve_out_need
+            plan.need = carve_out_need(probe, cfg, kv, 0, weights.device, load_peak=weights.peak_device,
+                                       host_weights=dry.host, load_plan=plan)
+            plan.activation_layout = getattr(probe, '_activation_layout', None)
+    return plan
+
+
+def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibility=None,
+                 planned=None, disk_target=None):
     from ..host_alloc import enabled
     from ..models import placement
+    from ..snow import storage
+    from ..workspace import current_workspace
     memory_auto = bool((kv or {}).get('memory_auto'))
-    automatic = not (kv or {}).get('fixed_weight_map') and ((memory_auto and kv.get('host_offload_allowed', False)) or
-                 (not memory_auto and host_offload is None and device_map.strip() == 'auto'
-                  and bool(kv) and kv.get('offload_ratio') is None))
+    automatic = _automatic_placement(kv, device_map, host_offload)
+    if planned is None:
+        planned = _plan_load(lambda: build(dmap), cfg, kv, automatic)
+    if disk_target is not None:
+        savings = dmap.total_bytes - dmap.host_bytes - planned.device
+        if disk_target and savings < disk_target:
+            raise SnowLLMError(f'disk placement saves {savings} bytes, requested {disk_target}')
+        dmap = dataclasses.replace(dmap, disk_savings=savings)
+    weights, activation_layout = planned.weights, planned.activation_layout
+    workspace = startup = buffer = None
     if enabled() or kv or dmap.host_bytes or dmap.disk_savings:
         from .._platform import gpu_mem_info
         attempt = (kv or {}).get('_load_placement')
         if not memory_auto or kv.get('fixed_weight_map'):
             attempt = None
-        with ops.dry_load() as planned:
-            probe = build(dmap)
-            peak = planned.peak_device
-            host, mapped, host_peak = planned.pinned_host, planned.mapped_host_bytes, planned.peak_host
-            store = getattr(probe, 'moe_offload_plan', None)
-            staging = getattr(store, 'host_staging_bytes', 0)
-            if getattr(store, 'iq_cache', None) is not None:
-                store.iq_cache.check_space()
-            disk_limit = (kv or {}).get('max_disk_bytes')
-            if store is not None and disk_limit is not None and store.disk_weight_bytes > disk_limit:
-                raise SnowLLMError(f'expert placement needs {store.disk_weight_bytes} bytes on disk, '
-                                   f'over --max-disk-offload {disk_limit}')
-            from ..memory_report import current
-            report = current()
-            if kv and (report is not None or (attempt is not None and automatic)):
-                frozen = ('experts', 'experts.gate_up', 'experts.down') if store is not None else ()
-                limit = placement.max_host_bytes(dmap, eligibility, frozen=frozen)
-                if report is not None:
-                    report.max_host_offload = limit
-            if kv and (report is not None or 'aux_host_peak' not in kv):
-                from ..engine import carve_out_need
-                carve_out_need(probe, cfg, kv, 0, planned.device, load_peak=peak,
-                               host_weights=planned.host)
-        del probe
+        host, mapped, host_peak, staging = planned.host, planned.mapped, planned.host_peak, planned.staging
+        from ..memory_report import current
+        report = current()
+        if kv and (report is not None or (attempt is not None and automatic)):
+            frozen = ('experts', 'experts.gate_up', 'experts.down') if planned.disk is not None else ()
+            limit = placement.max_host_bytes(dmap, eligibility, frozen=frozen)
+            if report is not None:
+                report.max_host_offload = limit
         transient = host_peak - host
         _check_host_plan(kv, mapped, staging + host - mapped, transient=transient)
         if attempt is not None:
             # Preserve only the scalar plan if materializing the weights fails midway.
-            attempt.disk = store.disk_saved_bytes if store is not None else 0
+            attempt.disk = planned.disk or 0
             attempt.experts = bool(cfg.get('num_experts_per_tok'))
             if automatic and not attempt.disk:
                 attempt.host = dmap.host_bytes
                 attempt.max_host = limit
                 remaining = _offload_budget(kv, transient=transient) - host - staging
                 attempt.host_limit = attempt.host + max(0, remaining)
+        # A cold vision cache packs weights before the model occupies its GPU buffer.
+        if kv and (prepare := kv.get('_prepare_vision')) is not None:
+            with st.core.device_storage(None):
+                prepare()
         free, physical = gpu_mem_info(host_change=host_peak + staging)
         room = (free if enabled() else
                 int(physical * float((kv or {}).get('util', 1.))) - (physical-free))
+        peak = weights.peak_device
+        if planned.startup is not None:
+            from ..capacity import memory_shortage
+            from ..engine.startup import reserve_startup
+            if planned.need:
+                raise memory_shortage(planned.need)
+            startup = reserve_startup(planned.startup, room, host_change=host_peak + staging,
+                                      util=float(kv.get('util', 1.)))
+            layout = startup.layout
+            if report is not None and layout is not planned.startup:
+                report.startup_layout(layout, report.values['total'] - planned.startup.total)
+            buffer = startup.region(0, layout.weights)
+            workspace = startup.weight_scratch(current_workspace())
+            peak = layout.load_peak
+            automatic = False
+        elif planned.workspace_bytes:
+            shared = current_workspace()
+            if shared is not None and shared.nbytes >= planned.workspace_bytes:
+                workspace = shared.buffer
+                peak = weights.device
+            elif weights.device + planned.workspace_bytes <= room:
+                workspace = storage.buffer(planned.workspace_bytes)
+                peak = weights.device + planned.workspace_bytes
+                if activation_layout is not None and planned.workspace_bytes == activation_layout.arena_bytes:
+                    activation_layout = dataclasses.replace(activation_layout, buffer=workspace)
         if peak > room:
             if memory_auto:
                 from ..capacity import memory_shortage
@@ -716,9 +786,15 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
             raise SnowLLMError(f'{kind} needs {peak} bytes, but only {max(0, room)} bytes '
                                'remain within the memory budget')
     with (placement.capture_allocations() if automatic else contextlib.nullcontext(())) as allocations:
-        model = build(dmap)
+        with weights.materialize(workspace=workspace, buffer=buffer) as padding:
+            model = build(dmap)
+    del workspace
+    model._weight_padding = padding
     model.device_map = dmap
     model._automatic_placement = automatic
+    if startup is not None:
+        model._startup_storage = startup
+        model._startup_padding = startup.layout.padding
     if eligibility is not None:
         model._placement_eligibility = eligibility
     if automatic:
@@ -731,9 +807,17 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
             model._placement_frozen_groups = ('experts', 'experts.gate_up', 'experts.down')
         release_device_cache()
         budget = placement.host_budget(model)
-        need = dry_need(lambda: build(dmap), cfg, dict(kv, loaded_weight_bytes=dmap.device_bytes),
-                        max(0, budget - dmap.host_bytes))
-        placement.ensure_room(model, need, budget=budget)
+        if planned.runtime_bytes:
+            from .._platform import gpu_memory_snapshot
+            from ..defaults import DEFAULT_GPU_UTIL
+            memory = gpu_memory_snapshot()
+            limit = int(memory.total * float(kv.get('util') or DEFAULT_GPU_UTIL))
+            change = kv.get('aux_mapped_peak', 0) - kv.get('reader_bytes', 0)
+            room = memory.allowance(limit, host_change=change)
+            held = activation_layout.buffer.nbytes if activation_layout and activation_layout.buffer is not None else 0
+            placement.ensure_room(model, planned.runtime_bytes - held - room, budget=budget)
+    if activation_layout is not None:
+        model._activation_layout = activation_layout
     return model
 
 
@@ -774,6 +858,7 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
         device_map, kv, moe_cache_experts = _resolve_weight_map(
             device_map, cfg, kv, moe_cache_experts, disk_offload, host_offload)
         mod, load_weights = models.resolve(raw["architectures"])
+        cache_policy = models.expert_cache_policy(mod, cfg, kv)
         if mtp_head_shortlist_quant not in (None, "q4", "q2") or (mtp_head_shortlist_quant and not mtp_head_shortlist):
             raise SnowLLMError("invalid MTP head shortlist configuration")
         shortlist_args = {}
@@ -795,7 +880,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             engram.workspace = EngramWorkspace(engram.tables, _batch_limit(kv), decode)
         if kv:
             staging = sum(r._io_bytes for r in (rd, mtp_rd, vrd) if r is not None)
-            kv = dict(kv, reader_bytes=staging, engram_bytes=engram.workspace.nbytes if engram else 0)
+            kv = _with_activation_layouts(kv, reader_bytes=staging,
+                                          engram_bytes=engram.workspace.nbytes if engram else 0)
         want = layers if layers is not None else range(cfg["num_hidden_layers"])
         unspecified = object()
         from .gguf.sequential import WeightReads
@@ -844,12 +930,19 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                     from .vision_cache import TowerWeightCache
                     tower_cache = TowerWeightCache(vrd.gguf.parts, raw.get('model_type'), visual)
 
+        def prepare_vision():
+            if vision_cache is not None:
+                vision_cache.prepare(vrd)
+            if tower_cache is not None:
+                tower_cache.prepare()
+
+        if kv and (vision_cache is not None or tower_cache is not None):
+            kv['_prepare_vision'] = prepare_vision
+
         def build(dmap=None, **options):
-            if ops.drying() is None:
-                if vision_cache is not None:
-                    vision_cache.prepare(vrd)
-                if tower_cache is not None:
-                    tower_cache.prepare()
+            if not kv and ops.drying() is None:
+                with st.core.device_storage(None):
+                    prepare_vision()
             if enabled() or disk_offload or moe_cache_experts or (dmap and dmap.host_bytes):
                 return materialize(dmap, **options)
             with reads.loading(ops.drying() is not None):
@@ -866,6 +959,8 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
                     extra["fast_draft"] = True
                 if cfg.get("model_type") == "gemma4":
                     extra["mtp_rd"] = mtp_rd
+                if cache_policy is not None and (cache_experts or offload):
+                    extra["cache_policy"] = cache_policy
                 extra.update(shortlist_args)
                 if engram is not None:
                     extra["engram"] = engram
@@ -890,17 +985,12 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
             return m
 
         from ..models import placement
-        import os
-        legacy = (cfg.get('model_type') == 'deepseek_v4' and rd.gguf.arch != 'deepseek41' and
-                  (os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or
-                   0 < moe_cache_experts < cfg.get('num_experts_per_tok', 0) or
-                   not hasattr(lib, 'snowllm_moe_disk_execute')) and
-                  not any(name.endswith('ffn_exps_vq.blob') for name in rd.gguf.tensors))
-        if not legacy:
+        legacy = getattr(mod, "use_legacy_expert_cache", None)
+        if legacy is None or not legacy(rd, cfg, moe_cache_experts):
             def resident(dmap):
                 return build(dmap, cache_experts=0, offload=None)
             model = _place_model(resident, cfg, kv, device_map, host_offload, moe_cache_experts,
-                                 moe_cache_mode, disk_offload)
+                                 moe_cache_mode, disk_offload, cache_policy=cache_policy)
         else:
             memory_auto = bool((kv or {}).get('memory_auto'))
             eligibility = None
@@ -957,23 +1047,4 @@ def load_gguf(root: pathlib.Path, layers: range | None = None, mtp: bool = True,
     if kv:
         _set_host_reserve(model, kv, loaded=True)
     release_device_cache()
-    return model
-
-
-def load_auxiliary(path, architecture, *, admit=None, **options):
-    from .reader import TorchReader, ONNXReader
-    from .. import ops
-    module, load_weights = models.resolve([architecture])
-    reader_type = {'.safetensors': Reader, '.onnx': ONNXReader}.get(pathlib.Path(path).suffix, TorchReader)
-    reader = reader_type(path)
-    with reader as source:
-        weights = WeightSource(source)
-        with ops.dry_load() as planned:
-            probe = load_weights(weights, **options)
-            peak = planned.peak_device
-        del probe
-        if admit is not None:
-            admit(peak)
-        model = load_weights(weights, **options)
-    model.load_peak_bytes = peak
     return model

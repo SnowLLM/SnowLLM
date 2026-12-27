@@ -102,6 +102,10 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_failure_exposes_the_cause_and_retry_clears_it(self):
         errors = (
+            ('snowllm: GPU residency check failed before weight loading. HIP status 719\n'
+             'buffers=1 (8192 B) | commit=7.00/8.00 GiB | RAM available=1.00/4.00 GiB\n'
+             'Docs: https://snowllm.dev/docs/guides/windows-pagefile\n'
+             'Suspect a bug? Open an issue: https://github.com/SnowLLM/SnowLLM/issues/new', None),
             ('snowllm: the configured context/chunk/concurrency exceeds the GPU budget by 1024 bytes', 'capacity'),
             ('snowllm: GPU memory budget is short by 1.07 GiB', 'capacity'),
             ('torch.OutOfMemoryError: failed to allocate a tensor', 'capacity'),
@@ -144,6 +148,22 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.status()['state'], 'failed')
         self.assertIsNone(self.manager.status()['error_kind'])
         self.assertIn('exited with code', self.manager.error)
+
+    def test_worker_error_preserves_only_the_latest_gpu_diagnostic(self):
+        message = ('GPU launch failed during model execution. HIP status 719\n'
+                   'commit=unavailable | RAM available=unavailable\n'
+                   'Docs: https://snowllm.dev/docs/guides/windows-pagefile\n'
+                   'Suspect a bug? Open an issue: https://github.com/SnowLLM/SnowLLM/issues/new')
+        for prefix in ('', 'snowllm.errors.SnowLLMError: ', 'snowllm: ResidencyError: '):
+            text = f'RuntimeError: previous failure\n\x1b[31m{prefix}{message}\x1b[0m\nshutting down\n'
+            with self.subTest(prefix=prefix), patch.object(self.manager, 'read_log', return_value=text):
+                self.assertEqual(self.manager.worker_error(), prefix + message)
+
+        for line in ('snowllm: error: invalid argument', 'RuntimeError: ' + 'x' * 2100,
+                     'GPU launch failed during model startup. HIP status 719'):
+            text = f'{message}\n{line}\nunrelated logging\nDocs: unrelated\n'
+            with self.subTest(line=line[:40]), patch.object(self.manager, 'read_log', return_value=text):
+                self.assertEqual(self.manager.worker_error(), line[:2048])
 
     async def test_switch_readiness_drain_and_unload(self):
         with patch.object(self.manager, "spawn", side_effect=self.spawn):

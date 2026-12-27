@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
+from snowllm import tensor as st
 from PIL import Image
 
 from snowllm.engine import Engine, Request, SamplingParams
@@ -15,6 +15,14 @@ TEST_TAGS = ('hip_shim', 'unit')
 
 
 class Gemma4VisionTest(unittest.TestCase):
+    def test_pooled_grid(self):
+        tower = object.__new__(Gemma4Vision)
+        tower.patch_size = 16
+        for size, expected in (((512, 512), (48, 48)), ((2400, 10), (3, 777)),
+                               ((10000, 1), (3, 840)), ((1, 10000), (840, 3))):
+            with self.subTest(size=size):
+                self.assertEqual(tower.image_grid(Image.new("RGB", size)), expected)
+
     def test_responses_keeps_image_order_delimiters_and_embedding_rows(self):
         items = [
             {"type": "input_image", "image_url": "first"},
@@ -30,7 +38,7 @@ class Gemma4VisionTest(unittest.TestCase):
 
         tower = object.__new__(Gemma4Vision)
         tower.patch_size, tower.out_hidden, tower.max_images = 16, 2, 4
-        tower.blocks = [SimpleNamespace(attn_norm=torch.empty(2, dtype=torch.bfloat16))]
+        tower.blocks = [SimpleNamespace(attn_norm=st.empty(2, dtype=st.bfloat16))]
         tower.image_grid = lambda im: (im.height // 16, im.width // 16)
         def encode(images):
             for patches, h, w, out in images:

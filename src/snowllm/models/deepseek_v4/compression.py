@@ -1,48 +1,71 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypedDict, cast
 
-import torch
+from snowllm import tensor as st
 
-from ... import ops
+from ... import ops, snow
 from ...engine.block_manager import pad_table
-from ...engine.inputs import history_batch
-from ...engine.host_io import HostArena
 from ...engine.forward_context import Batch
+from ...engine.host_io import HostArena
+from ...engine.inputs import history_batch
 from ..geometry import COFF, V41_MOE_CHUNK
+
+if TYPE_CHECKING:
+    from ...engine.cache import PagedHistory, RequestState
+    from ..geometry import DeepSeekV4Geometry
+    from .ced import EncoderTail
+    from .pools import CarryGroup
+
+    class EngramState(TypedDict):
+        next: list[int]
+        recent: list[tuple[int, ...]]
+        pending: list[tuple[int, tuple[int, ...], tuple[int, ...]] | None]
 
 
 @dataclass
 class RatioPlan:
     rows: int
     n_rows: int
-    new_dst: torch.Tensor
-    src_row: torch.Tensor | None
-    keep_carry: tuple[torch.Tensor, torch.Tensor] | None
-    keep_new: tuple[torch.Tensor, torch.Tensor] | None
-    cur_row: torch.Tensor
-    prev_row: torch.Tensor
-    out_slots: torch.Tensor
-    positions: torch.Tensor
-    keep_dst: torch.Tensor | None
-    keep_src: torch.Tensor | None
-    comp_lens: torch.Tensor
-    table: torch.Tensor
+    new_dst: st.Tensor | None
+    src_row: st.Tensor | None
+    keep_carry: tuple[st.Tensor, st.Tensor] | None
+    keep_new: tuple[st.Tensor, st.Tensor] | None
+    cur_row: st.Tensor | None
+    prev_row: st.Tensor | None
+    out_slots: st.Tensor
+    positions: st.Tensor | None
+    keep_dst: st.Tensor | None
+    keep_src: st.Tensor | None
+    comp_lens: st.Tensor
+    table: st.Tensor
     stride: int
-    mask: torch.Tensor | None
+    mask: st.Tensor | None
     n_new: int
     max_n_comp: int
     n_comp_now: int = 0
-    n_work_dev: torch.Tensor | None = None
+    n_work_dev: st.Tensor | None = None
     stride_cap: int = 0
     rows_cap: int = 0
     inplace: bool = False
 
 
+class CompressionInputs(HostArena):
+    ranges: dict[int, list[st.Tensor]]
+    masks: dict[int, st.Tensor]
+
+
 class Compression:
-    def __init__(self, geo, raw_blocks, block_size, slots, spec_rows, ctx_cap,
-                 history, state, carries):
+    ced: EncoderTail | None
+    messages: CompressionInputs | None
+
+    def __init__(self, geo: DeepSeekV4Geometry, raw_blocks: int, block_size: int, slots: int,
+                 spec_rows: int, ctx_cap: int, history: PagedHistory, state: RequestState,
+                 carries: dict[tuple[int, bool], CarryGroup]) -> None:
         self.geo, self.raw_blocks, self.block_size = geo, raw_blocks, block_size
         self.slots, self.spec_rows, self._ctx_cap = slots, max(1, spec_rows), int(ctx_cap)
         self.history, self.state, self.carries = history, state, carries
@@ -53,32 +76,34 @@ class Compression:
         self.n_comp = state.counter('n_comp', self.ratios, slots)
         self.carry_at = state.counter('carry_at', self.ratios, slots)
         self.carry_bank = state.counter('carry_bank', self.ratios, slots)
-        self.engram = (state.counter('engram', dict(next=-1, recent=(), pending=None), slots)
-                       if getattr(geo, "v41", False) else None)
+        self.engram: EngramState | None = None
+        if getattr(geo, "v41", False):
+            values = state.counter('engram', dict(next=-1, recent=(), pending=None), slots)
+            self.engram = cast("EngramState", values)
         self.max_len, self._identity, self.messages = 0, None, None
         self.n_comp_cap = {r: -(-self._ctx_cap//r) for r in self.ratios}
         self.table_cap = {r: ops.kv_blocks_for(self.n_comp_cap[r], block_size) for r in self.ratios}
         self.mask_cap = {r: mask_stride(self.n_comp_cap[r]) for r in self.ratios}
         self.raw_table_cap = ops.kv_blocks_for(self._ctx_cap, block_size) if self._ctx_cap else 0
 
-    def create_inputs(self, rows):
-        messages = HostArena(fixed=True)
+    def create_inputs(self, rows: int) -> CompressionInputs:
+        messages = CompressionInputs(fixed=True)
         for key, size in (('row_sequences', rows), ('cumulative_lengths', self.slots+1),
                           ('lengths', self.slots), ('state_slots', self.slots), ('query_blocks', 2*rows)):
-            messages.reserve(key, size, torch.int32)
+            messages.reserve(key, size, st.int32)
         messages.ranges = {}
         messages.masks = {}
         for ratio, width in self.table_cap.items():
-            messages.reserve(('compression_table', ratio), self.slots * max(1, width), torch.int32)
+            messages.reserve(('compression_table', ratio), self.slots * max(1, width), st.int32)
             carry = self.slots * self.stride(ratio)
             compressed = rows // ratio + self.slots
             sizes = (rows, compressed, compressed, compressed, compressed, carry, carry,
                      rows + carry, carry, carry, carry, carry, self.slots, 1)
             messages.ranges[ratio] = [
-                torch.empty(n, dtype=torch.int32 if i in (1, 2, 3, 7, 12, 13) else torch.int64,
+                snow.empty(n, dtype=st.int32 if i in (1, 2, 3, 7, 12, 13) else st.int64,
                             device='cuda') for i, n in enumerate(sizes)]
             if not self.indexed[ratio]:
-                messages.masks[ratio] = torch.empty(rows*self.mask_cap[ratio], dtype=torch.int8, device='cuda')
+                messages.masks[ratio] = snow.empty(rows*self.mask_cap[ratio], dtype=st.int8, device='cuda')
         return messages
 
     def arm(self) -> int:
@@ -94,15 +119,18 @@ class Compression:
     def slide(self, plans: dict[int, RatioPlan]) -> None:
         for ratio, plan in plans.items():
             if plan.inplace and plan.keep_dst is not None:
+                assert plan.keep_src is not None
                 for kind in (False, True):
                     g = self.carries.get((ratio, kind))
                     if g is not None:
                         g.slide(plan.keep_dst, plan.keep_src)
 
-    def commit(self, slot, n_tokens):
+    def commit(self, slot: int, n_tokens: int) -> None:
         for r in self.ratios:
             self.n_comp[r][slot] = min(self.n_comp[r][slot], n_tokens//r)
-        pending = self.engram["pending"][slot] if self.engram is not None else None
+        if self.engram is None:
+            return
+        pending = self.engram["pending"][slot]
         if pending is not None:
             first, previous, tokens = pending
             kept = n_tokens - first
@@ -112,9 +140,9 @@ class Compression:
             self.engram["recent"][slot] = tuple((*previous, *tokens[:kept])[-3:])
             self.engram["pending"][slot] = None
 
-    def batch(self, tokens: torch.Tensor, positions: torch.Tensor, firsts: list[int],
-              lens: list[int], slots: list[int], raw_table: torch.Tensor | None = None,
-              raw_slots: torch.Tensor | None = None, last_row: torch.Tensor | None = None,
+    def batch(self, tokens: st.Tensor, positions: st.Tensor, firsts: list[int],
+              lens: list[int], slots: list[int], raw_table: st.Tensor | None = None,
+              raw_slots: st.Tensor | None = None, last_row: st.Tensor | None = None,
               spec: bool = False, is_prefill: bool = True) -> Batch:
         for slot, first in zip(slots, firsts):
             if first == 0:
@@ -132,11 +160,12 @@ class Compression:
                     f"the self-paging path was asked for {end}. Size it for the context, or pass a "
                     f"raw block table of your own.")
             raw_table = self._identity
-            raw_slots = ops.metadata_ranges([(torch.int32,[(firsts[0],1,end-firsts[0])])])[0]
+            raw_slots = ops.metadata_ranges([(st.int32,[(firsts[0],1,end-firsts[0])])])[0]
         fixed = self.max_len > 0 and max(lens) <= self.spec_rows
         batch = history_batch(tokens, positions, firsts, lens, slots, raw_table, raw_slots,
             min_table_width=self.raw_table_cap if fixed else 0, messages=self.messages,
             last_row=last_row, is_prefill=is_prefill)
+        assert batch.seq_of_row is not None
         batch.plans = {r: self._plan(r, firsts, lens, slots, positions, batch.seq_of_row, spec, fixed)
                        for r in self.ratios}
         batch.split = ops.dsv4_mla_split_worth(batch.total_q_blocks)
@@ -145,7 +174,7 @@ class Compression:
         return batch
 
     def _plan(self, ratio: int, firsts: list[int], lens: list[int], slots: list[int],
-              positions: torch.Tensor, seq_of_row: torch.Tensor,
+              positions: st.Tensor, seq_of_row: st.Tensor,
               spec: bool = False, fixed: bool = False) -> RatioPlan:
         coff = COFF[ratio]
         bank = self.bank(ratio)
@@ -209,7 +238,7 @@ class Compression:
         else:
             width = max(1, self.table_cap[ratio], max(map(len, tables), default=0))
             values = [v for row in tables for v in row + [0] * (width - len(row))]
-            table = self.messages.tensor(("compression_table", ratio), values, torch.int32).view(len(tables), width)
+            table = self.messages.tensor(("compression_table", ratio), values, st.int32).view(len(tables), width)
         if fixed:
             wide = len(lens) * self.stride(ratio)
             kd, ks = _pad_pairs(kd, ks, wide, self.slots * 2 * bank, 0)
@@ -219,11 +248,11 @@ class Compression:
         if pad:
             cur.append((0,0,pad));prev.append((-1,0,pad));bpos.append((0,0,pad))
             mapped.append((self.blocks[ratio].total*self.block_size,0,pad))
-        groups=[(torch.int64,nd),(torch.int32,cur),(torch.int32,prev),
-                (torch.int32,mapped),(torch.int64,bpos),(torch.int64,kd),(torch.int64,ks),
-                (torch.int32,sr),(torch.int64,kdc),(torch.int64,ksc),
-                (torch.int64,kdn),(torch.int64,ksn),
-                (torch.int32,[(v,0,1) for v in comp_lens]),(torch.int32,[(actual,0,1)])]
+        groups=[(st.int64,nd),(st.int32,cur),(st.int32,prev),
+                (st.int32,mapped),(st.int64,bpos),(st.int64,kd),(st.int64,ks),
+                (st.int32,sr),(st.int64,kdc),(st.int64,ksc),
+                (st.int64,kdn),(st.int64,ksn),
+                (st.int32,[(v,0,1) for v in comp_lens]),(st.int32,[(actual,0,1)])]
         ranges = self.messages.ranges[ratio] if self.messages is not None else None
         mask = self.messages.masks.get(ratio) if self.messages is not None else None
         (new_dst,cur_t,prev_t,out_slots,pos_t,keep_dst,keep_src,src_row,carry_dst,carry_src,

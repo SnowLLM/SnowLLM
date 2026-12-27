@@ -3,10 +3,12 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import contextlib
 import copy
+import itertools
 
-import torch
+from snowllm import tensor as st
 
 from .. import ops
+from ..errors import SnowLLMError
 from ..ops._common import dry_alloc
 
 
@@ -33,8 +35,8 @@ class Resource:
     def release(self):
         if self.value is not None and self.dispose is not None:
             self.dispose(self.value)
-        elif hasattr(self.value, 'close'):
-            self.value.close()
+        elif close := getattr(self.value, 'close', None):
+            close()
         self.value = None
         if self.live:
             for obj, names in self.bindings:
@@ -67,22 +69,50 @@ class Resource:
     def _layout(self, args, kwargs):
         key = (args, tuple(sorted(kwargs.items())))
         if key not in self._sizes:
-            with dry_alloc() as dry, self.temporary(*args, **kwargs) as probe:
-                self._sizes[key] = dry.device, tuple(pool.committed for pool in probe.slabs.pools), dry.pinned_host
+            with dry_alloc() as dry, self.temporary(*args, **kwargs):
+                self._sizes[key] = dry.device, dry.pinned_host
         return self._sizes[key]
 
     def bytes_for(self, *args, **kwargs):
         return self._layout(args, kwargs)[0]
 
     def host_bytes_for(self, *args, **kwargs):
-        return self._layout(args, kwargs)[2]
-
-    def slab_sizes(self, *args, **kwargs):
         return self._layout(args, kwargs)[1]
 
 
 class ResourceSet:
-    planning_parts = ()
+    support: tuple[Resource, ...] = ()
+    cache: Resource
+    checkpoints: Resource
+    outputs: Resource | None = None
+
+    def prepare(self, rows: int) -> None:
+        if self.outputs is not None:
+            self.outputs.allocate(rows)
+
+    def probe_units(self) -> int:
+        return 1
+
+    def output_bytes(self, rows: int) -> int:
+        return self.outputs.bytes_for(rows) if self.outputs is not None else 0
+
+    @property
+    def future_workspace(self) -> int:
+        return 0
+
+    def fixed_bytes(self, rows: int) -> int:
+        return sum(part.bytes_for() for part in self.support)
+
+    def checkpoint_bytes(self, rows: int = 1) -> int:
+        return rows * self.checkpoints.bytes_for(1)
+
+    def graph_probe(self, shapes) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+    def allocate_pools(self, blocks: int, snapshots: int, /) -> tuple[int, int]:
+        self.checkpoints.allocate(snapshots)
+        self.cache.allocate(blocks)
+        return blocks, self.cache.slabs.committed()
 
     def __init__(self):
         self.parts = []
@@ -95,13 +125,6 @@ class ResourceSet:
     def release(self):
         for part in reversed(self.parts):
             part.release()
-
-    @contextlib.contextmanager
-    def planning(self):
-        with contextlib.ExitStack() as stack:
-            for part in self.planning_parts:
-                stack.enter_context(part.temporary())
-            yield
 
     def close(self):
         self.release()
@@ -149,7 +172,7 @@ def allocate_draft_pool(geo, blocks, block_size, slabs, *, sliding_pools=None):
     local = iter(sliding_pools) if sliding_pools is not None else None
     def pair():
         size = blocks * block_size * geo.kv_dim * 2
-        return tuple(slabs.take(size).span().view(torch.bfloat16) for _ in range(2))
+        return tuple(slabs.take(size).span().view(st.bfloat16) for _ in range(2))
     return [next(local) if local is not None and geo.sliding(i) else pair() for i in range(geo.num_layers)]
 
 
@@ -179,16 +202,21 @@ class ProbeGroup:
 class DraftWorkspace:
     def __init__(self, draft):
         self.draft = draft
+        self.layout_token = object()
 
     def context_rows(self, rows):
         return rows
 
-    def probes(self, arena, context_rows, slots, num_spec, block_size, decode_rows):
+    def probes(self, arena, context_rows, slots, num_spec, block_size, decode_rows, *, runner=None):
         draft = copy.copy(self.draft)
         context_rows = self.context_rows(context_rows)
         with ops.dry_load():
             self.prepare(draft, arena, context_rows, slots, num_spec, block_size, decode_rows)
-            return list(self.cases(draft, context_rows, slots, num_spec, block_size, decode_rows))
+            probes = list(self.cases(draft, context_rows, slots, num_spec, block_size, decode_rows))
+            options = getattr(runner, 'draft_options', None)
+            if options is not None:
+                probes.extend(options.probes(runner, draft))
+            return probes
 
     def prepare(self, draft, arena, context_rows, slots, num_spec, block_size, decode_rows):
         raise NotImplementedError
@@ -205,22 +233,48 @@ class ActivationReservation:
     zero: bool = False
 
 
+@dataclass(frozen=True)
+class ActivationLayout:
+    key: tuple
+    plans: dict
+    high: int
+    tail_high: int
+    extra_bytes: int
+    zero: bool
+    arena_bytes: int
+    buffer: st.Tensor | None = None
+
+
 def plan_activations(arena, groups, *, after=0):
+    if not groups:
+        return
+    paths = _activation_paths(arena, groups)
+    if arena.planner.plans:
+        with ops.dry_load():
+            pending = next(paths, None)
+        if pending is None:
+            return
+        paths = itertools.chain((pending,), paths)
+    arena.plan_paths(paths, after=after)
+
+
+def _activation_paths(arena, groups):
+    known = dict(arena.planner.plans)
     for group in groups:
         stale = 0
         for probe in group.probes:
-            if probe.retain_inputs:
-                # The model's live tail is external to this trace and must keep its existing offsets.
-                with torch.no_grad(), ops.dry_load():
-                    arena.planner.end()
-                    arena.at = arena.tail_high
-                    with arena.frame():
-                        probe.run()
-                changed = True
+            if probe.lifetimes not in ('references', 'uses'):
+                raise ValueError('lifetimes must be references or uses')
+            have = known.get(probe.key)
+            if have is not None and have.lifetimes != probe.lifetimes:
+                raise SnowLLMError('changing lifetime mode requires rebuilding the activation arena and graphs')
+            if probe.retain_inputs or probe.rows > (have.rows if have is not None else 0):
+                if not probe.retain_inputs:
+                    known[probe.key] = probe
+                stale = 0
+                yield probe
             else:
-                changed = arena.plan(probe.key,probe.rows,probe.run,after,
-                                     lifetimes=probe.lifetimes)
-            stale = 0 if changed else stale + 1
+                stale += 1
             if group.patience and stale >= group.patience:
                 break
 
@@ -234,7 +288,10 @@ class PoolPlan:
     checkpoint_bytes: int = 0
     future_bytes: int = 0
     minimum_snapshots: int = 1
-    slab_sizes: Callable[[int], tuple[int, ...]] | None = None
+
+    @property
+    def units(self) -> int:
+        return self.minimum if self.requested is None else self.requested
 
     @property
     def snapshot_floor(self):
@@ -242,7 +299,7 @@ class PoolPlan:
 
     def choose(self, available, prefix_budget):
         room = available - self.future_bytes
-        floor = self.minimum if self.requested is None else self.requested
+        floor = self.units
         if (floor < self.minimum or (self.maximum is not None and floor > self.maximum)
                 or self.bytes_for(floor) + self.snapshot_floor > room):
             raise ValueError('the requested cache cannot hold one context within the budget')

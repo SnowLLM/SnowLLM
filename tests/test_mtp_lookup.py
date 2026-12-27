@@ -5,13 +5,21 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from snowllm.engine.gemma4_spec import Gemma4SpecDecoder
 from snowllm.engine.mtp_lookup import MtpLookup, tool_lookup_passages
-from snowllm.engine.qwen4exp_spec import Qwen4ExpSpecDecoder
 from snowllm.engine.request import Request, SamplingParams
-from snowllm.engine.spec_decode import SpecDecoder
+from snowllm.engine.speculative.mtp import MtpDecoder
 
 TEST_TAGS = ('hip_shim', 'unit')
+
+
+def adaptive_decoder():
+    spec = object.__new__(MtpDecoder)
+    spec.adaptive_sources = True
+    spec.probe_margin = True
+    spec.max_native_depth = None
+    spec.tool_states = weakref.WeakKeyDictionary()
+    spec.lookups = None
+    return spec
 
 
 class MtpLookupTests(unittest.TestCase):
@@ -53,7 +61,7 @@ class MtpLookupTests(unittest.TestCase):
     def test_tool_overlays_use_each_verify_width_and_drop_sampled_q(self):
         from snowllm.engine import Engine
         from snowllm.engine.mtp_tool import ToolDraft
-        from snowllm.engine.spec_decode import DSparkScheduling
+        from snowllm.engine.speculative.decoder import DSparkScheduling
 
         engine = Engine.__new__(Engine)
         sampling = Mock()
@@ -258,29 +266,26 @@ class MtpLookupTests(unittest.TestCase):
             self.assertEqual(reuse(tail, 4, [5, 6], 31), [])
 
     def test_tail_stays_with_the_matching_guard_across_verification(self):
-        for cls in (Qwen4ExpSpecDecoder, Gemma4SpecDecoder):
-            with self.subTest(decoder=cls.__name__):
-                r = Request([99], SamplingParams(temperature=0, max_new_tokens=12),
-                            drafts=list(range(1, 12)))
-                spec = object.__new__(cls)
-                lookup = MtpLookup(r, 100)
-                spec.lookups = {r: lookup}
-                spec.tool_states = {}
-                lookup.suffix = r.drafts
+        r = Request([99], SamplingParams(temperature=0, max_new_tokens=12),
+                    drafts=list(range(1, 12)))
+        spec = adaptive_decoder()
+        lookup = MtpLookup(r, 100)
+        spec.lookups = {r: lookup}
+        lookup.suffix = r.drafts
 
-                def verify(decoder, batch, width, limit):
-                    committed, drafts = next(steps)
-                    r.out.extend(committed)
-                    r.n_accepted = len(committed)
-                    r.drafts = drafts
+        def verify(decoder, batch, width, limit):
+            committed, drafts = next(steps)
+            r.out.extend(committed)
+            r.n_accepted = len(committed)
+            r.drafts = drafts
 
-                steps = iter([([1, 80], [81]), ([81, 3], [4, 5])])
-                with patch.object(SpecDecoder, 'verify_step', verify):
-                    spec.verify_step([r], 12, 31)
-                    self.assertIs(lookup.guard, r.drafts)
-                    spec.verify_step([r], 2, 31)
-                self.assertEqual(r.drafts, list(range(4, 11)))
-                self.assertIs(lookup.suffix, r.drafts)
+        steps = iter([([1, 80], [81]), ([81, 3], [4, 5])])
+        with patch.object(MtpDecoder, '_verify_step', verify):
+            spec.verify_step([r], 12, 31)
+            self.assertIs(lookup.guard, r.drafts)
+            spec.verify_step([r], 2, 31)
+        self.assertEqual(r.drafts, list(range(4, 11)))
+        self.assertIs(lookup.suffix, r.drafts)
 
     def test_tail_expires_on_failed_or_replaced_guard_and_preserves_normal_lookup(self):
         for case in ('rejected', 'replaced', 'sample', 'tool', 'clipped', 'budget', 'normal'):
@@ -305,15 +310,9 @@ class MtpLookupTests(unittest.TestCase):
                 self.assertIsNone(lookup.tail)
 
     def test_lookup_source_transitions(self):
-        for decoder in (Qwen4ExpSpecDecoder, Gemma4SpecDecoder):
-            with self.subTest(decoder=decoder.__name__):
-                self.check_lookup_source_transitions(decoder)
-
-    def check_lookup_source_transitions(self, decoder):
-        spec = object.__new__(decoder)
+        spec = adaptive_decoder()
         spec.runner = SimpleNamespace(geo=SimpleNamespace(vocab_size=256))
         spec.verify_hist = [0] * 8
-        spec.tool_states = weakref.WeakKeyDictionary()
         spec.lookups = weakref.WeakKeyDictionary()
         spec.adaptive = Mock()
         spec.adaptive.select.side_effect = lambda batch, k, cap: min(4, cap)
@@ -333,7 +332,7 @@ class MtpLookupTests(unittest.TestCase):
                     req.out.extend(ids)
                     req.drafts = [token] * n
 
-            with patch.object(SpecDecoder, 'verify_step', verify):
+            with patch.object(MtpDecoder, '_verify_step', verify):
                 spec.verify_step(batch, T, cap)
 
         step([r], 3, 7, [[21]], [22])
@@ -369,11 +368,10 @@ class MtpLookupTests(unittest.TestCase):
     def test_tool_source_uses_committed_tokens_and_recovers_native_depth(self):
         for temperature, with_lookup in ((0, True), (.7, False), (.7, True)):
             with self.subTest(temperature=temperature, with_lookup=with_lookup):
-                spec = object.__new__(Qwen4ExpSpecDecoder)
+                spec = adaptive_decoder()
                 spec.adaptive = Mock()
                 spec.num_spec = 7
                 spec.verify_hist = [0] * 8
-                spec.tool_states = weakref.WeakKeyDictionary()
                 spec.lookups = {} if with_lookup else None
                 spec.runner = SimpleNamespace(mtp_h=['selected'], geo=SimpleNamespace(vocab_size=256))
                 spec.propose_first = Mock()
@@ -395,8 +393,8 @@ class MtpLookupTests(unittest.TestCase):
                     r.out.extend(committed)
                     r.drafts = [40]
 
-                with (patch.object(SpecDecoder, 'verify_step', verify),
-                      patch.object(SpecDecoder, 'propose_rest') as restore):
+                with (patch.object(MtpDecoder, '_verify_step', verify),
+                      patch.object(MtpDecoder, '_propose_rest') as restore):
                     spec.propose_rest([r], ['prefill'], 2)
                     self.assertEqual(r.drafts, [11,12,13,14,15])
                     restore.assert_not_called()
@@ -417,8 +415,7 @@ class MtpLookupTests(unittest.TestCase):
                 spec.adaptive.observe.assert_not_called()
 
     def test_longer_native_and_tie_keep_original_drafts(self):
-        spec = object.__new__(Qwen4ExpSpecDecoder)
-        spec.tool_states = weakref.WeakKeyDictionary()
+        spec = adaptive_decoder()
         fmt = Mock()
         for formatted in ([8, 9], [8, 9, 10, 11]):
             with self.subTest(formatted=formatted):
@@ -430,9 +427,7 @@ class MtpLookupTests(unittest.TestCase):
                 self.assertEqual(spec.tool_stats(r)['proposed'], 0)
 
     def test_matching_format_prefix_keeps_native_history_separate(self):
-        spec = object.__new__(Qwen4ExpSpecDecoder)
-        spec.tool_states = weakref.WeakKeyDictionary()
-        spec.lookups = None
+        spec = adaptive_decoder()
         spec.verify_hist = [0] * 8
         spec.propose_first = Mock()
         spec.adaptive = Mock()
@@ -447,10 +442,8 @@ class MtpLookupTests(unittest.TestCase):
         spec.adaptive.observe.assert_not_called()
 
     def test_tool_exit_limits_last_native_width_to_available_budget(self):
-        spec = object.__new__(Qwen4ExpSpecDecoder)
+        spec = adaptive_decoder()
         spec.adaptive = Mock()
-        spec.tool_states = weakref.WeakKeyDictionary()
-        spec.lookups = None
         spec.runner = SimpleNamespace(mtp_h=['selected'])
         for max_output, cap, restored in ((20, 7, 4), (20, 3, 3), (10, 7, 2), (9, 7, None)):
             with self.subTest(max_output=max_output, cap=cap):
@@ -464,8 +457,8 @@ class MtpLookupTests(unittest.TestCase):
                     r.out.extend([1, 2, 3, 4, 5, 90])
                     r.drafts = [91]
 
-                with (patch.object(SpecDecoder, 'verify_step', verified),
-                      patch.object(SpecDecoder, 'propose_rest') as restore):
+                with (patch.object(MtpDecoder, '_verify_step', verified),
+                      patch.object(MtpDecoder, '_propose_rest') as restore):
                     spec.verify_step([r], 8, cap)
                 if restored is None:
                     restore.assert_not_called()
@@ -473,13 +466,11 @@ class MtpLookupTests(unittest.TestCase):
                     restore.assert_called_once_with([r], ['selected'], restored)
 
     def test_tool_source_truncated_when_batch_joins(self):
-        spec = object.__new__(Qwen4ExpSpecDecoder)
+        spec = adaptive_decoder()
         spec.adaptive = Mock()
         spec.adaptive.select.return_value = 2
         spec.num_spec = 7
         spec.verify_hist = [0] * 8
-        spec.tool_states = weakref.WeakKeyDictionary()
-        spec.lookups = None
         spec.propose_first = Mock()
         fmt = Mock()
         fmt.new_state.return_value.propose.return_value = [10,11,12,13,14,15,16]

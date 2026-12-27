@@ -3,7 +3,7 @@ import random
 from types import SimpleNamespace
 import unittest
 
-import torch
+from snowllm import tensor as st
 
 import _harness
 from snowllm import ops
@@ -12,6 +12,11 @@ from snowllm.memory_plan import Buffer, allocate, live_peak
 from snowllm.ops.trace import dummy_run, pack
 
 from _test_tags import tags
+
+import _tensor_reference as reference
+
+
+normal = reference.normal_factory(2026)
 
 TEST_TAGS = ('gpu', 'unit', 'planner')
 
@@ -34,15 +39,15 @@ def legacy(buffers):
 
 class MemoryPlanTests(unittest.TestCase):
     def test_prefill_gather_plan_covers_the_request_slots(self):
-        from snowllm.engine.qwen_runner import QwenRunner
-        x=torch.arange(6*64,device='cuda',dtype=torch.float32).to(torch.bfloat16).view(6,64)
-        runner=SimpleNamespace(model=lambda ctx:x,max_num_seqs=3,geo=SimpleNamespace(hidden=64))
-        ctx=SimpleNamespace(arena=ops.Arena(),batch=SimpleNamespace(is_prefill=True,
-            last_row=torch.tensor([5],device='cuda',dtype=torch.int64)))
-        walk=lambda:QwenRunner._model_hidden(runner,ctx)[0]
-        torch.testing.assert_close(ctx.arena.execute(('prefill',),6,walk),x[5:6])
-        ctx.batch.last_row=torch.tensor([0,3,5],device='cuda',dtype=torch.int64)
-        torch.testing.assert_close(ctx.arena.execute(('prefill',),6,walk),x[[0,3,5]])
+        from snowllm.engine.paged import PagedRuntime
+        x=st.arange(6*64,device='cuda',dtype=st.float32).to(st.bfloat16).view(6,64)
+        runner=SimpleNamespace(model=lambda ctx, *, out:out, x=x, max_num_seqs=3, geo=SimpleNamespace(hidden=64))
+        ctx=SimpleNamespace(M=x.shape[0],arena=ops.Arena(),batch=SimpleNamespace(is_prefill=True,
+            last_row=st.tensor([5],device='cuda',dtype=st.int64)))
+        walk=lambda:PagedRuntime()._model_hidden(runner,ctx)[0]
+        reference.assert_close(ctx.arena.execute(('prefill',),6,walk),x[5:6])
+        ctx.batch.last_row=st.tensor([0,3,5],device='cuda',dtype=st.int64)
+        reference.assert_close(ctx.arena.execute(('prefill',),6,walk),x.cpu().numpy()[[0,3,5]])
 
     @tags('hip_shim')
     def test_layout_alignment_interference_and_legacy_bound(self):
@@ -97,6 +102,115 @@ class MemoryPlanTests(unittest.TestCase):
                 self.assertIs(tracing(),outer)
 
     @tags('hip_shim')
+    def test_nested_output_survives_native_use_in_parent(self):
+        from snowllm.ops.operation import operator
+        arena = ops.Arena()
+
+        @operator
+        def combine():
+            return arena.new(512).view(16, 32)
+
+        @operator
+        def convolution():
+            source = combine()
+            target = arena.new(16, 32)
+            # Native reads inside an operator don't pass through Tensor methods.
+            inputs.append(source)
+            return target
+
+        inputs = []
+        with dummy_run(lifetimes='uses') as trace, dry_alloc():
+            output = convolution()
+        plan = pack(trace)
+        src, = trace._tags(inputs[0])
+        dst, = trace._tags(output)
+        self.assertGreaterEqual(plan.ranges[src][1], plan.ranges[dst][0])
+        self.assertNotEqual(plan.offset[src], plan.offset[dst])
+
+    @tags('hip_shim')
+    def test_inkling_post_conv_cannot_overwrite_combined_experts(self):
+        from unittest.mock import patch
+        from snowllm.ops import inkling
+
+        def meta(*shape, dtype=st.bfloat16):
+            return st.empty(shape, dtype=dtype, device='meta')
+
+        rows, topk, width = 1024, 8, 2304
+        kernels = SimpleNamespace(snowllm_inkling_post_conv=None,
+                                  snowllm_inkling_combine_post_conv_supported=lambda *args: False)
+        arena = ops.Arena()
+        with patch.object(inkling, 'lib', kernels), dummy_run(lifetimes='uses') as trace, \
+                dry_alloc(), arena.activate():
+            inkling.short_conv(
+                meta(rows, topk, width), meta(width, 4, dtype=st.float32), None, meta(1, 3, width),
+                meta(rows, dtype=st.int32), meta(rows, dtype=st.int32), meta(2, dtype=st.int32),
+                meta(1, dtype=st.int32), residual=meta(rows, width, dtype=st.float32),
+                out_dtype=st.bfloat16, expert_weights=meta(rows, topk, dtype=st.float32), prefill=True)
+        plan = pack(trace)
+        source, target = plan.offset.values()
+        self.assertGreaterEqual(abs(source - target), rows * width * st.bfloat16.itemsize)
+
+    @tags('hip_shim')
+    def test_native_packers_keep_inputs_live_until_all_outputs_exist(self):
+        from unittest.mock import patch
+        from snowllm.ops import gemma4, inkling
+
+        quant = SimpleNamespace(name='Q4_K', nbytes=lambda columns: columns // 256 * 144)
+        cases = (
+            (inkling.converted, (32, 256), st.bfloat16, (st.float32,), 1),
+            (inkling.pack_search, (32, 256), st.bfloat16, (32,), 2),
+            (inkling.pack_compact, (32, 256), st.bfloat16, (32, 256), 2),
+            (inkling.pack_kquant_experts, (4096,), st.uint8, (5, 128, 2304, 2304), 2),
+            (gemma4.pack_expert_weights, (128 * 1408 * quant.nbytes(2816),), st.uint8, (quant,), 1),
+        )
+        sizes = SimpleNamespace(snowllm_gemma4_packed_expert_bytes=lambda fmt: 4096)
+        for fn, shape, dtype, args, count in cases:
+            arena = ops.Arena()
+            with self.subTest(fn=fn.__name__), patch.object(gemma4, 'lib', sizes), \
+                    patch.object(inkling, '_kquant_expert_sizes', return_value=(3072, 1024, 4096)):
+                with dummy_run(lifetimes='uses') as trace, dry_alloc(), arena.activate():
+                    with trace.operation('source'):
+                        source = arena.new(*shape, dtype=dtype)
+                    outputs = fn(source, *args)
+                    trace.retain(outputs)
+                plan = pack(trace)
+                src, = trace._tags(source)
+                targets = trace._tags(outputs)
+                self.assertEqual(len(targets), count)
+                for dst in targets:
+                    self.assertGreaterEqual(plan.ranges[src][1], plan.ranges[dst][0])
+                    self.assertNotEqual(plan.offset[src], plan.offset[dst])
+
+    @tags('hip_shim')
+    def test_native_weight_read_keeps_all_packed_planes_live(self):
+        from snowllm.ops._common import KQuantProjWeight
+        from snowllm.ops.moe import KQuantExpertWeight, LowBitExpertWeight
+        from snowllm.ops.operation import operator
+
+        @operator
+        def consume(weight):
+            return arena.new(1024)
+
+        for cls, count in ((KQuantProjWeight, 2), (KQuantExpertWeight, 2),
+                           (LowBitExpertWeight, 2), (LowBitExpertWeight, 3)):
+            arena = ops.Arena()
+            with self.subTest(cls=cls.__name__, count=count):
+                with dummy_run(lifetimes='uses') as trace, dry_alloc():
+                    with trace.operation('pack'):
+                        planes = [arena.new(2048, dtype=st.uint8) for _ in range(count)]
+                        if cls is LowBitExpertWeight:
+                            weight = cls(*planes[:2], planes[2] if count == 3 else None, 256, 1)
+                        else:
+                            weight = cls(*planes, 4)
+                    output = consume(weight)
+                plan = pack(trace)
+                dst, = trace._tags(output)
+                self.assertEqual(trace._tags(weight), trace._tags(planes))
+                for src in trace._tags(planes):
+                    self.assertGreaterEqual(plan.ranges[src][1], plan.ranges[dst][0])
+                    self.assertNotEqual(plan.offset[src], plan.offset[dst])
+
+    @tags('hip_shim')
     def test_view_alias_last_use_and_retained_output(self):
         arena = ops.Arena()
         with dummy_run(lifetimes='uses') as trace, dry_alloc():
@@ -125,7 +239,7 @@ class MemoryPlanTests(unittest.TestCase):
     def test_unmarked_native_calls_are_rejected(self):
         with self.assertRaisesRegex(ops.SnowLLMError,'no operation lifetime annotation'):
             with dummy_run(lifetimes='uses'), dry_alloc():
-                x = torch.empty(2,4,device='cuda')
+                _ = st.empty(2,4,device='cuda')
                 from snowllm._capi import lib
                 lib.snowllm_tensor_copy(0,0,None,None,None,0,0,0,0)
 
@@ -135,9 +249,9 @@ class MemoryPlanTests(unittest.TestCase):
         from snowllm._capi import lib
         from snowllm.ops.metadata import _copy_descriptor
         with dry_alloc():
-            x = torch.empty(8,4,dtype=torch.float32,device='cuda')
-            y = torch.empty_like(x)
-            ids = torch.empty(8,dtype=torch.int32,device='cuda')
+            x = st.empty(8,4,dtype=st.float32,device='cuda')
+            y = st.empty_like(x)
+            ids = st.empty(8,dtype=st.int32,device='cuda')
             def need(dst,src,**kwargs):
                 step = _copy_descriptor(dst,src,**kwargs)
                 return lib.snowllm_row_copy_workspace_bytes(ctypes.byref(step))
@@ -148,9 +262,9 @@ class MemoryPlanTests(unittest.TestCase):
 
     def test_public_operator_allocations_share_the_arena_and_replay(self):
         arena = ops.Arena()
-        source = torch.arange(32,dtype=torch.float32,device='cuda').view(8,4)
-        ids = torch.tensor([7,1,5],dtype=torch.int32,device='cuda')
-        destination = torch.empty(3,4,dtype=torch.float32,device='cuda')
+        source = st.arange(32,dtype=st.float32,device='cuda').view(8,4)
+        ids = st.tensor([7,1,5],dtype=st.int32,device='cuda')
+        destination = st.empty(3,4,dtype=st.float32,device='cuda')
         def forward():
             selected = ops.gather_rows(source,ids)
             ops.copy_rows(destination,selected)
@@ -159,12 +273,12 @@ class MemoryPlanTests(unittest.TestCase):
         plan = arena.planner.plans[('public-ops',)]
         self.assertFalse(plan.unmarked)
         self.assertTrue(any(m['kind']=='workspace' for m in plan.metadata.values()))
-        capture = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(capture):
+        capture = st.cuda.CUDAGraph()
+        with st.cuda.graph(capture):
             arena.execute(('public-ops',),3,forward)
         arena.buf.zero_()
         capture.replay()
-        torch.testing.assert_close(destination,source[ids.long()],atol=0,rtol=0)
+        reference.assert_close(destination,source[ids.long()],atol=0,rtol=0)
 
     def test_sampling_workspace_preserves_the_live_tail(self):
         from snowllm.engine import SamplingParams
@@ -173,7 +287,7 @@ class MemoryPlanTests(unittest.TestCase):
         def forward():
             arena.planner.begin(('tail',))
             arena.reset()
-            tail = arena.new(256,dtype=torch.float32)
+            tail = arena.new(256,dtype=st.float32)
             with arena.operation('tail',writes=(tail,)):
                 tail.fill_(77)
             arena.end_plan()
@@ -186,23 +300,23 @@ class MemoryPlanTests(unittest.TestCase):
         arena.freeze(arena.bytes_after(planned._workspace_bytes))
         arena.planner.buf = arena.buf
         tail = forward()
-        logits = torch.randn(2,64,device='cuda')
+        logits = normal(2,64,device='cuda')
         rows = [SimpleNamespace(params=SamplingParams(temperature=.7,top_k=32,top_p=.9))]*2
-        expected = torch.empty(2,dtype=torch.int64,device='cuda')
-        actual = torch.empty_like(expected)
+        expected = st.empty(2,dtype=st.int64,device='cuda')
+        actual = st.empty_like(expected)
         baseline.sample(logits,rows,out=expected)
-        before = torch.cuda.memory_allocated()
+        before = st.cuda.memory_allocated()
         planned.sample(logits,rows,out=actual)
-        self.assertEqual(torch.cuda.memory_allocated(),before)
-        torch.testing.assert_close(actual,expected,atol=0,rtol=0)
-        torch.testing.assert_close(tail,torch.full_like(tail,77),atol=0,rtol=0)
+        self.assertEqual(st.cuda.memory_allocated(),before)
+        reference.assert_close(actual,expected,atol=0,rtol=0)
+        reference.assert_close(tail,reference.full_like(tail,77),atol=0,rtol=0)
 
     def test_post_workspace_starts_at_an_aligned_address(self):
         arena = ops.Arena()
         def forward():
             arena.planner.begin(('unaligned-tail',))
             arena.reset()
-            value = arena.new(3,dtype=torch.float32)
+            value = arena.new(3,dtype=st.float32)
             with arena.operation('fill',writes=(value,)):
                 value.fill_(7)
             arena.end_plan()
@@ -214,7 +328,7 @@ class MemoryPlanTests(unittest.TestCase):
         scratch = arena.workspace(4096)
         self.assertEqual(scratch.data_ptr()%arena.ALIGN,0)
         scratch.fill_(255)
-        torch.testing.assert_close(value,torch.full_like(value,7),atol=0,rtol=0)
+        reference.assert_close(value,reference.full_like(value,7),atol=0,rtol=0)
 
     @tags('hip_shim')
     def test_retained_nested_outputs_and_cycles(self):
@@ -246,13 +360,13 @@ class MemoryPlanTests(unittest.TestCase):
         self.assertTrue(arena.plan(('escape',),16,forward,lifetimes='uses'))
 
     @tags('hip_shim')
-    def test_unmarked_torch_math_stays_conservative(self):
+    def test_unmarked_tensor_math_stays_conservative(self):
         arena = ops.Arena()
         with dummy_run(lifetimes='uses') as trace, dry_alloc():
             x = arena.new(16)
             with arena.operation('fill',writes=(x,)):
                 x.fill_(1)
-            torch.add(x,x)
+            st.add(x,x)
             y = arena.new(16)
             with arena.operation('later',writes=(y,)):
                 y.fill_(2)
@@ -281,7 +395,7 @@ class MemoryPlanTests(unittest.TestCase):
             with self.assertRaisesRegex(ops.SnowLLMError,'scratch scope ended'):
                 arena.retain(scratch)
             with self.assertRaisesRegex(ops.SnowLLMError,'scratch scope ended'):
-                torch.add(scratch,1)
+                st.add(scratch,1)
             with self.assertRaisesRegex(ops.SnowLLMError,'one ordered stream'):
                 with arena.operation('other stream',stream=1):pass
 
@@ -299,7 +413,7 @@ class MemoryPlanTests(unittest.TestCase):
                         scratch.fill_(11)
                     out = arena.new(256,name='output')
                     with arena.operation('add',reads=(value,),writes=(out,)):
-                        torch.add(value,7,out=out)
+                        st.add(value,7,out=out)
                     other = arena.new(2048)
                     with arena.operation('later',writes=(other,),workspace=8192) as scratch:
                         other.fill_(29)
@@ -318,11 +432,11 @@ class MemoryPlanTests(unittest.TestCase):
                     arena.plan(key,256,forward)
                 out = forward()
                 if graph:
-                    capture = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(capture):out = forward()
+                    capture = st.cuda.CUDAGraph()
+                    with st.cuda.graph(capture):out = forward()
                     arena.buf.zero_()
                     capture.replay()
-                torch.testing.assert_close(out,torch.full_like(out,10),atol=0,rtol=0)
+                reference.assert_close(out,reference.full_like(out,10),atol=0,rtol=0)
 
 
 if __name__ == '__main__':

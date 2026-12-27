@@ -13,6 +13,8 @@ import _harness
 from anthropic import AsyncAnthropic, BadRequestError, InternalServerError  # noqa: E402
 from anthropic.types import Message  # noqa: E402
 
+from _serving import registered_model
+
 TEST_TAGS = ('hip_shim', 'unit')
 
 # The SDK switched transports in 1.x; test against the installed version.
@@ -61,7 +63,7 @@ async def main() -> int:
     with contextlib.ExitStack() as patches:
         patches.enter_context(patch.object(gen, "prompt_with_images", prompt))
         patches.enter_context(patch.object(gen, "thinking_open", return_value=False))
-        patches.enter_context(patch.object(gen, "serving", return_value=state))
+        patches.enter_context(registered_model(state))
         patches.enter_context(patch.object(gen, "generate", generate))
         http = httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test")
         client = AsyncAnthropic(base_url="http://test", api_key="test", http_client=http,
@@ -147,16 +149,16 @@ async def main() -> int:
                 {"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "call_a", "content": [image]}]},
             ]
-            for mode, scheduler in (("standalone", None), ("shared", object())):
-                worker = AsyncMock(side_effect=asyncio.to_thread)
-                with patch.object(state, "processor", object(), create=True), patch.object(
-                        state, "engine", SimpleNamespace(scheduler=scheduler, call=worker), create=True):
-                    await client.messages.create(model="local", max_tokens=8, messages=tool_image)
-                    await client.messages.count_tokens(model="local", messages=tool_image)
-                    check(f"{mode}: tool result images use the model worker for generation and counting",
-                          worker.await_count == 2 and inputs[-1][0][-1]["content"][0]["type"] == "image_url")
-                    await client.messages.count_tokens(model="local", messages=args["messages"])
-                    check(f"{mode}: text counting stays off the model worker", worker.await_count == 2)
+            scheduler = api.app.state.registry.scheduler
+            worker = AsyncMock(side_effect=scheduler.run)
+            with patch.object(state, "processor", object(), create=True), patch.object(
+                    state, "engine", SimpleNamespace(scheduler=scheduler, call=worker), create=True):
+                await client.messages.create(model="local", max_tokens=8, messages=tool_image)
+                await client.messages.count_tokens(model="local", messages=tool_image)
+                check("tool result images use the model worker for generation and counting",
+                      worker.await_count == 2 and inputs[-1][0][-1]["content"][0]["type"] == "image_url")
+                await client.messages.count_tokens(model="local", messages=args["messages"])
+                check("text counting stays off the model worker", worker.await_count == 2)
             events = [RuntimeError("must not generate")]
             count = await client.messages.count_tokens(model="local", messages=args["messages"])
             check("count_tokens skips generation", count.input_tokens == 8)

@@ -4,13 +4,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import torch
-
+from snowllm import tensor as st
 from snowllm._capi import SnowLLMError
 from snowllm.checkpoint.gguf import GGUF, TYPES
 from snowllm.checkpoint.gguf.files import find_gguf
 from snowllm.checkpoint.gguf.qwen4exp import projection_views
 from snowllm.checkpoint.gguf.source import GGUFReader, GGUFWeightSource
+
+from _tensor_reference import equal
 
 TEST_TAGS = ('gpu', 'unit')
 
@@ -108,14 +109,14 @@ class FusedProjectionTests(unittest.TestCase):
                 for path in (root / 'fused.gguf', root / 'split.gguf'):
                     with patch('snowllm.checkpoint.gguf.source.FileReader.__init__', return_value=None):
                         rd = GGUFReader(path)
-                    rd.raw = lambda name, reader=rd: torch.tensor(list(reader.gguf.read(name)), dtype=torch.uint8)
+                    rd.raw = lambda name, reader=rd: st.tensor(list(reader.gguf.read(name)), dtype=st.uint8)
                     sources.append(GGUFWeightSource(rd, dict(linear_num_key_heads=2,
                         linear_num_value_heads=4, linear_key_head_dim=4)))
                 keys = ['model.language_model.layers.0.linear_attn.' + suffix
                         for suffix in ('in_proj_qkv.weight', 'in_proj_z.weight')]
                 actual, expected = [s.kquant_concat(keys) for s in sources]
                 self.assertEqual(actual[1], expected[1])
-                self.assertTrue(torch.equal(actual[0], expected[0]))
+                self.assertTrue(equal(actual[0], expected[0]))
                 for key in keys:
                     self.assertTrue(sources[0].has(key))
                     self.assertEqual(sources[0].rows(key), sources[1].rows(key))

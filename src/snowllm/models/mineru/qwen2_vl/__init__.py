@@ -1,18 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-import torch
-from torch import nn
+from __future__ import annotations
 
-from .... import ops
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
+
+from snowllm import tensor as st
+from snowllm.tensor import nn
+
+from .... import ops, snow
 from ...._capi import GEO_MINERU_12B, SnowLLMError, build_geometry
+from ....checkpoint.reader import cast_weight
+from ....engine.forward_context import with_forward_context
 from ... import placement
 from ...embedding import VocabEmbedding
 from ...geometry import ModelGeometry
-from ...lfm2.layers import Attention, DenseMLP, Layer, Projection
-from ...projection import pack_bf16
-from ...qwen3_5.layers import LMHead
+from ...head import LMHead
+from ...lfm2.layers import Attention, DenseMLP, Layer
+from ...projection import Linear, pack_bf16
+
+if TYPE_CHECKING:
+    from ....checkpoint.loader import WeightSource
+    from ....engine.forward_context import ForwardContext
 
 
-def validate_config(cfg):
+def validate_config(cfg: dict) -> None:
     ops.select_geometry(GEO_MINERU_12B)
     expected = dict(
         hidden_size=896,
@@ -37,45 +48,49 @@ def validate_config(cfg):
         )
 
 
-class BiasedProjection(Projection):
-    def __init__(self, n, k, dense, bias):
-        super().__init__(n, k, dense=dense)
+class BiasedProjection(Linear[st.Tensor]):
+    def __init__(self, n: int, k: int, dense: st.Tensor, bias: st.Tensor | None) -> None:
+        super().__init__(n, k, dense)
         self.bias = bias
 
-    def forward(self, ctx, x, out):
-        with ctx.arena.frame():
-            ops.vision_projection(ctx.arena, x, self.dense, self.bias, out, ctx.M, self.n, self.k)
+    def forward(self, ctx: ForwardContext | None, x: st.Tensor, out: st.Tensor | None = None, *,
+                dtype: st.dtype | None = None) -> st.Tensor:
+        if ctx is None or dtype not in (None, st.bfloat16):
+            raise SnowLLMError("Qwen2-VL projection requires a forward context and BF16 output")
+        return ops.vision_projection(ctx.arena, x, self.weight, self.bias, out=out, m=ctx.M, n=self.n, k=self.k)
 
 
 class Qwen2VLForConditionalGeneration(nn.Module):
+    device_map: placement.DeviceMap | None
     multimodal_type = "qwen2_vl"
 
-    def __init__(self, cfg, geo, layers, embed, norm, head):
+    def __init__(self, cfg: dict, geo: ModelGeometry, layers: Iterable[Layer],
+                 embed: VocabEmbedding, norm: st.Tensor, head: LMHead) -> None:
         super().__init__()
         self.config, self.geo = cfg, geo
         self.layers = nn.ModuleList(layers)
         self.embed_tokens, self.norm, self.lm_head = embed, norm, head
         self.eps, self.mtp = cfg["rms_norm_eps"], None
-        self.inv_freq = ops.base_inv_freq(cfg["rope_theta"], geo.head_size).cuda()
+        self.inv_freq = snow.to_device(ops.base_inv_freq(cfg["rope_theta"], geo.head_size))
 
-    def forward(self, ctx):
-        ctx.open()
+    @with_forward_context
+    def forward(self, ctx: ForwardContext, *, out: st.Tensor | None = None) -> st.Tensor:
         b = ctx.batch
-        self.embed_tokens(b.input_ids, ctx.residual)
+        residual = self.embed_tokens(b.input_ids)
         if b.embeds is not None:
-            ops.index_copy(ctx.residual, 0, b.embed_rows, b.embeds)
-        ops.rope_cos_sin(b.positions, self.inv_freq, ctx.cos, ctx.sin)
-        ops.rmsnorm_rows(
-            ctx.residual, self.layers[0].operator_norm, ctx.x, ctx.eps, round_before_weight=True
+            ops.index_copy(residual, 0, b.embed_rows, b.embeds)
+        rope = ops.rope_cos_sin(b.positions, self.inv_freq)
+        x = ops.rmsnorm_rows(
+            residual, self.layers[0].operator_norm, out=out, eps=ctx.eps, round_before_weight=True
         )
         for i, layer in enumerate(self.layers):
             next_norm = self.layers[i + 1].operator_norm if i + 1 < len(self.layers) else self.norm
-            layer(ctx, next_norm)
-        ctx.close()
-        return ctx.x
+            x, residual = layer(ctx, x, residual, rope, next_norm)
+        return x
 
 
-def load_weights(w, cfg, want, fp8=False, with_mtp=False, device_map=None):
+def load_weights(w: WeightSource, cfg: dict, want: Sequence[int], fp8: bool = False, with_mtp: bool = False,
+                 device_map: placement.DeviceMap | None = None) -> Qwen2VLForConditionalGeneration:
     if fp8 or tuple(want) != tuple(range(cfg["num_hidden_layers"])):
         raise SnowLLMError("MinerU serving requires all BF16 Qwen2-VL layers")
     native = build_geometry()
@@ -94,7 +109,9 @@ def load_weights(w, cfg, want, fp8=False, with_mtp=False, device_map=None):
         0,
         mlp_inter=cfg["intermediate_size"],
     )
-    read = lambda key: w.read(key).to(torch.bfloat16)
+    def read(key: str) -> st.Tensor:
+        return cast_weight(w.read(key), st.bfloat16)
+
     weight = read("model.embed_tokens.weight")
     embed = VocabEmbedding(weight)
     with placement.place(device_map, "head"):
@@ -104,16 +121,16 @@ def load_weights(w, cfg, want, fp8=False, with_mtp=False, device_map=None):
         prefix = f"model.layers.{i}."
         with placement.place(device_map, "dense", i):
 
-            def projection(name):
+            def projection(name: str) -> BiasedProjection:
                 value = read(prefix + name + ".weight")
                 if name == "self_attn.q_proj":
-                    padded = torch.zeros(
+                    padded = snow.zeros(
                         2, 8, 64, 896, dtype=value.dtype, device=value.device
                     )
                     padded[:, :7].copy_(value.view(2, 7, 64, 896))
                     value = padded.view(1024, 896)
                 elif name == "self_attn.o_proj":
-                    padded = torch.zeros(
+                    padded = snow.zeros(
                         896, 2, 8, 64, dtype=value.dtype, device=value.device
                     )
                     padded[:, :, :7].copy_(value.view(896, 2, 7, 64))
@@ -133,21 +150,14 @@ def load_weights(w, cfg, want, fp8=False, with_mtp=False, device_map=None):
                 value = read(prefix + "self_attn." + name + "_proj.bias")
                 if name == "q":
                     # A zero eighth query per KV head keeps the attention tile compact.
-                    padded = torch.zeros(
+                    padded = snow.zeros(
                         2, 8, 64, dtype=value.dtype, device=value.device
                     )
                     padded[:, :7].copy_(value.view(2, 7, 64))
                     value = padded.view(1024)
                 biases.append(value)
-            attn = Attention(
-                *(
-                    projection("self_attn." + name + "_proj")
-                    for name in ("q", "k", "v", "o")
-                ),
-                None,
-                None,
-                geo,
-            )
+            q, k, v, o = (projection("self_attn." + name + "_proj") for name in ("q", "k", "v", "o"))
+            attn = Attention(q, k, v, o, None, None, geo)
             mlp = DenseMLP(
                 *(
                     projection("mlp." + name + "_proj")

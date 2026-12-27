@@ -3,7 +3,7 @@ import gc
 import unittest
 from unittest.mock import patch
 
-import torch
+from snowllm import tensor as st
 
 from snowllm import ops
 from snowllm.checkpoint import loader
@@ -17,21 +17,18 @@ TEST_TAGS = ('hip_shim', 'unit', 'planner')
 
 
 class DryLoadTests(unittest.TestCase):
-    def test_disk_load_trace_excludes_cache_host_and_aliases(self):
+    def test_disk_load_charges_each_device_storage_once(self):
         with ops.dry_load() as dry:
-            dry.device_events = []
             slab = ops.zero_bytes(4096)
             spill = ops.zero_bytes(512)
-            host = dry.meta((128,), torch.uint8, host=True)
+            host = dry.meta((128,), st.uint8, host=True)
             tmp = ops.empty_bytes(256)
             weight = ops.empty_bytes(64)
             view = tmp[1:]
             del tmp
-            self.assertEqual([n for _, n in dry.device_allocations((slab, spill))], [256, 64])
+            self.assertEqual(dry.device, slab.nbytes + spill.nbytes + 256 + weight.nbytes)
+            self.assertEqual(dry.peak_device, dry.device)
             del view
-            events = dry.device_allocations((slab, spill))
-            self.assertEqual([n for _, n in events], [256, 64, -256])
-            self.assertEqual(events[0][0], events[-1][0])
             self.assertEqual(dry.device, slab.nbytes + spill.nbytes + weight.nbytes)
             self.assertEqual(dry.host, host.nbytes)
 
@@ -47,7 +44,7 @@ class DryLoadTests(unittest.TestCase):
 
     def test_aliases_reclassification_resize_and_release(self):
         dry = DryLoad()
-        base = dry.meta((1024,), torch.uint8)
+        base = dry.meta((1024,), st.uint8)
         view = dry.note(base[128:256])
         self.assertEqual(dry.device, 1024)
         dry.placement = ('experts', 2)
@@ -55,11 +52,11 @@ class DryLoadTests(unittest.TestCase):
         self.assertEqual(dry.device, 0)
         self.assertEqual(dry.placed_bytes(), {('experts', 2): 1024})
         self.assert_totals(dry)
-        base.untyped_storage().resize_(2048)
+        base.untyped_storage().size = 2048
         dry.note(base)
         self.assertEqual(dry.host, 2048)
         self.assert_totals(dry)
-        base.untyped_storage().resize_(512)
+        base.untyped_storage().size = 512
         dry.note(base)
         self.assertEqual(dry.peak_host, _host_buffer_size(2048))
         self.assert_totals(dry)
@@ -73,8 +70,8 @@ class DryLoadTests(unittest.TestCase):
 
     def test_peaks_and_repeated_notes_do_not_double_count(self):
         dry = DryLoad()
-        a = dry.meta((64,), torch.uint8)
-        b = dry.meta((128,), torch.uint8)
+        a = dry.meta((64,), st.uint8)
+        b = dry.meta((128,), st.uint8)
         for _ in range(10):
             dry.note(a)
         del b
@@ -93,14 +90,14 @@ class DryLoadTests(unittest.TestCase):
         with patch('snowllm.capacity.reserve_host', side_effect=AssertionError('real pin')), \
              patch('snowllm.engine.host_io.device_pointer', side_effect=AssertionError('real map')), \
              patch('snowllm.engine.host_io.ctypes.memmove', side_effect=AssertionError('real write')), \
-             patch('torch.cuda.Event', side_effect=AssertionError('real event')), \
+             patch('snowllm.tensor.cuda.Event', side_effect=AssertionError('real event')), \
              ops.dry_load() as dry:
             # Staging events are lazy at runtime; reserve alone needs no event.
             stage = object.__new__(Staging)
             stage.cap = 0
             stage.reserve(65540)
-            extra = pinned_tensor((8,), torch.int64)
-            mapped = MappedBuffer(torch.int32)
+            extra = pinned_tensor((8,), st.int64)
+            mapped = MappedBuffer(st.int32)
             mapped.reserve(32)
             mapped.write([1, 2, 3])
             self.assertEqual(dry.device, 65540*12)
@@ -124,15 +121,15 @@ class WeightCapacityTests(unittest.TestCase):
             return SimpleNamespace(moe_offload_plan=store)
         def need(make, cfg, kv, budget):
             model = make()
-            return 40 + kv.get('allocator_overhead', 0) - (model.moe_offload_plan.disk_saved_bytes or 0)
+            saved = model.moe_offload_plan.disk_saved_bytes
+            staging = 12 if saved else 0
+            return 40 + staging - (saved or 0)
         kv = dict(max_disk_bytes=100)
         with patch.object(loader, 'dry_need', side_effect=need), \
-             patch.object(placement, 'auto_budget', return_value=0), \
-             patch.object(loader, '_disk_allocator_overhead', return_value=12) as measure:
+             patch.object(placement, 'auto_budget', return_value=0):
             _, target, _ = loader._memory_device_map({'num_experts_per_tok': 2}, kv, build, {}, {}, 0)
-        measure.assert_called_once()
         self.assertEqual(target, 52)
-        self.assertEqual([t for t in targets if t], [40, 52, 52])
+        self.assertEqual([t for t in targets if t], [40, 40, 52, 52])
 
     def test_weight_shortage_skips_build_and_gives_relevant_advice(self):
         build = unittest.mock.Mock(side_effect=AssertionError('model rebuilt'))
@@ -202,19 +199,75 @@ class WeightCapacityTests(unittest.TestCase):
 
 
 class RemainingBudgetTests(unittest.TestCase):
-    def test_native_host_pools_are_deducted_once_and_cached_blocks_are_reusable(self):
+    def test_shared_workspace_reserves_only_measured_driver_growth_in_each_phase(self):
+        from types import SimpleNamespace
+        from snowllm import engine
+        from snowllm.workspace import SharedWorkspace
+
+        runner = SimpleNamespace(max_prefill_tokens=128, minimum_bytes=lambda rows: 50,
+                                 arena_bytes=300, act_bytes_for=lambda rows: 400)
+        for disk, costs, load, runtime, workspace, need in (
+                (True, (50, 30), 850, 1100, 200, 0),
+                (True, (50, 30), 760, 1100, 0, 20),
+                (False, (50, 30), 850, 980, 300, 20),
+                (True, (0, 0), 800, 950, 300, 0)):
+            store = SimpleNamespace(active=disk, host_staging_bytes=int(disk))
+            model = SimpleNamespace(config={'max_position_embeddings': 1024}, moe_offload_plan=store)
+            memory = SimpleNamespace(total=1100, allowance=unittest.mock.Mock(side_effect=[load, runtime]))
+            plan = SimpleNamespace(weights=SimpleNamespace(scratch_bytes=200), workspace_bytes=0)
+            kv = dict(ctx=512, slots=1, chunk=128, util=1., driver_costs=costs, aux_mapped_peak=1)
+            with (self.subTest(disk=disk, costs=costs, load=load), SharedWorkspace('gpu').scope(),
+                  patch.object(engine, 'gpu_memory_snapshot', return_value=memory),
+                  patch.object(engine, 'Runner', return_value=runner),
+                  patch('snowllm.engine.capacity.auxiliary_bytes', return_value=0),
+                  patch('snowllm.engine.capacity.record_memory') as report):
+                got = engine.carve_out_need(model, {}, kv, 100, 500, load_peak=700, load_plan=plan)
+                self.assertEqual(got, need)
+                self.assertEqual(plan.workspace_bytes, workspace)
+                self.assertEqual(plan.runtime_bytes, 450)
+                self.assertEqual(report.call_args.kwargs['load_room'], load - (sum(costs) if disk else 0))
+                self.assertEqual(report.call_args.kwargs['room'], runtime - (sum(costs) if disk else costs[0]))
+
+    def test_loader_reuses_only_the_arena_and_counts_each_backing_once(self):
+        from types import SimpleNamespace
+        from snowllm import engine
+        from snowllm.workspace import SharedWorkspace
+
+        model = SimpleNamespace(config={'max_position_embeddings': 1024})
+        runner = SimpleNamespace(max_prefill_tokens=128, minimum_bytes=lambda rows: 50,
+                                 arena_bytes=300, act_bytes_for=lambda rows: 400)
+        kv = dict(ctx=512, slots=1, chunk=128, util=1.)
+        for load_room, shared_size, scratch, reserved, peak, runtime in (
+                (900, 0, 200, 300, 800, 450),
+                (750, 0, 200, 200, 700, 450),
+                (900, 0, 350, 350, 850, 450),
+                (600, 300, 200, 300, 500, 150),
+                (600, 250, 200, 200, 500, 450),
+                (600, 0, 200, 0, 700, 450)):
+            shared = SharedWorkspace('gpu')
+            shared.nbytes = shared_size
+            memory = SimpleNamespace(total=1000, allowance=unittest.mock.Mock(side_effect=[load_room, 1000]))
+            plan = SimpleNamespace(weights=SimpleNamespace(scratch_bytes=scratch), workspace_bytes=0)
+            with self.subTest(load_room=load_room, shared=shared_size, scratch=scratch), shared.scope(), \
+                 patch.object(engine, 'gpu_memory_snapshot', return_value=memory), \
+                 patch.object(engine, 'Runner', return_value=runner), \
+                 patch('snowllm.engine.capacity.auxiliary_bytes', return_value=0), \
+                 patch('snowllm.engine.capacity.record_memory') as report:
+                need = engine.carve_out_need(model, {}, kv, 100, 500, load_peak=700, load_plan=plan)
+                self.assertEqual(need, max(0, peak - load_room))
+                self.assertEqual(report.call_args.kwargs['load_peak'], peak)
+                self.assertEqual(plan.workspace_bytes, reserved)
+                self.assertEqual(plan.runtime_bytes, runtime)
+
+    def test_native_host_allocations_are_deducted_once(self):
         from types import SimpleNamespace
         from snowllm import capacity, host_alloc
         from snowllm.ops import _common
         unit = 1 << 30
-        for reserved, cached in ((8*unit, 0), (10*unit, 2*unit)):
-            pool = SimpleNamespace(id=(0, 1))
-            segment = dict(segment_pool_id=pool.id, total_size=reserved, active_size=reserved-cached)
-            with self.subTest(reserved=reserved, cached=cached), \
+        for reserved in (8*unit, 10*unit):
+            with self.subTest(reserved=reserved), \
                  patch.object(host_alloc, 'allocated_bytes', return_value=reserved), \
-                 patch.object(host_alloc, '_pool', pool), \
-                 patch.object(torch.cuda, 'memory_snapshot', return_value=[segment]), \
-                 patch.object(host_alloc, '_threads', SimpleNamespace()), \
+                 patch.object(host_alloc, '_enabled', True), \
                  patch.object(_common, '_host_pinned', 0), \
                  patch.object(capacity, 'budget', capacity.MemoryBudget(max_host_mem_gib=12)), \
                  patch.object(capacity, '_host_reserved', 0), \
@@ -223,11 +276,11 @@ class RemainingBudgetTests(unittest.TestCase):
                  patch('snowllm._platform.host_mapping_room', return_value=None):
                 self.assertEqual(ops.host_pinned_bytes(), reserved)
                 self.assertEqual(capacity.host_room(ops.host_pinned_bytes()), 12*unit-reserved)
-                self.assertEqual(host_alloc.memory_info(), (4*unit, 12*unit))
+                self.assertEqual(host_alloc.memory_info(), (12*unit-reserved, 12*unit))
 
     def test_gpu_runner_deducts_existing_allocations_from_the_shared_ceiling(self):
         from snowllm.capacity import MemoryBudget
-        from snowllm.engine.runner import BaseRunner
+        from snowllm.engine.runner import Runner
         from types import SimpleNamespace
         for unit in (10**9, 1 << 30):
             total, used = 96*unit, 8*unit
@@ -235,11 +288,11 @@ class RemainingBudgetTests(unittest.TestCase):
             runner = SimpleNamespace(gpu_util=limits.gpu_utilization(total), reserve_bytes=0, vision_bytes=0)
             with self.subTest(unit=unit), \
                  patch('snowllm.engine.runner.gpu_mem_info', return_value=(total-used, total)):
-                self.assertEqual(BaseRunner._allowance(runner), 4*unit)
+                self.assertEqual(Runner._allowance(runner), 4*unit)
                 runner.vision_bytes = unit
-                self.assertEqual(BaseRunner._allowance(runner), 3*unit)
+                self.assertEqual(Runner._allowance(runner), 3*unit)
                 runner.reserve_bytes = unit
-                self.assertEqual(BaseRunner._allowance(runner), 2*unit)
+                self.assertEqual(Runner._allowance(runner), 2*unit)
 
     def test_weight_admission_sees_only_the_remaining_four_gib(self):
         from snowllm.capacity import MemoryBudget
@@ -259,7 +312,7 @@ class RemainingBudgetTests(unittest.TestCase):
         from types import SimpleNamespace
         unit = 1 << 30
         model = SimpleNamespace(config={'max_position_embeddings': 1024})
-        runner = SimpleNamespace(candidates=lambda: [128], minimum_bytes=lambda rows: unit,
+        runner = SimpleNamespace(max_prefill_tokens=128, minimum_bytes=lambda rows: unit,
                                  act_bytes_for=lambda rows: unit)
         for total, util in ((96*unit, .125), (12*unit, 1.)):
             for loaded in (False, True):
@@ -270,15 +323,15 @@ class RemainingBudgetTests(unittest.TestCase):
                     kv['loaded_weight_bytes'] = 2*unit
                 with self.subTest(total=total, loaded=loaded), \
                      patch.object(engine, 'gpu_memory_snapshot', return_value=DeviceMemory.from_info(total-used, total)), \
-                     patch.object(engine, '_runner_for', return_value=lambda *a, **kw: runner), \
+                     patch.object(engine, 'Runner', return_value=runner), \
                      patch('snowllm.engine.capacity.auxiliary_bytes', return_value=0), \
                      patch('snowllm.engine.capacity.record_memory') as record:
                     self.assertEqual(engine.carve_out_need(model, {}, kv, 1, 2*unit, load_peak=4*unit), 0)
                     self.assertEqual(record.call_args.kwargs['room'], 4*unit)
                     need = engine.carve_out_need(model, {}, kv, 1, 2*unit, load_peak=4*unit+1)
                     self.assertEqual(need, 0 if loaded else 1)
-                    kv['allocator_overhead'] = 1
-                    self.assertEqual(engine.carve_out_need(model, {}, kv, 1, 2*unit), 0 if loaded else 1)
+                    kv['reserve'] = 1
+                    self.assertEqual(engine.carve_out_need(model, {}, kv, 1, 2*unit), 1)
 
 
 if __name__ == '__main__':

@@ -1,11 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-import torch
+from __future__ import annotations
+
+from snowllm import tensor as st
 
 from ... import ops
-from ...engine.cache import (CacheStorage, CheckpointLayout, PageWindow, PagedHistory,
-                             RequestState, StateRows, paged_buffers, tensor)
+from ...engine.cache import (
+    CacheStorage,
+    CheckpointLayout,
+    PagedHistory,
+    PageWindow,
+    RequestState,
+    StateRows,
+    paged_buffers,
+    tensor,
+)
 from ..geometry import COFF, DeepSeekV4Geometry
 
 
@@ -14,9 +24,9 @@ class Pool:
 
     def __init__(self, slabs: ops.Slabs, blocks: int, dim: int, block_size: int) -> None:
         self.dim, self.blocks, self.block_size = dim, blocks, block_size
-        self.k = paged_buffers(slabs, blocks, block_size, planes=1)[0].view(torch.bfloat16)
+        self.k = paged_buffers(slabs, blocks, block_size, planes=1)[0].view(st.bfloat16)
 
-    def write(self, kv: torch.Tensor, slots: torch.Tensor) -> None:
+    def write(self, kv: st.Tensor, slots: st.Tensor) -> None:
         ops.reshape_and_cache(kv, kv, self.k, None, slots, self.dim, self.dim, self.block_size)
 
 
@@ -26,9 +36,9 @@ class IndexPool:
     def __init__(self, slabs: ops.Slabs, blocks: int, dim: int, block_size: int) -> None:
         self.dim, self.blocks, self.block_size = dim, blocks, block_size
         rows = blocks * block_size
-        self.k = tensor(slabs, (rows, dim), torch.bfloat16)
+        self.k = tensor(slabs, (rows, dim), st.bfloat16)
 
-    def write(self, rows: torch.Tensor, slots: torch.Tensor) -> None:
+    def write(self, rows: st.Tensor, slots: st.Tensor) -> None:
         ops.copy_rows(self.k,rows,dst_index=slots)
 
 
@@ -38,30 +48,31 @@ class Fp4Pool:
     def __init__(self, slabs: ops.Slabs, blocks: int, block_size: int, *, index: bool = False) -> None:
         self.blocks, self.block_size, self.index = blocks, block_size, index
         self.dim = 128 if index else 512
-        self.k = tensor(slabs, (blocks * block_size, ops.dsv41_fp4_row_bytes(index)), torch.uint8)
+        self.k = tensor(slabs, (blocks * block_size, ops.dsv41_fp4_row_bytes(index)), st.uint8)
 
-    def write(self, rows: torch.Tensor, slots: torch.Tensor, *, count=None, cos=None, sin=None) -> None:
+    def write(self, rows: st.Tensor, slots: st.Tensor, *, count: st.Tensor | None = None,
+              cos: st.Tensor | None = None, sin: st.Tensor | None = None) -> None:
         ops.dsv41_fp4_pack(rows, self.k, slots, index=self.index, count=count, cos=cos, sin=sin)
 
 
 class CarryGroup:
     def __init__(self, layers: int, slots: int, window: int, width: int, spare: int = 0,
-                 slabs=None) -> None:
+                 slabs: ops.Slabs | None = None) -> None:
         self.window = window
         self.stride = window + spare
         self.bank = self.stride + spare + 1
         self.dummy = slots * 2 * self.bank
         # The slide kernel skips the sentinel before accessing either buffer.
         shape = (layers, self.dummy, width)
-        self.kv = tensor(slabs, shape, torch.float32, zero=True)
-        self.score = tensor(slabs, shape, torch.float32, zero=True)
+        self.kv = tensor(slabs, shape, st.float32, zero=True)
+        self.score = tensor(slabs, shape, st.float32, zero=True)
         self.taken = 0
 
     def claim(self) -> "Carry":
         i, self.taken = self.taken, self.taken + 1
         return Carry(self, i)
 
-    def slide(self, dst: torch.Tensor, src: torch.Tensor) -> None:
+    def slide(self, dst: st.Tensor, src: st.Tensor) -> None:
         ops.dsv4_carry_slide(self.kv, self.score, dst, src, self.dummy)
 
 
@@ -73,8 +84,13 @@ class Carry:
 
 
 class LayerPools:
+    comp: Pool | Fp4Pool | None
+    index_k: IndexPool | Fp4Pool | None
+    carry: Carry | None
+    index_carry: Carry | None
+
     def __init__(self, geo: DeepSeekV4Geometry, layer: int, raw_blocks: int, comp_blocks: int,
-                 carries: dict, slabs: ops.Slabs, block_size: int) -> None:
+                 carries: dict[tuple[int, bool], CarryGroup], slabs: ops.Slabs, block_size: int) -> None:
         ratio = geo.compress_ratios[layer]
         self.ratio = ratio
         self.raw = Pool(slabs, raw_blocks, geo.kv_dim, block_size)
@@ -94,8 +110,9 @@ class LayerPools:
             self.index_carry = carries[ratio, True].claim()
 
 
-def create_cache(geo, raw_blocks, capacities, block_size, slots=1, spec_rows=1, ctx_cap=0,
-                 slabs=None):
+def create_cache(geo: DeepSeekV4Geometry, raw_blocks: int, capacities: dict[int, int], block_size: int,
+                 slots: int = 1, spec_rows: int = 1, ctx_cap: int = 0, slabs: ops.Slabs | None = None
+                 ) -> CacheStorage:
     from .compression import Compression
     slabs = slabs if slabs is not None else ops.Slabs()
     ratios = sorted(r for r in set(geo.compress_ratios) if r)
@@ -130,13 +147,15 @@ def create_cache(geo, raw_blocks, capacities, block_size, slots=1, spec_rows=1, 
     plan.ced = ced
     window = -(-geo.sliding_window//block_size) if ratios else 0
     snapshots = CheckpointLayout(
-        [PageWindow(lp.raw.k.view(raw_blocks, -1), window, block_size) for lp in layers if window] + parts)
+        [PageWindow(lp.raw.k.view(raw_blocks, -1), window, block_size) for lp in layers if window] + parts,
+        slabs=slabs)
     return CacheStorage(layers, block_size, slabs=slabs, history=history,
                         state=state, snapshots=snapshots, plan=plan)
 
 
-def make_cache(geo, max_len, block_size, slots=1, raw_blocks=None, spec_rows=1, ctx_cap=0,
-               slabs=None):
+def make_cache(geo: DeepSeekV4Geometry, max_len: int, block_size: int, slots: int = 1,
+               raw_blocks: int | None = None, spec_rows: int = 1, ctx_cap: int = 0,
+               slabs: ops.Slabs | None = None) -> CacheStorage:
     raw = ops.kv_blocks_for(max_len, block_size) if raw_blocks is None else raw_blocks
     capacities = {r: ops.kv_blocks_for(-(-max_len//r), block_size)+slots
                   for r in set(geo.compress_ratios) if r}

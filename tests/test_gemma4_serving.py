@@ -3,8 +3,6 @@ import os
 from pathlib import Path
 import unittest
 
-import torch
-
 from snowllm._capi import lib
 from snowllm.checkpoint import loader
 from snowllm.engine import Engine, SamplingParams
@@ -14,7 +12,6 @@ TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'slow')
 
 @unittest.skipUnless(os.getenv("SNOWLLM_GEMMA4_GGUF"), "requires the Gemma 4 26B-A4B IT Q4_K_M GGUF")
 class Gemma4ServingTest(unittest.TestCase):
-    @torch.inference_mode()
     def test_batched_prefill_decode_graphs_and_ring_restore(self):
         path = Path(os.environ["SNOWLLM_GEMMA4_GGUF"])
         root = path.parent if path.is_file() else path
@@ -55,7 +52,6 @@ class Gemma4ServingTest(unittest.TestCase):
         self.assertGreaterEqual(warm.cached_tokens, ring)
         self.assertEqual(warm.out, cold.out)
 
-
     def test_assistant_matches_greedy_target_with_two_requests(self):
         self._check_assistant()
 
@@ -67,7 +63,6 @@ class Gemma4ServingTest(unittest.TestCase):
     def test_q2_matches_greedy_target_with_two_requests(self):
         self._check_assistant(quant="q2")
 
-    @torch.inference_mode()
     def _check_assistant(self, *, quant=None):
         path = Path(os.environ["SNOWLLM_GEMMA4_GGUF"])
         root = path.parent if path.is_file() else path

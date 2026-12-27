@@ -3,9 +3,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from snowllm._platform import DeviceMemory
 from snowllm.engine.graphs import GraphBudget
-from snowllm.engine.runner import GraphRunner
-from snowllm.engine.spec_decode import DFlashDecoder
+from snowllm.engine.runner import Runner
+from snowllm.engine.speculative.dflash import DFlashDecoder
 
 TEST_TAGS = ('hip_shim', 'unit', 'planner')
 
@@ -21,18 +22,32 @@ class GraphAdmissionTests(unittest.TestCase):
             return object(), object()
 
         runner._capture = Mock(side_effect=capture)
-        with patch.object(budget, '_in_use', side_effect=[820, 820, 1011]), \
-             patch('snowllm.engine.graphs.gpu_mem_info', return_value=(180, 1000)), \
-             patch('snowllm.engine.graphs.device_mem_info', return_value=(180, 1000)), \
-             patch('torch.cuda.memory_reserved', return_value=0), \
+        snapshots = [DeviceMemory.from_info(free, 1000) for free in (180, 180, -11)]
+        with patch('snowllm.engine.graphs.gpu_memory_snapshot', side_effect=snapshots), \
+             patch('snowllm.tensor.cuda.memory_reserved', return_value=0), \
              patch('snowllm.host_alloc.enabled', return_value=False), \
              patch('snowllm.engine.runner.release_device_cache'):
-            self.assertIsNone(GraphRunner._try_capture(runner, 'draft', None, 191))
+            self.assertIsNone(Runner._try_capture(runner, 'draft', None, 191))
             runner._capture.assert_not_called()
-            self.assertIsNone(GraphRunner._try_capture(runner, 'draft', None, 100))
+            self.assertIsNone(Runner._try_capture(runner, 'draft', None, 100))
         runner._capture.assert_called_once()
         self.assertEqual(runner.last_hidden, 'original')
         self.assertEqual(budget.retained_bytes, 0)
+
+    def test_dxgi_budget_changes_are_not_driver_allocations(self):
+        budget = GraphBudget()
+        snapshots = [DeviceMemory(1000, resident, 0, limit, resident + 90, mapped=90)
+                     for resident, limit in ((600, 800), (625, 742), (625, 742), (625, 714))]
+        with (patch('snowllm.engine.graphs.gpu_memory_snapshot', side_effect=snapshots),
+              patch('snowllm.engine.graphs.device_memory_snapshot', side_effect=AssertionError('double query')),
+              patch('snowllm.tensor.cuda.memory_reserved', side_effect=[500, 505, 505]),
+              patch('snowllm.host_alloc.enabled', return_value=False)):
+            self.assertTrue(budget.room(1., 0))
+            self.assertTrue(budget.charge(1.))
+            self.assertTrue(budget.room(1., 1))
+            self.assertFalse(budget.charge(1.))
+        self.assertEqual(budget.retained_bytes, 25)
+        self.assertEqual(budget.driver_bytes, 20)
 
     def test_full_target_budget_skips_draft_staging(self):
         runner, draft = Mock(), Mock()
@@ -55,7 +70,7 @@ class GraphAdmissionTests(unittest.TestCase):
         from contextlib import nullcontext
         runner = Mock()
         runner.prefix_memory_ratio = .08
-        runner._graph_probe_scope.return_value = nullcontext()
+        runner.resources.graph_probe.return_value = nullcontext()
         runner.budget._in_use.side_effect = [100, 400]
         draft = SimpleNamespace(graphs={})
         def capture(r):

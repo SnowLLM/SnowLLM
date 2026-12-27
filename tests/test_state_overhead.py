@@ -2,15 +2,18 @@
 import unittest
 from types import SimpleNamespace
 
-import torch
-from torch import nn
+from snowllm import tensor as st
+from snowllm.tensor import nn
 
 import _harness
-from snowllm.engine.cache_resources import GlmResources, QwenResources
-from snowllm.engine.glm5_next_runner import Glm5NextRunner
+from snowllm.engine.cache_resources import PagedResources
+from snowllm.models.glm5_next.runtime import GlmResources, GlmRuntime
 from snowllm.models.glm5_next.layers import LinearAttention, SparseAttention
 from snowllm.models.qwen3_5.layers import GatedDeltaNet
 from snowllm.models.deepseek_v4.pools import CarryGroup
+
+import _tensor_reference as reference
+
 
 TEST_TAGS = ('gpu', 'unit', 'planner')
 
@@ -30,7 +33,7 @@ class StateOverheadTests(unittest.TestCase):
                     max_blocks_per_seq=8, host_messages=True,
                     geo=SimpleNamespace(lin_conv_state=3, lin_conv_dim=8,
                                         lin_num_v_heads=2, lin_head_k=4, lin_head_v=4))
-                resources = QwenResources(r)
+                resources = PagedResources(r)
                 self.addCleanup(resources.close)
                 resources.states.allocate()
                 self.assertTrue(all(t.shape[0] == 2*slots for t in trunk.state))
@@ -56,7 +59,7 @@ class StateOverheadTests(unittest.TestCase):
         model.layers = nn.ModuleList(layers)
         model.mtp = nn.Module()
         model.mtp.attention = sparse()
-        r = object.__new__(Glm5NextRunner)
+        r = SimpleNamespace(runtime=GlmRuntime())
         r.model, r.max_num_seqs, r.slots_per_request, r.num_spec = model, 2, 3, 2
         r.dummy_slot, r.block_size, r.max_blocks_per_seq = 0, 16, 8
         resources = GlmResources(r)
@@ -66,33 +69,33 @@ class StateOverheadTests(unittest.TestCase):
         self.assertEqual(linear.state.shape[0], 6)
         self.assertEqual(layers[1].attention.carry_k.shape[0], 6)
         self.assertEqual(model.mtp.attention.carry_k.shape[0], 4)
-        batch, _ = r._static_batch(2, 3)
+        batch, _ = r.runtime._static_batch(r, 2, 3)
         self.assertEqual(batch.state_indices.tolist(), [0, 0, 0, 1, 1, 1])
-        batch, _ = r._static_batch(2, 3, draft=True, offset=-2)
+        batch, _ = r.runtime._static_batch(r, 2, 3, draft=True, offset=-2)
         self.assertEqual(batch.state_indices.tolist(), [2, 3])
 
     def test_deepseek_slide_skips_unallocated_sentinel_in_eager_and_graph(self):
         group = CarryGroup(2, 2, 4, 16, spare=2)
         self.assertEqual(group.kv.shape[1], group.dummy)
-        before = torch.arange(group.kv.numel(), dtype=torch.float32, device='cuda').view_as(group.kv)
+        before = st.arange(group.kv.numel(), dtype=st.float32, device='cuda').view_as(group.kv)
         expected = before.clone()
         expected[:, 0] = before[:, 1]
-        dst = torch.tensor([0, group.dummy, group.dummy], dtype=torch.int64, device='cuda')
-        src = torch.tensor([1, 1 << 30, 1 << 30], dtype=torch.int64, device='cuda')
+        dst = st.tensor([0, group.dummy, group.dummy], dtype=st.int64, device='cuda')
+        src = st.tensor([1, 1 << 30, 1 << 30], dtype=st.int64, device='cuda')
         def reset():
             group.kv.copy_(before)
             group.score.copy_(before + 1000)
         reset()
         group.slide(dst, src)
-        self.assertTrue(torch.equal(group.kv, expected))
-        self.assertTrue(torch.equal(group.score, expected + 1000))
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        self.assertTrue(reference.equal(group.kv, expected))
+        self.assertTrue(reference.equal(group.score, expected + 1000))
+        graph = st.cuda.CUDAGraph()
+        with st.cuda.graph(graph):
             group.slide(dst, src)
         reset()
         graph.replay()
-        self.assertTrue(torch.equal(group.kv, expected))
-        self.assertTrue(torch.equal(group.score, expected + 1000))
+        self.assertTrue(reference.equal(group.kv, expected))
+        self.assertTrue(reference.equal(group.score, expected + 1000))
 
 
 if __name__ == '__main__':

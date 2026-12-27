@@ -8,12 +8,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import torch
-from torch.utils._python_dispatch import TorchDispatchMode
-from safetensors.torch import save_file
+import numpy as np
+from safetensors.numpy import save_file
 
-import _harness
-from snowllm import capacity, ops
+from snowllm import capacity, ops, tensor as st
 from snowllm.checkpoint import loader
 from snowllm.checkpoint.reader import Reader
 from snowllm.models import placement
@@ -21,28 +19,31 @@ from snowllm.models import placement
 TEST_TAGS = ('gpu', 'unit', 'planner')
 
 
-class Observe(TorchDispatchMode):
-    def __init__(self):
-        self.base = self.usage()
-        self.peak = 0
+@contextlib.contextmanager
+def observe_allocations():
+    base = st.cuda.memory_allocated()
+    alloc = st.cuda.malloc
+    usage = SimpleNamespace(peak=0)
 
-    @staticmethod
-    def usage():
-        return sum(b['requested_size'] for s in torch.cuda.memory_snapshot() for b in s['blocks']
-                   if b['state'] == 'active_allocated')
+    def observe(*args, **kwargs):
+        ptr = alloc(*args, **kwargs)
+        usage.peak = max(usage.peak, st.cuda.memory_allocated() - base)
+        return ptr
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        out = func(*args, **(kwargs or {}))
-        self.peak = max(self.peak, self.usage() - self.base)
-        return out
+    with patch.object(st.cuda, 'malloc', observe):
+        yield usage
 
 
 class Model:
     def __call__(self, x):
+        def values(t):
+            return t.cpu().numpy().astype(np.float32)
+
         for gate_up, down in zip(self.gate_up, self.down):
-            x = torch.tanh(x @ gate_up[:32].float().T + x @ gate_up[32:].float().T)
-            x = x @ down.float().T
-        return x @ self.head.float().T
+            gate, up = np.split(values(gate_up), 2)
+            x = np.tanh(x @ gate.T + x @ up.T)
+            x = x @ values(down).T
+        return x @ values(self.head).T
 
 
 def load_weights(w, cfg, want, fp8, mtp, device_map=None):
@@ -73,8 +74,7 @@ class SafetensorsPlacementTests(unittest.TestCase):
         capacity.configure(capacity.MemoryBudget(max_host_mem_gib=1))
         self.addCleanup(capacity.configure, self.original_budget)
         self.reserved = capacity._host_reserved
-        torch.set_num_threads(1)
-        self.generator = torch.Generator().manual_seed(119)
+        self.generator = np.random.default_rng(119)
 
     def checkpoint(self, fp8=False):
         cfg = dict(architectures=['PlacementTestModel'], model_type='placement_test',
@@ -87,12 +87,12 @@ class SafetensorsPlacementTests(unittest.TestCase):
             shapes = {f'layer.{i}.gate_up': (64, 32), f'layer.{i}.down': (32, 32)} if i < 2 else {'head': (16, 32)}
             values = {}
             for key, shape in shapes.items():
-                value = torch.randn(shape, generator=self.generator) * .1
+                value = self.generator.standard_normal(shape, dtype=np.float32) * .1
                 if fp8:
-                    values[key] = value.to(torch.float8_e4m3fn)
-                    values[key + '_scale_inv'] = torch.ones(1, 1)
+                    values[key] = value.astype(st.float8_e4m3fn)
+                    values[key + '_scale_inv'] = np.ones((1, 1), np.float32)
                 else:
-                    values[key] = value.to(torch.bfloat16)
+                    values[key] = value.astype(st.bfloat16)
             name = f'model-{i}.safetensors'
             save_file(values, str(self.root / name))
             mapping.update(dict.fromkeys(values, name))
@@ -121,8 +121,8 @@ class SafetensorsPlacementTests(unittest.TestCase):
                 self.assertFalse(any(ops.host_mapped(t) for t in mapped.gate_up))
                 self.assertTrue(ops.host_mapped(mapped.head))
                 self.assertEqual(mapped.device_map.host_bytes, (32*32 + 16*32)*2)
-                x = torch.randn((2, 32), generator=self.generator).cuda()
-                torch.testing.assert_close(mapped(x), baseline(x), atol=0, rtol=0)
+                x = self.generator.standard_normal((2, 32), dtype=np.float32)
+                np.testing.assert_array_equal(mapped(x), baseline(x))
                 self.assertEqual(capacity._host_reserved, self.reserved)
                 del baseline, mapped, x
                 gc.collect()
@@ -133,16 +133,20 @@ class SafetensorsPlacementTests(unittest.TestCase):
                 self.checkpoint(fp8)
                 total = (2*(64*32 + 32*32) + 16*32)*2
                 kv = dict(memory_auto=True, host_offload_allowed=True, util=1., ctx=128)
-                with self.backend(self.runtime + total + 1024):
+                with self.backend(self.runtime + total + 1024), \
+                     patch.object(loader, '_plan_load', wraps=loader._plan_load) as plan:
                     baseline = loader.load(self.root, mtp=False, vision=False, kv=kv)
+                self.assertEqual(plan.call_count, 1)
                 self.assertEqual(baseline.device_map.host_bytes, 0)
-                with self.backend(self.runtime + total - 4096):
+                with self.backend(self.runtime + total - 4096), \
+                     patch.object(loader, '_plan_load', wraps=loader._plan_load) as plan:
                     mapped = loader.load(self.root, mtp=False, vision=False, kv=kv)
+                self.assertEqual(plan.call_count, 2)
                 self.assertGreaterEqual(mapped.device_map.host_bytes, 4096)
                 self.assertLess(mapped.device_map.host_bytes, total)
                 self.assertTrue(mapped._automatic_placement)
-                x = torch.randn((2, 32), generator=self.generator).cuda()
-                torch.testing.assert_close(mapped(x), baseline(x), atol=0, rtol=0)
+                x = self.generator.standard_normal((2, 32), dtype=np.float32)
+                np.testing.assert_array_equal(mapped(x), baseline(x))
                 del baseline, mapped, x
                 gc.collect()
 
@@ -152,7 +156,7 @@ class SafetensorsPlacementTests(unittest.TestCase):
         for disk in (None, 64 << 20):
             kv = dict(memory_auto=True, util=1., ctx=128, max_disk_bytes=disk)
             with self.subTest(disk=disk), self.backend(self.runtime + total - 4096), \
-                 patch('snowllm.checkpoint.reader.lib.snowllm_file_reader_read') as read:
+                 patch('snowllm.checkpoint.reader.read_device_range') as read:
                 expected = 'max-host-mem' if disk is None else 'no routed experts'
                 with self.assertRaisesRegex(loader.SnowLLMError, expected):
                     loader.load(self.root, mtp=False, vision=False, kv=kv)
@@ -197,7 +201,7 @@ class SafetensorsPlacementTests(unittest.TestCase):
                         self.assertFalse(reader._cache)
                     del values
                 self.assertEqual(peaks[0], peaks[1])
-                with Observe() as observed:
+                with observe_allocations() as observed:
                     with reader.loading():
                         values = [w.read_dequant(k) for k in keys if not k.endswith('_scale_inv')]
                 self.assertEqual(peaks[0], observed.peak)
@@ -210,7 +214,7 @@ class SafetensorsPlacementTests(unittest.TestCase):
         raw = (32*32 + 16*32)*2
         limit = ops.host_pinned_bytes() + self.reserved + (48 << 20) + raw + (1 << 16)
         capacity.configure(capacity.MemoryBudget(max_host_mem_gib=limit / (1 << 30)))
-        with self.backend(), patch('snowllm.checkpoint.reader.lib.snowllm_file_reader_read') as read:
+        with self.backend(), patch('snowllm.checkpoint.reader.read_device_range') as read:
             with self.assertRaisesRegex(loader.SnowLLMError, 'host memory budget'):
                 loader.load(self.root, mtp=False, vision=False, device_map='experts.down:1,head')
             read.assert_not_called()
@@ -218,7 +222,7 @@ class SafetensorsPlacementTests(unittest.TestCase):
 
     def test_loading_peak_is_checked_before_any_weight_reads(self):
         self.checkpoint(True)
-        with self.backend(room=2048), patch('snowllm.checkpoint.reader.lib.snowllm_file_reader_read') as read:
+        with self.backend(room=2048), patch('snowllm.checkpoint.reader.read_device_range') as read:
             with self.assertRaisesRegex(loader.SnowLLMError, 'loading needs'):
                 loader.load(self.root, mtp=False, vision=False, kv=dict(ctx=128, util=1.))
             read.assert_not_called()
@@ -232,17 +236,39 @@ class SafetensorsPlacementTests(unittest.TestCase):
 
     def test_unindexed_reader_selects_standalone_weights(self):
         shard = self.root / 'model-00001-of-00002.safetensors'
-        save_file({'partial': torch.zeros(1)}, str(shard))
+        save_file({'partial': np.zeros(1, np.float32)}, str(shard))
         with self.assertRaisesRegex(loader.SnowLLMError, 'model.safetensors.index.json'):
             Reader(self.root)
         model = self.root / 'model.safetensors'
-        save_file({'whole': torch.ones(1)}, str(model))
+        save_file({'whole': np.ones(1, np.float32)}, str(model))
         with Reader(self.root, queue_depth=1, chunk_bytes=4096, num_buffers=2) as reader:
             self.assertEqual(reader.weight_map, {'whole': model.name})
         model.unlink()
         single = shard.rename(self.root / 'model-00001-of-00001.safetensors')
         with Reader(self.root, queue_depth=1, chunk_bytes=4096, num_buffers=2) as reader:
             self.assertEqual(reader.weight_map, {'partial': single.name})
+
+    def test_draft_mapped_weights_keep_views_alive_and_leave_file_unchanged(self):
+        from snowllm import snow
+        from snowllm.engine import _draft_source
+
+        path = self.root / "model.safetensors"
+        expected = np.arange(72, dtype=np.float32).reshape(9, 8).astype(st.bfloat16)
+        save_file({"weight": expected, "bias": np.zeros(8, st.float32)}, path)
+        original = path.read_bytes()
+        dry = _draft_source(str(path))
+        self.assertTrue(dry.dense("weight").is_meta)
+        source = _draft_source(str(path), dry=False)
+        weight = source.dense("weight")[1::2]
+        self.assertEqual(weight.dtype, dry.dense("weight").dtype)
+        source.close()
+        gc.collect()
+        loaded = snow.to_device(weight)
+        np.testing.assert_array_equal(loaded.cpu().numpy(), expected[1::2])
+        np.testing.assert_array_equal(snow.to_device(weight, dtype=st.float32).cpu().numpy(),
+                                      expected[1::2].astype(np.float32))
+        weight.zero_()
+        self.assertEqual(path.read_bytes(), original)
 
 
 if __name__ == '__main__':

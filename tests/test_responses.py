@@ -17,7 +17,7 @@ from openai import AsyncOpenAI  # noqa: E402
 
 from snowllm import cli  # noqa: E402
 from snowllm.serve import api as server  # noqa: E402
-from snowllm.serve.state import install, serving  # noqa: E402
+from snowllm.serve.state import install  # noqa: E402
 
 check = _harness.Checks(40)
 
@@ -29,8 +29,12 @@ WEATHER = [{"type": "function", "name": "get_weather", "description": "Current w
 
 async def main() -> int:
     install(cli.build(str(CKPT), max_num_seqs=4, max_model_len=4096, num_kv_blocks=None,
-                      default_max_tokens=64, seed=0, profile_dir=None))
-    serving().engine.start()
+                      default_max_tokens=64, seed=0, profile_dir=None, served_names=["m"]))
+    async with server.app.router.lifespan_context(server.app):
+        return await exercise()
+
+
+async def exercise() -> int:
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
                              base_url="http://asgi", timeout=600)
     c = AsyncOpenAI(base_url="http://asgi/v1", api_key="none", http_client=http)
@@ -110,7 +114,6 @@ async def main() -> int:
                      text={"format": {"type": "json_schema", "name": "s",
                                       "schema": {"type": "object"}}})
 
-    await serving().engine.close()
     await http.aclose()
     return check.done()
 

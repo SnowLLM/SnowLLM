@@ -19,7 +19,7 @@ from openai import AsyncOpenAI  # noqa: E402
 
 from snowllm import cli  # noqa: E402
 from snowllm.serve import api as server  # noqa: E402
-from snowllm.serve.state import install, serving  # noqa: E402
+from snowllm.serve.state import install  # noqa: E402
 
 TRACES = pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / "snowllm_test_traces"
 check = _harness.Checks(34)
@@ -28,8 +28,11 @@ check = _harness.Checks(34)
 async def main() -> int:
     install(cli.build(str(CKPT), max_num_seqs=4, max_model_len=2048, num_kv_blocks=None,
                       default_max_tokens=32, seed=0, profile_dir=str(TRACES)))
-    serving().engine.start()
+    async with server.app.router.lifespan_context(server.app):
+        return await exercise()
 
+
+async def exercise() -> int:
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
                              base_url="http://asgi", timeout=600)
     c = AsyncOpenAI(base_url="http://asgi/v1", api_key="none", http_client=http)
@@ -150,7 +153,6 @@ async def main() -> int:
     r = await http.post("/stop_profile")
     check("double-stop is a 400", r.status_code == 400, r.text[:40])
 
-    await serving().engine.close()
     await http.aclose()
     return check.done()
 

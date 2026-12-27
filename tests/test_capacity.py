@@ -93,12 +93,8 @@ class CapacityTests(unittest.TestCase):
         ops = SimpleNamespace(host_pinned_bytes=lambda: 2 << 30)
         modules = {'snowllm._capi': SimpleNamespace(lib=lib), 'snowllm.ops': ops,
                    'snowllm.ops._common': SimpleNamespace(_host_pinned=2 << 30)}
-        pool = SimpleNamespace(id=(0, 1))
-        segments = [dict(total_size=2 << 30, active_size=1 << 30)]
         with patch.dict(sys.modules, modules), patch('snowllm.ops', ops, create=True), \
-             patch.object(host_alloc, '_pool', pool), \
-             patch('snowllm.device_alloc.pool_segments', return_value=segments) as snapshot, \
-             patch.object(host_alloc, '_threads', SimpleNamespace()), \
+             patch.object(host_alloc, '_enabled', True), \
              patch.object(capacity, '_host_reserved', 1 << 30), \
              patch('snowllm._platform.host_total', return_value=32 << 30), \
              patch('snowllm._platform.host_available', return_value=4 << 30), \
@@ -107,8 +103,7 @@ class CapacityTests(unittest.TestCase):
                 with self.subTest(budget=budget), patch.object(capacity, 'budget', budget):
                     host_alloc.refresh_limit()
                     lib.snowllm_host_set_limit.assert_called_with(total - (3 << 30))
-                    self.assertEqual(host_alloc.memory_info(), (5 << 30, total))
-                    snapshot.assert_called_with(pool.id)
+                    self.assertEqual(host_alloc.memory_info(), (4 << 30, total))
 
     def test_host_ceiling_deducts_existing_tensor_pools(self):
         for unit in (10**9, 1 << 30):
@@ -126,25 +121,20 @@ class CapacityTests(unittest.TestCase):
                     self.assertEqual(capacity.host_room(9*unit), 2*unit)
                 self.assertEqual(capacity.host_room(12*unit), 0)
 
-    def test_host_tensor_cache_is_counted_once_as_reusable_space(self):
+    def test_direct_host_tensors_are_charged_once(self):
         from snowllm import host_alloc
         unit = 1 << 30
-        for reserved, cached in ((8*unit, 0), (10*unit, 2*unit)):
-            pool = SimpleNamespace(id=(0, 1))
-            segments = [dict(total_size=reserved, active_size=reserved-cached)]
+        for reserved in (8*unit, 10*unit):
             ops = SimpleNamespace(host_pinned_bytes=lambda: reserved)
-            with self.subTest(reserved=reserved, cached=cached), \
+            with self.subTest(reserved=reserved), \
                  patch('snowllm.ops', ops, create=True), \
-                 patch.object(host_alloc, '_pool', pool), \
-                 patch('snowllm.device_alloc.pool_segments', return_value=segments) as snapshot, \
-                 patch.object(host_alloc, '_threads', SimpleNamespace()), \
+                 patch.object(host_alloc, '_enabled', True), \
                  patch.object(capacity, 'budget', MemoryBudget(max_host_mem_gib=12)), \
                  patch.object(capacity, '_host_reserved', 0), \
                  patch('snowllm._platform.host_total', return_value=32*unit), \
                  patch('snowllm._platform.host_available', return_value=24*unit), \
                  patch('snowllm._platform.host_mapping_room', return_value=None):
-                self.assertEqual(host_alloc.memory_info(), (4*unit, 12*unit))
-                snapshot.assert_called_once_with(pool.id)
+                self.assertEqual(host_alloc.memory_info(), (12*unit - reserved, 12*unit))
 
     def test_memory_sizes_preserve_exact_bytes_and_distinguish_units(self):
         for value, expected in [('80GiB', 80 << 30), ('80GB', 80*10**9),

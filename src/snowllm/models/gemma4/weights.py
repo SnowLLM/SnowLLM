@@ -1,26 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import dataclass, fields
+from __future__ import annotations
+
 import math
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING
 
-import torch
+from snowllm import tensor as st
 
-from ... import ops
-from ..._capi import lib
+from ... import ops, snow
+from ..._capi import ABI_VERSION, lib
 from ...checkpoint.gguf import Quant
 from ...checkpoint.gguf.source import KQUANT_ID
 from ...errors import SnowLLMError
 from ...ops.allocation import empty
-from ...ops.embedding import gather_embedding_packed
-from ...ops.gemm import project_kquant_fanout
 from ...ops.disk_moe import OffloadMoE, planning_copy
+from ...ops.gemm import project_kquant_fanout
 from ...ops.gemma4 import bind_disk_experts, pack_expert_weights
 from ...ops.operation import operator
 from ..geometry import pad_gemm_n
-from ..projection import pack_kquant
 from ..placement import place
+from ..projection import Linear
+
+if TYPE_CHECKING:
+    from ...checkpoint.gguf import Tensor
+    from ...checkpoint.gguf.source import GGUFReader
+    from ..placement import DeviceMap
+    from .model import Gemma4TextModel
 
 
-def validate_config(cfg):
+def validate_config(cfg: dict) -> None:
     expected = {
         "hidden_size": 2816, "num_hidden_layers": 30, "vocab_size": 262144,
         "num_attention_heads": 16, "num_key_value_heads": 8, "num_global_key_value_heads": 2,
@@ -43,96 +52,66 @@ def validate_config(cfg):
         raise SnowLLMError(f"Gemma 4 needs a matching SnowLLM-Kernels build (missing {', '.join(missing)})")
 
 
-@dataclass
-class DenseMatrix:
-    weight: ops.KQuantProjWeight
-    rows: int
-    columns: int
-    output_dtype: torch.dtype = torch.bfloat16
-
-    @operator
-    def linear(self, x):
-        n, k = pad_gemm_n(self.rows), self.columns
-        out = empty(x.size(0), n, device=x.device, dtype=self.output_dtype)
-        workspace = empty(ops.projection_workspace_bytes(self.weight, len(x), k), dtype=torch.uint8, device=x.device)
-        if not x.is_meta:
-            ops.project_packed(x, self.weight, out, n, k, workspace)
-        if n != self.rows:
-            out = out[:, :self.rows]
-        if out.is_contiguous():
-            return out
-        compact = empty(len(x), self.rows, dtype=out.dtype, device=x.device)
-        if not x.is_meta:
-            ops.copy_tensor(compact, out)
-        return compact
-
-    def lookup(self, ids, scale):
-        return gather_embedding_packed(ids, self.weight, self.rows, self.columns, scale)
-
-    def weight_tensors(self):
-        yield self.weight.quant
-        yield self.weight.meta
-
-
 @operator
-def linear_group(x, *matrices):
-    if not (hasattr(lib, "snowllm_gemm_kquant_fanout") and hasattr(lib, "snowllm_mlp_geglu_rows")):
-        return tuple(p.linear(x) for p in matrices)
+def linear_group(x: st.Tensor, *matrices: Linear[ops.KQuantProjWeight]) -> tuple[st.Tensor, ...]:
+    has_fanout = ABI_VERSION >= 97 or hasattr(lib, "snowllm_gemm_kquant_fanout")
+    if not (has_fanout and hasattr(lib, "snowllm_mlp_geglu_rows")):
+        return tuple(p(None, x) for p in matrices)
     rows, k = x.shape
-    if any(p.columns != k or p.output_dtype != torch.bfloat16 for p in matrices):
+    if any(p.k != k or p.dtype != st.bfloat16 or p.quant is None for p in matrices):
         raise SnowLLMError("invalid Gemma grouped projection dimensions or dtype")
-    outputs = [empty(rows, pad_gemm_n(p.rows), dtype=p.output_dtype, device=x.device) for p in matrices]
-    workspace = empty(ops.gemm_kquant_a_ws_bytes(rows, k), dtype=torch.uint8, device=x.device)
+    outputs = [empty(rows, p.n, dtype=p.dtype, device=x.device) for p in matrices]
+    workspace = empty(ops.gemm_kquant_a_ws_bytes(rows, k), dtype=st.uint8, device=x.device)
     if not x.is_meta:
-        project_kquant_fanout(x, [p.weight for p in matrices], outputs, workspace)
+        project_kquant_fanout(x, [p.quant for p in matrices], outputs, workspace)
     return tuple(out[:, :p.rows] for p, out in zip(matrices, outputs))
 
 
 @dataclass
 class ExpertMatrix:
-    data: torch.Tensor
+    data: st.Tensor
     quant: Quant
-    shape: tuple
-    meta: torch.Tensor | None = None
+    shape: tuple[int, int, int]
+    meta: st.Tensor | None = None
     slots: int = 0
 
 
 @dataclass
 class Gemma4LayerWeights:
-    q: DenseMatrix
-    k: DenseMatrix
-    v: DenseMatrix | None
-    o: DenseMatrix
-    gate: DenseMatrix
-    up: DenseMatrix | None
-    down: DenseMatrix
-    router: torch.Tensor
-    router_scale: torch.Tensor
-    expert_scale: torch.Tensor
+    q: Linear[ops.KQuantProjWeight]
+    k: Linear[ops.KQuantProjWeight]
+    v: Linear[ops.KQuantProjWeight] | None
+    o: Linear[ops.KQuantProjWeight]
+    gate: Linear[ops.KQuantProjWeight]
+    up: Linear[ops.KQuantProjWeight] | None
+    down: Linear[ops.KQuantProjWeight]
+    router: st.Tensor
+    router_scale: st.Tensor
+    expert_scale: st.Tensor
     expert_gate_up: ExpertMatrix
     expert_down: ExpertMatrix
-    attn_norm: torch.Tensor
-    q_norm: torch.Tensor
-    k_norm: torch.Tensor
-    post_attn_norm: torch.Tensor
-    ffn_norm: torch.Tensor
-    post_ffn_norm: torch.Tensor
-    pre_expert_norm: torch.Tensor
-    post_dense_norm: torch.Tensor
-    post_expert_norm: torch.Tensor
-    output_scale: torch.Tensor
+    attn_norm: st.Tensor
+    q_norm: st.Tensor
+    k_norm: st.Tensor
+    post_attn_norm: st.Tensor
+    ffn_norm: st.Tensor
+    post_ffn_norm: st.Tensor
+    pre_expert_norm: st.Tensor
+    post_dense_norm: st.Tensor
+    post_expert_norm: st.Tensor
+    output_scale: st.Tensor
     expert_cache: OffloadMoE | None = None
 
 
 @dataclass
 class Gemma4Weights:
-    layers: list
-    embed: DenseMatrix
-    head: DenseMatrix
-    norm: torch.Tensor
-    rope_freqs: torch.Tensor
+    layers: list[Gemma4LayerWeights]
+    embed: Linear[ops.KQuantProjWeight]
+    head: Linear[ops.KQuantProjWeight]
+    norm: st.Tensor
+    rope_freqs: st.Tensor
 
-    def weight_tensors(self):
+    def weight_tensors(self) -> Iterator[st.Tensor]:
         yield from self.embed.weight_tensors()
         if self.head is not self.embed:
             yield from self.head.weight_tensors()
@@ -141,43 +120,40 @@ class Gemma4Weights:
         for layer in self.layers:
             for field in fields(layer):
                 value = getattr(layer, field.name)
-                if isinstance(value, DenseMatrix):
+                if isinstance(value, Linear):
                     yield from value.weight_tensors()
                 elif isinstance(value, ExpertMatrix):
                     yield value.data
                     if value.meta is not None:
                         yield value.meta
-                elif isinstance(value, torch.Tensor):
+                elif isinstance(value, st.Tensor):
                     yield value
 
 
-def _tensor(rd, name, shape):
+def _tensor(rd: GGUFReader, name: str, shape: tuple[int, ...]) -> Tensor:
     t = rd.gguf[name]
     if t.shape != shape:
         raise SnowLLMError(f"{name}: expected shape {shape}, got {t.shape}")
     return t
 
 
-def _dense(rd, name, shape, dtype):
-    t = _tensor(rd, name, shape)
+def _dense(rd: GGUFReader, name: str, shape: tuple[int, ...], dtype: st.dtype) -> st.Tensor:
+    _tensor(rd, name, shape)
     out = ops.empty_shaped(shape, dtype)
-    if t.quant.torch_dtype == str(dtype).removeprefix("torch."):
-        rd.raw(name, out=out.view(torch.uint8).reshape(-1))
-    else:
-        out.copy_(rd.tensor(name, dtype))
-    return out
+    return rd.tensor(name, dtype, out=out)
 
 
-def _router(rd, name, experts, hidden):
+def _router(rd: GGUFReader, name: str, experts: int, hidden: int) -> st.Tensor:
     _tensor(rd, name, (experts, hidden))
     if rd.gguf.is_bf16_exact(name):
-        return ops.gemm_bf16_shuffle_b(rd.tensor(name, torch.bfloat16), experts, hidden)
-    out = ops.empty_shaped((hidden, experts), torch.float32)
-    out.copy_(rd.tensor(name, torch.float32).T)
+        return ops.gemm_bf16_shuffle_b(rd.tensor(name, st.bfloat16), experts, hidden)
+    out = ops.empty_shaped((hidden, experts), st.float32)
+    out.copy_(rd.tensor(name, st.float32).T)
     return out
 
 
-def _matrix_blocks(rd, name, shape):
+def _matrix_blocks(rd: GGUFReader, name: str | tuple[str, ...],
+                   shape: tuple[int, int]) -> tuple[st.Tensor, int, int, int]:
     names = (name,) if isinstance(name, str) else name
     tensors = [_tensor(rd, key, shape) for key in names]
     t = tensors[0]
@@ -189,7 +165,7 @@ def _matrix_blocks(rd, name, shape):
     if len(names) == 1 and n == rows:
         raw = rd.raw(names[0])
     else:
-        raw = torch.zeros(n * t.quant.nbytes(k), device="cuda", dtype=torch.uint8)
+        raw = snow.zeros(n * t.quant.nbytes(k), device="cuda", dtype=st.uint8)
         offset = 0
         for key, part in zip(names, tensors):
             rd.raw(key, out=raw[offset:offset + part.nbytes])
@@ -197,19 +173,21 @@ def _matrix_blocks(rd, name, shape):
     return raw, fmt, rows, k
 
 
-def _matrix(rd, name, shape, dtype=torch.bfloat16):
+def _matrix(rd: GGUFReader, name: str | tuple[str, ...], shape: tuple[int, int],
+            dtype: st.dtype = st.bfloat16) -> Linear[ops.KQuantProjWeight]:
     raw, fmt, rows, k = _matrix_blocks(rd, name, shape)
-    return DenseMatrix(pack_kquant(raw, fmt, pad_gemm_n(rows), k), rows, k, dtype)
+    return Linear.from_kquant(raw, fmt, pad_gemm_n(rows), k, rows=rows, dtype=dtype, compact=True)
 
 
-def _experts(rd, name, shape, formats, layer):
+def _experts(rd: GGUFReader, name: str, shape: tuple[int, int, int],
+             formats: tuple[str, ...], layer: int) -> ExpertMatrix:
     t = _tensor(rd, name, shape)
     if t.quant.name not in formats:
         raise SnowLLMError(f"{name}: expected {' or '.join(formats)}, got {t.quant.name}")
     return ExpertMatrix(pack_expert_weights(rd.raw(name), t.quant, layer), t.quant, shape)
 
 
-def _load_layer(rd, cfg, i, dmap):
+def _load_layer(rd: GGUFReader, cfg: dict, i: int, dmap: DeviceMap | None) -> Gemma4LayerWeights:
     p = f"blk.{i}."
     local = cfg["layer_types"][i] == "sliding_attention"
     dim = cfg["head_dim" if local else "global_head_dim"]
@@ -217,11 +195,11 @@ def _load_layer(rd, cfg, i, dmap):
     hidden, qdim = cfg["hidden_size"], cfg["num_attention_heads"] * dim
     ff, inter, experts = cfg["intermediate_size"], cfg["moe_intermediate_size"], cfg["num_experts"]
 
-    def matrix(key, rows, k):
+    def matrix(key: str, rows: int, k: int) -> Linear[ops.KQuantProjWeight]:
         return _matrix(rd, p + key + ".weight", (rows, k))
 
-    def fp32(name, *shape):
-        return _dense(rd, p + name, shape, torch.float32)
+    def fp32(name: str, *shape: int) -> st.Tensor:
+        return _dense(rd, p + name, shape, st.float32)
 
     with place(dmap, "dense", i):
         q, k = matrix("attn_q", qdim, hidden), matrix("attn_k", kv * dim, hidden)
@@ -259,21 +237,22 @@ def _load_layer(rd, cfg, i, dmap):
     return bind_disk_experts(layer, i)
 
 
-def _weights(rd, cfg, layers, dmap):
+def _weights(rd: GGUFReader, cfg: dict, layers: Sequence[int], dmap: DeviceMap | None) -> Gemma4Weights:
     vocab_shape = cfg["vocab_size"], cfg["hidden_size"]
     with place(dmap, "head"):
         quant = rd.gguf["token_embd.weight"].quant.name
         if not lib.snowllm_packed_embedding_supported(KQUANT_ID.get(quant, -1), *vocab_shape):
             raise SnowLLMError(f"unsupported Gemma 4 token embedding format {quant}")
-        embed = _matrix(rd, "token_embd.weight", vocab_shape, torch.float32)
-        head = embed if cfg["tie_word_embeddings"] else _matrix(rd, "output.weight", vocab_shape, torch.float32)
-        norm = _dense(rd, "output_norm.weight", (cfg["hidden_size"],), torch.float32)
-    freqs = _dense(rd, "rope_freqs.weight", (cfg["global_head_dim"] // 2,), torch.float32)
+        embed = _matrix(rd, "token_embd.weight", vocab_shape, st.float32)
+        head = embed if cfg["tie_word_embeddings"] else _matrix(rd, "output.weight", vocab_shape, st.float32)
+        norm = _dense(rd, "output_norm.weight", (cfg["hidden_size"],), st.float32)
+    freqs = _dense(rd, "rope_freqs.weight", (cfg["global_head_dim"] // 2,), st.float32)
     return Gemma4Weights([_load_layer(rd, cfg, i, dmap) for i in layers], embed, head, norm, freqs)
 
 
-def load_gguf_weights(rd, cfg, layers, *, device_map=None, mtp=False, mtp_rd=None,
-                      mtp_head_shortlist=False, mtp_head_shortlist_quant="q4"):
+def load_gguf_weights(rd: GGUFReader, cfg: dict, layers: Sequence[int], *, device_map: DeviceMap | None = None,
+                      mtp: bool = False, mtp_rd: GGUFReader | None = None, mtp_head_shortlist: bool = False,
+                      mtp_head_shortlist_quant: str = "q4") -> Gemma4TextModel:
     from .assistant import load_assistant
     from .model import Gemma4TextModel
 
@@ -283,7 +262,7 @@ def load_gguf_weights(rd, cfg, layers, *, device_map=None, mtp=False, mtp_rd=Non
     if tuple(layers) != tuple(range(cfg["num_hidden_layers"])):
         raise SnowLLMError("Gemma 4 serving requires all trunk layers")
 
-    def build():
+    def build() -> Gemma4TextModel:
         weights = _weights(rd, cfg, layers, device_map)
         assistant = (load_assistant(mtp_rd, cfg, device_map, shortlist=mtp_head_shortlist,
                                     shortlist_quant=mtp_head_shortlist_quant)

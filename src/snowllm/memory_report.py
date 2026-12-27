@@ -50,17 +50,39 @@ class MemoryReport:
                       f'SnowLLM recommends {target} to match installed RAM. '
                       f'See {WINDOWS_PAGEFILE_GUIDE}', flush=True)
 
-    def ready(self, *, weights, host_weights, workspace, snapshot_count, device_used):
+    def startup_layout(self, layout, external):
+        v = self.values
+        extra = layout.snapshots - v['snapshot_count']
+        v['snapshots'] += extra * v['snapshot_each']
+        v['cache'] += extra * v['cache_snapshot_each']
+        # The logical room credits an existing arena. Incremental peaks omit that credit.
+        reused = layout.workspace - layout.growth
+        v.pop('measured_room', None)
+        v.update(total=layout.total + external, snapshot_count=layout.snapshots, startup_padding=layout.padding,
+                 load_peak=layout.load_peak, startup_bytes=layout.size, runtime_peak=layout.runtime_peak,
+                 runtime_room=v['room'] - reused - external, vision_external_bytes=external,
+                 workspace_alloc_bytes=layout.growth,
+                 draft_extra_bytes=layout.draft_extra)
+
+    def ready(self, *, weights, host_weights, workspace, snapshot_count, device_used, runner=None):
         v = self.values
         if not v:
             return
+        # Some runners already include output buffers in act_bytes. Use the arena alone as the base.
+        if 'static_outputs' in v and hasattr(runner, 'arena_bytes'):
+            workspace = runner.arena_bytes + v['static_outputs']
         workspace += v.get('fixed_workspace', 0)
+        padding = getattr(runner.model, '_startup_padding', 0) if runner is not None else 0
+        graph = getattr(runner, 'graph_tensor_bytes', 0)
+        v['graph_driver_bytes'] = getattr(getattr(runner, 'budget', None), 'driver_bytes', 0)
         each = v['snapshot_each']
         snapshots = each * snapshot_count
         cache = v.get('cache_snapshot_each', 0) * (snapshot_count-v['snapshot_count'])
         v['cache'] += cache
-        v['total'] += weights - v['weights'] + workspace - v['workspace'] + snapshots - v['snapshots'] + cache
+        v['total'] += (weights - v['weights'] + workspace - v['workspace'] + snapshots - v['snapshots'] + cache
+                       + padding - v.get('startup_padding', 0) + graph - v.get('graph_tensor_bytes', 0))
         v.update(weights=weights, host_weights=host_weights, workspace=workspace,
+                 startup_padding=padding, graph_tensor_bytes=graph,
                  snapshots=snapshots, snapshot_count=snapshot_count, device_used=device_used)
 
     def shortfall(self, nbytes):
@@ -102,8 +124,26 @@ class MemoryReport:
             line = (f'reqs={v["requests"]}, state snapshots={size(states)}, '
                     f'{size(v["snapshot_each"])} per snapshot, {copies} per req')
             yield line
-        yield (f'workspace={size(v["workspace"])}, '
-               f'extra/request~{size(v["other"] / v["requests"])}')
+        workspace = f'workspace={size(v["workspace"])}, extra/request~{size(v["other"] / v["requests"])}'
+        if v.get('graph_tensor_bytes'):
+            workspace += f', graph tensors={size(v["graph_tensor_bytes"])}'
+        if v.get('startup_padding'):
+            workspace += f', allocation padding={size(v["startup_padding"])}'
+        yield workspace
+        driver = []
+        if v.get('startup_bytes'):
+            driver.append(f'model GPU buffer={size(v["startup_bytes"])}')
+        if v.get('startup_driver_bytes'):
+            driver.append(f'measured driver cost for pinned buffers and I/O={size(v["startup_driver_bytes"])}')
+        if v.get('graph_driver_bytes'):
+            driver.append(f'driver growth during graph capture={size(v["graph_driver_bytes"])}')
+        if driver:
+            yield ', '.join(driver)
+        if 'runtime_peak' in v:
+            yield (f'planned additional GPU storage during weight loading={size(v["load_peak"])}, '
+                   f'runtime setup={size(v["runtime_peak"])} '
+                   f'(includes new workspace={size(v["workspace_alloc_bytes"])}, '
+                   f'extra draft scratch={size(v["draft_extra_bytes"])})')
         if v.get('vision_bytes'):
             yield f'image encoding budget={size(v["vision_bytes"])} (workspace and image embeddings)'
         label = 'plan' if v.get('vision_bytes') else 'tensors'
@@ -114,6 +154,8 @@ class MemoryReport:
             total += f', host-pool={size(v["host_allocated"])}'
         if status == 'failed':
             missing = max(0, v['total'] - v['room'])
+            if 'runtime_peak' in v and not v.get('measured_room'):
+                missing = max(missing, v['runtime_peak'] - v['runtime_room'])
             loading = max(0, v['load_peak'] - v.get('load_room', v['room']))
             if missing or loading or self.suggestion:
                 total += f', short={size(max(missing, loading))}'

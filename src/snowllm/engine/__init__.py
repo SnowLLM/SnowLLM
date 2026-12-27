@@ -3,46 +3,46 @@
 
 import time
 from collections import deque
+from collections.abc import MutableMapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Sequence, TypeGuard, cast
 
-import torch
+from snowllm import tensor as st
 
-from .. import ops
+from .. import ops, snow
 from .._capi import SnowLLMError
 from .._platform import gpu_memory_snapshot, release_device_cache
 from ..context import validate_rope_factor
-from ..defaults import DEFAULT_GPU_UTIL, DEFAULT_MAX_NUM_SEQS, DEFAULT_PREFILL_CHUNK
+from ..defaults import (DEFAULT_DSPARK_P_MIN, DEFAULT_GPU_UTIL, DEFAULT_MAX_NUM_SEQS,
+                        DEFAULT_PREFILL_CHUNK, SPEC_MAX_STEP_ROWS)
 from ..models.gemma4.model import Gemma4Geometry
-from ..models.geometry import DeepSeekV4Geometry, DFlashGeometry, Glm5NextGeometry, ModelGeometry, Qwen4ExpGeometry
-from .block_manager import BlockAllocator, StateSlots
+from ..models.geometry import (DeepSeekV4Geometry, DFlashGeometry, DSparkGeometry,
+                               Glm5NextGeometry, ModelGeometry, Qwen4ExpGeometry)
+from .block_manager import BlockAllocator, StateSlots, TableMirror
 from .mtp_lookup import MtpLookup
 from .mtp_tool import TOOL_DRAFT_FORMATS, ToolDraft
-from .forward_context import Batch, plain_decode_shapes
-from .prefix_cache import CKPT_EVERY, Entry, PrefixCache, thin
+from .forward_context import Batch
+from .prefix_cache import Entry, PrefixCache, thin
 from .request import Request, SamplingParams
-from .dspark_decode import DEFAULT_DSPARK_P_MIN, DSparkDecoder
-from .runner import (
-    DraftGeometry,
-    BaseRunner,
-)
+from .runner import DraftGeometry, Runner
 from .resources import DraftWorkspace, allocate_draft_pool, draft_pool_bytes, draft_table_blocks
-from .qwen_runner import QwenRunner
 from .sampler import Sampler
-from .spec_decode import SPEC_MAX_STEP_ROWS, DFlashDecoder, DSparkScheduling, SpecDecoder, spec_capture_shapes
+from .speculative.decoder import DSparkScheduling
+from .speculative.dflash import DFlashDecoder, DFlashOptions
+from .speculative.dspark import DSparkDecoder
+from .speculative.mtp import MtpDecoder
 
 MIN_PLE_FIRST_CHUNK = 128
 
 if TYPE_CHECKING:
+    from ..checkpoint.loader import _LoadPlan
+    from ..checkpoint.weight_pool import WeightPlan
+    from ..ops._common import DryLoad
     from .mtp_tool import MtpToolFormat, ToolHeaders
     from ..checkpoint.gguf.dflash import DraftSource
-    from ..models.deepseek_v4.deepseek4 import DeepSeekV4ForCausalLM
-    from ..models.glm5_next.layers import Glm5NextForConditionalGeneration
-    from ..models.qwen3_5.qwen3_5 import Qwen3_5MoeForCausalLM
-    from ..models.qwen4exp.qwen4exp import Qwen4ExpForConditionalGeneration
-
-    TargetModel = (Qwen3_5MoeForCausalLM | DeepSeekV4ForCausalLM
-                   | Qwen4ExpForConditionalGeneration | Glm5NextForConditionalGeneration)
+    from ..models import TargetModel
 
 
 @dataclass
@@ -106,58 +106,71 @@ class EngineStats:
     accounting: dict = field(default_factory=dict)
 
 
-def _draft_geometry(path: str) -> DFlashGeometry:
+def _draft_gguf(path: Path, *, dspark_only: bool = False) -> Path | None:
+    from ..checkpoint.gguf.source import find_dspark_gguf
+    if TYPE_CHECKING:
+        from snowllm_common.checkpoint.gguf.files import is_gguf_file
+    else:
+        from ..checkpoint.gguf.files import is_gguf_file
+
+    if not path.is_dir():
+        return path if is_gguf_file(path) else None
+    side = find_dspark_gguf(path)
+    if side is not None or dspark_only:
+        return side
+    from ..checkpoint.gguf.dflash import find_gguf
+    return find_gguf(path)
+
+
+def _draft_geometry(path: str) -> DFlashGeometry | DSparkGeometry:
     import json
-    import pathlib
 
     from ..checkpoint.gguf import GGUF
     from ..checkpoint.gguf import dflash as dflash_gguf
     from ..checkpoint.gguf import dspark as dspark_gguf
-    from ..checkpoint.gguf.files import is_gguf_file
-    from ..checkpoint.gguf.source import find_dspark_gguf
-    from ..models.geometry import DSparkGeometry
 
-    p = pathlib.Path(path).expanduser()
+    p = Path(path).expanduser()
     if not p.exists():
         raise SnowLLMError(f'draft model path does not exist: {p}. Download the complete recipe, including its draft weights.')
-    gguf = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
-    if gguf is None and p.is_dir():
-        gguf = dflash_gguf.find_gguf(p)
+    gguf = _draft_gguf(p)
     if gguf is not None:
         g = GGUF(gguf)
         if not dflash_gguf.is_dflash(g):
             return DSparkGeometry.from_config(dspark_gguf.config(g))
         geo = dflash_gguf.geometry(g)
-        ops.dflash.select(geo)
-        return geo
-
-    root = p if p.is_dir() else p.parent
-    cfg = root / "config.json"
-    if not cfg.is_file():
-        raise SnowLLMError(
-            f"no config.json beside the DFlash draft at {path}. It carries the taps, the mask "
-            f"token and the window, none of which can be read off the weights.")
-    geo = DFlashGeometry.from_config(json.loads(cfg.read_text()))
+    else:
+        cfg = (p if p.is_dir() else p.parent) / "config.json"
+        if not cfg.is_file():
+            raise SnowLLMError(
+                f"no config.json beside the DFlash draft at {path}. It carries the taps, the mask "
+                f"token and the window, none of which can be read off the weights.")
+        geo = DFlashGeometry.from_config(json.loads(cfg.read_text()))
     ops.dflash.select(geo)
     return geo
 
 
 def _check_dflash_target(model: "TargetModel", draft: DraftGeometry) -> None:
+    if draft is None:
+        raise SnowLLMError("a draft checkpoint requires draft geometry")
     geo = model.geo
-    if getattr(model, "config", {}).get("model_type") == "gemma4":
+    config = getattr(model, "config", {})
+    model_type = config.get("model_type")
+    if model_type == "gemma4":
         raise SnowLLMError("Gemma 4 text inference does not support speculative drafts")
-    if getattr(draft,'target_model_type','') and draft.target_model_type!=model.config.get('model_type'):
-        raise SnowLLMError(f'this DSpark draft requires a {draft.target_model_type} target')
+    required = getattr(draft, "target_model_type", "")
+    if required and required != model_type:
+        raise SnowLLMError(f'this DSpark draft requires a {required} target')
     if len(set(draft.tap_layers)) != len(draft.tap_layers):
         raise SnowLLMError(f"draft taps must name distinct target layers, got {list(draft.tap_layers)}")
-    if getattr(draft, 'inkling', False):
+    if not isinstance(draft, DSparkGeometry) and getattr(draft, "inkling", False):
+        visits = getattr(model, "visits", None)
         if (draft.hidden != geo.hidden or draft.vocab_size != geo.vocab_size
-                or any(i < 0 or i > len(model.visits) for i in draft.tap_layers)):
+                or visits is None or any(i < 0 or i > len(visits) for i in draft.tap_layers)):
             raise SnowLLMError('Inkling DSpark vocabulary, hidden width or loop visits differ from target')
         return
-    if getattr(model, "config", {}).get("model_type") == "inkling2_loop":
+    if model_type == "inkling2_loop":
         raise SnowLLMError("Inkling speculation requires its paired DSpark draft")
-    if _dspark(draft):
+    if isinstance(draft, DSparkGeometry):
         from ..checkpoint.gguf import dspark as dspark_gguf
         if not isinstance(geo, DeepSeekV4Geometry):
             raise SnowLLMError("a DSpark drafter reads a DeepSeek-V4 target through three of its "
@@ -167,33 +180,35 @@ def _check_dflash_target(model: "TargetModel", draft: DraftGeometry) -> None:
             raise SnowLLMError("native V4.1 DSpark requires a V4.1 target with matching hidden size and vocabulary")
         dspark_gguf.taps_in(draft.tap_layers, geo.num_layers)
         return
-    if draft.dspark and draft.vocab_size != model.config["vocab_size"]:
+    if draft.dspark and draft.vocab_size != config["vocab_size"]:
         raise SnowLLMError(f"DSpark vocabulary {draft.vocab_size} differs from the target's "
-                           f"{model.config['vocab_size']}")
+                           f"{config['vocab_size']}")
     if draft.hidden != geo.hidden:
         raise SnowLLMError(
             f"this DFlash draft reads target hidden states of width {draft.hidden}, "
             f"but the loaded model has width {geo.hidden}.")
-    if draft.num_target_layers and geo.num_layers != draft.num_target_layers:
+    depth = getattr(geo, "num_layers", 0)
+    if draft.num_target_layers and depth != draft.num_target_layers:
         raise SnowLLMError(
             f"this DFlash draft reads a {draft.num_target_layers}-layer target and the loaded "
-            f"model has {geo.num_layers}. Its fc consumes the target's hidden states at layers "
+            f"model has {depth}. Its fc consumes the target's hidden states at layers "
             f"{list(draft.tap_layers)}, which name other depths on a model of this shape. Drop "
             f"--dflash, or use --num-spec for the checkpoint's own MTP head.")
-    bad = [i for i in draft.tap_layers if not 0 <= i < geo.num_layers]
+    bad = [i for i in draft.tap_layers if not 0 <= i < depth]
     if bad:
         raise SnowLLMError(
             f"this DFlash draft taps the target's hidden states at layers "
-            f"{list(draft.tap_layers)}, and {bad} name no depth on a {geo.num_layers}-layer "
+            f"{list(draft.tap_layers)}, and {bad} name no depth on a {depth}-layer "
             f"model. Drop --dflash, or use --num-spec for the checkpoint's own MTP head.")
 
 
-def _dspark(geo: object) -> bool:
-    from ..models.geometry import DSparkGeometry
+def _dspark(geo: object) -> TypeGuard[DSparkGeometry]:
     return isinstance(geo, DSparkGeometry)
 
 
 def draft_block(geo: DraftGeometry, block: int) -> int:
+    if geo is None:
+        return block or 8
     if _dspark(geo):
         if geo.stack.v41 and block not in (0, geo.block_size):
             raise SnowLLMError(f"native V4.1 DSpark requires its checkpoint block size {geo.block_size}")
@@ -202,11 +217,11 @@ def draft_block(geo: DraftGeometry, block: int) -> int:
         if block and not 2 <= block <= geo.block_size:
             raise SnowLLMError(f"Inkling DSpark verification width must be between 2 and {geo.block_size}")
         return block or geo.block_size
-    if geo is not None and geo.dspark:
+    if getattr(geo, "dspark", False):
         if block not in (0, 1, 4, 8, 9, 15, geo.block_size) or block > geo.block_size:
             raise SnowLLMError("DSpark requires its checkpoint block size or a supported shorter block (1, 4, 8, 9, 15)")
         return block or geo.block_size
-    if geo is not None and not 0 <= block <= SPEC_MAX_STEP_ROWS:
+    if not 0 <= block <= SPEC_MAX_STEP_ROWS:
         raise SnowLLMError(f"DFlash block must be between 0 and {SPEC_MAX_STEP_ROWS} (0 uses 8)")
     return block or 8
 
@@ -220,10 +235,12 @@ class DraftPlan:
     host_load_peak_bytes: int = 0
     host_bytes: int = 0
     pinned_bytes: int = 0
+    weights: "WeightPlan | None" = None
 
     @classmethod
-    def from_load(cls, geo, allocation, workspace, reader_bytes):
-        return cls(geo, device_bytes=allocation.device, load_peak_bytes=allocation.peak_device,
+    def from_load(cls, geo: DFlashGeometry | DSparkGeometry, allocation: "DryLoad",
+                  workspace: DraftWorkspace, reader_bytes: int, weights: "WeightPlan") -> "DraftPlan":
+        return cls(geo, device_bytes=weights.device, load_peak_bytes=weights.peak_device, weights=weights,
                    workspace=workspace, host_bytes=allocation.host, pinned_bytes=allocation.pinned_host,
                    host_load_peak_bytes=allocation.peak_host + reader_bytes)
 
@@ -233,33 +250,21 @@ class DraftPlan:
             check_host(self.host_load_peak_bytes, ops.host_pinned_bytes())
 
 
-def plan_draft(path: str | None, geo: DraftGeometry = None, *, candidate_search=False) -> DraftPlan:
+def plan_draft(path: str | None, geo: DraftGeometry = None, *, candidate_search: bool = False) -> DraftPlan:
     if not path:
         return DraftPlan(None)
-    print('[planner] measuring draft weights and workspace', flush=True)
+    print('[planner] measuring draft weights', flush=True)
     geo = _draft_geometry(path) if geo is None else geo
-    if _dspark(geo):
+    if isinstance(geo, DSparkGeometry):
         return _dspark_weight_plan(path, geo)
     return _dflash_weight_plan(path, geo, candidate_search)
 
 
-def draft_device_weight_bytes(path: str | None, geo: DraftGeometry = None) -> int:
-    return plan_draft(path, geo).device_bytes
-
-
-def draft_load_peak_bytes(path: str | None, geo: DraftGeometry = None) -> int:
-    return plan_draft(path, geo).load_peak_bytes
-
-
-def _dspark_weight_plan(path: str, geo: DraftGeometry) -> DraftPlan:
-    import pathlib
-
-    from ..checkpoint.gguf.files import is_gguf_file
-    from ..checkpoint.gguf.source import GGUFReader, find_dspark_gguf
+def _dspark_weight_plan(path: str, geo: DSparkGeometry) -> DraftPlan:
+    from ..checkpoint.gguf.source import GGUFReader
     from ..models.deepseek_v4 import dspark
 
-    p = pathlib.Path(path).expanduser()
-    side = find_dspark_gguf(p) if p.is_dir() else (p if is_gguf_file(p) else None)
+    side = _draft_gguf(Path(path).expanduser(), dspark_only=True)
     if side is None:
         return DraftPlan(geo)
     with GGUFReader(side) as rd:
@@ -267,16 +272,11 @@ def _dspark_weight_plan(path: str, geo: DraftGeometry) -> DraftPlan:
 
 
 def _draft_source(path: str, dry: bool = True) -> "DraftSource | None":
-    import pathlib
-
     from ..checkpoint.gguf import dflash as dflash_gguf
     from ..checkpoint.reader import Shard
-    from ..checkpoint.gguf.files import is_gguf_file
-    from ..checkpoint.gguf.source import find_dspark_gguf
 
-    p = pathlib.Path(path).expanduser()
-    gguf = ((find_dspark_gguf(p) or dflash_gguf.find_gguf(p)) if p.is_dir()
-            else (p if is_gguf_file(p) else None))
+    p = Path(path).expanduser()
+    gguf = _draft_gguf(p)
     if gguf is not None:
         return dflash_gguf.GGUFDraftSource(gguf)
     f = p / "model.safetensors" if p.is_dir() else p
@@ -284,77 +284,53 @@ def _draft_source(path: str, dry: bool = True) -> "DraftSource | None":
         return None
     shard = Shard(f)
     if not dry:
-        from safetensors.torch import load_file
-        return dflash_gguf.DictDraftSource(load_file(str(f)))
+        return dflash_gguf.DictDraftSource(shard.mapped_tensors())
     sd = {}
     for k in shard.meta:
         dtype, shape, _, _ = shard.spec(k)
-        sd[k] = torch.empty(shape, dtype=dtype, device="meta")
+        sd[k] = snow.empty(shape, dtype=dtype, device="meta")
     return dflash_gguf.DictDraftSource(sd)
 
 
-def _dflash_weight_plan(path: str, geo: DFlashGeometry, candidate_search=False) -> DraftPlan:
+def _dflash_weight_plan(path: str, geo: DFlashGeometry, candidate_search: bool = False) -> DraftPlan:
     from ..checkpoint.gguf.dflash import GGUFDraftSource
+    from ..checkpoint.weight_pool import plan_weights
     from ..models.qwen3_5 import dflash_draft
 
     src = _draft_source(path)
     if src is None:
         return DraftPlan(geo)
-    none = torch.empty(0, dtype=torch.bfloat16, device="meta")
+    none = snow.empty(0, dtype=st.bfloat16, device="meta")
     try:
         with ops.dry_load() as d:
-            draft = dflash_draft.load(src, geo, [(none, none)] * geo.num_layers,
-                                      ops.Arena(), ops.KV_BLOCK_SIZES[0], candidate_search=candidate_search)
+            draft, weights = plan_weights(d, lambda: dflash_draft.load(
+                src, geo, [(none, none)] * geo.num_layers, ops.Arena(), ops.KV_BLOCK_SIZES[0],
+                candidate_search=candidate_search))
             reader_bytes = src.rd._io_bytes if isinstance(src, GGUFDraftSource) else 0
-            return DraftPlan.from_load(geo, d, dflash_draft.Workspace(draft), reader_bytes)
+            return DraftPlan.from_load(geo, d, dflash_draft.Workspace(draft), reader_bytes, weights)
     finally:
         src.close()
 
 
 def draft_num_spec(geo: DraftGeometry, block: int) -> int:
+    if geo is None:
+        return 0
     b = draft_block(geo, block)
-    return b if _dspark(geo) or (geo.dspark and not geo.inkling) else b - 1
+    if _dspark(geo) or (getattr(geo, "dspark", False) and not getattr(geo, "inkling", False)):
+        return b
+    return b - 1
 
 
-def draft_carve_out(path: str | None, block: int, max_num_seqs: int,
-                    max_model_len: int) -> tuple[int, tuple[int, ...], int, DraftGeometry]:
-    if not path:
-        return 0, (), 0, None
-    draft = plan_draft(path)
-    return (draft.load_peak_bytes, draft.geo.tap_layers,
-            draft_num_spec(draft.geo, block), draft.geo)
-
-
-def _runner_for(model: "TargetModel") -> type[BaseRunner]:
-    if getattr(model, "config", {}).get("model_type") == "minicpm5_moe":
-        from .minicpm5_runner import MiniCPM5Runner
-        return MiniCPM5Runner
-    if getattr(model, 'multimodal_type', None) == 'qwen2_vl':
-        from .qwen2_runner import Qwen2Runner
-        return Qwen2Runner
-    if getattr(model, "config", {}).get("model_type") == "gemma4":
-        from .gemma4_runner import Gemma4Runner
-        return Gemma4Runner
-    if getattr(model, "config", {}).get("model_type") == "inkling2_loop":
-        from .inkling_runner import InklingRunner
-        return InklingRunner
-    if getattr(model, "config", {}).get("model_type") == "lfm2_moe":
-        from .lfm2_runner import Lfm2Runner
-        return Lfm2Runner
-    if isinstance(model.geo, Glm5NextGeometry):
-        from .glm5_next_runner import Glm5NextRunner
-        return Glm5NextRunner
-    if isinstance(model.geo, DeepSeekV4Geometry):
-        from .dsv4_runner import Dsv4Runner
-        return Dsv4Runner
-    if isinstance(model.geo, Qwen4ExpGeometry):
-        from .qwen4exp_runner import Qwen4ExpRunner
-        return Qwen4ExpRunner
-    return QwenRunner
+def _dflash_options(geo: DraftGeometry, block: int, p_min: float, adaptive: bool, window: int,
+                    sinks: int, dflash_adaptive: bool) -> DFlashOptions | None:
+    if geo is None or _dspark(geo):
+        return None
+    return DFlashOptions(draft_block(geo, block), p_min, adaptive, window, sinks, dflash_adaptive)
 
 
 def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
-                   weights: int, *, load_peak: int = 0, host_weights: int = 0) -> int:
+                   weights: int, *, load_peak: int = 0, host_weights: int = 0,
+                   load_plan: "_LoadPlan | None" = None) -> int:
     ctx = int(kv.get("ctx") or 0)
     if ctx <= 0:
         return 0
@@ -368,50 +344,109 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
         chunk = min(int(chunk), capacity.per_request)
     loaded = kv.get("loaded_weight_bytes") is not None
     credit = int(kv.get("loaded_weight_bytes") or 0)
-    memory = gpu_memory_snapshot()
-    limit = int(memory.total * float(kv.get("util") or DEFAULT_GPU_UTIL))
     layout = None if loaded else ops.drying()
     store = None if loaded else getattr(model, 'moe_offload_plan', None)
+    layouts = None if loaded else kv.get('_activation_layouts')
+    disk = bool(getattr(store, 'active', False))
+    if layouts is not None and disk in layouts:
+        setattr(model, '_activation_layout', layouts[disk])
     stage = getattr(store, 'host_staging_bytes', 0)
     host_load = stage + getattr(layout, 'peak_host', 0)
     host_resident = stage + getattr(layout, 'pinned_host', 0)
     resident = int(kv.get("draft_resident", kv.get("reserve")) or 0)
-    overhead = 0 if loaded else kv.get("allocator_overhead", 0)
-    load_room = memory.allowance(limit, host_change=host_load) + credit - overhead
-    r = _runner_for(model)(
+    if not getattr(load_plan, 'unified', False):
+        layout = None
+    elif layout is None:
+        raise SnowLLMError('unified startup planning requires a dry load')
+    start = layout._next if layout is not None else 0
+    r = Runner(
         model, kv.get('blocks'), ops.kv_blocks_for(capacity.per_request, ops.KV_BLOCK_SIZES[0]), max(1, int(kv.get("slots") or 1)),
         max_prefill_tokens=chunk, num_spec=num_spec, batch_prefill=kv.get("batch_prefill", False),
         kv_int8=bool(kv.get("kv_int8")), kv_cache_dtype=kv.get("kv_cache_dtype"), gpu_memory_utilization=1.0, reserve_bytes=resident,
         load_peak_bytes=int(kv.get("reserve") or 0) if "draft_resident" in kv else 0,
+        draft_scratch_bytes=kv.get("draft_scratch_bytes", 0),
         tap_layers=tuple(kv.get("taps") or ()), draft_geo=kv.get("draft_geo"),
         mtp_window=kv.get("mtp_window", 0), mtp_sinks=kv.get("mtp_sinks", 64),
+        draft_options=_dflash_options(kv.get('draft_geo'), kv.get('dflash_block', 0),
+            kv.get('dflash_p_min', DEFAULT_DSPARK_P_MIN), kv.get('dspark_adaptive', False),
+            kv.get('mtp_window', 0), kv.get('mtp_sinks', 64), kv.get('dflash_adaptive', False)),
         prefix_memory_ratio=float(kv.get("prefix_ratio") or 0.0), plan_activations=True,
         draft_workspace=kv.get("draft_workspace"), context_capacity=capacity)
-    loading = 0 if loaded else max(0, load_peak - load_room)
+    if layout is not None:
+        from .startup import preload_operators
+        preload_operators(r, layout)
+    memory = gpu_memory_snapshot()
+    limit = int(memory.total * float(kv.get("util") or DEFAULT_GPU_UTIL))
+    load_room = memory.allowance(limit, host_change=host_load) + credit
+    if layouts is not None and (planned := getattr(model, '_activation_layout', None)) is not None:
+        # Retain offsets only. Loading buffers are bound later by _load_placed.
+        layouts[disk] = planned
     from .capacity import auxiliary_bytes
-    aux = auxiliary_bytes(r, kv)
+    auxiliary = []
+    aux = auxiliary_bytes(r, kv, sizes=auxiliary) if layout is not None else auxiliary_bytes(r, kv)
+    pinned, transfer = kv.get('driver_costs', (0, 0))
+    driver = pinned if not loaded and (stage or kv.get('aux_mapped_peak')) else 0
+    if disk:
+        # Disk staging and its transfer stream are live while weights load.
+        driver += transfer
+        load_room -= driver
+    from ..workspace import current_workspace
+    shared = current_workspace()
+    arena = getattr(r, 'arena_bytes', 0)
+    existing = arena if shared is not None and shared.nbytes >= arena else 0
+    if layout is None and load_plan is not None and (scratch := load_plan.weights.scratch_bytes):
+        # A larger arena may need to wait for the readers and their mappings to close.
+        for size in (arena, scratch):
+            if size < scratch:
+                continue
+            growth = 0 if shared is not None and shared.nbytes >= size else size
+            if weights + growth <= load_room:
+                load_plan.workspace_bytes = size
+                load_peak = weights + growth
+                break
+    loading = 0 if loaded else max(0, load_peak - load_room)
     # Main readers close before inference. Persistent mappings survive both phases.
     change = host_resident + kv.get('aux_mapped_peak', 0) - kv.get('reader_bytes', 0)
-    room = memory.allowance(limit, host_change=change) + credit - overhead - resident
-    got = loading
-    for rows in r.candidates():
-        got = max(loading, weights + r.minimum_bytes(rows) + r.act_bytes_for(rows) + aux - room)
-        if got <= budget:
-            break
+    room = memory.allowance(limit, host_change=change) + credit + existing - resident - driver
+    rows = r.max_prefill_tokens
+    runtime = r.minimum_bytes(rows) + r.act_bytes_for(rows) + aux
+    got = max(loading, weights + runtime - room)
+    if load_plan is not None:
+        load_plan.runtime_bytes = runtime + resident - existing
+    startup, external = None, 0
+    if layout is not None:
+        from .startup import plan_startup
+        assert load_plan is not None
+        # Streamed vision weights without a reserved workspace still need room at inference.
+        external = aux - sum(auxiliary)
+        available = room + resident - external - existing
+        startup = plan_startup(r, load_plan, kv, layout, start, auxiliary, load_room, available,
+                               shared.nbytes if shared is not None else 0)
+        load_plan.startup = startup
+        load_plan.workspace_bytes = startup.workspace
+        load_peak = startup.load_peak
+        loading = max(0, load_peak - load_room)
+        got = max(loading, startup.runtime_peak - available)
     from .capacity import record_memory
     record_memory(r, kv, weights=weights, host_weights=host_weights, load_peak=load_peak,
-                  room=room + resident, load_room=load_room)
+                  room=room + resident, load_room=load_room, aux=aux)
+    from ..memory_report import current
+    if (report := current()) is not None:
+        if startup is not None:
+            report.startup_layout(startup, external)
+        report.values['startup_driver_bytes'] = driver
     if got > budget:
         from .capacity import suggest_context
         plan=r._pool_plan(0)
-        blocks=r._cache_blocks()
-        fixed=weights+r.minimum_bytes(rows)+r.act_bytes_for(rows)+aux-r._cache_bytes(blocks)
-        suggest_context(r,plan,
-            lambda n:max(loading,fixed+r._cache_bytes(n)-room)<=budget,blocks-1)
+        units = plan.units
+        fixed = weights + runtime - plan.bytes_for(units)
+        suggest_context(r, plan, lambda n: max(loading, fixed + plan.bytes_for(n) - room) <= budget, units - 1)
     return got
 
 
-def _spec_options(model, num_spec, draft_path, *, adaptive=None, lookup=False, tools=False, adaptive_draft=False):
+def _spec_options(model: "TargetModel", num_spec: int, draft_path: str | None, *,
+                  adaptive: bool | None = None, lookup: bool = False, tools: bool = False,
+                  adaptive_draft: bool = False) -> tuple[bool, bool, bool]:
     flash_next = isinstance(model.geo, Qwen4ExpGeometry)
     native_mtp = not draft_path and num_spec > 0 and getattr(model, "mtp", None) is not None
     supports_adaptive = native_mtp and isinstance(model.geo, (ModelGeometry, Glm5NextGeometry, Gemma4Geometry))
@@ -429,7 +464,11 @@ def _spec_options(model, num_spec, draft_path, *, adaptive=None, lookup=False, t
 
 
 class Engine:
-    def __init__(self, model: torch.nn.Module, num_kv_blocks: int | None = None,
+    dflash: DFlashDecoder | DSparkDecoder | None
+    spec: DFlashDecoder | DSparkDecoder | MtpDecoder | None
+    _prompt_lookups: MutableMapping[Request, MtpLookup]
+
+    def __init__(self, model: "TargetModel", num_kv_blocks: int | None = None,
                  max_num_seqs: int = DEFAULT_MAX_NUM_SEQS,
                  max_model_len: int = 8192, stop_token_ids: Sequence[int] = (),
                  seed: int | None = None, enforce_eager: bool = False, num_spec: int = 0,
@@ -471,25 +510,21 @@ class Engine:
         mtp_adaptive, mtp_prompt_lookup, mtp_tool_draft = _spec_options(
             model, num_spec, dflash_path, adaptive=mtp_adaptive, lookup=mtp_prompt_lookup, tools=mtp_tool_draft,
             adaptive_draft=dspark_adaptive or (dflash_adaptive and dflash_block > 2))
-        cls = _runner_for(model)
-        draft_peak = draft_plan.load_peak_bytes
-        draft_resident = (draft_plan.device_bytes
-                          if _dspark(self.dflash_geo) else draft_peak)
-        self.runner = cls(
-                             model, num_kv_blocks, self.max_blocks, max_num_seqs,
-                             max_prefill_tokens=mpt, batch_prefill=batch_prefill,
-                             num_spec=(self._draft_n() if dflash_path else num_spec),
-                             kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
-                             gpu_memory_utilization=gpu_memory_utilization,
-                             reserve_bytes=draft_resident,
-                             load_peak_bytes=draft_peak if _dspark(self.dflash_geo) else 0,
-                             tap_layers=(self.dflash_geo.tap_layers if dflash_path
-                                         else ()),
-                             draft_geo=self.dflash_geo,
-                             mtp_window=mtp_window, mtp_sinks=mtp_sinks,
-                             draft_workspace=draft_plan.workspace,
-                             prefix_memory_ratio=prefix_memory_ratio,
-                             plan_activations=plan_activations, context_capacity=capacity)
+        geo = self.dflash_geo
+        self.runner = Runner(
+            model, num_kv_blocks, self.max_blocks, max_num_seqs,
+            max_prefill_tokens=mpt, batch_prefill=batch_prefill,
+            num_spec=draft_num_spec(geo, dflash_block) if dflash_path else num_spec,
+            kv_int8=kv_int8, kv_cache_dtype=kv_cache_dtype,
+            gpu_memory_utilization=gpu_memory_utilization,
+            reserve_bytes=draft_plan.device_bytes, load_peak_bytes=draft_plan.load_peak_bytes,
+            draft_scratch_bytes=draft_plan.weights.scratch_bytes if draft_plan.weights else 0,
+            tap_layers=geo.tap_layers if dflash_path and geo is not None else (),
+            draft_geo=geo, mtp_window=mtp_window, mtp_sinks=mtp_sinks,
+            draft_options=_dflash_options(geo, dflash_block, dflash_p_min, dspark_adaptive,
+                                          mtp_window, mtp_sinks, dflash_adaptive),
+            draft_workspace=draft_plan.workspace, prefix_memory_ratio=prefix_memory_ratio,
+            plan_activations=plan_activations, context_capacity=capacity)
         try:
             self.prefill_chunk = self.runner.max_prefill_tokens
             self.dflash_blocks = self.runner.draft_blocks
@@ -500,11 +535,10 @@ class Engine:
             self.max_num_seqs = max_num_seqs
             self.max_model_len = max_model_len
 
-            self.slots = StateSlots(max_num_seqs, self.runner.slots_per_request,
-                                    self.runner.dummy_slot)
-            self.sampler = Sampler(frozenset(stop_token_ids),seed,
-                                   native_rng=((isinstance(model.geo, DeepSeekV4Geometry) and model.geo.v41) or
-                                               getattr(model, "config", {}).get("model_type") == "inkling2_loop"))
+            self.slots = StateSlots(max_num_seqs, self.runner.slots_per_request)
+            model_type = getattr(model, "config", {}).get("model_type", "")
+            native_rng = (isinstance(model.geo, DeepSeekV4Geometry) and model.geo.v41) or model_type == "inkling2_loop"
+            self.sampler = Sampler(frozenset(stop_token_ids), seed, native_rng=native_rng)
             self.sampler.reserve(max_num_seqs*self.T,self.runner.geo.vocab_size,
                                  max_tokens=max_model_len+self.T,
                                  max_requests=max_num_seqs,arena=self.runner.arena)
@@ -512,41 +546,34 @@ class Engine:
             self.dflash = None
             if dflash_path and _dspark(self.dflash_geo):
                 self.dflash = self._build_dspark(dflash_path, dflash_block, max_model_len,
-                                                 dflash_p_min, dspark_adaptive)
+                                                 dflash_p_min, dspark_adaptive, weights=draft_plan.weights)
             elif dflash_path:
-                self.dflash = self._build_dflash(dflash_path, dflash_block, max_model_len,
-                                                dflash_p_min, dspark_adaptive, mtp_window, mtp_sinks,
-                                                dflash_adaptive=dflash_adaptive)
+                self.dflash = self._build_dflash(dflash_path, weights=draft_plan.weights)
             if self.dflash is not None:
                 self.runner.load_peak_bytes = 0
-                self.runner.reserve_bytes = (self.dflash.workspace_bytes()
-                                             if isinstance(self.dflash, DFlashDecoder) else 0)
-            decoder = getattr(self.runner, "spec_decoder_type", SpecDecoder)
-            self._adaptive_sources = mtp_adaptive and getattr(decoder, "adaptive_sources", False)
+                self.runner.reserve_bytes = 0
             self.mtp_adaptive = mtp_adaptive
             self.mtp_prompt_lookup = mtp_prompt_lookup
-            model_type = model.config.get('model_type')
             self.tool_format = TOOL_DRAFT_FORMATS.get(model_type)
             self.mtp_tool_draft = mtp_tool_draft
-            spec_options = {'adaptive': True} if mtp_adaptive else {}
-            if self._adaptive_sources:
-                spec_options['prompt_lookup'] = mtp_prompt_lookup
             self.spec = self.dflash or (
-                decoder(self.runner, self.sampler, self.slots, self.tables, self.stage,
-                            num_spec=self.num_spec, window=mtp_window, sinks=mtp_sinks,
-                            **spec_options)
+                MtpDecoder(self.runner, self.sampler, self.slots, self.tables, self.stage,
+                           num_spec=self.num_spec, window=mtp_window, sinks=mtp_sinks,
+                           adaptive=mtp_adaptive, prompt_lookup=mtp_prompt_lookup)
                 if self.num_spec else None)
+            self._adaptive_sources = isinstance(self.spec, MtpDecoder) and self.spec.adaptive_sources
             visual = getattr(model, 'visual', None)
-            if hasattr(visual, 'reserve_workspace'):
+            if visual is not None and hasattr(visual, 'reserve_workspace'):
                 self.runner.resources.add(
                     lambda slabs: visual.reserve_workspace(max_model_len, max_num_seqs),
                     [(visual, ('workspace',))]).allocate()
                 # The physical allocation now accounts for the prior capacity deduction.
                 self.runner.vision_bytes = 0
-            model._placement_host_reserve = 0
-            model._placement_pageable = 0
+            for field in ("_placement_host_reserve", "_placement_pageable"):
+                setattr(model, field, 0)
             if mtp_prompt_lookup:
-                self._prompt_lookups = self.spec.lookups if self._adaptive_sources else {}
+                lookups = self.spec.lookups if isinstance(self.spec, MtpDecoder) else None
+                self._prompt_lookups = lookups if lookups is not None else {}
 
             self.waiting: deque[Request] = deque()
             self.running: list[Request] = []
@@ -561,7 +588,7 @@ class Engine:
 
             self._active_factor: float | None = None
             self._loaded_rope_factor: float | None = None
-            self._rope_cache: dict[float, tuple] = {}
+            self._rope_cache: dict[float, ops.RopeTable] = {}
             self._rope_orig_max = capacity.original
             self.default_rope_factor = capacity.rope_factor if self.runner.auto_yarn else 1.0
 
@@ -570,18 +597,22 @@ class Engine:
             if self.runner.auto_yarn:
                 self._activate_rope(self.default_rope_factor)
 
-            shapes = (spec_capture_shapes(self.spec, self.runner.max_num_seqs) if self.spec is not None
-                      else plain_decode_shapes(self.runner.max_num_seqs))
-            if not enforce_eager and isinstance(self.dflash, DFlashDecoder):
+            startup = getattr(model, '_startup_storage', None)
+            fixed = startup is not None
+            shapes = self.runner.capture_shapes(self.spec, reserve=fixed and not enforce_eager)
+            if fixed:
+                startup.seal()
+                graph_bytes = 0
+            elif not enforce_eager and isinstance(self.dflash, DFlashDecoder):
                 graph_bytes = self.dflash.probe_graph_bytes(self.runner, shapes)
             else:
                 each, count = (0, 0) if enforce_eager else self.runner.probe_graph_bytes(shapes)
                 graph_bytes = each * count
-            if self.dflash is not None:
+            if self.dflash is not None and not fixed:
                 self._draft_pool.release()
             num_kv_blocks = self.runner.finish_pools(graph_bytes)
             self.dflash_blocks = self.runner.draft_blocks
-            if self.dflash is not None:
+            if self.dflash is not None and not fixed:
                 if not self.dflash.cache_window:
                     self.dflash_blocks = max(self.dflash_blocks, self.dflash.max_blocks_per_seq)
                 self._retake_draft(self.dflash_blocks)
@@ -628,7 +659,7 @@ class Engine:
             raise
 
     def invalidate_graphs(self):
-        if self.dflash is not None and hasattr(self.dflash, 'graphs'):
+        if isinstance(self.dflash, DFlashDecoder):
             self.dflash.graphs.clear()
         self.runner._init_graphs()
         self.graph_sizes = []
@@ -639,12 +670,16 @@ class Engine:
             if self.cache is not None:
                 while self.cache.evict():
                     pass
+            from .. import host_alloc
+            allocated = host_alloc.allocated_bytes if host_alloc.enabled() else st.cuda.memory_allocated
+            before = allocated()
             self.graph_sizes = self.runner.capture(self._capture_shapes)
             if self.dflash is not None:
                 self.dflash.capture(self.runner)
             from .graphs import GraphBlockTable
-            tables = self.runner.inputs if self.runner.inputs is not None else self.tables
+            tables = self.runner.inputs if self.runner.inputs is not None else cast(TableMirror, self.tables)
             GraphBlockTable.bind(self.runner.graphs.values(), tables.updates)
+            self.runner.graph_tensor_bytes = max(0, allocated() - before)
             self._graphs_dirty = False
         if self._profile_after_capture:
             from .dspark_profile import profile
@@ -652,80 +687,93 @@ class Engine:
             self._profile_after_capture = False
 
     def _retake_draft(self, blocks: int) -> None:
-        self._draft_pool.allocate(blocks)
+        assert self.dflash is not None
+        pool = self._draft_pool.allocate(blocks)
+        if isinstance(self.dflash, DSparkDecoder):
+            self.dflash.draft.cache = pool
+        else:
+            self.dflash.draft.pools = pool
         self.dflash.blocks = BlockAllocator(blocks, self.runner.block_size)
 
-    def _draft_n(self) -> int:
-        return draft_num_spec(self.dflash_geo, self.dflash_block)
+    def _allocate_draft_pool(self, slabs, blocks: int):
+        ring = getattr(self.runner, "draft_ring", None)
+        local = [(k.flatten(), v.flatten()) for k, v in ring] if ring is not None else None
+        return allocate_draft_pool(self.dflash_geo, blocks, self.runner.block_size, slabs, sliding_pools=local)
 
     def _dflash_pool_bytes(self, blocks: int) -> int:
         return draft_pool_bytes(self.dflash_geo, blocks, self.runner.block_size,
             separate_sliding=bool(getattr(self.runner, "draft_ring_pages", 0)))
 
+    @contextmanager
+    def _draft_weights(self, weights: "WeightPlan | None"):
+        if weights is None:
+            yield
+            return
+        # Before graph capture there are no live activations in the target arena.
+        arena = self.runner.arena
+        buf = arena.buf if arena is not None else None
+        size = weights.scratch_bytes
+        startup = getattr(self.runner.model, '_startup_storage', None)
+        buffer = startup.region(startup.layout.draft_offset, startup.layout.draft) if startup else None
+        borrowed = buf[:size] if buf is not None and 0 < size <= buf.numel() else None
+        workspace = borrowed
+        if startup and size and borrowed is None:
+            from .. import device_alloc
+            with st.core.device_storage(None):
+                workspace = st.empty(size, dtype=st.uint8, device='cuda')
+            device_alloc.ensure_resident(workspace, stage='before draft weight loading')
+        try:
+            with weights.materialize(workspace=workspace, buffer=buffer):
+                yield
+        finally:
+            if borrowed is not None and self.runner.arena_zero:
+                borrowed.zero_()
+
     def _build_dspark(self, path: str, block: int, max_model_len: int,
-                      p_min: float = 0.0, adaptive: bool = False) -> DSparkDecoder:
-        import pathlib
-
-        from ..checkpoint.gguf.source import GGUFReader, find_dspark_gguf
+                      p_min: float = 0.0, adaptive: bool = False, *, weights=None) -> DSparkDecoder:
+        from ..checkpoint.gguf.source import GGUFReader
         from ..models.deepseek_v4 import dspark
-        from .block_manager import BlockAllocator
-        from .dspark_decode import DSparkDecoder
+        from .speculative.dspark import DSparkDecoder
 
-        p = pathlib.Path(path).expanduser()
-        f = find_dspark_gguf(p) if p.is_dir() else p
-        with GGUFReader(f) as rd:
+        f = _draft_gguf(Path(path).expanduser(), dspark_only=True)
+        if f is None or not _dspark(self.dflash_geo):
+            raise SnowLLMError(f"no DeepSeek DSpark draft at {path}")
+        with GGUFReader(f) as rd, self._draft_weights(weights):
             draft = dspark.load(rd, self.dflash_geo, self.runner.model, self.runner.walker)
         release_device_cache()
         need = self.dflash_blocks
-        def allocate(slabs, blocks):
-            draft.cache = allocate_draft_pool(self.dflash_geo, blocks, self.runner.block_size, slabs)
-            return draft.cache
-        self._draft_pool = self.runner.resources.add(allocate, [(draft, ('cache',))])
-        self._draft_pool.allocate(need)
+        self._draft_pool = self.runner.resources.add(self._allocate_draft_pool, [(draft, ('cache',))])
+        draft.cache = self._draft_pool.allocate(need)
         return DSparkDecoder(self.runner, self.sampler, self.slots, draft,
                              BlockAllocator(need, self.runner.block_size), self.tables, self.stage,
                              max_blocks_per_seq=draft_table_blocks(
                                  self.dflash_geo, max_model_len, block, self.runner.block_size),
                              block=block, p_min=p_min, adaptive=adaptive)
 
-    def _build_dflash(self, path: str, block: int, max_model_len: int,
-                      p_min: float = 0.0, adaptive: bool = False, window: int = 0,
-                      sinks: int = 64, *, dflash_adaptive: bool = False) -> DFlashDecoder:
+    def _build_dflash(self, path: str, *, weights=None) -> DFlashDecoder:
         from ..models.qwen3_5 import dflash_draft
-        from .block_manager import BlockAllocator
 
+        g, options, arena = self.dflash_geo, self.runner.draft_options, self.runner.arena
+        assert g is not None and not isinstance(g, DSparkGeometry) and options is not None and arena is not None
         src = _draft_source(path, dry=False)
         if src is None:
             raise ValueError(f"no DFlash draft at {path}: expected a .gguf or .safetensors file, "
                              f"or a directory holding one")
-        g = self.dflash_geo
-        per_seq = draft_table_blocks(g, max_model_len, block, self.runner.block_size)
-        need = self.dflash_blocks
-        page = self.runner.block_size
-        def allocate(slabs, blocks):
-            ring = getattr(self.runner, "draft_ring", None)
-            local = [(k.flatten(),v.flatten()) for k,v in ring] if ring is not None else None
-            pools = allocate_draft_pool(g, blocks, page, slabs, sliding_pools=local)
-            if self.dflash is not None:
-                self.dflash.draft.pools = pools
-            return pools
-        self._draft_pool = self.runner.resources.add(allocate)
-        pools = self._draft_pool.allocate(need)
+        need, page = self.dflash_blocks, self.runner.block_size
+        self._draft_pool = self.runner.resources.add(self._allocate_draft_pool)
         try:
-            draft = dflash_draft.load(src, g, pools, self.runner.arena, self.runner.block_size,
-                                      candidate_search=dflash_adaptive)
+            pools = self._draft_pool.allocate(need)
+            with self._draft_weights(weights):
+                draft = dflash_draft.load(src, g, pools, arena, page, candidate_search=options.dflash_adaptive)
         finally:
             src.close()
         self._draft_pool.bindings = ((draft, ('pools',)),)
-        return DFlashDecoder(self.runner, self.sampler, self.slots, draft,
-                             BlockAllocator(need, self.runner.block_size), self.tables, self.stage,
-                             block=block, window=window, sinks=sinks,
-                             max_blocks_per_seq=per_seq, p_min=p_min, adaptive=adaptive,
-                             dflash_adaptive=dflash_adaptive)
+        return options.decoder(self.runner, draft, sampler=self.sampler, slots=self.slots,
+                               blocks=BlockAllocator(need, page), tables=self.tables, stage=self.stage)
 
     def add(self, prompt: list[int], params: SamplingParams | None = None,
-            rope_factor: float | None = None, mrope: torch.Tensor | None = None, pos_delta: int = 0,
-            embeds: torch.Tensor | None = None,
+            rope_factor: float | None = None, mrope: st.Tensor | None = None, pos_delta: int = 0,
+            embeds: st.Tensor | None = None,
             embed_rows: list[int] | None = None, queue: bool = True,
             system_prefix_len: int = 0, tool_draft: "MtpToolFormat | ToolHeaders | None" = None,
             lookup_passages: tuple[list[int], ...] = ()) -> Request:
@@ -770,7 +818,7 @@ class Engine:
         if kind == "idle":
             return kind
         if self.exact_stats:
-            torch.cuda.synchronize()
+            st.cuda.synchronize()
         self.acct.add(kind, tokens, time.perf_counter() - t0, rows)
         return kind
 
@@ -862,7 +910,7 @@ class Engine:
                 return got
 
     def _reserve_pools(self, r: Request, covered: int, keep: Entry | None = None) -> bool:
-        while not self.runner.admit(r, r.prefill_len, covered):
+        while not self.runner.reserve_history(r.slot, r.prefill_len, covered):
             if self.cache is None or not self.cache.evict(keep):
                 return False
         return True
@@ -872,9 +920,9 @@ class Engine:
         if self._active_factor != r.rope_factor:
             self._activate_rope(r.rope_factor)
             self._active_factor = r.rope_factor
-        hit = (self.cache.lookup(r.prefill_src, r.prefill_len)
-               if self.cache is not None and use_cache and r.cacheable_prefix else None)
-        ring, pools = self.cache.pages.covered(hit) if hit is not None else (0, 0)
+        cache = self.cache if use_cache else None
+        hit = cache.lookup(r.prefill_src, r.prefill_len) if cache is not None and r.cacheable_prefix else None
+        ring, pools = cache.pages.covered(hit) if cache is not None and hit is not None else (0, 0)
         blocks = self._alloc_blocks(
             ops.kv_blocks_for(r.prefill_len, self.runner.block_size)
             - ops.kv_blocks_for(ring, self.runner.block_size), hit)
@@ -885,14 +933,13 @@ class Engine:
         admitted = False
         try:
             pooled = self._reserve_pools(r, pools, hit)
-            if pooled and hit is not None:
-                r.blocks = self.cache.pages.own(self.blocks, hit.blocks, blocks, r)
+            if pooled and cache is not None and hit is not None:
+                r.blocks = cache.pages.own(self.blocks, hit.blocks, blocks, r)
                 r.num_prefilled = len(hit.tokens)
-            ready = pooled and (self.dflash is None or
-                                self._reserve_draft(r, r.prefill_len - r.num_prefilled, hit))
-            if ready and hit is not None:
-                self.cache.store.residue.load(hit.ckpt, self.slots.name(r, 1)[0], r.blocks,
-                                              self.cache.pages.target(hit.blocks))
+            ready = pooled and self._reserve_draft(r, r.prefill_len - r.num_prefilled, hit)
+            if ready and cache is not None and hit is not None:
+                cache.store.residue.load(hit.ckpt, self.slots.name(r, 1)[0], r.blocks,
+                                         cache.pages.target(hit.blocks))
             admitted = ready
         finally:
             if not admitted:
@@ -908,25 +955,28 @@ class Engine:
         if r.prefill_start < 0:
             r.cached_tokens = r.num_prefilled
         r.prefill_start = r.num_prefilled
-        if self.cache is not None and use_cache:
-            self.cache.took(hit)
+        if cache is not None:
+            cache.took(hit)
             system_end = self._system_cache_end(r)
-            system = self.cache.lookup(r.prefill_src, system_end + 1) if system_end else None
+            system = cache.lookup(r.prefill_src, system_end + 1) if system_end else None
             r.system_entry = system if system is not None and len(system.tokens) == system_end else None
             if r.system_entry is not None:
                 r.system_entry.priority = True
             r.prefix_entry = hit if hit is not None and not hit.priority else None
         return True
 
+    def _release_request(self, r: Request) -> None:
+        self.blocks.release(r.blocks)
+        if self.dflash:
+            self.dflash.release(r)
+        if self.mtp_prompt_lookup:
+            self._prompt_lookups.pop(r, None)
+        self.runner.release(r.slot)
+        self.slots.give_back(r)
+
     def _retire_finished(self) -> None:
         for r in [r for r in self.running if r.done]:
-            self.blocks.release(r.blocks)
-            if self.dflash:
-                self.dflash.release(r)
-            if self.mtp_prompt_lookup:
-                self._prompt_lookups.pop(r, None)
-            self.runner.release(r.slot)
-            self.slots.give_back(r)
+            self._release_request(r)
             self.running.remove(r)
 
     def _next_admissible(self) -> Request | None:
@@ -944,7 +994,7 @@ class Engine:
                 n = rows[r] if isinstance(rows, dict) else rows
                 if not self.blocks.grow(r, n):
                     short = short or f"the KV pool, which has {self.blocks.total} blocks,"
-                elif not self.runner.grow(r, n):
+                elif not self.runner.reserve_history(r.slot, r.num_cached + n):
                     short = short or "the pools this model pages itself"
                 elif self.dflash is not None and not self.dflash.grow(r, n):
                     short = short or "the drafter's own KV pool"
@@ -969,13 +1019,7 @@ class Engine:
         if len(self.running) < 2:
             return None
         r = self.running.pop()
-        self.blocks.release(r.blocks)
-        if self.dflash:
-            self.dflash.release(r)
-        if self.mtp_prompt_lookup:
-            self._prompt_lookups.pop(r, None)
-        self.runner.release(r.slot)
-        self.slots.give_back(r)
+        self._release_request(r)
         r.blocks = []
         r.slot = r.state_head = -1
         r.replay = len(r.tokens) - 1 if r.out else 0
@@ -986,12 +1030,10 @@ class Engine:
         self.n_preemptions += 1
         return r
 
-    def _rope_table(self, factor: float) -> tuple[torch.Tensor, float]:
+    def _rope_table(self, factor: float) -> ops.RopeTable:
         if factor not in self._rope_cache:
-            from ..checkpoint import loader
-            inv, mscale = loader.yarn_rope_table(self.runner.model.config, factor,
-                                                 orig_max_pos=self._rope_orig_max)
-            self._rope_cache[factor] = (inv, mscale)
+            self._rope_cache[factor] = ops.rope_table_from_config(
+                self.runner.model.config, factor, orig_max_pos=self._rope_orig_max)
         return self._rope_cache[factor]
 
     def _activate_rope(self, factor: float) -> None:
@@ -1003,10 +1045,12 @@ class Engine:
                 pass
         self._loaded_rope_factor = factor
 
-    def _prefill(self, spans: list[tuple[Request, int, int]]) -> Batch:
-        return self.runner.prefill_batch(spans, self.slots)
+    def _prefill(self, spans: list[tuple[Request, int, int]], *, checkpoints=()) -> Batch:
+        return self.runner.prefill_batch(spans, self.slots, checkpoints=checkpoints)
 
     def _reserve_draft(self, r: Request, rows: int, keep: Entry | None = None) -> bool:
+        if self.dflash is None:
+            return True
         while not self.dflash.grow(r, rows):
             if self.cache is None or not self.cache.evict(keep):
                 return False
@@ -1054,7 +1098,7 @@ class Engine:
         hi, next_hi = self._prefill_ends(r, system_end)
         marks, idx = [], []
         latest_end = 0
-        backed = self.dflash is None or self._reserve_draft(r, hi - lo)
+        backed = self._reserve_draft(r, hi - lo)
         if self.cache is not None and backed and r.cacheable_prefix:
             marks = self.cache.store.marks(lo, hi)
             keep = {entry for other in self.running if other is not r
@@ -1077,56 +1121,56 @@ class Engine:
                 pairs.append((latest_end, latest[0]))
             pairs.sort()
             marks, idx = [p[0] for p in pairs], [p[1] for p in pairs]
-        b = self._prefill([(r, lo, hi)])
+        checkpoints = ()
+        if marks and self.cache is not None and self.cache.store.residue.checkpoint_indices:
+            checkpoints = ([m - lo for m in marks], idx)
+        b = self._prefill([(r, lo, hi)], checkpoints=checkpoints)
         if next_hi > hi:
             src = r.prefill_src
             b.ple_lookahead = (src[hi:next_hi], src[max(0, hi - self.runner.prev_context):hi])
-        if marks:
-            self.cache.store.residue.arm(b, marks, idx, lo)
         M = b.input_ids.numel()
 
         out = self.runner.forward(b)
         r.num_prefilled = hi
 
-        def publish() -> None:
+        if b.need_logits:
+            self.sampler.emit(out, [r])
+        terminal = b.need_logits and r.done
+        if self.dflash:
+            if not terminal or marks:
+                self.dflash.after_prefill(r, lo, hi, M, propose=b.need_logits and not terminal)
+            if b.need_logits:
+                r.n_accepted = 1
+        elif self.spec is not None and not terminal:
+            assert not isinstance(self.spec, DSparkScheduling)
+            proposal = self.spec.propose_after_prefill(r, b, lo, hi, M, r.out[-1] if b.need_logits else None)
+            if b.need_logits:
+                assert proposal is not None
+                logits, hid = proposal
+                r.drafts = self.sampler.greedy_list(logits)
+                r.n_accepted = 1
+                depth = min(2, self.num_spec) if self.mtp_adaptive else self.num_spec
+                if (depth > 1 and r.num_cached + depth <= self.max_model_len
+                        and self.blocks.grow(r, depth)):
+                    self.spec.propose_rest([r], hid, depth)
+
+        if self.cache is not None:
             # Draft caches must be complete before their shared pages are visible.
             for m, i in zip(marks, idx):
                 entry = self.cache.insert(r.prefill_src[:m],
-                                  self.cache.store.took(r, m, i, self.slots.name(r, 1)[0]), i,
-                                  priority=m == system_end, latest=m == latest_end)
-                if entry is not None:
-                    if m == system_end:
-                        r.system_entry = entry
-                    elif m == latest_end:
-                        if r.prefix_entry is not None and r.prefix_entry is not entry:
-                            r.prefix_entry.latest = False
-                        r.prefix_entry = entry
+                                          self.cache.store.took(r, m, i, self.slots.name(r, 1)[0]), i,
+                                          priority=m == system_end, latest=m == latest_end)
+                if entry is None:
+                    continue
+                if m == system_end:
+                    r.system_entry = entry
+                elif m == latest_end:
+                    if r.prefix_entry is not None and r.prefix_entry is not entry:
+                        r.prefix_entry.latest = False
+                    r.prefix_entry = entry
 
-        if not b.need_logits:
-            if self.dflash:
-                self.dflash.after_prefill(r, lo, hi, M, propose=False)
-            elif self.spec:
-                self.spec.propose_after_prefill(r, b, lo, hi, M)
-            publish()
-            return
-        self.sampler.emit(out, [r])
-        if self.dflash:
-            if not r.done or marks:
-                self.dflash.after_prefill(r, lo, hi, M, propose=not r.done)
-            r.n_accepted = 1
-            publish()
+        if b.need_logits:
             self._retire_finished()
-            return
-        if self.spec and not r.done:
-            logits, hid = self.spec.propose_after_prefill(r, b, lo, hi, M, r.out[-1])
-            r.drafts = self.sampler.greedy_list(logits)
-            r.n_accepted = 1
-            depth = min(2, self.num_spec) if self.mtp_adaptive else self.num_spec
-            if (depth > 1 and r.num_cached + depth <= self.max_model_len
-                    and self.blocks.grow(r, depth)):
-                self.spec.propose_rest([r], hid, depth)
-        publish()
-        self._retire_finished()
 
     def _admit_prefill_group(self) -> list[Request]:
         room = self.max_num_seqs - len(self.running)
@@ -1170,14 +1214,18 @@ class Engine:
         self._retire_finished()
 
     def _decode_or_verify(self, n: int) -> tuple[int, int]:
+        spec = self.spec
         draft_limit = None
-        if self.mtp_adaptive:
+        batch = None
+        if spec is None or (isinstance(spec, DSparkScheduling) and spec.adaptive and n not in spec.costs):
+            T = 0
+        elif self.mtp_adaptive:
             while True:
                 batch = [r for r in self.running if r.prefilled]
                 if not batch:
                     return 0, 0
                 capacity = self.max_model_len - max(r.num_cached for r in batch)
-                width = max(1, self.spec.verify_rows(len(batch)))
+                width = max(1, spec.verify_rows(len(batch)))
                 if self.mtp_tool_draft and not self._adaptive_sources:
                     for r in batch:
                         if r.tool_state is not None:
@@ -1187,40 +1235,38 @@ class Engine:
                 draft_limit = min(width - 1, capacity - T + 1)
                 if self._decodable_batch(T + max(0, draft_limit - 1)) == batch:
                     break
-        elif isinstance(self.spec, DSparkScheduling) and self.spec.adaptive and n not in self.spec.costs:
-            T = 0
-        elif (isinstance(self.spec, DSparkScheduling) and (self.spec.adaptive or self.spec.p_min > 0)
+        elif (isinstance(spec, DSparkScheduling) and (spec.adaptive or spec.p_min > 0)
               and n <= SPEC_MAX_STEP_ROWS):
             while True:
                 batch = [r for r in self.running if r.prefilled]
                 if not batch:
                     return 0, 0
-                lengths = self.spec.select_lengths(batch, self.max_model_len, remember=False)
+                lengths = spec.select_lengths(batch, self.max_model_len, remember=False)
                 if self._decodable_batch(dict(zip(batch, lengths))) == batch:
                     break
-            T = self.spec.select_lengths(batch, self.max_model_len)
+            T = spec.select_lengths(batch, self.max_model_len)
         else:
-            T = self.spec.verify_rows(n) if self.spec else 0
-            if T and isinstance(self.spec, DFlashDecoder):
+            T = spec.verify_rows(n)
+            if T and isinstance(spec, DFlashDecoder):
                 ready = [r for r in self.running if r.prefilled]
-                if self.spec.adaptive_verification:
-                    T = self.spec.select_verify_rows(ready)
-                if self.spec.uniform_verification:
+                if spec.adaptive_verification:
+                    T = spec.select_verify_rows(ready)
+                if spec.uniform_verification:
                     for r in ready:
                         T = min(T, 1 + len(r.drafts), self.max_model_len - r.num_cached,
                                 r.params.max_new_tokens - len(r.out))
-            if T and any(r.num_cached + self.spec.rows_needed(T) > self.max_model_len
-                         for r in self.running if r.prefilled):
-                T = 0
             if T:
-                batch = self._decodable_batch(self.spec.rows_needed(T))
-        if T:
+                needed = spec.rows_needed(T)
+                if all(r.num_cached + needed <= self.max_model_len for r in self.running if r.prefilled):
+                    batch = self._decodable_batch(needed)
+        if batch is not None and spec is not None and T:
             if not self._adaptive_sources and (self.mtp_prompt_lookup or self.mtp_tool_draft):
                 self._apply_draft_overlays(batch, T)
             if draft_limit is None:
-                self.spec.verify_step(batch, T)
+                spec.verify_step(batch, T)
             else:
-                self.spec.verify_step(batch, T, draft_limit)
+                assert not isinstance(spec, DSparkScheduling)
+                spec.verify_step(batch, T, draft_limit)
             self.runner.commit(batch)
             emitted, rows = sum(r.n_accepted for r in batch), len(batch)
         else:
@@ -1269,7 +1315,8 @@ class Engine:
         self.sampler.emit(self.runner.forward(b), batch)
         if self.dflash:
             self.dflash.after_decode(batch, p)
-        elif self.spec:
+        elif self.spec is not None:
+            assert not isinstance(self.spec, DSparkScheduling)
             self.spec.after_decode(batch, b)
         for r in batch:
             r.drafts.clear()

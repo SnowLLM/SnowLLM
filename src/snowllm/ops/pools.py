@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
-import torch
+from snowllm import tensor as st
 
 from ._common import zero_bytes
 
 
 class Slab:
-    def __init__(self, nbytes: int, *, dtype: torch.dtype = torch.uint8) -> None:
+    def __init__(self, nbytes: int, *, dtype: st.dtype = st.uint8) -> None:
         self._t = zero_bytes(int(nbytes)).view(dtype)
 
-    def span(self) -> torch.Tensor:
+    def span(self) -> st.Tensor:
         return self._t
 
     @property
@@ -25,7 +25,7 @@ class Slabs:
     def __init__(self) -> None:
         self.pools: list = []
 
-    def take(self, nbytes: int, *, dtype: torch.dtype = torch.uint8) -> Slab:
+    def take(self, nbytes: int, *, dtype: st.dtype = st.uint8) -> Slab:
         slab = Slab(nbytes, dtype=dtype)
         if int(nbytes) > 0:
             self.pools.append(slab)

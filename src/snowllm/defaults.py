@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only defaults shared by command parsing and the inference engine."""
 
-from .common import DEFAULT_CONTEXT_TARGET, DEFAULT_MAX_NUM_SEQS
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from snowllm_common.common import DEFAULT_CONTEXT_TARGET, DEFAULT_MAX_NUM_SEQS
+else:
+    from .common import DEFAULT_CONTEXT_TARGET, DEFAULT_MAX_NUM_SEQS
 
 DEFAULT_GPU_UTIL = 0.9
 DEFAULT_PREFILL_CHUNK = 8192

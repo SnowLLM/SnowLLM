@@ -143,14 +143,14 @@ class MtpLookup:
         width = min(k, len(request.drafts))
         if width < 2:
             return
-        sampled = sampling is not None and request.params.temperature > 0
-        first = None if sampled else request.drafts[0]
+        sampled = sampling if sampling is not None and request.params.temperature > 0 else None
+        first = None if sampled is not None else request.drafts[0]
         draft = self.candidate(request, max(3, width), first)[:width]
-        if sampled:
+        if sampled is not None:
             if len(draft) != k:
                 return
             # A lookup chosen independently of the sampled path has point-mass q, even if all IDs coincide.
-            sampling.release(request)
+            sampled.release(request)
             request.drafts = draft
         elif draft:
             request.drafts[:len(draft)] = draft
@@ -173,9 +173,9 @@ class MtpLookup:
 
     def propose(self, request, limit, previous=None, width=0):
         used_suffix = previous is not None and previous is self.suffix
-        reuse = (previous is not None and width == len(previous)
-                 and request.params.temperature <= 0 and request.tool_draft is None)
-        tail = self.tail if reuse and previous is self.guard and width == 1 else None
+        reusable = (previous if previous is not None and width == len(previous)
+                    and request.params.temperature <= 0 and request.tool_draft is None else None)
+        tail = self.tail if reusable is not None and reusable is self.guard and width == 1 else None
         self.tail = None
         self.suffix = None
         self.guard = request.drafts if used_suffix else None
@@ -188,6 +188,6 @@ class MtpLookup:
             if draft:
                 self.suffix = request.drafts = draft
                 self.guard = None
-            elif used_suffix and reuse and 1 < request.n_accepted < width:
+            elif used_suffix and reusable is not None and 1 < request.n_accepted < width:
                 # The emitted count includes the correction. Only the next guard may reuse the rest.
-                self.tail = previous[request.n_accepted:]
+                self.tail = reusable[request.n_accepted:]

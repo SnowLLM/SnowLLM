@@ -1,18 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
+from __future__ import annotations
 
 import contextlib
 import dataclasses
 import weakref
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from .. import ops
-from ..weight_map import GROUPS, LAYERED, PROJECTIONS, WeightMap
 from .._capi import SnowLLMError
+from ..weight_map import GROUPS, LAYERED, PROJECTIONS, WeightMap
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Collection, Iterator
+    from typing import Protocol
+
+    from ..tensor import core as st
+
+    Allocation = tuple[weakref.ReferenceType[st.Storage], str, int | None]
+    LayerSizes = dict[str, dict[int, int]]
+
+    class PlacedModel(Protocol):
+        device_map: DeviceMap
+        _placement_allocations: list[Allocation]
+        _initial_host_bytes: int
 
 # EMPIRICAL, not derived: (GiB moved to host, % added to a decode step), measured per group
 COST = {
@@ -25,47 +37,49 @@ GIB = 1 << 30
 _scope = None
 
 
-def current_placement():
+def current_placement() -> tuple[str, int | None] | None:
     return _scope
 
 
 @contextlib.contextmanager
-def capture_allocations():
+def capture_allocations() -> Iterator[list[Allocation]]:
     from ..ops._common import observe_allocations
-    allocations = []
-    def observe(tensor):
+    allocations: list[Allocation] = []
+    def observe(tensor: st.Tensor) -> None:
         if _scope is not None and not ops.host_mapped(tensor):
-            allocations.append((weakref.ref(tensor), *_scope))
+            allocations.append((weakref.ref(tensor.untyped_storage()), *_scope))
     with observe_allocations(observe):
         yield allocations
 
 
-def _move_sources(allocations, dmap):
+def _move_sources(allocations: list[Allocation], dmap: DeviceMap) -> dict[int, st.Tensor]:
+    from snowllm import tensor as st
     sources = {}
     for ref, group, layer in allocations:
-        tensor = ref()
-        if tensor is not None and dmap.on_host(group, layer):
-            sources.setdefault(tensor.untyped_storage()._cdata, tensor)
+        storage = ref()
+        if storage is not None and storage._cdata not in sources and dmap.on_host(group, layer):
+            # A surviving view may cover only part of the original allocation.
+            sources[storage._cdata] = st.Tensor(storage, (storage.nbytes(),), (1,), st.uint8)
     return sources
 
 
-def apply_device_map(model, allocations, dmap):
+def apply_device_map(model: PlacedModel, allocations: list[Allocation], dmap: DeviceMap) -> None:
     _move_weights(model, _move_sources(allocations, dmap))
 
 
-def _move_weights(model, sources):
-    import torch
+def _move_weights(model: PlacedModel, sources: dict[int, st.Tensor]) -> None:
+    from snowllm import tensor as st
     moved = {}
     for key, tensor in sources.items():
         with ops.host_memory():
             host = ops.empty_bytes(tensor.nbytes)
-        host.copy_(tensor.reshape(-1).view(torch.uint8))
+        host.copy_(tensor.reshape(-1).view(st.uint8))
         moved[key] = host
-    memo = {}
-    def replace(obj):
+    memo: dict[int, object] = {}
+    def replace(obj: object) -> object:
         if id(obj) in memo:
             return memo[id(obj)]
-        if isinstance(obj, torch.Tensor):
+        if isinstance(obj, st.Tensor):
             host = moved.get(obj.untyped_storage()._cdata)
             result = (obj if host is None else host.view(obj.dtype).as_strided(
                       obj.shape, obj.stride(), obj.storage_offset()))
@@ -80,8 +94,8 @@ def _move_weights(model, sources):
         elif isinstance(obj, tuple):
             values = tuple(replace(value) for value in obj)
             if any(a is not b for a, b in zip(obj, values)):
-                memo[id(obj)] = type(obj)(*values) if hasattr(obj, '_fields') else values
-        elif isinstance(obj, torch.nn.Module) or type(obj).__module__.startswith('snowllm.'):
+                memo[id(obj)] = cast("Callable[..., tuple]", type(obj))(*values) if hasattr(obj, '_fields') else values
+        elif isinstance(obj, st.nn.Module) or type(obj).__module__.startswith('snowllm.'):
             for key, value in vars(obj).items():
                 updated = replace(value)
                 if updated is not value:
@@ -92,14 +106,14 @@ def _move_weights(model, sources):
         # Pointer tables may refer to weights in a different branch of the model.
         for obj in memo.values():
             if hasattr(type(obj), 'refresh_weight_pointers'):
-                obj.refresh_weight_pointers()
-        torch.cuda.synchronize()
+                getattr(obj, 'refresh_weight_pointers')()
+        st.cuda.synchronize()
     finally:
         memo.clear()
         moved.clear()
 
 
-def host_budget(model) -> int:
+def host_budget(model: PlacedModel) -> int:
     have = model.device_map.host_bytes
     reserve = getattr(model, '_placement_host_reserve', 0)
     pageable = getattr(model, '_placement_pageable', 0)
@@ -113,8 +127,9 @@ class LoadPlacement:
     max_host: int | None = None
     disk: int = 0
     experts: bool = False
+    layouts: dict = dataclasses.field(default_factory=dict, repr=False)
 
-    def next_target(self, model, kv, required: int) -> tuple[str, int] | None:
+    def next_target(self, model: PlacedModel | None, kv: dict, required: int) -> tuple[str, int] | None:
         initial = self.host
         if model is not None:
             store = getattr(model, 'moe_offload_plan', None)
@@ -140,7 +155,7 @@ class LoadPlacement:
             return 'disk', target
 
 
-def ensure_room(model, shortage: int, *, budget: int | None = None) -> bool:
+def ensure_room(model: PlacedModel, shortage: int, *, budget: int | None = None) -> bool:
     if shortage <= 0 or not getattr(model, '_automatic_placement', False):
         return False
     current = model.device_map
@@ -203,14 +218,18 @@ def measure_weights(build: "Callable[[DeviceMap], object]"
     print('[planner] measuring model weights', flush=True)
     with ops.dry_load() as dry:
         model = build(DeviceMap(frozenset(GROUPS), {}))
-        sizes = dict.fromkeys(GROUPS, 0)
-        by = {g: {} for g in LAYERED}
-        for (group, layer), nbytes in dry.placed_bytes().items():
-            sizes[group] += nbytes
-            if group in by and layer is not None:
-                by[group][layer] = by[group].get(layer, 0) + nbytes
-        total = dry.device + dry.host
+        measured = weight_sizes(dry.device + dry.host, dry.placed_bytes())
     del model
+    return measured
+
+
+def weight_sizes(total: int, placed: dict[tuple[str, int | None], int]) -> tuple[int, dict[str, int], LayerSizes]:
+    sizes = dict.fromkeys(GROUPS, 0)
+    by = {g: {} for g in LAYERED}
+    for (group, layer), nbytes in placed.items():
+        sizes[group] += nbytes
+        if group in by and layer is not None:
+            by[group][layer] = by[group].get(layer, 0) + nbytes
     return total, sizes, by
 
 
@@ -229,7 +248,7 @@ def cost_of(group: str, nbytes: int) -> float:
     return y0 + (y0 - py) * (gib - x0) / (x0 - px)
 
 
-def auto_budget(*, minimum=0, pageable=0) -> int:
+def auto_budget(*, minimum: int = 0, pageable: int = 0) -> int:
     from ..capacity import host_room
     return host_room(ops.host_pinned_bytes(), minimum=minimum, pageable=pageable)
 
@@ -338,7 +357,7 @@ def take(g: str, sizes: dict[str, int], per_layer: dict[str, dict[int, int]], ro
 
 def plan(sizes: dict[str, int], budget: int, need: int = 0,
          per_layer: dict[str, dict[int, int]] | None = None, *,
-         previous: DeviceMap | None = None, frozen=()) -> DeviceMap:
+         previous: DeviceMap | None = None, frozen: Collection[str] = ()) -> DeviceMap:
     per_layer = per_layer or {}
     host, layers, used = set(), {}, 0
     available, remaining = {}, {}
@@ -358,7 +377,7 @@ def plan(sizes: dict[str, int], budget: int, need: int = 0,
         remaining[g] = {i: n for i, n in by.items() if i not in picked}
     pool = [g for g in GROUPS if available[g] and g not in frozen]
     while used < need and pool:
-        bids = []
+        bids: list[tuple[float, int, str, frozenset[int] | None]] = []
         for g in pool:
             pick, took = take(g, available, remaining, budget - used, need - used)
             if took:
@@ -380,7 +399,7 @@ def plan(sizes: dict[str, int], budget: int, need: int = 0,
                      previous.disk_savings if previous is not None else 0)
 
 
-def plan_moe(sizes, budget, need, per_layer):
+def plan_moe(sizes: dict[str, int], budget: int, need: int, per_layer: LayerSizes) -> DeviceMap:
     folded = dict(sizes)
     by = dict(per_layer)
     by['experts'] = _layer_sizes('experts', per_layer)
@@ -392,13 +411,14 @@ def plan_moe(sizes, budget, need, per_layer):
     return dataclasses.replace(result, sizes=dict(sizes), per_layer=per_layer)
 
 
-def max_host_bytes(dmap, eligibility=None, *, frozen=()):
+def max_host_bytes(dmap: DeviceMap, eligibility: tuple[dict[str, int], LayerSizes] | None = None, *,
+                   frozen: Collection[str] = ()) -> int:
     sizes, by = eligibility if eligibility is not None else (dmap.sizes, dmap.per_layer)
     ceiling = sum(sizes.values()) + dmap.host_bytes
     return plan(sizes, ceiling, ceiling, by, previous=dmap, frozen=frozen).host_bytes
 
 
-def _layer_sizes(group, per_layer):
+def _layer_sizes(group: str, per_layer: LayerSizes) -> dict[int, int]:
     by = dict(per_layer.get(group, {}))
     for part, parent in PROJECTIONS.items():
         if parent == group:
@@ -435,7 +455,8 @@ def check_budget(dmap: DeviceMap, budget: int) -> DeviceMap:
         f"your --max-model-len.")
 
 
-def _explicit_map(mapping, sizes, per_layer, disk_candidates):
+def _explicit_map(mapping: WeightMap, sizes: dict[str, int], per_layer: LayerSizes,
+                  disk_candidates: Collection[int] | None) -> DeviceMap:
     groups = defaultdict(list)
     for rule in mapping.rules:
         groups[rule.group].append(rule)
@@ -472,7 +493,8 @@ def _explicit_map(mapping, sizes, per_layer, disk_candidates):
 
 
 def parse(spec: str, sizes: dict[str, int], budget: int | None = None, need: int = 0,
-          per_layer: dict[str, dict[int, int]] | None = None, *, disk_candidates=None) -> DeviceMap:
+          per_layer: dict[str, dict[int, int]] | None = None, *,
+          disk_candidates: Collection[int] | None = None) -> DeviceMap:
     spec = (spec or "").strip()
     per_layer = per_layer or {}
     explicit = WeightMap.parse(spec)

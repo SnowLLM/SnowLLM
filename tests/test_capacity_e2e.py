@@ -4,10 +4,8 @@ import gc
 import sys
 from unittest.mock import patch
 
-import torch
-
 import _harness
-from snowllm import capacity, host_alloc, cli
+from snowllm import capacity, cli, host_alloc, tensor as st
 from snowllm.checkpoint import loader
 from snowllm.engine import SamplingParams
 
@@ -15,7 +13,6 @@ TEST_TAGS = ('gpu', 'e2e', 'checkpoint', 'planner', 'slow')
 
 
 def main():
-    torch.set_num_threads(4)
     root = _harness.checkpoint('Qwen3.6-35B-A3B-UD-Q4_K_XL')
     ck = _harness.Checks()
     allocations, outputs = [], []
@@ -57,16 +54,16 @@ def main():
         model.runtime_resources.close()
         del engine, model, request, state
         gc.collect()
-        torch.cuda.empty_cache()
     ck('larger memory ceilings do not inflate KV or prefix caches', len(set(allocations)) == 1)
     ck('device and host allocation produce the same tokens', all(tokens == outputs[0] for tokens in outputs))
     with patch.object(capacity, 'budget', capacity.MemoryBudget(max_host_mem_gib=.125)):
-        allocated = torch.cuda.memory_allocated()
+        allocated = (st.cuda.memory_allocated(), host_alloc.allocated_bytes())
         try:
             loader.load(root, layers=range(4), mtp=False, vision=False)
         except Exception as exc:
             ck('small host budget rejects loading before weights are allocated',
-               'host memory budget' in str(exc) and torch.cuda.memory_allocated() == allocated,
+               'host memory budget' in str(exc)
+               and (st.cuda.memory_allocated(), host_alloc.allocated_bytes()) == allocated,
                str(exc))
         else:
             ck('small host budget rejects loading before weights are allocated', False)

@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from .deepseek4 import DeepSeekV4ForCausalLM
-from .deepseek4_weights import load, load_gguf_weights, validate_config
+from .model import DeepSeekV4ForCausalLM
+from .weights import ExpertCachePolicy, load, load_gguf_weights, use_legacy_expert_cache, validate_config
 from .layers import Layer
 
 __all__ = [
     "DeepSeekV4ForCausalLM",
+    "ExpertCachePolicy",
     "Layer",
     "load",
     "load_gguf_weights",
+    "use_legacy_expert_cache",
     "validate_config",
 ]

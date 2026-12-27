@@ -75,7 +75,7 @@ def _place(order, best_fit):
     return offset, high, retained_high
 
 
-def allocate(buffers, *, after=0, after_alignment=1):
+def allocate(buffers, *, after=0, after_alignment=1) -> tuple[dict[int, int], int, int]:
     buffers = tuple(buffers)
     if len({b.key for b in buffers}) != len(buffers):
         raise ValueError('buffer keys must be unique')
@@ -100,4 +100,5 @@ def allocate(buffers, *, after=0, after_alignment=1):
             quality = (max(high,_align(retained_high,after_alignment)+after),high,retained_high)
             if score is None or quality < score:
                 best, score = candidate, quality
+    assert best is not None
     return best

@@ -25,13 +25,11 @@ def announce_opt_out():
 def amd_architectures() -> str | None:
     """Called only inside an already initialized model worker, never the daemon."""
     try:
-        import torch
-        if not torch.version.hip:
-            return None
+        from snowllm import tensor as st
         arches = []
-        for index in range(torch.cuda.device_count()):
+        for index in range(st.cuda.device_count()):
             try:
-                raw = torch.cuda.get_device_properties(index).gcnArchName
+                raw = st.cuda.get_device_properties(index).gcnArchName
                 arch = raw.split(":", 1)[0]
                 if re.fullmatch(r"gfx[0-9a-f]+", arch):
                     arches.append(arch)

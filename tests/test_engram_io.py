@@ -11,9 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import torch
-
-from snowllm import capacity, ops
+from snowllm import capacity, ops, tensor as st
 from snowllm.checkpoint.reader import FileReader, RowTable
 from snowllm.errors import SnowLLMError
 from snowllm.models.deepseek_v4.engram import EngramWorkspace, Table, Tables
@@ -179,7 +177,7 @@ class EngramIOTests(unittest.TestCase):
         hashes = [[[2]*24, [3]*24], None, [[7]*24, [2]*24]]
         ctx = SimpleNamespace(M=3, modality_runs=((0, 1, False), (1, 2, True), (2, 3, False)),
                               batch=SimpleNamespace(is_prefill=True))
-        raw = torch.empty(72, 264, dtype=torch.uint8)
+        raw = st.empty(72, 264, dtype=st.uint8)
 
         def copy(dst, src):
             dst.numpy().reshape(-1)[:] = memoryview(src)
@@ -234,9 +232,9 @@ class EngramIOTests(unittest.TestCase):
         with patch.object(tables, 'hashes', side_effect=[None, [None]]), patch.object(table, 'submit') as submit, \
              patch.object(table, 'read') as read:
             self.assertIsNone(tables.prepare(ctx))
-            raw = torch.ones(24, 264, dtype=torch.uint8)
+            raw = st.ones(24, 264, dtype=st.uint8)
             tables.prepare(ctx).upload(0, raw)
-            self.assertFalse(raw.any())
+            self.assertFalse(raw.numpy().any())
             submit.assert_not_called()
             read.assert_not_called()
 

@@ -257,21 +257,23 @@ class CLITests(unittest.TestCase):
             with patch.dict(sys.modules,modules), patch.object(recipes,'locate',return_value=(Path(root),recipe)), \
                  patch.object(cli,'build',side_effect=failure) as build, patch.object(sys,'argv',['snowllm',root,*extra]):
                 cli.main()
-            return build.call_args
+            args, options = build.call_args
+            options.pop('scheduler').shutdown()
+            return args, options
 
-    def test_gpu_mismatch_exits_before_model_build_or_worker_start(self):
+    def test_text_model_and_managed_worker_do_not_probe_torch(self):
         from snowllm.daemon import worker
-        message = 'PyTorch GPU architecture mismatch. GPU requires gfx1103.'
-        for managed in (False, True):
-            with self.subTest(managed=managed), patch('snowllm._rocm.torch_device_error', return_value=message), \
-                 patch.dict(sys.modules, {'snowllm.serve.api': SimpleNamespace(app=object())}), \
-                 contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as result:
-                if managed:
-                    worker.main([])
-                else:
-                    self.launch_options()
-            self.assertEqual(result.exception.code, 2)
-            self.assertEqual(error.getvalue(), f'snowllm: {message}\n')
+        app = SimpleNamespace(state=SimpleNamespace())
+        server = SimpleNamespace(run=Mock())
+        with patch.dict(sys.modules, {
+            'snowllm.serve.api': SimpleNamespace(app=app),
+            'snowllm.serve.registry': SimpleNamespace(ModelRegistry=Mock()),
+            'torch': None, 'uvicorn': server,
+        }), patch.object(worker, 'configure') as configure:
+            self.assertIsNotNone(self.launch_options())
+            worker.main([])
+            configure.assert_called_once()
+            server.run.assert_called_once()
 
     def test_nvfp4_kv_reaches_server_build(self):
         _, kw = self.launch_options(('--kv-cache-dtype', 'nvfp4'))
@@ -377,7 +379,7 @@ class CLITests(unittest.TestCase):
         recipe = SimpleNamespace(id='mineru', bundle=True, runtime='mineru',
                                  serve_as='MinerU', defaults={})
         command = shlex.split(_equivalent_command(parser(), parser().parse_args(['b/mineru']),
-                                                  '/models/MinerU-4.1', recipe))
+                                                  '/models/MinerU-4.1-ONNX', recipe))
         self.assertEqual(command[:2], ['snowllm', 'b/mineru'])
 
     def test_32g_recipe_applies_its_profile_and_allows_explicit_capacity_overrides(self):

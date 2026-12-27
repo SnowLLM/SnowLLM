@@ -3,10 +3,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import torch
+import numpy as np
 from PIL import Image
 
-from snowllm.models.inkling2.processing import patches, prepare
+from snowllm import tensor as st
+from snowllm.models.inkling2.processing import patches, prepare, vision_metadata
 
 TEST_TAGS = ('hip_shim', 'unit')
 
@@ -16,10 +17,22 @@ class InklingVisionTest(unittest.TestCase):
         image = Image.new("RGBA", (41, 20), (255, 0, 0, 0))
         image.putpixel((40, 0), (0, 255, 0, 255))
         pixels = patches(image, 1, 2, 20, 2).view(8, 3, 20, 20)
-        torch.testing.assert_close(pixels[0, 0, 0, :9], torch.tensor([0.6] * 8 + [0.2]).bfloat16())
-        torch.testing.assert_close(pixels[4, :, 0, 0], torch.tensor([-1, 1, -1]).bfloat16())
-        self.assertEqual(pixels[4, 0, 0, 1], torch.tensor(-1 - 2/255).bfloat16())
-        self.assertTrue(torch.all(pixels[2] == pixels[4, 0, 0, 1]))
+        self.assertEqual(pixels.dtype, st.bfloat16)
+        values = pixels.numpy()
+        np.testing.assert_array_equal(values[0, 0, 0, :9], np.array([0.6] * 8 + [0.2], st.bfloat16))
+        np.testing.assert_array_equal(values[4, :, 0, 0], [-1, 1, -1])
+        self.assertEqual(values[4, 0, 0, 1], np.array(-1 - 2/255, st.bfloat16))
+        self.assertTrue(np.all(values[2] == values[4, 0, 0, 1]))
+
+    def test_bilinear_inputs_follow_merged_patch_order(self):
+        images = [(None, 1, 2), (None, 1, 1)]
+        pos, idx, weights = vision_metadata(images, side=2, merge=2)
+        self.assertEqual(pos[:5].tolist(), [[1, 1], [2, 1], [1, 2], [2, 2], [3, 1]])
+        self.assertEqual(pos[8:].tolist(), [[1, 1], [2, 1], [1, 2], [2, 2]])
+        self.assertEqual(idx[:, 0].tolist(), [0, 0, 2, 2])
+        self.assertEqual(weights[:, 1].tolist(), [.75, .25, 0., 0.])
+        self.assertEqual(idx[0, 8:].tolist(), [0, 1, 2, 3])
+        self.assertEqual(weights[0, 8:].tolist(), [1., 1., 1., 1.])
 
     def test_interleaved_images(self):
         marker = 200054
@@ -30,7 +43,7 @@ class InklingVisionTest(unittest.TestCase):
             out.copy_(pixels[::4, 0, None])
 
         tower = SimpleNamespace(patch_size=20, merge=2, forward=encode,
-                                allocate_output=lambda n: torch.empty(n, 1, dtype=torch.bfloat16))
+                                allocate_output=lambda n: st.empty(n, 1, dtype=st.bfloat16))
         model = SimpleNamespace(visual=tower, image_token_id=marker)
         images = [Image.new("RGB", (80, 40), "red"), Image.new("RGB", (40, 40), "blue")]
         result = prepare(model, tok, [], images)

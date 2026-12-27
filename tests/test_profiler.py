@@ -21,9 +21,12 @@ class ProfilerTests(unittest.IsolatedAsyncioTestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.profile = Mock()
-        self.factory = patch('torch.profiler.profile', return_value=self.profile).start()
+        self.factory = patch('snowllm.trace.Profile', return_value=self.profile).start()
         self.addCleanup(patch.stopall)
-        self.engine = AsyncEngine(SimpleNamespace(), self.directory.name)
+        scheduler = ExecutionScheduler()
+        self.addAsyncCleanup(scheduler.close)
+        native = SimpleNamespace(runner=SimpleNamespace(model=object()))
+        self.engine = AsyncEngine(native, self.directory.name, scheduler=scheduler)
         self.addAsyncCleanup(self.engine.close)
 
     async def test_parallel_starts_and_stops_are_serialized_on_the_worker(self):
@@ -81,8 +84,14 @@ class ProfilerTests(unittest.IsolatedAsyncioTestCase):
         await second.stop_profile()
 
     async def test_http_controls_and_disabled_error(self):
-        with patch.object(app.state, 'registry', None, create=True), \
-             patch('snowllm.serve.api.serving', return_value=SimpleNamespace(engine=self.engine)), \
+        record = SimpleNamespace(active=0, state=SimpleNamespace(engine=self.engine))
+
+        def acquire():
+            record.active += 1
+            return record
+
+        registry = SimpleNamespace(acquire=acquire, schedulers={'gpu': self.engine.scheduler})
+        with patch.object(app.state, 'registry', registry, create=True), \
              patch('snowllm.trace_archive.export_profile') as handler:
             self.profile.stop.side_effect = lambda: self.factory.call_args.kwargs['on_trace_ready'](self.profile)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:

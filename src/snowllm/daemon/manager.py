@@ -224,8 +224,19 @@ class DaemonManager:
 
     def worker_error(self):
         text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', self.read_log())
-        for line in reversed(text.splitlines()):
-            if re.match(r'^(?:snowllm(?:: error)?|[\w.]+(?:Error|Exception)):\s*', line):
+        lines = text.splitlines()
+        for i in range(len(lines) - 1, -1, -1):
+            line = lines[i]
+            prefix = re.match(r'(?:(?:snowllm(?:: error)?|[\w.]+(?:Error|Exception)):\s*)+', line)
+            message = line[prefix.end():] if prefix else line
+            if message.startswith(('GPU residency check failed', 'GPU launch failed')):
+                diagnostic = [line]
+                for detail in lines[i+1:i+4]:
+                    if not detail.startswith(('buffers=', 'commit=', 'Docs: ', 'Suspect a bug? Open an issue: ')):
+                        break
+                    diagnostic.append(detail)
+                return '\n'.join(diagnostic)[:2048]
+            if prefix:
                 return line[:2048]
         return f"inference exited with code {self.process.returncode}; see {self.log_path}"
 
