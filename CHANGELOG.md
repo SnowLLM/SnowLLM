@@ -1,6 +1,15 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.5.0.dev2 — 2026-12-27
+
+- Switch models in an existing Web UI chat while keeping the conversation and draft. Code blocks in replies now use offline syntax highlighting.
+  Web UI 支持在当前会话切换模型，保留历史消息和草稿。回复中的代码块支持离线语法高亮。
+- Enable the browser's calculator and local time tools in chat. New chats remember your tool selection. Review each call or enable automatic approval for the current chat.
+  聊天时可启用浏览器本地的计算器和时间工具。新会话沿用上次勾选的工具，可逐次确认调用或为当前会话开启自动批准。
+- Inspect active benchmark requests, token counts and generation rates in Tasks. The model loading dialog keeps its action buttons visible while you scroll. Click outside expanded logs to close them.
+  任务中心可查看性能测试正在执行的推理请求、token 数和生成速率。滚动模型加载设置时，操作按钮始终可见。点击日志弹窗外部即可收起。
+
 ## 0.5.0.dev1 — 2026-12-26
 
 - Run inference with Snow Tensor and precompiled HIP kernels without installing PyTorch or Triton. Snow Tensor supports DLPack exchange. Use the installation commands for your selected version when switching between releases.
