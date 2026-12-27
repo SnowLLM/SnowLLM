@@ -88,13 +88,20 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
     report.values['allocation'] = 'host' if enabled() else 'GPU'
 
 
-def graph_reserve(count, warmup_bytes):
+def graph_reserve(count, warmup_bytes, *, qwen4exp=False):
     from .. import _platform, host_alloc
     if not count:
         return 0
-    if _platform.WINDOWS and not host_alloc.enabled():
+    if host_alloc.enabled():
+        return count * warmup_bytes
+    if _platform.WINDOWS:
         # The largest observed WDDM graph delta was 27 MiB rounded down in the capture log.
         warmup_bytes = max(warmup_bytes, 28 << 20)
+    elif qwen4exp:
+        # On Linux the first capture grew by 56 MiB, then 2–4 MiB per target.
+        first = max(warmup_bytes, 56 << 20)
+        # GraphBudget checks the largest observed delta before admitting the last target.
+        return min(count, 2) * first + max(0, count - 2) * max(warmup_bytes, 4 << 20)
     return count * warmup_bytes
 
 
@@ -136,7 +143,9 @@ def auxiliary_bytes(r, kv, *, sizes=None):
             kv['graph_estimate'] = 0
         if sizes is not None and kv.get('graphs') and getattr(r, 'graphs_enabled', False):
             shapes = r.capture_shapes(spec, reserve=True)
-            kv['graph_estimate'] = graph_reserve(len(shapes), kv.get('graph_bytes', 0))
+            from ..models.geometry import Qwen4ExpGeometry
+            kv['graph_estimate'] = graph_reserve(len(shapes), kv.get('graph_bytes', 0),
+                                                 qwen4exp=isinstance(r.geo, Qwen4ExpGeometry))
         # The draft reader closes before decoder buffers become resident.
         visual = getattr(r.model, 'visual', None)
         vision_host = vision_mapped = 0

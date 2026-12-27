@@ -21,6 +21,13 @@ class GraphAdmissionTests(unittest.TestCase):
         with patch('snowllm._platform.WINDOWS', False):
             self.assertEqual(graph_reserve(8, 100), 800)
 
+    def test_linux_flash_next_graph_budget_includes_last_admission(self):
+        from snowllm.engine.capacity import graph_reserve
+        with patch('snowllm._platform.WINDOWS', False), patch('snowllm.host_alloc.enabled', return_value=False):
+            for count, mib in ((0, 0), (1, 56), (2, 112), (8, 136)):
+                self.assertEqual(graph_reserve(count, 2 << 20, qwen4exp=True), mib << 20)
+            self.assertEqual(graph_reserve(8, 64 << 20, qwen4exp=True), 512 << 20)
+
     def test_graph_reserve_affects_minimum_placement_once_without_prefix_cache(self):
         from snowllm import engine, ops
         model = SimpleNamespace(config={'max_position_embeddings': 1024})

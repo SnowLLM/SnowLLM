@@ -101,6 +101,8 @@ On the default GPU path, SnowLLM reserves the model buffer, shared workspace and
 
 Compare `load_peak` with `load_room` and `runtime_peak` with `runtime_room`. Automatic placement can adjust eligible layers before loading starts. If capacity runs out after target weight loading begins, SnowLLM reports the error without automatically rereading the model. Free memory or adjust the limits before restarting.
 
+On Linux, a Flash-Next run on a Radeon 8060S measured 2 MiB for the warmup graph, 56 MiB for the first target capture and 2–4 MiB for each subsequent target. For this model family, the planner estimates 56 MiB for the first shape and 4 MiB for subsequent shapes, using the warmup measurement instead whenever it is larger. Before each capture, admission checks the largest increase seen so far. The estimate therefore prices the last shape at the first shape’s rate when there are at least two shapes. The runtime still checks actual memory use during capture.
+
 ### Adjust settings after a startup failure {#startup-memory-error}
 
 For example, Qwen3.6-35B with a 24 GiB GPU budget and a 140,000-token context fails with this complete log:
