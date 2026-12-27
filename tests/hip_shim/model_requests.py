@@ -116,7 +116,7 @@ class ModelRequests(unittest.TestCase):
             self.run_model('qwen3.8-flash-next', 'q3-mtp-adaptive', 7)
         text = output.getvalue()
         self.assertEqual(text.count(_platform.WINDOWS_PAGEFILE_GUIDE), 1)
-        self.assertLess(text.index(_platform.WINDOWS_PAGEFILE_GUIDE), text.index('measuring model weights'))
+        self.assertLess(text.index(_platform.WINDOWS_PAGEFILE_GUIDE), text.index('tracing weight storages'))
 
     def test_dense(self):
         self.run_model('qwen3.8-27b', 'ud-q4-k-xl-mtp', 2)
