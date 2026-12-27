@@ -1,6 +1,17 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.5.0.dev3 — 2026-12-27
+
+- Reserve the model buffer, shared activation workspace and packing scratch before reading target weights on the unified GPU startup path. Automatic placement can retry a reservation. Once weight loading begins, a capacity error stops startup without rereading the model.
+  GPU 统一启动路径在读取主模型权重前分配模型区、共享激活工作区和打包临时区。自动放置可在预分配失败时重规划。开始加载权重后若容量不足，启动会报错退出，避免重新读取整个模型。
+- Reuse weight and activation traces when changing CPU offload layers within one startup. Qwen MTP experts now follow the planned device placement.
+  同一次启动中调整 CPU 卸载层时复用权重和激活追踪结果。修复 Qwen MTP 专家权重实际放置与计划不一致的问题。
+- Include graph memory in weight placement and capture target decode graphs before optional draft graphs. Startup reports insufficient memory for target capture. Decode shapes outside the plan still run eagerly.
+  权重放置时计入计算图预算，优先捕获主模型解码图，再捕获可选的草稿图。主图捕获预算不足时会在启动阶段报错，计划外的解码形状仍使用 eager 执行。
+- Fix completed requests appearing as cancelled in Tasks when the client disconnects immediately after receiving the complete response or the final streaming event.
+  修复客户端收完整个响应或流式结束事件后立即断开连接，任务中心误将已完成请求显示为已取消的问题。
+
 ## 0.5.0.dev2 — 2026-12-27
 
 - Switch models in an existing Web UI chat while keeping the conversation and draft. Code blocks in replies now use offline syntax highlighting.

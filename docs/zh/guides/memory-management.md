@@ -36,6 +36,12 @@ snowllm MODEL --max-model-len 32K --max-num-seqs 1
 snowllm MODEL --max-gpu-mem 20GB --max-host-mem 32GB
 ```
 
+### 什么时候分配显存
+
+默认 GPU 路径在读取主模型权重正文前分配模型区、共享工作区和额外打包区。此时读取缓冲仍在使用。过去依靠延迟分配工作区才能启动的配置，可能需要增加主机卸载量或减小上下文。
+
+将加载峰值 `load_peak` 与 `load_room` 比较，再将运行峰值 `runtime_peak` 与 `runtime_room` 比较。自动放置可在加载前调整卸载层。开始加载权重后如果容量不足，SnowLLM 会直接报告错误，不再自动重读整模。释放内存或调整预算后再启动。
+
 ### 启动失败时怎样调整 {#startup-memory-error}
 
 先看启动日志。如果日志给出 `--max-model-len` 建议值，按该值调整后重新启动验证。要保留上下文，可按实际瓶颈调整：
@@ -53,7 +59,7 @@ snowllm MODEL --max-gpu-mem 20GB --max-host-mem 32GB
 
 | 日志中的限制 | 建议 |
 | --- | --- |
-| GPU segment budget | 自动放置可在用户给定的主机或磁盘预算内迁移权重。使用固定布局时，请减小负载或调整布局。 |
+| GPU segment budget | 加载前，自动放置可在主机或磁盘预算内为可卸载的权重选择位置。使用固定布局时，请减小负载或调整布局。 |
 | DXGI budget 或 WDDM residency | 关闭其他占用 GPU 的应用。在核显上，把权重移到主机内存后仍可能占用同一份 Windows 预算。 |
 | WDDM shared residency 或 available RAM | 减少锁页缓冲或主机卸载量。单独提高 `--max-host-mem` 无法增加 Windows 可映射的空间。 |
 | Windows commit | 检查[分页文件](./windows-pagefile)和其他程序的内存占用。 |
@@ -84,7 +90,7 @@ snowllm MODEL --max-gpu-mem 0.9 --max-disk-offload 80GB
 
 `80GB` 是上限，实际需要多少就卸载多少。它限制的是卸载的权重，不是磁盘缓存文件大小；运行时仍需为 GPU 专家缓存和读取缓冲留出空间。
 
-使用自动放置和磁盘上限时，如果引擎初始化期间测得显存缺口，SnowLLM 会记录缺少的字节数，释放本次加载的权重，并缩小每层 GPU 专家缓存后重新加载。每次重试仍遵守主机和磁盘上限。显式设置每层专家槽位数会固定缓存大小。
+使用自动放置和磁盘上限时，若加载权重前测得 GPU 容量缺口，规划器可在主机和磁盘上限内缩小每层 GPU 专家缓存。显式设置每层专家槽位数会固定缓存大小。
 
 专家缓存与多盘配置见[磁盘卸载指南](../disk-offload)。
 

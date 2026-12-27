@@ -104,7 +104,7 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 
 不带单位的数值表示 `(0, 1]` 范围内的比例；容量必须带单位，例如 `20GB` 或 `20GiB`（GB = 10⁹ 字节，GiB = 2³⁰ 字节）。磁盘上限只接受容量。已有 GPU 占用从上限中扣除。host 上限约束受管 mapped/pinned 缓冲和 I/O staging，并受可用 RAM 限制，不等于进程 RSS 上限。显式 CLI 预算覆盖 recipe 预算。Web UI 的显存上限输入框支持相同的比例或容量写法。
 
-这些参数是规划上限，并非操作系统强制限额。分配器和 graph 内部开销在启动时测量，外部内存压力仍可能变化。`--gpu-memory-utilization` 保留为 `--max-gpu-mem` 比例形式的隐藏别名。旧的 `--gpu-memory-limit` 及多参数联合求解已移除。
+这些上限用于规划放置。规划器会为驱动和计算图开销留出预算，启动期间可用内存仍可能变化。默认 GPU 路径会在读取主模型权重前分配共享工作区。两个阶段的峰值见[内存管理](../guides/memory-management.md)。`--gpu-memory-utilization` 保留为 `--max-gpu-mem` 比例形式的隐藏别名。旧的 `--gpu-memory-limit` 及多参数联合求解已移除。
 
 ## 吞吐 {#throughput}
 
@@ -127,7 +127,7 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 | `--mtp-window` | `0` | MTP 可见的最近 token 数；`0` 使用完整上下文。 |
 | `--mtp-sinks` | `64` | 配合 --mtp-window 保留的开头 token 数。 |
 
-启动时，SnowLLM 为两个及以上请求的批次预抓推测解码图，每个请求最多覆盖 7 个草稿 token，加上锚点共 8 行验证。单请求按配置深度预抓。多请求运行时仍可使用更长草稿，缺少匹配图时直接执行（eager）。
+启动时，SnowLLM 为两个及以上请求的批次预抓推测解码图，每个请求最多覆盖 7 个草稿 token，加上锚点共 8 行验证。单请求按配置深度预抓。启动时优先捕获计划内的主模型解码图，再捕获可选的草稿图。主图捕获期间预算耗尽会导致启动失败。计划外形状和未捕获的草稿步骤使用 eager 执行。可用 `--enforce-eager` 关闭图执行。
 
 ## 多模态 {#multimodal}
 

@@ -62,14 +62,20 @@ When decode rates differ across restarts, compare mean acceptance length (AL) an
 
 ## Where weight loading gets scratch space
 
-The loader tracks temporary storage separately from the inference arena. It records allocation and release events on a dry run and reuses regions whose lifetimes do not overlap.
+During one unified GPU startup, `checkpoint/weight_pool.py` traces target allocations with meta tensors. It records each storage ID, placement group and layer, size, aliases and last use. A view keeps its storage alive without adding another copy to the ledger. The draft has a separate weight plan.
+
+For CPU offload, the planner projects the same trace onto each candidate device map. It recomputes GPU alignment, mapped and pinned host bytes, packing offsets and the loading peak. The activation layout is reusable while the execution path and shapes stay the same. A disk expert backend can change the allocations and require a new trace. The cache belongs to one startup.
+
+The loader reserves the private model block, any required shared arena and any extra packing buffer before reading target weights. The planner chooses the packing regions in this order.
 
 1. `checkpoint/weight_pool.py` fits temporaries into unwritten parts of the weight region. It packs the remaining temporary allocations by lifetime.
-2. The target loader can borrow the uninitialized tail of the model block, including future draft and KV storage. If the remaining scratch needs more space, it can use the idle shared workspace or reserve the workspace that inference will need. If only the smaller scratch buffer fits while file readers are open, the loader delays the full workspace allocation until the readers close.
-3. By the time draft weights load, the target KV and state buffers are live. The draft loader can still borrow the idle workspace before graph capture.
-4. When neither the available model storage nor the workspace can fit a temporary buffer, the loader allocates it for that phase and releases it afterward. The temporary allocation affects the startup peak without increasing the workspace's high-water mark.
+2. The target loader can borrow the uninitialized tail of the model block, including future draft, state and KV storage. The shared arena is reserved even if all target scratch fits in the tail.
+3. Target and draft packing can use the idle shared arena. Once the target state and KV buffers are live, the draft cannot borrow their storage.
+4. If either phase still needs separate scratch, reserve one buffer sized for the larger outstanding request. The two phases run in sequence. This allocation counts toward the loading peak and does not increase the shared arena's high-water mark.
 
-Checkpoint readers, pinned host buffers and persistent offload caches have their own lifetimes. See [Windows HIP memory admission](./windows-memory.md) for how those allocations interact with the device budget.
+The startup log prints `before weight loading` with the reserved `model`, `shared` and `packing` sizes in bytes. The incremental loading peak counts the private block, the full new arena if it grows, and extra packing storage. An existing arena that fits adds zero bytes. Reader buffers remain live during reservation. See [Windows HIP memory admission](./windows-memory.md) for host and driver accounting.
+
+When the loader materializes weights, the storage plan selects the device even if a layer omits its placement map. A mismatch in allocation type, size, device or live regions raises `PlanMismatch`. Inspect the first failure and compare the dry and real allocation sequences for that group and layer. The unified loader stops automatic placement retries before entering the real weight build.
 
 ## Passing activations between layers
 

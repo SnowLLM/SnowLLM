@@ -104,7 +104,7 @@ snowllm MODEL --host-alloc --max-host-mem 16GiB
 
 A bare number is a fraction in `(0, 1]`; capacities require units, such as `20GB` or `20GiB` (GB = 10⁹ bytes, GiB = 2³⁰ bytes). Disk limits accept capacities only. Existing GPU occupancy is deducted from the GPU ceiling. The host ceiling bounds planned mapped/pinned buffers and I/O staging, subject to available RAM; it is not a process RSS limit. Explicit CLI budgets override recipe budgets. The Web UI GPU memory limit accepts the same fraction or capacity syntax.
 
-These are planning ceilings, not OS-enforced allocation quotas. Allocator and graph overhead is measured during startup; external memory pressure can change afterwards. `--gpu-memory-utilization` remains a hidden alias for the fraction form of `--max-gpu-mem`. The old `--gpu-memory-limit` and coupled capacity solver have been removed.
+These limits guide placement. The planner budgets for driver and graph costs, and available memory can change during startup. The default GPU path reserves the shared workspace before reading target weights. See [Memory management](../guides/memory-management.md) for the two peak estimates. `--gpu-memory-utilization` remains a hidden alias for the fraction form of `--max-gpu-mem`. The old `--gpu-memory-limit` and coupled capacity solver have been removed.
 
 ## Throughput
 
@@ -127,7 +127,7 @@ These are planning ceilings, not OS-enforced allocation quotas. Allocator and gr
 | `--mtp-window` | `0` | Recent tokens visible to MTP; 0 uses full context. |
 | `--mtp-sinks` | `64` | Leading tokens retained with --mtp-window. |
 
-During startup, SnowLLM captures speculative graphs for batches of two or more requests up to seven draft tokens per request (eight target verification rows including the anchor). Single-request capture follows the configured depth. Wider batches can still run using eager execution when a matching graph is unavailable.
+For batches of two or more requests, startup captures speculative graphs for up to seven draft tokens per request (eight target verification rows including the anchor). Single-request capture follows the configured depth. Startup captures planned target graphs before optional draft graphs. If the budget runs out during target capture, startup fails. Shapes outside the capture plan and uncaptured draft steps run eagerly. Use `--enforce-eager` to disable graphs.
 
 ## Multimodal
 

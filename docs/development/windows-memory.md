@@ -10,9 +10,9 @@ Static activation plans assign workspace offsets. Views share their underlying a
 
 The CLI and the model registry use the same scheduler. With the default GPU allocator, each model owns a persistent block for its device weights, draft weights, KV cache, state and fixed runtime buffers. The scheduler serializes execution on each GPU, so models on the same worker share one activation workspace. The `model GPU buffer` line reports the private block, including alignment padding. With `--host-alloc`, tensors use mapped host memory.
 
-The worker checks the budget again before reading target weights. The loader can borrow unwritten weight storage, future draft and KV regions, or the idle workspace. Scratch that cannot fit in these regions is allocated temporarily. The planner counts this storage at the loading peak and accounts for reader buffers, pinned host memory and driver overhead separately. See [Snow Tensor and static workspaces](./snow.md) for the allocation sequence.
+Before reading target weights, the unified loader reserves the private model block, the shared activation workspace and any separate packing buffer. The target can borrow unwritten weight, draft and KV regions. Target and draft packing run in sequence and can reuse the same buffer. The full workspace must fit while reader buffers are still live. See [Snow Tensor and static workspaces](./snow.md).
 
-Within a startup, the planner reuses workspace offsets across placement candidates. Ordinary execution and disk expert caching each need their own workspace plan. Changing the host layers or the number of cache slots for the same path reuses its trace.
+Within a startup, changing CPU offload layers reuses the weight trace and activation layout when allocation structure and execution shapes stay the same. The planner recomputes alignment, mapped host bytes and both peaks. Switching to a disk expert backend can require a different trace.
 
 ## How UMA shares the budget
 
@@ -34,7 +34,7 @@ Mapped weights also appear as `cuda` tensors. `ops.host_mapped(t)` recognizes Sn
 
 ## GPU access after allocation
 
-On Windows, `device_alloc.ensure_resident` checks a batch of buffers separately from allocation. Driver warmup runs it on the existing small buffer. Before reading weights, the unified loader checks the model block and any separate loading scratch together. The runner checks the activation workspace once it is ready. When the shared workspace grows, the replacement must pass the check before any existing model switches to its address. The draft loader checks any separate scratch buffer before reading draft weights. It skips this step when it borrows the checked activation workspace. The GPU reads and writes one byte per page, preserving its value, then the worker synchronizes the current stream once per batch. Success confirms access at that point. Windows can change residency later.
+On Windows, `device_alloc.ensure_resident` checks the model block, shared arena and separate scratch together before the target loader starts. When growing a shared arena, the worker checks the new buffer before attaching it to existing models. The GPU touches one byte per page without changing its value and synchronizes the current stream once per batch. Windows can change residency after this check.
 
 If the check fails or HIP reports 719 during later loading or inference, the worker prints four lines. The first gives the stage and original HIP error. The second shows Windows commit usage and limit, and available and total RAM. It shows `unavailable` if the query fails. For a failed check, this line also gives the buffer count and total bytes in the batch. The last two lines link to the [page file guide](../guides/windows-pagefile.md) and the [GitHub bug report form](https://github.com/SnowLLM/SnowLLM/issues/new?template=01-bug.yml). The daemon preserves all four lines when reporting the worker's exit.
 
@@ -46,11 +46,15 @@ When a model needs a larger shared workspace, the worker keeps the old buffer al
 
 When graphs are enabled, the worker creates the capture stream early and reuses it. A small pinned allocation on Windows can open a much larger HIP pool. The worker measures the resident memory released by a sample buffer and the transfer stream. Only disk offload incurs the transfer stream cost. The planner tracks changes in the DXGI budget separately from graph residency.
 
-For automatic disk cache placement, a small graph models the event dependencies between compute and transfer streams for the selected disk layers. The measured cost informs the choice of expert cache slots within the disk limit. The worker checks actual memory use after capture and discards graphs that exceed the budget. Those shapes run eagerly.
+A small HIP warmup graph can measure zero on Windows. In Flash-Next tests on a Radeon 8060S, the largest increase in resident memory for one capture was 27 MiB rounded down. For each planned target shape the default GPU path uses the larger of the warmup measurement and 28 MiB. Eight shapes with a zero-byte warmup give an estimate of 224 MiB. SnowLLM checks actual usage at each capture. Automatic disk placement also probes the dependencies between compute and transfer streams to size the expert cache.
+
+The planner subtracts the applicable driver estimate and graph reserve from runtime room. The registry reports `runtime_overhead_bytes` as a baseline measured before the first model load. It does not subtract this field again. `--max-gpu-mem` sets the ceiling.
+
+Startup captures planned target graphs before optional draft graphs. If the budget runs out during target capture, startup fails. Shapes outside the capture plan and uncaptured draft steps run eagerly. Use `--enforce-eager` to disable graphs.
 
 HIP graphs retain allocations created during capture. The runtime frees the storage when the graph and the last tensor view have released it. Mapped host allocations and device allocations have separate counters.
 
-When the DLL rejects a request, the worker checks the thread-local failure record. Automatic placement can increase the initial offload target within the configured limits and replan on device budget shortfalls. Explicit layouts remain fixed. Shared-memory, commit and unidentified HIP failures do not trigger further host offload. HIP 719 stops the affected executor.
+When the DLL rejects a request, the worker reads the thread-local failure record. On the unified startup path, automatic placement can increase offload within the configured limits for an identified GPU shortfall before target weight loading begins. After that point a capacity error propagates to the caller without an automatic reload. Explicit layouts remain fixed. Shared-memory, commit and unidentified HIP failures do not trigger further host offload. HIP 719 stops the affected executor.
 
 If a large `hipMalloc` returns HIP error 2 with enough system commit and DXGI budget, check the process and job memory limits on the Windows Job Object. Some drivers charge the allocation against job commit. The native guard reports the configured limits when it can query them. When using `SNOWLLM_SANDBOX_MEMORY_MIB`, account for peak job commit during startup.
 

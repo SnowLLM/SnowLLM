@@ -95,6 +95,12 @@ For example, GLM-5.3 Flash with MTP=2, two concurrent requests and an 8192-token
 - **Other buffers:** 575.076 MiB of shared workspace; remaining fixed buffers average approximately 71.688 KiB per request.
 - **Startup result:** GPU tensor storage totals 88.921 GiB. Measured device use is 90.131 GiB, including driver, graph and allocator overhead, and other processes.
 
+### When SnowLLM reserves memory
+
+On the default GPU path, SnowLLM reserves the model buffer, shared workspace and any extra packing space before reading target weights. Reader buffers are still in use at that point. A configuration that previously relied on delaying workspace allocation may need more host offload or a smaller context.
+
+Compare `load_peak` with `load_room` and `runtime_peak` with `runtime_room`. Automatic placement can adjust eligible layers before loading starts. If capacity runs out after target weight loading begins, SnowLLM reports the error without automatically rereading the model. Free memory or adjust the limits before restarting.
+
 ### Adjust settings after a startup failure {#startup-memory-error}
 
 For example, Qwen3.6-35B with a 24 GiB GPU budget and a 140,000-token context fails with this complete log:
@@ -138,7 +144,7 @@ With a compatible SnowLLM-Kernels DLL, the worker checks each new Snow Tensor de
 
 | Reported limit | What to do |
 | --- | --- |
-| GPU segment budget | Automatic placement can move eligible weights to host memory or disk within your limits. For a fixed layout, reduce the workload or adjust the layout. |
+| GPU segment budget | Before loading, automatic placement can assign eligible weights to host memory or disk within your limits. For a fixed layout, reduce the workload or adjust the layout. |
 | DXGI budget or WDDM residency | Close other GPU applications. On integrated GPUs, moving weights to host memory can still consume the same Windows budget. |
 | WDDM shared residency or available RAM | Reduce pinned buffers or host offload. Increasing `--max-host-mem` alone cannot increase the amount Windows can map. |
 | Windows commit | Check [the page file](./windows-pagefile) and other applications' memory use. |
@@ -169,7 +175,7 @@ snowllm MODEL --max-gpu-mem 0.9 --max-disk-offload 80GB
 
 `80GB` is a ceiling: only the required amount is offloaded. It limits offloaded weights, not disk cache file size; GPU expert caches and read buffers still need runtime memory.
 
-With automatic placement and a disk ceiling, a measured GPU shortfall during engine startup triggers a reload. SnowLLM logs the missing bytes, releases the previous weights and reduces the per-layer GPU expert cache within the host and disk ceilings. An explicit expert slot count keeps the cache size fixed.
+With automatic placement and a disk ceiling, a GPU shortfall before weight loading can reduce the per-layer GPU expert cache within the host and disk limits. An explicit expert slot count keeps the cache size fixed.
 
 Qwen MoE, Gemma 4 26B-A4B IT, MiniCPM-V 4.7, GLM, DeepSeek V4/V4.1, Inkling 2 and LFM2.5 can all offload routed experts. VQ reads from its GGUF. Other formats write process-private expert files during loading under `~/.cache/snowllm/experts`. Allow disk space for all experts of the selected projections. Shared experts stay resident. Disk offload also supports decode graph replay.
 
