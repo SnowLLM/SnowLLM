@@ -1,6 +1,18 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.5.0 — 2026-12-29
+
+This major update improves inference performance. If you notice a regression or run into any other issue, please [report it on GitHub](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
+本次更新包含多项重要改动，提升了推理性能。如遇性能回退或其他问题，请[在 GitHub 提交 Issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose)。
+
+1. Inference now uses Snow Tensor and no longer requires PyTorch or its CachingAllocator.
+   推理改用 Snow Tensor，不再依赖 PyTorch 及其 CachingAllocator。
+2. Before loading weights, the new memory planner estimates peak GPU memory use separately for loading and inference.
+   重构后的内存规划器可在加载权重前分别估算加载和推理阶段的显存峰值。
+3. Improved prefill performance for Qwen3.8-Flash-Next, Qwen4 MoE and Qwen3.5 MoE.
+   优化了 Qwen3.8-Flash-Next、Qwen4 MoE 和 Qwen3.5 MoE 的预填充性能。
+
 ## 0.5.0.dev3 — 2026-12-27
 
 - Reserve the model buffer, shared activation workspace and packing scratch before reading target weights on the unified GPU startup path. Automatic placement can retry a reservation. Once weight loading begins, a capacity error stops startup without rereading the model.
