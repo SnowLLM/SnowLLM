@@ -14,6 +14,18 @@ snowllm MODEL --max-num-batched-tokens 8k
 
 在 Web UI 加载窗口的「推理设置 → Prefill 分块大小」填 `8k` 即可。
 
+## Windows 下的显存上限 {#windows-gpu-memory}
+
+GPU 专用显存不足时，WDDM 可能将部分数据移至系统内存或磁盘。频繁换入换出会[严重降低预填充吞吐量](https://github.com/SnowLLM/SnowLLM/issues/14#issuecomment-8176296512)。
+
+如果还要运行其他桌面程序，建议先用 `--max-gpu-mem` 的默认值 `0.9`，为它们留出 10% 的专用显存。
+
+```sh
+snowllm MODEL --max-gpu-mem 0.9
+```
+
+启动时，如果已用专用显存加上 SnowLLM 的显存上限超过专用显存总量，SnowLLM 会打印警告。可调低 `--max-gpu-mem` 或关闭占用显存的程序。例如，专用显存共 16 GiB，其他程序已占用 3 GiB，可将上限设为 `12GiB`。
+
 ## 推测解码 {#speculative-decoding}
 
 主模型会批量验证草稿 token。代码、固定格式输出通常能接受较长草稿。自由文本可从较短草稿开始，比较生成速度和平均接受长度（AL）。

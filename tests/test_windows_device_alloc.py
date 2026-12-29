@@ -2,6 +2,7 @@
 import contextlib
 import ctypes
 import gc
+import io
 import os
 import sys
 import unittest
@@ -91,19 +92,53 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(any(w.category is RuntimeWarning and 'guard' in str(w.message) for w in caught))
         self.assertIsNone(device_alloc.graph_pool())
 
-    def test_mapped_workspace_rolls_back_on_failure_and_reserves_once_on_retry(self):
+    @contextlib.contextmanager
+    def _windows_guard(self, lib):
         from snowllm import _capi
-        adapter = SimpleNamespace(pointer=1, uma=True, dedicated=8 << 30, shared=4 << 30,
+        adapter = SimpleNamespace(pointer=1, uma=True, dedicated=16 << 30, shared=8 << 30,
                                   desc=SimpleNamespace(luid=bytes(8)))
+        with (patch.multiple(_platform, WINDOWS=True, _windows_adapter=lambda _: adapter,
+                             _com=lambda *_: None, _segment_query=lambda: None),
+              patch.object(st.cuda, 'current_device', return_value=2),
+              patch.object(_capi, 'lib', lib), patch.object(device_alloc, '_guard', None)):
+            yield adapter
+
+    def test_startup_warns_once_only_when_gpu_limit_exceeds_free_dedicated_memory(self):
+        for budget, room, warn in (
+            (capacity.MemoryBudget(), (15 << 30, 0), False),
+            (capacity.MemoryBudget(), (1 << 30, 8 << 30), True),
+            (capacity.MemoryBudget(max_gpu_mem_gib=12), (12 << 30, 0), False),
+            (capacity.MemoryBudget(max_gpu_mem_gib=12), (11 << 30, 0), True),
+            (capacity.MemoryBudget(), (None, 0), False),
+            (capacity.MemoryBudget(), None, False),
+        ):
+            output = io.StringIO()
+            lib = Mock()
+            with (self.subTest(budget=budget, room=room), contextlib.redirect_stdout(output),
+                  self._windows_guard(lib) as adapter,
+                  patch.object(_platform, 'windows_segment_room', return_value=room) as query):
+                device_alloc.configure(budget)
+                device_alloc.configure(budget)
+                query.assert_called_once_with(2)
+                lib.snowllm_prepare_device_workspace.assert_called_once_with(False)
+                text = output.getvalue()
+                self.assertEqual(text.count('[planner] WARNING'), int(warn))
+                if warn:
+                    limit = budget.gpu_limit(adapter.dedicated)
+                    used = adapter.dedicated - room[0]
+                    for n in (used, limit, used + limit, adapter.dedicated):
+                        self.assertIn(f'{n / 2**30:.3f} GiB', text)
+                    self.assertIn('--max-gpu-mem', text)
+                    self.assertIn('performance#windows-gpu-memory', text)
+
+    def test_mapped_workspace_rolls_back_on_failure_and_reserves_once_on_retry(self):
         lib = Mock()
         lib.snowllm_device_workspace_bytes.return_value = 12345
         lib.snowllm_prepare_device_workspace.side_effect = [0, 1]
         lib.snowllm_take_memory_failure.return_value = 0
-        with patch.multiple(_platform, WINDOWS=True, _windows_adapter=lambda _: adapter,
-                            _com=lambda *_: None, _segment_query=lambda: None), \
-             patch.object(st.cuda, 'current_device', return_value=0), \
-             patch.object(_capi, 'lib', lib), patch.object(device_alloc, '_guard', None), \
-             patch.object(capacity, 'reserve_host') as reserve, patch.object(capacity, 'release_host') as release:
+        with (self._windows_guard(lib),
+              patch.object(_platform, 'windows_segment_room', side_effect=AssertionError),
+              patch.object(capacity, 'reserve_host') as reserve, patch.object(capacity, 'release_host') as release):
             limits = capacity.MemoryBudget()
             with self.assertRaisesRegex(SnowLLMError, 'device workspace'):
                 device_alloc.configure(limits, host=True)

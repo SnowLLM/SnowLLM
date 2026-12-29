@@ -31,6 +31,18 @@ Larger chunks can improve prefill throughput but need more workspace memory, lea
 
 In the Web UI, enter `--max-num-batched-tokens 8k` under **Inference settings → Additional options** before loading. The runtime settings show the effective **Prefill chunk**.
 
+## GPU memory limit on Windows {#windows-gpu-memory}
+
+When dedicated GPU memory runs low, WDDM may move data to system RAM or disk. Frequent paging can [severely reduce prefill throughput](https://github.com/SnowLLM/SnowLLM/issues/14#issuecomment-8176296512).
+
+If you also run desktop apps, start with the default `--max-gpu-mem` value of `0.9` to leave 10% of dedicated GPU memory for them.
+
+```sh
+snowllm MODEL --max-gpu-mem 0.9
+```
+
+At startup, SnowLLM warns if the dedicated GPU memory already in use plus SnowLLM’s limit exceeds the dedicated capacity. Lower `--max-gpu-mem` or close other GPU applications. For example, if other apps use 3 GiB of a 16 GiB GPU, try a limit of `12GiB`.
+
 ## Speculative decoding
 
 Speculative decoding uses a draft model to propose candidate tokens, then verifies them in batches with the main model to speed up generation.

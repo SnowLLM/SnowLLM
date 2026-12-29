@@ -4,6 +4,10 @@ For WSL2, start with [GPU access in WSL2](#wsl2). The page file and BIOS setting
 
 ## Page file {#page-file}
 
+::: tip GPU memory oversubscription
+WDDM allows applications to allocate more GPU memory than the dedicated capacity. It moves data between dedicated GPU memory and system RAM based on access patterns. To leave room for other applications, see [Performance tuning → GPU memory limit on Windows](./performance#windows-gpu-memory).
+:::
+
 <span id="choose-the-size"></span>
 
 Set the page file's initial and maximum sizes to the installed physical RAM capacity: `32768` MB for 32 GiB, or `131072` MB for 128 GiB.

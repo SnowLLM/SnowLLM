@@ -30,6 +30,22 @@ def size(n):
         n /= 1024
 
 
+def warn_windows_gpu_budget(device, total, limit):
+    from ._platform import windows_segment_room
+    room = windows_segment_room(device)
+    if room is None:
+        return
+    dedicated_free, _ = room
+    if dedicated_free is None or limit <= dedicated_free:
+        return
+    used = total - dedicated_free
+    print(f'[planner] WARNING: WDDM dedicated GPU memory in use ({size(used)}) '
+          f'+ SnowLLM limit ({size(limit)}) = {size(used + limit)}, '
+          f'above the dedicated capacity of {size(total)}. '
+          'Paging may slow prefill. Lower --max-gpu-mem or close other GPU applications. '
+          'See https://snowllm.dev/docs/guides/performance#windows-gpu-memory', flush=True)
+
+
 @dataclass
 class MemoryReport:
     values: dict = field(default_factory=dict)

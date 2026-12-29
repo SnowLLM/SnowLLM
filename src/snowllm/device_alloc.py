@@ -154,25 +154,31 @@ def configure(limits, *, host=False):
                      adapter.dedicated, adapter.shared, limits.gpu_limit(adapter.dedicated),
                      adapter.pointer, ctypes.cast(query, ctypes.c_void_p),
                      ctypes.cast(stats, ctypes.c_void_p))
+    first = _guard is None
+    if first and not host:
+        # Sample before this worker allocates memory that is already covered by its limit.
+        from .memory_report import warn_windows_gpu_budget
+        warn_windows_gpu_budget(device, config.dedicated, config.device_limit)
     if not lib.snowllm_configure_memory_guard(ctypes.byref(config)):
         raise SnowLLMError('failed to configure Windows GPU memory checks')
-    first = _guard is None
     _guard = _Guard(adapter, host, query, stats, lib)
-    if first:
-        from . import capacity
-        reserved = 0
-        try:
-            if host:
-                size = lib.snowllm_device_workspace_bytes()
-                capacity.reserve_host(size, mapped=True)
-                reserved = size
-            if not lib.snowllm_prepare_device_workspace(host):
-                raise take_rejection() or SnowLLMError('failed to allocate the device workspace')
-        except BaseException:
-            _guard = None
-            if reserved:
-                capacity.release_host(reserved, mapped=True)
-            raise
+    if not first:
+        return
+
+    from . import capacity
+    reserved = 0
+    try:
+        if host:
+            size = lib.snowllm_device_workspace_bytes()
+            capacity.reserve_host(size, mapped=True)
+            reserved = size
+        if not lib.snowllm_prepare_device_workspace(host):
+            raise take_rejection() or SnowLLMError('failed to allocate the device workspace')
+    except BaseException:
+        _guard = None
+        if reserved:
+            capacity.release_host(reserved, mapped=True)
+        raise
 
 
 def _job_limit_hint():

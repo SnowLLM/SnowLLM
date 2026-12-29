@@ -11,6 +11,10 @@ BIOS 会按 UMA 设置从物理内存中静态预留一部分作为 GPU 专用�
 
 ## 分页文件 {#page-file}
 
+::: tip 显存超售
+WDDM 允许程序分配的显存总量超过 GPU 专用显存容量，并根据访问情况在专用显存和系统内存之间动态迁移数据。如何为其他程序预留显存，见[性能调优 → Windows 下的显存上限](./performance#windows-gpu-memory)。
+:::
+
 <span id="choose-the-size"></span>如果推理因系统提交额度不足而失败，可将分页文件的初始大小和最大值都设为物理内存容量。32&nbsp;GB 填 `32768`&nbsp;MB，128&nbsp;GB 填 `131072`&nbsp;MB。
 
 <div id="configure-windows-11"></div>
@@ -66,7 +70,6 @@ WSL2 通过 Windows 显卡驱动访问 GPU。以下以 Ubuntu 24.04 x86_64 和 R
    wget https://github.com/ROCm/librocdxg/releases/download/v1.2.1/rocdxg-roct_1.2.1_amd64.deb
    sudo apt install ./rocdxg-roct_1.2.1_amd64.deb
    ```
-
 4. **验证 GPU 运算**。按 [Linux / WSL2 安装说明](../getting-started/installation#linux-wsl2-manual-installation)安装当前源码，然后在同一 Python 环境中执行以下命令。
 
    ```sh
