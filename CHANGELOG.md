@@ -1,7 +1,7 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
-## 0.5.1 — Unreleased / 待发布
+## 0.5.1 — 2026-12-29
 
 Starting with 0.5.0, SnowLLM no longer requires PyTorch for inference. This release significantly reduces CPU usage and improves decoding performance. If you encounter any regressions or other issues, please [open a GitHub issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
 
