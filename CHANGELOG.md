@@ -3,7 +3,8 @@
 
 ## 0.5.1 — Unreleased / 待发布
 
-Since 0.5.0, SnowLLM no longer requires PyTorch for inference. This update reduces CPU use and improves decoding performance. If you notice a regression or any other problem, please [open a GitHub issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
+Starting with 0.5.0, SnowLLM no longer requires PyTorch for inference. This release significantly reduces CPU usage and improves decoding performance. If you encounter any regressions or other issues, please [open a GitHub issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
+
 从 0.5.0 起，SnowLLM 推理不再依赖 PyTorch。本次更新大幅降低了推理时的 CPU 占用，提升了解码性能。如遇性能回退或其他问题，请[在 GitHub 提交 Issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose)。
 
 1. Level 0 is now the default. In single-request tests, CPU use dropped from about 100% to 10% on Windows and from 200% to 105% on Linux. 100% represents one logical core.
