@@ -1,6 +1,12 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.5.2.dev1 — 2026-12-29
+
+This development build contains the same code as 0.5.1. We are investigating a possible issue on Windows. Use this build only for testing.
+
+此开发版与 0.5.1 的代码相同。我们正在排查 Windows 上可能存在的问题，此版本仅供测试。
+
 ## 0.5.1 — 2026-12-29
 
 Starting with 0.5.0, SnowLLM no longer requires PyTorch for inference. This release significantly reduces CPU usage and improves decoding performance. If you encounter any regressions or other issues, please [open a GitHub issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
