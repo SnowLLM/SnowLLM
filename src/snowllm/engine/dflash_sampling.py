@@ -29,6 +29,17 @@ class DFlashSampling:
         self.p_ids = snow.empty(rows * width, dtype=st.int64, device="cuda")
         self.tokens = snow.empty(rows, dtype=st.int64, device="cuda")
         self.accepted = snow.empty(max_seqs, dtype=st.int64, device="cuda")
+        self.short = None
+        if (self.length > 1 and not geo.inkling and st.cuda.gpu_scheduler_enabled()
+                and not getattr(sampler, 'native_rng', False)):
+            # A short single-request verification uses at most block-1 target rows.
+            shape = (1, self.length - 1, self.q.size(2))
+            size = shape[1] * shape[2]
+            if size <= (rows - self.length) * width:
+                self.short = self.p_ids[-size:].view(shape), self.p[-size:].view(shape)
+            else:
+                self.short = (snow.empty(shape, dtype=st.int64, device="cuda"),
+                              snow.empty(shape, dtype=st.float32, device="cuda"))
 
     def reserve_width(self, length):
         if length in self.pools:
@@ -65,6 +76,9 @@ class DFlashSampling:
     def release(self, request):
         self.proposals[request.slot] = None
 
+    def valid(self, request):
+        return tuple(request.drafts) == self.proposals[request.slot]
+
     def verify(self, logits, batch, drafts):
         count, width = drafts.shape[0], drafts.shape[1] + 1
         rows = [r for r in batch for _ in range(width)]
@@ -75,7 +89,7 @@ class DFlashSampling:
             return tokens, ops.spec_accept(tokens, drafts, out=accepted)
         p, ids = self.sampler.probabilities(logits, rows, self.p, self.p_ids)
         # Proposal probabilities belong to stable request slots, not transient batch rows.
-        valid = [int(tuple(r.drafts) == self.proposals[r.slot]) for r in batch]
+        valid = [int(self.valid(r)) for r in batch]
         uniform = self.sampler._uniform(count * width).view(count, width)
         with self.inputs.reading(reuse=True):
             length = width - 1

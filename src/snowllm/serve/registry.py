@@ -75,7 +75,11 @@ class ModelRecord:
         # A streamed vision buffer is budgeted but does not live in the model block.
         if external := memory.get('vision_external_bytes'):
             memory['total'] -= external
-        arena = getattr(getattr(getattr(engine, 'engine', None), 'runner', None), 'arena', None)
+        runner = getattr(getattr(engine, 'engine', None), 'runner', None)
+        if 'device_ple_bytes' in memory:
+            from ..memory_report import reconcile_device_ple
+            reconcile_device_ple(memory, runner)
+        arena = getattr(runner, 'arena', None)
         if arena is not None and getattr(arena, 'shared_workspace', None) is not None:
             shared = arena.required_bytes
             memory['total'] = max(0, memory.get('total', 0) - shared)

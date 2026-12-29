@@ -50,7 +50,7 @@ class SpecTerminalTests(unittest.TestCase):
             runtime=SimpleNamespace(uniform_verification=True, reserve_head=False),
             context_capacity=SimpleNamespace(per_request=125), block_size=16, max_num_seqs=2,
             max_prefill_tokens=32, plan_activations=True, draft_window=0, draft_sink_blocks=0,
-            T=4, create_inputs=lambda: (None, None), vision_bytes=0,
+            T=4, create_inputs=lambda: (None, None), vision_bytes=0, graphs_enabled=False,
             taps=st.empty(32, 8, device='meta'), arena=arena, num_spec=3, draft_workspace=Workspace(prototype))
         main = ActivationProbe(('target',), 32, lambda: arena.workspace(1024))
         allocation = ActivationReservation([ProbeGroup([main])])
@@ -550,7 +550,7 @@ class SpecTerminalTests(unittest.TestCase):
         decoder = object.__new__(DFlashDecoder)
         decoder.sampling = object.__new__(DFlashSampling)
         decoder.sampling.uniform = st.empty(2, 3)
-        decoder.sampling.sampler = Mock(rng=st.Generator().manual_seed(11))
+        decoder.sampling.sampler = Sampler((), seed=11)
         ref = st.Generator().manual_seed(11)
         batch = [Request([1], SamplingParams(temperature=t), done=True) for t in (0, .7)]
         decoder.propose(batch, [1, 2])

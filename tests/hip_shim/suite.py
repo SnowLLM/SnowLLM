@@ -104,6 +104,8 @@ class ControlFlow(unittest.TestCase):
                 self.assertIs(ops.copy_rows(dst, src), dst)
                 self.assertEqual(hip.shim_remaining(), 0)
 
+    # The shim injects argmax results into the host buffer and cannot execute token commits.
+    @patch.dict('os.environ', SNOWLLM_GRAPH_BACKEND='off')
     def engine(self):
         model = SimpleNamespace(geo=SimpleNamespace(vocab_size=64), config={})
         with patch('snowllm.engine.Runner', SyntheticRunner):

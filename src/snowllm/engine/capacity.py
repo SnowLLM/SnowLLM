@@ -60,7 +60,9 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
         aux = auxiliary_bytes(r, kv)
     fixed = r.fixed_bytes(r.max_prefill_tokens)
     vision = getattr(r, 'vision_bytes', 0)
-    other = fixed - cache - plan.snapshot_floor - linear - fixed_workspace + aux - vision
+    ple = getattr(r, 'device_ple', None)
+    ple_bytes = ple.table_bytes if ple is not None else 0
+    other = fixed - cache - plan.snapshot_floor - linear - fixed_workspace + aux - vision - ple_bytes
     snapshots = plan.minimum_snapshots if plan.checkpoint_bytes else 0
     resident = int(kv.get('draft_weight_bytes', kv.get('draft_resident', kv.get('reserve'))) or 0)
     snapshot_each = plan.checkpoint_bytes
@@ -76,8 +78,12 @@ def record_memory(r, kv, *, weights, host_weights, load_peak, room, load_room=No
         snapshot_each=snapshot_each, cache_snapshot_each=cache_snapshot_each, fixed_workspace=fixed_workspace,
         other=other, snapshots=snapshot_bytes, snapshot_count=snapshots, workspace=workspace,
         static_outputs=workspace - fixed_workspace - getattr(r, 'arena_bytes', workspace - fixed_workspace),
-        total=weights + resident + cache + linear + other + snapshot_bytes + workspace + vision,
+        total=weights + resident + cache + linear + other + snapshot_bytes + workspace + vision + ple_bytes,
         load_peak=load_peak, load_room=room if load_room is None else load_room, room=room)
+    if ple_bytes:
+        report.values['device_ple_bytes'] = ple_bytes
+    else:
+        report.values.pop('device_ple_bytes', None)
     capacity = getattr(r, 'context_capacity', None)
     if capacity is not None:
         report.values['per_request'] = capacity.per_request
@@ -117,6 +123,8 @@ def auxiliary_bytes(r, kv, *, sizes=None):
         sampler.reserve(r.max_num_seqs*r.T, r.geo.vocab_size, arena=r.arena,
                         max_tokens=context+r.T, max_requests=r.max_num_seqs)
         tables, stage = r.create_inputs()
+        from .device_decode import reserve_decode
+        device_decode = reserve_decode(r, context)
         before_draft = dry.pinned_host
         spec = None
         geo = kv.get('draft_geo')
@@ -144,7 +152,11 @@ def auxiliary_bytes(r, kv, *, sizes=None):
         if sizes is not None and kv.get('graphs') and getattr(r, 'graphs_enabled', False):
             shapes = r.capture_shapes(spec, reserve=True)
             from ..models.geometry import Qwen4ExpGeometry
-            kv['graph_estimate'] = graph_reserve(len(shapes), kv.get('graph_bytes', 0),
+            extra = device_decode.graph_count_for(spec) if device_decode is not None else 0
+            extra += int(isinstance(spec, DSparkDecoder))
+            if isinstance(spec, MtpDecoder):
+                extra += sum(1 for _ in spec.greedy_shapes(shapes))
+            kv['graph_estimate'] = graph_reserve(len(shapes) + extra, kv.get('graph_bytes', 0),
                                                  qwen4exp=isinstance(r.geo, Qwen4ExpGeometry))
         # The draft reader closes before decoder buffers become resident.
         visual = getattr(r.model, 'visual', None)
@@ -166,4 +178,6 @@ def auxiliary_bytes(r, kv, *, sizes=None):
             sizes.extend(owned)
             if workspace is not None:
                 sizes.extend(workspace.device_sizes)
-        return device + getattr(r, 'vision_bytes', 0)
+        # The optional table is allocated only after its decode graph fits.
+        ple = getattr(r, 'device_ple', None)
+        return device + getattr(r, 'vision_bytes', 0) + (ple.table_bytes if ple is not None else 0)

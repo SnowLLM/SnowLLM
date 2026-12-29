@@ -12,6 +12,7 @@
 #include <vector>
 
 static size_t limit = 64UL << 20;
+static unsigned device_flags = 0;
 
 extern "C" {
 void **__hipRegisterFatBinary(const void *) {
@@ -25,6 +26,14 @@ hipError_t hipGetDevice(int *dev) {
     *dev = 0;
     return hipSuccess;
 }
+hipError_t hipGetDeviceFlags(unsigned *flags) {
+    *flags = device_flags;
+    return hipSuccess;
+}
+hipError_t hipSetDeviceFlags(unsigned flags) {
+    device_flags = flags;
+    return hipSuccess;
+}
 hipError_t hipGetDeviceCount(int *count) {
     *count = 1;
     return hipSuccess;
@@ -32,7 +41,7 @@ hipError_t hipGetDeviceCount(int *count) {
 const char *hipGetErrorName(hipError_t error) {
     return error == hipErrorOutOfMemory ? "hipErrorOutOfMemory" : "unknown shim error";
 }
-hipError_t hipGetDeviceProperties(hipDeviceProp_t *p, int dev) {
+hipError_t hipGetDevicePropertiesR0600(hipDeviceProp_tR0600 *p, int dev) {
     if (dev != 0)
         return hipErrorInvalidDevice;
     *p = {};

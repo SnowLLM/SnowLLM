@@ -46,6 +46,14 @@ if TYPE_CHECKING:
 class DeepSeekRuntime(ModelRuntime):
     cache_in_tokens = True
 
+    def supports_device_decode(self, runner: Runner) -> bool:
+        return (runner.draft_geo is not None and not runner.geo.v41 and not runner.geo.engram_layer_ids
+                and runner.draft_geo.windowed_only)
+
+    def device_draft_target(self, runner: Runner, messages: HostArena):
+        from .device_target import DeepSeekTarget
+        return DeepSeekTarget(runner, messages)
+
     def reserve_inputs(self, runner: Runner, rows: int) -> None:
         assert runner.cache is not None and runner.cache.plan is not None
         runner.history_inputs = runner.cache.plan.create_inputs(rows)

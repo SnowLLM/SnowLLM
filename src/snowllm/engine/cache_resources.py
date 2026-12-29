@@ -76,6 +76,7 @@ class PagedResources(ResourceSet):
         outputs: list[tuple[object, tuple[str, ...]]] = [(r, ('x', '_qsa_metadata', 'taps', 'draft_taps', 'ple_emb', 'ple_gather_buffer',
                         'trunk_streams', 'mtp_streams'))]
         if table is not None:
+            outputs.append((r, ('device_ple',)))
             outputs.append((table, ('file_stream', '_staging', '_tile', '_row_ids', '_pending')))
         self.outputs = self.add(self.allocate_outputs, outputs, dispose=lambda table: table.release_gather())
         self.statics = self.add(self.allocate_statics, [(r, ('logits', 'draft_logits', 'mtp_h',

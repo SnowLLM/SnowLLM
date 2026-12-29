@@ -159,9 +159,12 @@ class ToolDraft:
         self.native_depth = 2
         self.rounds = self.proposed = self.verified = self.accepted = 0
 
-    def tokens(self, request, limit):
+    def sync(self, request):
         self.parser.advance(request.out[self.scanned:])
         self.scanned = len(request.out)
+
+    def tokens(self, request, limit):
+        self.sync(request)
         return self.parser.propose(limit)
 
     def propose(self, request, limit):

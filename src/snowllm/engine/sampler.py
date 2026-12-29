@@ -13,6 +13,7 @@ from ..ngram import banned_ngram_tokens
 from ..ops.sampling import penalties, probabilities, sample_workspace_bytes
 from .host_io import HostArena, MappedBuffer
 from .request import Request
+from .token_commit import TokenCommit
 
 
 def _request_rows(rows, include):
@@ -24,7 +25,8 @@ def _request_rows(rows, include):
 
 
 class Sampler:
-    """Native sampling reads host parameters and publishes tokens directly to the CPU."""
+    commit: TokenCommit | None = None
+
     def __init__(self, stop_token_ids, seed=None, *, native_rng=False):
         self.stop_token_ids = stop_token_ids
         self.native_rng = native_rng
@@ -61,6 +63,8 @@ class Sampler:
         requests = rows if max_requests is None else max_requests
         if not 0 < requests <= rows or limit <= 0:
             raise SnowLLMError('invalid penalty buffer dimensions')
+        if st.cuda.gpu_scheduler_enabled():
+            self.commit = TokenCommit(requests, rows, vocab)
         # IDs are shared by verification rows of the same request. Counts
         # remain distinct until all asynchronous penalty kernels finish.
         self._penalty_rows, self._penalty_requests, self._penalty_limit = rows,requests,limit
@@ -102,7 +106,7 @@ class Sampler:
         for i, request in enumerate(rows):
             # Softmax can round distinct logits to a tie before top-k selection.
             if request.params.kernel_top_k() == 1:
-                ops.argmax(logits[i:i + 1], out=ids[i, :1])
+                self.select(logits[i:i + 1], out=ids[i, :1])
                 if values is not None:
                     values[i, :1].fill_(1.)
 
@@ -144,6 +148,20 @@ class Sampler:
                 host[i, n:] = 1
                 logits[i].masked_fill_(device[i], float("-inf"))
 
+    def select(self, logits, *, out=None, parameters=None, uniform=None):
+        if parameters is None:
+            return ops.argmax(logits, out=out)
+        with self._workspace_scope() as workspace:
+            return ops.sample(logits, *parameters, uniform=uniform, out=out, workspace=workspace)
+
+    def prepare_draws(self, params, draws):
+        if params.temperature <= 0:
+            return None
+        if params.kernel_top_k() > 1:
+            # A stopped segment consumes only its published prefix of the random stream.
+            snow.rand(generator=st.Generator(device='cuda').set_state(self.rng.get_state()), out=draws)
+        return self.rng
+
     def sample(self, logits, rows, *, out=None):
         if out is None and self.output.device is not None:
             out = self.output.device[:len(rows)]
@@ -151,13 +169,13 @@ class Sampler:
             self.inputs.begin()
             try:
                 self._filter(logits, rows)
-                if all(r.params.temperature<=0 for r in rows):
-                    return ops.argmax(logits,out=out)
-                k, top_p, temp, width = self._parameters(rows, logits.shape[1])
+                if all(r.params.temperature <= 0 for r in rows):
+                    return self.select(logits, out=out)
+                parameters = self._parameters(rows, logits.shape[1])
                 uniform = self._uniform(len(rows))
-                with self._workspace_scope() as workspace:
-                    tokens = ops.sample(logits,k,top_p,temp,width,uniform=uniform,out=out,
-                                        workspace=workspace)
+                if parameters[-1] == 1:
+                    return self.select(logits, out=out)
+                tokens = self.select(logits, out=out, parameters=parameters, uniform=uniform)
                 self._resolve_greedy_rows(logits, rows, tokens.view(-1, 1))
                 return tokens
             finally:
@@ -187,7 +205,7 @@ class Sampler:
         try:
             if rows is None:
                 try:
-                    ops.argmax(logits,out=out)
+                    self.select(logits, out=out)
                 finally:
                     self.inputs.used()
             else:
@@ -221,6 +239,32 @@ class Sampler:
             assert self._penalty_slab.host is not None
             ctypes.memmove(self._penalty_slab.host.data_ptr()+offset,
                            data.buffer_info()[0],len(data)*data.itemsize)
+
+    def stage_presence(self, request, width, capacity):
+        if (not 0 < width <= self._penalty_rows or not 0 < capacity <= self._penalty_limit
+                or (request is not None and request.params.presence_penalty
+                    and len(request.out) + width - 1 > capacity)):
+            raise SnowLLMError("presence penalty exceeds the captured capacity")
+        self.inputs.begin()
+        ptr = self._penalty_slab.host.data_ptr()
+        ctypes.memset(ptr, 0xff, 8 * capacity)
+        if request is None or not request.params.presence_penalty:
+            return
+        # Presence only depends on generated tokens, including earlier drafts in this row.
+        tokens = dict.fromkeys(request.out)
+        present = array.array('i', [1]) * (len(tokens) + width - 1)
+        for row in range(width):
+            if row:
+                tokens[request.drafts[row - 1]] = None
+            counts = ptr + self._penalty_id_bytes + row * self._penalty_limit * 4
+            ctypes.memmove(counts, present.buffer_info()[0], len(tokens) * 4)
+            ctypes.memset(counts + len(tokens) * 4, 0, (width - 1 - row) * 4)
+        self._penalty_write(tokens, 'q', 0)
+
+    def captured_presence(self, logits, capacity, presence):
+        for i in range(logits.shape[0]):
+            penalties(logits[i], self._penalty_ids[0, :capacity], self._penalty_counts[i, :capacity],
+                      presence, 0., 1.)
 
     def _penalize_rows(self, logits, rows):
         if len(rows)>self._penalty_rows:
@@ -257,9 +301,20 @@ class Sampler:
         if hasattr(self, "inputs"):
             self.inputs.begin()
 
+    def commit_for(self, batch):
+        if self.commit is not None and all(r.params.constraint is None for r in batch):
+            return self.commit
+        return None
+
     def emit(self, logits: st.Tensor | None, batch: list[Request]) -> None:
         if logits is None:
             raise SnowLLMError("Sampling requires model logits")
+        if batch and (commit := self.commit_for(batch)) is not None:
+            tokens = self.sample(logits, batch)
+            commit.submit(batch, self.stop_token_ids, tokens, [1] * len(batch))
+            for r, result in zip(batch, commit.read()):
+                result.apply(r)
+            return
         for r, tok in zip(batch, self.sample_list(logits, batch)):
             self.append(r, tok)
 

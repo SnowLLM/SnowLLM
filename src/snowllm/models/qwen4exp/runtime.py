@@ -13,6 +13,7 @@ from snowllm import tensor as st
 
 from ... import ops, snow
 from ..._capi import lib
+from ...checkpoint.sampling import recommended_sampling
 from ...engine.forward_context import (
     PLAN_MTP_DECODE,
     PLAN_MTP_SELECTED,
@@ -31,6 +32,7 @@ from ...ops.attention_full import prefill_q_host_map
 from ...trace import span
 from ..embedding_stream import IQ4ReadSlot, IQ4ReadStream
 from . import mtp_tail
+from .device_ple import DevicePle
 from .ple import decode_ngram_rows, ngram_rows
 
 if TYPE_CHECKING:
@@ -45,6 +47,7 @@ GATHER_CHUNK = 4096
 class StreamState(MtpState):
     adaptive_sources = True
     probe_margin = True
+    graph_presence = recommended_sampling("qwen4-35b-a3b")[1]["presence_penalty"]
     proposal_graphs = True
 
     def reserve(self, window: int) -> None:
@@ -93,6 +96,12 @@ class Qwen4ExpRuntime(PagedRuntime):
     uniform_verification = True
     mtp_state = StreamState
 
+    def supports_device_decode(self, runner: Runner) -> bool:
+        if runner.draft_geo is not None:
+            return runner.draft_options is not None
+        return not runner.num_spec or (runner.num_spec == 31 and runner.geo.hidden == 2048
+                                       and runner.slots_per_request == runner.T)
+
     def _graph_cases(self, runner: Runner, shape: DecodeShape) -> Generator[GraphCase, None, None]:
         if shape.lengths:
             raise ops.SnowLLMError("Flash-Next decode graphs require a common verification width")
@@ -100,6 +109,7 @@ class Qwen4ExpRuntime(PagedRuntime):
 
     def configure(self, runner: Runner) -> None:
         runner.ple_table = runner.model.ple_table
+        runner.device_ple = None
         super().configure(runner)
         if runner.num_spec and runner.model.mtp is not None:
             runner._variable_decode = True
@@ -129,6 +139,7 @@ class Qwen4ExpRuntime(PagedRuntime):
                 table.file_stream = IQ4ReadStream.create(table.reader, rows, runner.geo.ple_heads * table.row_bytes)
             try:
                 table.reserve_gather(chunk, packed=packed, capacity=rows)
+                runner.device_ple = DevicePle.reserve(runner, table)
             except BaseException:
                 runner.ple_table.release_gather()
                 raise
@@ -300,7 +311,7 @@ class Qwen4ExpRuntime(PagedRuntime):
         finally:
             stream.release(slot)
 
-    def _prepare_batch(self, runner: Runner, batch: Batch) -> tuple[Batch, tuple | None]:
+    def _prepare_batch(self, runner: Runner, batch: Batch, *, joint=False) -> tuple[Batch, tuple | None]:
         if not batch.is_prefill:
             width = batch.tokens_per_req
             cu = batch.host_cu_seqlens
@@ -311,25 +322,41 @@ class Qwen4ExpRuntime(PagedRuntime):
                 raise ops.SnowLLMError("Flash-Next decode requires equal verification widths across requests")
             if batch.roll_forward or batch.state_indices.numel() != batch.num_tokens:
                 raise ops.SnowLLMError("Flash-Next decode requires one state snapshot per token")
-            self._feed_ple(runner, batch)
+            self._feed_ple(runner, batch, captured_ple=joint)
         return super()._prepare_batch(runner, batch)
+
+    def capture_greedy_inputs(self, runner: Runner, width: int):
+        if not runner.ple_mods:
+            return lambda: None
+        table = runner.ple_table
+        assert table is not None
+        rows = np.zeros((width, runner.geo.ple_heads), dtype=np.int64)
+        row_bytes = runner.geo.ple_heads * table.row_bytes
+        raw = table.stage_decode(rows)[:width * row_bytes].view(width, row_bytes)
+        _, prepared_bytes, _ = self._ple_layout(runner, width, False)
+        return lambda: self._gather(runner, rows, 0, width, width if prepared_bytes else 0, raw)
 
     def _ple_layout(self, runner: Runner, rows: int, prefill: bool, *,
                     reserve: bool = False) -> tuple[bool, int, int]:
         return ops.ple_plan(rows, prefill=prefill, reserve=reserve,
                             speculative=bool(runner.num_spec), draft_checkpoint=runner.draft_geo is not None)
 
-    def _feed_ple(self, runner: Runner, b: Batch, reads: ExitStack | None = None) -> None:
+    def _feed_ple(self, runner: Runner, b: Batch, reads: ExitStack | None = None, *,
+                  captured_ple=False) -> None:
         if not runner.ple_mods:
             return
         with span("ple gather"):
             ids = b.host_ids if b.host_ids is not None else b.input_ids.tolist()
-            _, prepared_bytes, _ = self._ple_layout(runner, len(ids), b.is_prefill)
-            prepared_rows = len(ids) if prepared_bytes else 0
             table = runner.ple_table
             assert table is not None
             if not b.is_prefill:
                 rows = decode_ngram_rows(ids, b.prev_ids, runner.geo, out=table.row_ids(len(ids)))
+                if captured_ple:
+                    table.stage_decode(rows)
+                    return
+            _, prepared_bytes, _ = self._ple_layout(runner, len(ids), b.is_prefill)
+            prepared_rows = len(ids) if prepared_bytes else 0
+            if not b.is_prefill:
                 self._gather(runner, rows, 0, len(ids), prepared_rows)
                 return
             cu = (b.host_cu_seqlens if b.host_cu_seqlens is not None else

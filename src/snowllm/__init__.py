@@ -26,6 +26,8 @@ if sys.platform == "win32":
     # Set this before the first HIP query, which may precede _capi (ROCm/rocm-systems#12571).
     os.environ.setdefault("PAL_DISABLE_SDMA", "1")
     os.environ.setdefault("GPU_RESOURCE_CACHE_SIZE", "0")
+elif sys.platform == "linux" and os.getenv("SNOWLLM_GRAPH_BACKEND") in ("1", "2", "snowrt_host", "snowrt_device"):
+    os.environ.setdefault("HSA_ENABLE_INTERRUPT", "1")
 
 
 __all__ = ["ABI_VERSION", "ModelGeometry", "SnowLLMError", "__version__", "synchronize"]

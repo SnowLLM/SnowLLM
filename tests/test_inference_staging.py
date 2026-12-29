@@ -89,6 +89,7 @@ class InferenceStagingTests(unittest.TestCase):
         decoder.slots = SimpleNamespace(name=lambda *_: [0])
         decoder.tables = lambda blocks: None
         decoder.sampler = Mock()
+        decoder.sampler.commit_for.return_value = None
         decoder.sampler.append.side_effect = lambda r, token: r.out.append(token)
         decoder.verify_hist = [0]*4
 

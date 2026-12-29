@@ -716,6 +716,7 @@ class _LoadPlan:
     startup: "StartupLayout | None" = None
     fit_startup: "Callable | None" = None
     runtime_spec: "RuntimeBudget | None" = None
+    device_ple: bool | None = None
     report_base: tuple | None = None
     runtime_options: dict = dataclasses.field(default_factory=dict)
 
@@ -745,6 +746,14 @@ class _LoadPlan:
 
 
 def _plan_load(build, cfg, kv, automatic, *, measure=False):
+    plan = _trace_load(build, cfg, kv, automatic, measure=measure)
+    if plan.need and plan.device_ple:
+        # Keep the requested KV capacity and weight placement before reserving an optional PLE table.
+        plan = _trace_load(build, cfg, kv, automatic, measure=measure, device_ple=False)
+    return plan
+
+
+def _trace_load(build, cfg, kv, automatic, *, measure, device_ple=True):
     from .. import ops
     from .weight_pool import plan_weights
     unified = _plan_runtime(kv)
@@ -765,6 +774,8 @@ def _plan_load(build, cfg, kv, automatic, *, measure=False):
             _check_weight_capacity(plan.total, kv, sum(weights.movable_bytes.values()))
         if kv:
             from ..engine import carve_out_need
+            if not device_ple:
+                probe._device_ple_enabled = False
             plan.need = carve_out_need(probe, cfg, kv, 0, weights.device, load_peak=weights.peak_device,
                                        host_weights=dry.host, load_plan=plan)
             plan.activation_layout = getattr(probe, '_activation_layout', None)
@@ -867,6 +878,8 @@ def _load_placed(build, cfg, kv, dmap, device_map, *, host_offload=None, eligibi
         print(f'[planner] verified {sum(map(len, weights.storage_ids.values()))} weight allocations, '
               f'{dmap.host_bytes} logical host bytes, {planned.mapped} mapped bytes', flush=True)
     model._weight_padding = padding
+    if planned.device_ple is not None and getattr(model, 'ple_table', None) is not None:
+        model._device_ple_enabled = planned.device_ple
     model.device_map = dmap
     model._automatic_placement = automatic
     if startup is not None:

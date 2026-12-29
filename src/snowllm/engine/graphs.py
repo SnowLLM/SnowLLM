@@ -224,6 +224,11 @@ class GraphInputs:
         return messages
 
     def replay(self, graph, values):
+        with self.staged(values):
+            graph.replay()
+
+    @contextlib.contextmanager
+    def staged(self, values):
         copies = []
         table_copy = None
         for name, target in self.tensors.items():
@@ -262,7 +267,7 @@ class GraphInputs:
                     copy_message(target, source)
             if gpu_dst:
                 ops.copy_batch(gpu_dst, gpu_src)
-            graph.replay()
+            yield
 
 
 @dataclass
@@ -285,3 +290,4 @@ class GraphCase:
     run: Callable
     inputs: GraphInputs
     draft: bool = False
+    linear_table: st.Tensor | None = None

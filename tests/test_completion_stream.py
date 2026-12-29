@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import json
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,6 +20,46 @@ TEST_TAGS = ('hip_shim', 'unit')
 
 
 class CompletionStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_joint_replay_streams_the_completed_prefix_before_next_step_finishes(self):
+        for joint, waiting in ((True, False), (False, False), (True, True)):
+            with self.subTest(joint=joint, waiting=waiting):
+                scheduler = ExecutionScheduler()
+                scheduler.waiting = int(waiting)
+                native = SimpleNamespace(runner=SimpleNamespace(model=object()), waiting=[], running=[],
+                                         spec=SimpleNamespace(joint_replays=0))
+                api = AsyncEngine(native, scheduler=scheduler)
+                native.add = lambda prompt, params, **kwargs: Request(prompt, params)
+                req = api.submit([0], SamplingParams(max_new_tokens=4))
+                consumed = threading.Event()
+
+                def step():
+                    if native.waiting:
+                        native.running.append(native.waiting.pop())
+                        req.out.extend([1, 2])
+                        native.spec.joint_replays += int(joint)
+                    else:
+                        req.out.append(3)
+                        if not consumed.wait(3):
+                            raise RuntimeError('first prefix was not delivered')
+                        req.out.append(4)
+                        req.done = True
+                        native.running.clear()
+
+                native.step = step
+                try:
+                    with patch.object(api, 'call', wraps=api.call) as calls:
+                        api.start()
+                        stream = api.stream(req)
+                        self.assertEqual([await anext(stream), await anext(stream)], [1, 2])
+                        consumed.set()
+                        self.assertEqual([token async for token in stream], [3, 4])
+                        self.assertEqual(calls.call_count, 1 if joint and not waiting else 2)
+                        self.assertEqual(api.context.steps, 2)
+                finally:
+                    consumed.set()
+                    await api.close()
+                    await scheduler.close()
+
     async def test_server_cancellation_is_reported_by_all_generation_routes(self):
         scheduler = ExecutionScheduler()
         self.addAsyncCleanup(scheduler.close)

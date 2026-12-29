@@ -112,6 +112,7 @@ class AsyncEngine:
 
     async def _shutdown(self) -> None:
         self.accepting = False
+        self._interrupt_decode()
         try:
             if self.mineru is not None:
                 await self.mineru.aclose()
@@ -164,6 +165,7 @@ class AsyncEngine:
             return Request(prompt=list(prompt), params=params, done=True, finish_reason='abort')
         r = self.engine.add(prompt, params, rope_factor=rope_factor, queue=False, **mm)
         self._inbox.append(r)
+        self._interrupt_decode()
         self._live.append(r)
         key = id(r)
         self._queues[key] = asyncio.Queue()
@@ -192,8 +194,14 @@ class AsyncEngine:
                 self.abort(r)
                 self._queues.pop(key, None)
 
+    def _interrupt_decode(self):
+        device = getattr(self.engine, 'device_decode', None)
+        if device is not None and device.on_output is not None:
+            device.interrupt()
+
     def abort(self, r: Request, reason: str = "abort") -> None:
         self._aborts.append((r, reason))
+        self._interrupt_decode()
         self._wake.set()
 
     def _apply(self) -> None:
@@ -211,6 +219,8 @@ class AsyncEngine:
         self._aborts.clear()
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        spec = getattr(self.engine, 'spec', None)
         while True:
             self._apply()
             if not self.engine.waiting and not self.engine.running:
@@ -220,14 +230,27 @@ class AsyncEngine:
             queued = time.monotonic()
             requests = tuple(r for r in self._live if not r.done)
 
-            def step():
+            def publish(request):
+                loop.call_soon_threadsafe(self._publish, request, len(request.out))
+                return (self._inbox or self._aborts or not self.accepting or self.scheduler.waiting
+                        or self.scheduler.closed or self.scheduler.profiler_owner is not None)
+
+            def step(enqueued):
                 started = time.monotonic()
-                waited = started - queued
+                waited = started - enqueued
                 self.context.wait_seconds += waited
                 for request in requests:
                     request.timing.scheduler_wait_seconds += waited
                 try:
-                    self.engine.step()
+                    device = getattr(self.engine, 'device_decode', None)
+                    if device is None:
+                        self.engine.step()
+                    else:
+                        device.on_output = publish
+                        try:
+                            self.engine.step()
+                        finally:
+                            device.on_output = None
                     for request in requests:
                         if request.slot >= 0:
                             submitted = self._submitted.pop(id(request), None)
@@ -237,8 +260,21 @@ class AsyncEngine:
                     self.context.steps += 1
                     self.context.execute_seconds += time.monotonic() - started
 
+            def run():
+                before = getattr(spec, 'joint_replays', None)
+                step(queued)
+                if (before is None or before == spec.joint_replays or len(requests) != 1
+                        or requests[0].done or self.engine.waiting or len(self.engine.running) != 1
+                        or self._inbox or self._aborts or not self.accepting or self.scheduler.waiting
+                        or self.scheduler.closed or self.scheduler.profiler_owner is not None):
+                    return
+                # Publish only this completed prefix while the worker executes one more step.
+                request = requests[0]
+                loop.call_soon_threadsafe(self._publish, request, len(request.out))
+                step(time.monotonic())
+
             try:
-                await self.call(step)
+                await self.call(run)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -309,6 +345,14 @@ class AsyncEngine:
         self._inbox.clear()
         self._dispatch()
 
+    def _publish(self, request: Request, end: int) -> None:
+        key = id(request)
+        q = self._queues.get(key)
+        if q is not None and end > self._sent[key]:
+            for token in request.out[self._sent[key]:end]:
+                q.put_nowait(token)
+            self._sent[key] = end
+
     def _dispatch(self) -> None:
         for r in list(self._live):
             key = id(r)
@@ -316,10 +360,7 @@ class AsyncEngine:
             if q is None:
                 self._close(r)
                 continue
-            n = self._sent[key]
-            for tok in r.out[n:]:
-                q.put_nowait(tok)
-            self._sent[key] = len(r.out)
+            self._publish(r, len(r.out))
             if r.done:
                 q.put_nowait(None)
                 self._close(r)

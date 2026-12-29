@@ -46,6 +46,14 @@ def warn_windows_gpu_budget(device, total, limit):
           'See https://snowllm.dev/docs/guides/performance#windows-gpu-memory', flush=True)
 
 
+def reconcile_device_ple(values, runner):
+    if 'device_ple_bytes' in values:
+        ple = getattr(runner, 'device_ple', None)
+        resident = ple.resident_bytes if ple is not None else 0
+        values['total'] += resident - values['device_ple_bytes']
+        values['device_ple_bytes'] = resident
+
+
 @dataclass
 class MemoryReport:
     values: dict = field(default_factory=dict)
@@ -76,7 +84,8 @@ class MemoryReport:
         v.pop('measured_room', None)
         v.update(total=layout.total + external, snapshot_count=layout.snapshots, startup_padding=layout.padding,
                  load_peak=layout.load_peak, startup_bytes=layout.size, runtime_peak=layout.runtime_peak,
-                 runtime_room=v['room'] - reused - external, vision_external_bytes=external,
+                 runtime_room=v['room'] - reused - external,
+                 vision_external_bytes=external - v.get('device_ple_bytes', 0),
                  workspace_alloc_bytes=layout.growth,
                  draft_extra_bytes=layout.draft_extra)
 
@@ -89,6 +98,7 @@ class MemoryReport:
             workspace = runner.arena_bytes + v['static_outputs']
         workspace += v.get('fixed_workspace', 0)
         padding = getattr(runner.model, '_startup_padding', 0) if runner is not None else 0
+        reconcile_device_ple(v, runner)
         graph = getattr(runner, 'graph_tensor_bytes', 0)
         v['graph_driver_bytes'] = getattr(getattr(runner, 'budget', None), 'driver_bytes', 0)
         each = v['snapshot_each']
@@ -141,6 +151,8 @@ class MemoryReport:
                     f'{size(v["snapshot_each"])} per snapshot, {copies} per req')
             yield line
         workspace = f'workspace={size(v["workspace"])}, extra/request~{size(v["other"] / v["requests"])}'
+        if v.get('device_ple_bytes'):
+            workspace += f', device PLE table={size(v["device_ple_bytes"])}'
         if v.get('graph_tensor_bytes'):
             workspace += f', graph tensors={size(v["graph_tensor_bytes"])}'
         if v.get('startup_padding'):

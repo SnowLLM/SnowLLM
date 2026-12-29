@@ -15,6 +15,7 @@ class MtpState:
     live_only = False
     adaptive_sources = False
     probe_margin = False
+    graph_presence: float | None = None
     max_native_depth: int | None = None
     proposal_graphs = False
     first_step_offset = 0

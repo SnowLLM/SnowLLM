@@ -181,6 +181,13 @@ class MtpLookup:
         self.guard = request.drafts if used_suffix else None
         if not used_suffix and request.drafts:
             self.native_depth = len(request.drafts)
+        self.offer_candidate(request, limit, tail)
+        if (self.suffix is None and limit >= 3 and request.drafts and used_suffix
+                and reusable is not None and 1 < request.n_accepted < width):
+            # The emitted count includes the correction. Only the next guard may reuse the rest.
+            self.tail = reusable[request.n_accepted:]
+
+    def offer_candidate(self, request, limit, tail=None):
         if limit >= 3 and request.drafts:
             draft = self.candidate(request, limit, request.drafts[0])
             if not draft and tail and request.n_accepted == 2 and len(request.drafts) >= 2:
@@ -188,6 +195,3 @@ class MtpLookup:
             if draft:
                 self.suffix = request.drafts = draft
                 self.guard = None
-            elif used_suffix and reusable is not None and 1 < request.n_accepted < width:
-                # The emitted count includes the correction. Only the next guard may reuse the rest.
-                self.tail = reusable[request.n_accepted:]

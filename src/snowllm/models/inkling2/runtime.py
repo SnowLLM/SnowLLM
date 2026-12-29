@@ -181,6 +181,9 @@ class InklingRuntime(PagedRuntime):
     limit_prefill = reserve_head = False
     plan_query_tiles = False
 
+    def supports_device_decode(self, runner: Runner) -> bool:
+        return runner.draft_geo is not None and runner.draft_options is not None
+
     def configure(self, runner: Runner) -> None:
         if runner.kv_int8 or (runner.draft_geo is not None or runner.num_spec) and not getattr(runner.draft_geo, 'inkling', False):
             raise SnowLLMError("Inkling requires BF16 KV and its paired DSpark draft for speculation")

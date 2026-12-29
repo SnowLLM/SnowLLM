@@ -121,6 +121,8 @@ class ModelRequests(unittest.TestCase):
     def test_dense(self):
         self.run_model('qwen3.8-27b', 'ud-q4-k-xl-mtp', 2)
 
+    # Synthetic readbacks require host scheduling because the shim never executes graphs.
+    @patch.dict('os.environ', SNOWLLM_GRAPH_BACKEND='off')
     def run_model(self, model, preset, spec, extra=()):
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(_platform, 'host_total', lambda: 32 << 30),

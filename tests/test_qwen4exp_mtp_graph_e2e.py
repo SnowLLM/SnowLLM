@@ -35,6 +35,38 @@ def adaptive_decoder(*, probe_margin=True):
 
 @tags('hip_shim')
 class MtpDepthTests(unittest.TestCase):
+    def test_greedy_graph_requires_the_captured_sampling_and_draft_policy(self):
+        decoder = adaptive_decoder()
+        decoder.use_graphs = True
+        decoder.greedy_io = object()
+        decoder.presence_capacity = 12
+        decoder.state = Mock(graph_presence=1.5)
+        decoder.sampler = Mock()
+        decoder.sampler.is_stop.return_value = False
+        record = object()
+        decoder.runner = Mock(graphs={('mtp-greedy', 1, 3): record})
+        p = SamplingParams(temperature=0, max_new_tokens=64, presence_penalty=1.5)
+        r = Request([1], p, out=[3], drafts=[2, 4])
+        for penalty in (0., 1.5):
+            r.params = replace(p, presence_penalty=penalty)
+            self.assertIs(decoder._greedy_graph([r], 3, 7), record)
+        for changes in (dict(presence_penalty=1.), dict(temperature=.1), dict(repetition_penalty=1.2),
+                        dict(frequency_penalty=.5), dict(constraint=Mock()), dict(no_repeat_ngram_size=2),
+                        dict(max_new_tokens=4)):
+            r.params = replace(p, **changes)
+            self.assertIsNone(decoder._greedy_graph([r], 3, 7))
+        r.params = p
+        for batch, width, cap in (([r, r], 3, 7), ([r], 4, 7), ([r], 3, 2), ([r], 3, None)):
+            self.assertIsNone(decoder._greedy_graph(batch, width, cap))
+        decoder.lookups = {r: Mock(guard=r.drafts)}
+        self.assertIsNone(decoder._greedy_graph([r], 3, 7))
+        decoder.lookups = None
+        decoder.tool_states = {r: Mock(suffix=r.drafts)}
+        self.assertIsNone(decoder._greedy_graph([r], 3, 7))
+        decoder.tool_states.clear()
+        r.out *= 11
+        self.assertIsNone(decoder._greedy_graph([r], 3, 7))
+
     def test_adaptive_caps_outside_legacy_range(self):
         self.assertEqual(MtpDepth.extend(1, 1, (), 1., 1), 1)
         self.assertEqual(MtpDepth.extend(4, 4, (), 6., 10), 10)
@@ -433,20 +465,35 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
                 add_generation_prompt=True, thinking=False, enable_thinking=False, tools=None)
             cls.prompts.append(ids['input_ids'] if hasattr(ids, 'keys') else ids)
 
+    def setUp(self):
+        # These cases observe Python callbacks between individual proposal graphs.
+        patcher = patch.object(self.engine, 'device_decode', None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @staticmethod
     def digest(value):
         bits = value.contiguous().view(st.int16).cpu().numpy().tobytes()
         return hashlib.sha256(bits).hexdigest()
 
-    def compare(self, count, prefix, sampling=False, graph_available=True, force_depth=False):
+    def compare(self, count, prefix, sampling=False, graph_available=True, force_depth=False, presence=0.):
         engine, k = self.engine, self.k
         spec = engine.spec
         records, arms = [], []
         original = spec.propose_first
+        joint = spec._replay_greedy
 
         def record(batch, pos, cu, total, tokens, accepted, seq, states, draft_k):
             kept = accepted.tolist()
             original(batch, pos, cu, total, tokens, accepted, seq, states, draft_k)
+            save(batch, kept, draft_k)
+
+        def record_joint(batch, width, graph):
+            b, states, values = joint(batch, width, graph)
+            save(batch, values[:1], 2)
+            return b, states, values
+
+        def save(batch, kept, draft_k):
             valid = slice(len(batch))
             records.append((kept, spec.d_drafts[:len(batch), :draft_k].cpu().tolist(),
                 self.digest(engine.runner.mtp_streams[valid]) if draft_k > 1 else None,
@@ -470,9 +517,10 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
             engine.sampler.rng.set_state(rng)
             params = (SamplingParams(temperature=.7, top_k=20, top_p=.9,
                         repetition_penalty=1.05, no_repeat_ngram_size=3, max_new_tokens=32)
-                      if sampling else SamplingParams(temperature=0, max_new_tokens=32))
+                      if sampling else SamplingParams(temperature=0, max_new_tokens=32, presence_penalty=presence))
             requests = [engine.add(ids, params) for ids in self.prompts[:count]]
-            with patch.object(spec, 'propose_first', record):
+            with (patch.object(spec, 'propose_first', record),
+                  patch.object(spec, '_replay_greedy', record_joint)):
                 if force_depth:
                     with patch.object(spec.adaptive, 'select', side_effect=lambda batch, previous, cap: cap):
                         engine.run()
@@ -488,6 +536,15 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
             arms.append(([r.out for r in requests], [r.cached_tokens for r in requests],
                          list(spec.accept_hist), list(records)))
         self.assertEqual(arms[0], arms[1], (k, count, prefix, sampling))
+
+    def test_joint_greedy_presence(self):
+        spec = self.engine.spec
+        if spec.greedy_io is None:
+            self.skipTest("requires adaptive scheduled graphs and at least three drafts")
+        self.assertIn(('mtp-greedy', 1, 3), self.engine.runner.graphs)
+        with patch.object(spec, '_replay_greedy', wraps=spec._replay_greedy) as replay:
+            self.compare(1, False, presence=spec.state.graph_presence)
+            self.assertTrue(replay.called)
 
     def test_full_proposal_graph(self):
         # Prompt lookup can extend verification beyond the native draft depth.
@@ -523,7 +580,7 @@ class Qwen4ExpMtpGraphTests(unittest.TestCase):
 
     def test_missing_graph_falls_back(self):
         graphs = {key: value for key, value in self.engine.runner.graphs.items()
-                  if key[0] != 'mtp-proposals'}
+                  if key[0] not in ('mtp-proposals', 'mtp-greedy')}
         with patch.object(self.engine.runner, 'graphs', graphs):
             self.compare(1, False, graph_available=False)
 

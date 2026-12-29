@@ -98,19 +98,20 @@ class RuntimeBufferTests(unittest.TestCase):
         from snowllm import capacity, ops
         from snowllm.engine.speculative.dspark import DSparkDecoder
         decoder = object.__new__(DSparkDecoder)
+        decoder.graphs = {}
         decoder.block, decoder.mask = 5, 100
         decoder.adaptive = decoder.windowed = False
         decoder.pre = decoder.dconf = None
         decoder.noise = st.empty(5, 1, dtype=st.int64, device='cuda')
         decoder.dlogits = st.empty_like(decoder.noise)
-        decoder.runner = SimpleNamespace(max_prefill_tokens=32, max_num_seqs=1, block_size=16,
+        decoder.runner = SimpleNamespace(max_prefill_tokens=32, max_num_seqs=1, block_size=16, n_draft_eager=0,
             arena=ops.Arena(), taps=decoder.noise, draft_taps=decoder.dlogits,
             model=SimpleNamespace(embed=lambda ids, out: out[:, 0].copy_(ids)))
         seen = []
         decoder.draft = SimpleNamespace(context_feature=lambda taps: taps,
             write_context=lambda feat, rope, slots: seen.append((rope.tolist(), slots.tolist())),
             forward=lambda noise, *args, **kwargs: noise,
-            stack=SimpleNamespace(lm_head=lambda arena, hid, out: hid),
+            stack=SimpleNamespace(lm_head=lambda hid, out, *, arena: hid),
             markov=lambda base, last, *args: base.view(1, -1))
         decoder._reserve_context_inputs()
         table = st.tensor([[2, 1]], device='cuda', dtype=st.int32)
@@ -122,6 +123,7 @@ class RuntimeBufferTests(unittest.TestCase):
             decoder._block([req], table)
             self.assertEqual(seen[-1], ([17, 18], [47, 16]))
             self.assertEqual(req.drafts, [42, 100, 100, 100, 100])
+        self.assertEqual(decoder.runner.n_draft_eager, 2)
         self.assertEqual(capacity._host_reserved, host)
         self.assertEqual(st.cuda.allocation_count(), before)
 
@@ -132,6 +134,7 @@ class RuntimeBufferTests(unittest.TestCase):
         self.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH)
         class InputFixture(SimpleNamespace):
             runtime = PagedRuntime()
+            graphs_enabled = False
             create_inputs = Runner.create_inputs
 
         r = InputFixture(max_num_seqs=1, max_prefill_tokens=512, T=6, host_messages=False,

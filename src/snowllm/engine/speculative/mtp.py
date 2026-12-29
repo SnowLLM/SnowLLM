@@ -17,6 +17,7 @@ from ..mtp_tool import ToolDraft
 from ..request import Request
 from .adaptive import MtpDepth
 from .decoder import BatchStaging, BlockTables, Decoder
+from .verify_inputs import DeviceVerifyInputs
 
 if TYPE_CHECKING:
     from ..runner import Runner
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
 
 
 class MtpDecoder(Decoder):
+    greedy_io: DeviceVerifyInputs | None = None
+    joint_replays = 0
+
     def __init__(self, runner: "Runner", sampler: "Sampler", slots: StateSlots | None,
                  tables: BlockTables, stage: BatchStaging, *,
                  num_spec: int, window: int = 0, sinks: int = 64, adaptive: bool = False,
@@ -66,6 +70,12 @@ class MtpDecoder(Decoder):
         self.tool_states = weakref.WeakKeyDictionary()
         self.use_graphs = (self.state.proposal_graphs and not window
                            and os.environ.get("SNOWLLM_MTP_DRAFT_GRAPH", "1") != "0")
+        if (self.use_graphs and self.adaptive_sources and self.probe_margin and self._native_limit(num_spec) > 2
+                and self.state.graph_presence is not None and sampler is not None
+                and runner.slots_per_request > 1 and st.cuda.gpu_scheduler_enabled()):
+            width = self._native_limit(num_spec) + 1
+            self.presence_capacity = min(sampler._penalty_limit, runner.max_prefill_tokens)
+            self.greedy_io = DeviceVerifyInputs(self.messages, width, runner.block_size)
         if self.use_graphs:
             self.graph_pos = snow.zeros(3 * M, dtype=st.int64, device="cuda")
             self.graph_seq = snow.ones(S, dtype=st.int32, device="cuda")
@@ -127,29 +137,147 @@ class MtpDecoder(Decoder):
                                 self.d_tokens[:rows].view(batch, width), self.d_accept[:batch]),
                             inputs, draft=True)
 
+    def greedy_shapes(self, shapes):
+        if self.greedy_io is not None:
+            for shape in shapes:
+                if not shape.lengths and shape.B == 1 and 2 in self._graph_depths(1, shape.T):
+                    yield shape
+
+    def greedy_cases(self, shape: DecodeShape) -> Iterator[GraphCase]:
+        width = shape.T
+        target = self.runner.graphs.get((1, width))
+        if target is None or not isinstance(target.graph, st.cuda.CUDAGraph):
+            return
+        for case in self.runner.runtime._graph_cases(self.runner, shape):
+            if case.key == (1, width):
+                yield self._greedy_case(case, width, prefill_q_host_map([width])[0])
+                return
+
+    def _greedy_case(self, case, width, total):
+        assert self.greedy_io is not None
+        result = self.greedy_io.result
+        dst = case.inputs.tensors
+        table = dst['block_tables']
+        positions, seq, states = dst['positions'], dst['seq_lens'], dst['state_indices']
+        cu = self.runner.d_cu[width][:2]
+        stage_inputs = self.greedy_io.capture(dst, self.d_c[:1], self.d_pd[:1])
+        batch = Batch(dst['input_ids'], positions, dst['slot_mapping'], table, seq, False, width,
+                      states, dst['num_accepted'], cu_seqlens=cu, total_q_blocks=total,
+                      chunk_decode=True, verify=True, host_cu_seqlens=[0, width])
+
+        self.sampler.stage_presence(None, width, self.presence_capacity)
+        prepare_inputs = self.runner.runtime.capture_greedy_inputs(self.runner, width)
+
+        def run():
+            stage_inputs()
+            prepare_inputs()
+            logits = case.run()
+            self.sampler.captured_presence(logits, self.presence_capacity, self.state.graph_presence)
+            tokens = self.sampler.select(logits, out=self.d_tokens[:width]).view(1, width)
+            accepted = ops.spec_accept(tokens, batch.input_ids[1:].view(1, -1), out=self.d_accept[:1])
+            self._run_proposals([], 2, positions, cu, total, seq, table, states, tokens, accepted)
+            out = result.device
+            ops.copy_batch([out[:1], out[1:1+width], out[1+width:3+width]],
+                           [accepted, tokens[0], self.d_drafts[0, :2]])
+            return batch, result.host[:width+3]
+
+        return GraphCase(('mtp-greedy', 1, width), f'MTP greedy graph B=1 T={width} K=2',
+                         run, GraphInputs(dict(block_tables=table)), draft=True)
+
+    def _greedy_graph(self, batch, width, draft_limit):
+        if (self.greedy_io is None or not self.use_graphs or len(batch) != 1 or draft_limit is None
+                or self._native_limit(draft_limit) <= 2):
+            return None
+        record = self.runner.graphs.get(('mtp-greedy', 1, width))
+        if record is None:
+            return None
+        r = batch[0]
+        p = r.params
+        if (len(r.drafts) < width - 1 or not (p.temperature <= 0) or p.no_repeat_ngram_size
+                or p.constraint is not None or p.frequency_penalty or p.repetition_penalty != 1.
+                or p.presence_penalty not in (0., self.state.graph_presence)
+                or (p.presence_penalty and len(r.out) + width - 1 > self.presence_capacity)
+                or self._may_finish(r, width - 1)):
+            return None
+        tool = self.tool_states.get(r)
+        lookup = self.lookups.get(r) if self.lookups else None
+        if ((tool is not None and tool.suffix is r.drafts)
+                or (lookup is not None and (lookup.suffix is r.drafts or lookup.guard is r.drafts))):
+            return None
+        history = tuple(self.adaptive.samples.get(r, ()))
+        if self._stable_depth(history, width - 1, self._native_limit(draft_limit)):
+            return None
+        return record
+
+    def _replay_greedy(self, batch, T, combined):
+        k = T - 1
+        r = batch[0]
+        assert self.greedy_io is not None
+        ids = [r.last, *r.drafts[:k]]
+        sidx = self.slots.name(r, T)
+        self.greedy_io.write(r, ids, sidx)
+        self.sampler.stage_presence(r, T, self.presence_capacity)
+        template, result = combined.output
+        b = replace(template, block_tables=self.tables([r.blocks]), host_ids=ids,
+                    prev_ids=self._ngram_context(batch, T))
+        runner = self.runner
+        with runner.runtime.batch_scope(runner, b):
+            prepared, key = runner.runtime._prepare_batch(runner, b, joint=True)
+            if key != (1, T):
+                raise ops.SnowLLMError("unexpected verification graph shape")
+            runner._replay(prepared, combined)
+            combined.graph.wait_for_host()
+        self.runner.n_draft_replays += 1
+        self.joint_replays += 1
+        return b, sidx, result.tolist()
+
     def _verify_step(self, batch: list[Request], T: int, draft_limit: int | None = None) -> None:
         k, B = T - 1, len(batch)
         state_rows = 1 if self.runner.slots_per_request == 1 else T
-        inputs = self._verification_batch(batch, T, state_rows, save_positions=(self.d_c[:B], self.d_pd[:B]))
-        b, sidx = inputs.batch, inputs.states
-        if k:
-            ops.copy_rows(self.d_drafts[:B, :k], inputs.drafts.view(B, k))
-
-        tv = self.sampler.sample(self.runner.forward(b),
-                                 [r for r in batch for _ in range(T)],out=self.d_tokens[:B*T]).view(B, T)
-        nacc = (ops.spec_accept(tv, self.d_drafts[:B, :k], out=self.d_accept[:B])
-                if k else self.d_accept[:B].fill_(1))
-
-        # Keep target verification and drafting queued together on ordinary rounds.
-        got = tv.tolist() if all(self._may_finish(r, k) for r in batch) else None
-        terminal = got is not None and all(self._ends_request(r, row) for r, row in zip(batch, got))
-        next_k, acc = self._propose_verified(batch, b.positions, inputs.offsets, b.total_q_blocks,
-                                             k, tv, nacc, b.seq_lens, b.state_indices, draft_limit, terminal=terminal)
-        if got is None:
-            got = tv.tolist()
-        drafted = self.d_drafts[:B, :next_k].tolist() if next_k else None
+        combined = self._greedy_graph(batch, T, draft_limit)
+        commit = self.sampler.commit_for(batch)
+        results = None
+        if combined is not None:
+            b, sidx, values = self._replay_greedy(batch, T, combined)
+            if commit is not None:
+                commit.submit(batch, self.sampler.stop_token_ids, self.d_tokens[:T], [T],
+                              accepted=self.d_accept[:1])
+            self.verify_hist[k] += 1
+            r = batch[0]
+            history = tuple(self.adaptive.samples.get(r, ()))
+            next_k, acc = self._after_proposals(r, k, self.d_accept[:1], self._native_limit(draft_limit),
+                                                history, known=values[:1])
+            self.adaptive.observe(batch, k, acc)
+            got = [values[1:1+T]]
+            drafted = [values[-2:]] if next_k == 2 else self.d_drafts[:1, :next_k].tolist()
+        else:
+            inputs = self._verification_batch(batch, T, state_rows, save_positions=(self.d_c[:B], self.d_pd[:B]))
+            b, sidx = inputs.batch, inputs.states
+            if k:
+                ops.copy_rows(self.d_drafts[:B, :k], inputs.drafts.view(B, k))
+            tv = self.sampler.sample(self.runner.forward(b),
+                                     [r for r in batch for _ in range(T)], out=self.d_tokens[:B*T]).view(B, T)
+            nacc = (ops.spec_accept(tv, self.d_drafts[:B, :k], out=self.d_accept[:B])
+                    if k else self.d_accept[:B].fill_(1))
+            may_finish = all(self._may_finish(r, k) for r in batch)
+            if commit is not None:
+                commit.submit(batch, self.sampler.stop_token_ids, tv, [T] * B, accepted=nacc)
+                results = commit.read() if may_finish else None
+                terminal = results is not None and all(result.reason for result in results)
+            else:
+                got = tv.tolist() if may_finish else None
+                terminal = got is not None and all(self._ends_request(r, row) for r, row in zip(batch, got))
+            next_k, acc = self._propose_verified(batch, b.positions, inputs.offsets, b.total_q_blocks,
+                                                 k, tv, nacc, b.seq_lens, b.state_indices, draft_limit,
+                                                 terminal=terminal)
+            if commit is None and got is None:
+                got = tv.tolist()
+            drafted = self.d_drafts[:B, :next_k].tolist() if next_k else None
+        if commit is not None and results is None:
+            results = commit.read()
         for i, r in enumerate(batch):
-            kept = self._accept(r, got[i], acc[i])
+            kept = (self._apply_result(r, T, results[i]) if results is not None
+                    else self._accept(r, got[i], acc[i]))
             r.state_head = sidx[i * state_rows + min(kept, state_rows) - 1]
             r.drafts = drafted[i] if drafted is not None and not r.done else []
         if b.linear_table is not None:
@@ -334,6 +462,10 @@ class MtpDecoder(Decoder):
         end = next(cls._prompt_ends(request), None)
         return end is not None and end + cap - 2 <= len(request.prompt)
 
+    @staticmethod
+    def _stable_depth(history, k, cap):
+        return k == cap and cap >= 7 and history[-2:] == ((cap, cap), (cap, cap))
+
     def _guarded_proposals(self, batch, pos, cu, total, k, tv, nacc, seq, states, cap):
         assert self.adaptive is not None
         if not self.probe_margin:
@@ -341,26 +473,30 @@ class MtpDecoder(Decoder):
             self.propose_first(batch, pos, cu, total, tv, nacc, seq, states, depth)
             return depth, nacc.tolist()
         history = tuple(self.adaptive.samples.get(batch[0], ()))
-        stable = k == cap and cap >= 7 and history[-2:] == ((cap, cap), (cap, cap))
-        depth = cap if stable else 2
-        self.propose_first(batch, pos, cu, total, tv, nacc, seq, states, depth)
-        if stable or k < 2 or (history and history[-1][1] < 2):
-            return depth, nacc.tolist()
-        request = batch[0]
+        if self._stable_depth(history, k, cap):
+            self.propose_first(batch, pos, cu, total, tv, nacc, seq, states, cap)
+            return cap, nacc.tolist()
+        self.propose_first(batch, pos, cu, total, tv, nacc, seq, states, 2)
+        return self._after_proposals(batch[0], k, nacc, cap, history)
+
+    def _after_proposals(self, request, k, nacc, cap, history, *, known=None):
+        depth = 2
+        if k < 2 or (history and history[-1][1] < 2):
+            return depth, known if known is not None else nacc.tolist()
         if not history and (k != 2 or cap != self.max_native_depth or self.lookups is None
                             or request.tool_draft is not None):
-            return depth, nacc.tolist()
+            return depth, known if known is not None else nacc.tolist()
         copied = False
         if k == 2:
             remaining = request.params.max_new_tokens - len(request.out)
             if not history:
                 remaining -= k + 1
             if remaining < 2 * (cap + 1):
-                return depth, nacc.tolist()
+                return depth, known if known is not None else nacc.tolist()
             if history and (len(history) < 6 or any(kept < 2 for _, kept in history[-6:])):
                 copied = self._greedy_prompt_match(request, cap)
                 if not copied:
-                    return depth, nacc.tolist()
+                    return depth, known if known is not None else nacc.tolist()
         count, gap = self._second_draft_margin(nacc)
         confident = count == 3 and gap >= 6.
         if not history:

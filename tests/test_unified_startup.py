@@ -524,6 +524,49 @@ class UnifiedStartupTests(unittest.TestCase):
                     self.assertEqual(report.values['load_room'], size + 40 - (cost if disk else 0))
         self.assertEqual(self.traces, [(16, True), (16, True)])
 
+    def test_optional_device_ple_budget_and_fallback(self):
+        from snowllm.memory_report import reconcile_device_ple
+        size = 160003584 * 72
+
+        class TableRunner(PlannedRunner):
+            def _setup_resources(self):
+                super()._setup_resources()
+                if getattr(self.model, '_device_ple_enabled', True):
+                    self.device_ple = SimpleNamespace(table_bytes=size, resident_bytes=0)
+
+        def build():
+            target = self.build(self.dmap)
+            target.ple_table = object()
+            return target
+
+        report = MemoryReport()
+        with (patch('snowllm.engine.Runner', TableRunner),
+              patch('snowllm.memory_report.current', return_value=report),
+              patch('snowllm.engine.gpu_memory_snapshot', return_value=DeviceMemory.from_info(2 * size, 2 * size))):
+            plan = loader._plan_load(build, {}, self.kv, True)
+            self.assertTrue(plan.device_ple)
+            self.assertEqual(plan.runtime_spec.external, size)
+            self.assertEqual(report.values['total'], plan.startup.total + size)
+            self.assertEqual(report.values['vision_external_bytes'], 0)
+            runner = SimpleNamespace(device_ple=SimpleNamespace(resident_bytes=0))
+            reconcile_device_ple(report.values, runner)
+            self.assertEqual(report.values['total'], plan.startup.total)
+            runner.device_ple.resident_bytes = size
+            reconcile_device_ple(report.values, runner)
+            self.assertEqual(report.values['total'], plan.startup.total + size)
+            free = max(plan.startup.runtime_peak, plan.startup.load_peak)
+            pressure = DeviceMemory.from_info(free, 2 * size)
+            with patch('snowllm.engine.gpu_memory_snapshot', return_value=pressure):
+                reduced = loader._plan_load(build, {}, self.kv, True)
+            self.assertFalse(reduced.device_ple)
+            self.assertEqual(reduced.need, 0)
+            self.assertEqual(reduced.runtime_spec.external, 0)
+            self.assertNotIn('device_ple_bytes', report.values)
+            self.assertEqual(report.values['total'], plan.startup.total)
+            self.assertEqual(reduced.startup.size, plan.startup.size)
+            model = loader._load_placed(lambda dmap: build(), {}, self.kv, self.dmap, 'auto', planned=reduced)
+            self.assertFalse(model._device_ple_enabled)
+
     def test_inner_graph_plan_does_not_own_outer_block_table_views(self):
         with ops.dry_load() as parent:
             table = ops.empty_bytes(409600)

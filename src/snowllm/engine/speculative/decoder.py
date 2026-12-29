@@ -133,8 +133,7 @@ class Decoder:
             out += [stream[max(0, at + t - k):at + t] for t in range(T)]
         return out
 
-    def _note_accept(self, toks: list[int], kept: int) -> None:
-        n = len(toks)
+    def _note_accept(self, n: int, kept: int) -> None:
         if n < 2:
             return
         if len(self.accept_hist) < n:
@@ -142,7 +141,7 @@ class Decoder:
         self.accept_hist[kept - 1] += 1
 
     def _accept(self, r: Request, toks: list[int], kept: int) -> int:
-        self._note_accept(toks, kept)
+        self._note_accept(len(toks), kept)
         emitted = 0
         for t in range(kept):
             self.sampler.append(r, toks[t])
@@ -152,6 +151,14 @@ class Decoder:
                 break
         r.n_accepted = emitted
         return emitted
+
+    def _apply_result(self, request, width, result):
+        self._note_accept(width, result.accepted)
+        result.apply(request)
+        request.n_accepted = len(result.tokens)
+        if request.done:
+            request.drafts = []
+        return request.n_accepted
 
     def _window(self, bt: st.Tensor,
                 seq_lens: st.Tensor) -> tuple[st.Tensor, st.Tensor]:
@@ -198,7 +205,8 @@ class DSparkScheduling(Decoder, Generic[Draft]):
             if rows:
                 start = max(start, max(0, position - self.cache_window) // page)
             planned_rows = rows if r.prefilled else min(rows, self.runner.max_prefill_tokens)
-            end = ops.kv_blocks_for(position + planned_rows + self.block, page)
+            lookahead = getattr(self, 'cache_lookahead', self.block)
+            end = ops.kv_blocks_for(position + planned_rows + lookahead, page)
             extra = max(0, end - len(r.draft_blocks))
             drop_from = max(self.sink_blocks, r.draft_start)
             released = r.draft_blocks[drop_from:start]
@@ -394,9 +402,19 @@ class DSparkScheduling(Decoder, Generic[Draft]):
                   roll_forward=self.runner.roll_forward,
                   varlen_decode=self.runner.roll_forward and B > 1,
                   host_ids=ids, host_seq_lens=ends, host_cu_seqlens=cu)
-        # Both the sampled IDs and proposed prefixes are already available on the host.
-        got = self.sampler.sample_list(self.runner.forward(b),
-                                       [r for r, n in zip(batch, lengths) for _ in range(n)])
+        logits = self.runner.forward(b)
+        rows = [r for r, n in zip(batch, lengths) for _ in range(n)]
+        commit = self.sampler.commit_for(batch)
+        if commit is not None:
+            tokens = self.sampler.sample(logits, rows)
+            commit.submit(batch, self.sampler.stop_token_ids, tokens, lengths, inputs=d_ids)
+            kept = []
+            for request, width, result in zip(batch, lengths, commit.read()):
+                self.verify_hist[width - 1] += 1
+                kept.append(self._apply_result(request, width, result))
+                request.drafts = []
+            return b, kept
+        got = self.sampler.sample_list(logits, rows)
         kept = []
         for i, r in enumerate(batch):
             row = got[cu[i]:cu[i+1]]

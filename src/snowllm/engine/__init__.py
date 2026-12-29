@@ -24,6 +24,7 @@ from .block_manager import BlockAllocator, StateSlots, TableMirror
 from .mtp_lookup import MtpLookup
 from .mtp_tool import TOOL_DRAFT_FORMATS, ToolDraft
 from .forward_context import Batch
+from .device_decode import reserve_decode
 from .prefix_cache import Entry, PrefixCache, thin
 from .request import Request, SamplingParams
 from .runner import DraftGeometry, Runner
@@ -358,6 +359,11 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     elif layout is None:
         raise SnowLLMError('unified startup planning requires a dry load')
     start = layout._next if layout is not None else 0
+    allow_device_decode = st.cuda.gpu_scheduler_enabled() and kv.get("graphs", True)
+    if allow_device_decode and num_spec and kv.get('draft_geo') is None:
+        allow_device_decode = (not kv.get('mtp_window') and
+            _spec_options(model, num_spec, None, adaptive=kv.get('mtp_adaptive'),
+                          lookup=kv.get('mtp_prompt_lookup', False), tools=kv.get('mtp_tool_draft', False))[0])
     r = Runner(
         model, kv.get('blocks'), ops.kv_blocks_for(capacity.per_request, ops.KV_BLOCK_SIZES[0]), max(1, int(kv.get("slots") or 1)),
         max_prefill_tokens=chunk, num_spec=num_spec, batch_prefill=kv.get("batch_prefill", False),
@@ -370,7 +376,8 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
             kv.get('dflash_p_min', DEFAULT_DSPARK_P_MIN), kv.get('dspark_adaptive', False),
             kv.get('mtp_window', 0), kv.get('mtp_sinks', 64), kv.get('dflash_adaptive', False)),
         prefix_memory_ratio=float(kv.get("prefix_ratio") or 0.0), plan_activations=True,
-        draft_workspace=kv.get("draft_workspace"), context_capacity=capacity)
+        draft_workspace=kv.get("draft_workspace"), context_capacity=capacity,
+        allow_device_decode=allow_device_decode)
     if layout is not None:
         from .startup import preload_operators
         preload_operators(r, layout)
@@ -409,6 +416,7 @@ def carve_out_need(model: "TargetModel", cfg: dict, kv: dict, budget: int,
     from ..memory_report import current
     report = current()
     if load_plan is not None:
+        load_plan.device_ple = getattr(r, "device_ple", None) is not None
         load_plan.runtime_spec = costs
         if report is not None:
             load_plan.report_base = (weights, host_weights, dict(report.values))
@@ -445,6 +453,7 @@ def _spec_options(model: "TargetModel", num_spec: int, draft_path: str | None, *
 
 
 class Engine:
+    device_decode = None
     dflash: DFlashDecoder | DSparkDecoder | None
     spec: DFlashDecoder | DSparkDecoder | MtpDecoder | None
     _prompt_lookups: MutableMapping[Request, MtpLookup]
@@ -505,7 +514,8 @@ class Engine:
             draft_options=_dflash_options(geo, dflash_block, dflash_p_min, dspark_adaptive,
                                           mtp_window, mtp_sinks, dflash_adaptive),
             draft_workspace=draft_plan.workspace, prefix_memory_ratio=prefix_memory_ratio,
-            plan_activations=plan_activations, context_capacity=capacity)
+            plan_activations=plan_activations, context_capacity=capacity,
+            allow_device_decode=not enforce_eager and (not num_spec or geo is not None or (mtp_adaptive and not mtp_window)))
         try:
             self.prefill_chunk = self.runner.max_prefill_tokens
             self.dflash_blocks = self.runner.draft_blocks
@@ -524,6 +534,7 @@ class Engine:
                                  max_tokens=max_model_len+self.T,
                                  max_requests=max_num_seqs,arena=self.runner.arena)
             self.tables, self.stage = self.runner.create_inputs()
+            self.device_decode = reserve_decode(self.runner, max_model_len)
             self.dflash = None
             if dflash_path and _dspark(self.dflash_geo):
                 self.dflash = self._build_dspark(dflash_path, dflash_block, max_model_len,
@@ -574,7 +585,7 @@ class Engine:
             self.default_rope_factor = capacity.rope_factor if self.runner.auto_yarn else 1.0
 
             self.runner.resources.add(lambda slabs: None, [(self, ('dflash', 'spec', 'sampler',
-                'cache', 'tables', 'stage'))]).allocate()
+                'cache', 'tables', 'stage', 'device_decode'))]).allocate()
             if self.runner.auto_yarn:
                 self._activate_rope(self.default_rope_factor)
 
@@ -640,7 +651,9 @@ class Engine:
             raise
 
     def invalidate_graphs(self):
-        if isinstance(self.dflash, DFlashDecoder):
+        if self.device_decode is not None:
+            self.device_decode.reset()
+        if self.dflash is not None:
             self.dflash.graphs.clear()
         self.runner._init_graphs()
         self.graph_sizes = []
@@ -653,14 +666,22 @@ class Engine:
                     pass
             from .. import host_alloc
             allocated = host_alloc.allocated_bytes if host_alloc.enabled() else st.cuda.memory_allocated
-            before = allocated()
+            ple = getattr(self.runner, 'device_ple', None)
+            before = allocated() - (ple.resident_bytes if ple is not None else 0)
             self.graph_sizes = self.runner.capture(self._capture_shapes, require_targets=True)
             if self.dflash is not None:
                 self.dflash.capture(self.runner)
             from .graphs import GraphBlockTable
             tables = self.runner.inputs if self.runner.inputs is not None else cast(TableMirror, self.tables)
-            GraphBlockTable.bind(self.runner.graphs.values(), tables.updates)
-            self.runner.graph_tensor_bytes = max(0, allocated() - before)
+            records = list(self.runner.graphs.values())
+            if self.device_decode is not None:
+                self.device_decode.capture(self.runner, self.sampler, self.spec)
+                if self.device_decode.plan is not None:
+                    records.append(self.device_decode)
+            GraphBlockTable.bind(records, tables.updates)
+            if ple is not None and (self.device_decode is None or self.device_decode.plan is None):
+                ple.unload()
+            self.runner.graph_tensor_bytes = max(0, allocated() - before - (ple.resident_bytes if ple is not None else 0))
             self._graphs_dirty = False
         if self._profile_after_capture:
             from .dspark_profile import profile
@@ -871,6 +892,9 @@ class Engine:
 
     def stats(self) -> EngineStats:
         r, c = self.runner, self.cache
+        accounting = self.acct.snapshot() if self.acct else {}
+        if self.device_decode is not None:
+            accounting.update(self.device_decode.stats())
         return EngineStats(
             running=len(self.running), waiting=len(self.waiting),
             free_slots=len(self.slots.free), free_kv_blocks=len(self.blocks.free),
@@ -882,7 +906,7 @@ class Engine:
             graph_sizes=self.graph_sizes,
             graph_replays=r.n_graph_replays, eager_forwards=r.n_eager_forwards,
             draft_replays=r.n_draft_replays, draft_eager=r.n_draft_eager,
-            accounting=self.acct.snapshot() if self.acct else {})
+            accounting=accounting)
 
     def _alloc_blocks(self, n: int, keep: Entry | None = None) -> list[int] | None:
         while True:
@@ -1195,6 +1219,16 @@ class Engine:
         self._retire_finished()
 
     def _decode_or_verify(self, n: int) -> tuple[int, int]:
+        loop = self.device_decode
+        if loop is not None and not self.waiting and len(self.running) == 1:
+            request = self.running[0]
+            if loop.eligible(request):
+                remaining = request.params.max_new_tokens - len(request.out)
+                reserve = remaining + loop.lookahead
+                if request.num_cached + reserve <= self.max_model_len and loop.reserve(self, request, remaining):
+                    result = loop.run(self, request, remaining)
+                    self._retire_finished()
+                    return result
         spec = self.spec
         draft_limit = None
         batch = None

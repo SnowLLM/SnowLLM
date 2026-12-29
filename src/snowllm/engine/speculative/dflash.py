@@ -272,12 +272,21 @@ class DFlashDecoder(DSparkScheduling["DFlashDraft | DSparkDraft"]):
             tv = self.sampler.sample(logits, [r for r in batch for _ in range(T)]).view(B, T)
             nacc = ops.spec_accept(tv, drafted.view(B, T - 1), out=self.d_accept[:B])
 
-        acc, got = nacc.tolist(), tv.tolist()
+        results = None
+        commit = self.sampler.commit_for(batch)
+        if commit is not None:
+            commit.submit(batch, self.sampler.stop_token_ids, tv, [T] * B,
+                          accepted=nacc if T > 1 else None)
+            results = commit.read()
+            acc = [result.accepted for result in results]
+        else:
+            acc, got = nacc.tolist(), tv.tolist()
         keep = []
         for i, r in enumerate(batch):
             if policy is not None:
                 policy.observe(r, T, acc[i])
-            kept = self._accept(r, got[i], acc[i])
+            kept = (self._apply_result(r, T, results[i]) if results is not None
+                    else self._accept(r, got[i], acc[i]))
             keep.append(kept)
             if not roll:
                 r.state_head = sidx[i * T + kept - 1]

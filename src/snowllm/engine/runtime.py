@@ -32,6 +32,12 @@ class ModelRuntime:
     GRAPH_FIELDS = ("input_ids", "positions", "slot_mapping", "block_tables", "seq_lens",
                     "state_indices", "num_accepted", "cu_seqlens", "last_row")
 
+    def supports_device_decode(self, runner: "Runner") -> bool:
+        return False
+
+    def device_draft_target(self, runner: "Runner", messages):
+        raise NotImplementedError
+
     def configure(self, runner: "Runner") -> None:
         raise NotImplementedError
 

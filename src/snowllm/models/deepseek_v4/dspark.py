@@ -17,6 +17,7 @@ from ...engine import DraftPlan
 from ...engine.cache import CacheStorage
 from ...engine.forward_context import PLAN_DRAFT, Batch, Dsv4Walker
 from ...engine.resources import ActivationProbe, DraftWorkspace
+from ...ops.attention_full import prefill_q_host_map
 from ..geometry import DSparkGeometry
 from ..norm import RMSNormRows
 from . import weights as target_weights
@@ -104,8 +105,10 @@ class DSparkDraft:
         ctx.begin_plan()
         try:
             with ctx.arena.activate():
-                total_q, qmap = ops.prefill_q_plan([blk] * B)
-                tokens, seq_of_row, cu, states = ops.metadata_ranges([
+                # Pass the fixed query map by value to the kernel, avoiding a captured host copy.
+                total_q, query = prefill_q_host_map([blk] * B)
+                qmap, tokens, seq_of_row, cu, states = ops.metadata_ranges([
+                    (st.int32, [(value, 0, 1) for value in query]),
                     (st.int64, [(0, 0, M)]), (st.int32, [(i, 0, blk) for i in range(B)]),
                     (st.int32, [(0, blk, B+1)]), (st.int32, [(0, 1, B)])])
                 ctx.batch = Batch(

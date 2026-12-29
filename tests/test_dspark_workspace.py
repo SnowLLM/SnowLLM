@@ -95,13 +95,13 @@ class DSparkWorkspaceTests(unittest.TestCase):
         model = SimpleNamespace(config={}, geo=object())
         runner = object.__new__(Runner)
         vars(runner).update(max_prefill_tokens=16, draft_blocks=2, ring_blocks=1,
-            arena=ops.Arena(),
+            allow_device_decode=False, arena=ops.Arena(),
             num_spec=5, slots_per_request=1, dummy_slot=1, max_num_seqs=1, block_size=16,
             geo=SimpleNamespace(vocab_size=8), auto_yarn=False, prefix_slots=0,
             resources=ResourceSet(), inputs=None, graphs={}, create_inputs=lambda: (SimpleNamespace(updates=None), None),
             probe_graph_bytes=lambda shapes: (0, 0), finish_pools=lambda n: 2,
             ensure_capacity=lambda: events.append('placement'),
-            capture=lambda shapes: events.append('capture') or [1],
+            capture=lambda shapes, *, require_targets: events.append('capture') or [1],
             _discard_pools=lambda: None)
         draft = SimpleNamespace(decode_shapes=lambda n: [DecodeShape(1, 1)], max_blocks_per_seq=2,
                                 capture=lambda r: None, cache_window=0)
@@ -310,6 +310,168 @@ class DSparkWorkspaceTests(unittest.TestCase):
             for graph in (False, True):
                 with self.subTest(v41=v41, graph=graph):
                     self.check_stages(v41, graph)
+
+    def graph_fixture(self, v41, *, context=False):
+        from snowllm import _capi
+        from snowllm.engine.block_manager import BlockAllocator
+        from snowllm.engine.forward_context import PLAN_DRAFT
+        from snowllm.engine.speculative.dspark import DSparkDecoder
+        from snowllm.models.deepseek_v4.pools import Pool
+        from snowllm.models.geometry import DSparkGeometry
+
+        if _capi.geometry_id() >= 0:
+            self.addCleanup(ops.select_geometry, _capi.geometry_id())
+        block, page, pages, hidden, rank = 5, 16, 8, 512, 64
+        normal = reference.normal_factory(31)
+        ops.select_geometry(_capi.GEO_DEEPSEEK_V41_FLASH if v41 else _capi.GEO_DEEPSEEK_V4_FLASH)
+        geo = SimpleNamespace(hidden=hidden, vocab_size=hidden, sliding_window=32, v41=v41, engram_layer_ids=(),
+                              eps=1e-6, compress_ratios=())
+        arena = ops.Arena()
+        pool = Pool(ops.Slabs(), pages, hidden, page)
+        query = st.zeros(block, 64, hidden, dtype=st.bfloat16, device='cuda')
+        sinks = st.full((64,), -st.inf, device='cuda')
+        embed = normal(8, hidden, dtype=st.bfloat16, device='cuda')
+        seen = st.empty(block, dtype=st.int64, device='cuda')
+
+        def stack(ctx, *, embedded, pre_head):
+            b = ctx.batch
+            ops.copy_tensor(seen, b.positions)
+            pool.write(embedded, b.slot_mapping)
+            h = ops.dsv4_attention(query, pool.k, cu=b.cu_seqlens, table=b.block_tables,
+                lens=b.seq_lens, qmap=b.q_block_map, q_blocks=b.total_q_blocks, scale=1.,
+                sinks=sinks, window=geo.sliding_window, page=page, block_q=True, arena=arena)
+            return h[:, 0] if pre_head is None else ops.copy_tensor(pre_head, h[:, 0])
+
+        stack.geo = geo
+        stack.lm_head = lambda hid, dst, *, arena: ops.copy_tensor(dst, hid)
+        draft = object.__new__(DSparkDraft)
+        # Exercise the production V4 context projection width with a small output.
+        taps = tuple(range(12288 // hidden)) if context else (0,)
+        draft.geo = DSparkGeometry(geo, block, rank, 7, taps)
+        draft.stack, draft.walker, draft.tap_layers, draft.cache = stack, Dsv4Walker(arena, block + 1), taps, None
+        draft.markov_w1 = normal(hidden, rank, dtype=st.bfloat16, device='cuda') * .02
+        draft.markov_w2 = ops.dspark_pack_weight(normal(hidden, rank, dtype=st.bfloat16, device='cuda') * .02)
+        draft.conf_proj = normal(hidden + rank, dtype=st.float32, device='cuda') * .02
+        draft.conf_bias = None
+        runner = object.__new__(Runner)
+        runner._init_graphs()
+        runner._init_stats()
+        runner.arena, runner.walker = arena, draft.walker
+        runner.model = SimpleNamespace(embed=lambda ids, out: ops.gather_rows(embed, ids, out=out))
+        runner.max_num_seqs, runner.max_prefill_tokens, runner.block_size = 1, 16, page
+        runner.gpu_util, runner.graphs_enabled = 1., True
+        decoder = DSparkDecoder(runner, None, None, draft, BlockAllocator(pages, page),
+                                None, None, max_blocks_per_seq=pages, adaptive=True)
+        runner.T, runner.geo = block + 1, geo
+        if context:
+            from snowllm.models.deepseek_v4.layers import Attention, Rope
+            from snowllm.engine.resources import ProbeGroup, plan_activations
+            geo.rope = dict(rope_theta=10000.)
+            geo.qk_rope_head_dim, geo.compress_rope_theta = 64, 160000.
+            draft.stack.rope = Rope(geo)
+            draft.enc_norm = RMSNormRows(st.ones(hidden, dtype=st.bfloat16, device='cuda'))
+            attn = SimpleNamespace(kv_norm=draft.enc_norm,
+                                   fanout=SimpleNamespace(kv=lambda ctx, x, gamma, eps: x))
+            attn.store_kv = Attention.store_kv.__get__(attn)
+            draft.stack.layers = [SimpleNamespace(attn=attn)]
+            draft.cache = SimpleNamespace(plan=SimpleNamespace(raw_blocks=pages),
+                                          layers=[SimpleNamespace(raw=pool)])
+            draft.fc = ops.dspark_pack_weight(normal(hidden, draft.geo.fc_k, dtype=st.bfloat16, device='cuda') * .02)
+            runner.taps = normal(runner.T, draft.geo.fc_k, dtype=st.bfloat16, device='cuda')
+            with ops.dry_load():
+                cases = list(Workspace(draft).cases(draft, page, 1, block, page, runner.T))
+            plan_activations(arena, [ProbeGroup(cases)])
+        else:
+            x = decoder.draft_inputs()
+            arena.plan((PLAN_DRAFT, 1, block), block, lambda: draft.forward(
+                decoder.noise, x['positions'], decoder.context_slots[:block], x['block_tables'],
+                x['seq_lens'], pre_head=decoder.pre))
+            arena.plan(('dspark_markov', block), block, lambda: draft.markov(
+                decoder.dlogits, x['anchor'], block, decoder.pre, decoder.dconf))
+        arena.freeze(arena.bytes_after())
+        arena.planner.buf = arena.buf
+        return decoder, pool, seen
+
+    def test_single_draft_graph_replays_new_pages_anchors_and_positions(self):
+        from snowllm.engine.request import Request, SamplingParams
+        for v41 in (False, True):
+            decoder, pool, seen = self.graph_fixture(v41)
+            runner, draft = decoder.runner, decoder.draft
+            page, pages, block = runner.block_size, decoder.max_blocks_per_seq, decoder.block
+            x = decoder.draft_inputs()
+            runner.budget.full = True
+            self.assertEqual(decoder.capture(runner), [])
+            runner.budget.full = False
+            self.assertEqual(decoder.capture(runner), [1])
+            graph = decoder.graphs.pop(1)
+
+            def run(count, token, order):
+                pool.k.zero_()
+                req = Request([1]*count, SamplingParams(), out=[token], pos_delta=3, draft_blocks=order)
+                decoder._block([req], decoder.draft_tables([order]))
+                self.assertEqual(seen.tolist(), list(range(count + 3, count + 3 + block)))
+                expected = [order[(p // page) % pages] * page + p % page for p in range(count, count + block)]
+                self.assertEqual(decoder.context_slots[:block].tolist(), expected)
+                return req.drafts, decoder.confidence[req]
+
+            cases = [(14, 2, list(range(pages))), (143 if v41 else 95, 4, list(reversed(range(pages))))]
+            eager = [run(*case) for case in cases]
+            self.assertNotEqual(eager[0], eager[1])
+            decoder.graphs[1] = graph
+            with patch.object(draft, 'forward', side_effect=AssertionError('unexpected eager draft')):
+                self.assertEqual([run(*case) for case in cases], eager)
+            self.assertEqual((runner.n_draft_eager, runner.n_draft_replays), (2, 2))
+            pool.k.zero_()
+            x['input_ids'].fill_(7)
+            x['input_ids'][:1].fill_(2)
+            x['anchor'].fill_(2)
+            x['seq_of_row'].zero_()
+            x['seq_lens'].fill_(14 + block)
+            st.arange(17, 17 + block, out=x['positions'])
+            st.arange(14, 14 + block, out=x['cache_positions'])
+            st.arange(pages, out=x['block_tables'][0])
+            allocations = st.cuda.allocation_count()
+            ids, confidence = graph.replay()
+            self.assertEqual(st.cuda.allocation_count(), allocations)
+            self.assertEqual((ids[0].tolist(), confidence[0].tolist()), eager[0])
+            self.assertEqual(seen.tolist(), list(range(17, 17 + block)))
+
+    @unittest.skipUnless(st.cuda.gpu_scheduler_enabled(), 'set SNOWLLM_GRAPH_BACKEND')
+    def test_v4_device_prefix_and_draft_match_host_over_page_boundaries(self):
+        from snowllm.engine.request import Request, SamplingParams
+        from snowllm.models.deepseek_v4.device_draft import propose, write_prefix
+
+        spec, pool, seen = self.graph_fixture(False, context=True)
+        runner, block, pages = spec.runner, spec.block, spec.max_blocks_per_seq
+        page = runner.block_size
+        metadata = st.zeros(4, 1, dtype=st.int64, device='cuda')
+        graph, (drafts, confidence) = runner._try_capture('V4 prefix + draft', lambda: propose(spec, metadata, block))
+        for cached, n, last, delta in [(14, 0, 3, 0), (16, 1, 2, -3), (18, 4, 1, 5), (64, runner.T, 5, 2)]:
+            order = [(i + last) % pages for i in range(pages)]
+            table = spec.draft_tables([order])
+            req = Request([1]*cached, SamplingParams(), out=[last], pos_delta=delta, draft_blocks=order)
+            metadata[:, 0].copy_(st.tensor([cached, n, last, delta], dtype=st.int64))
+            pos = list(range(cached - n, cached))
+            pool.k.fill_(.25)
+            spec._write_ctx(n, [0]*n, pos, [p + delta for p in pos], table)
+            prefix = pool.k.clone()
+            spec._block([req], table)
+            expected = pool.k.clone()
+
+            pool.k.fill_(.25)
+            write_prefix(spec, metadata, block)
+            slots = [order[p // page]*page + p % page for p in pos] + [-1]*(runner.T - n)
+            self.assertEqual(spec.context_slots[:runner.T].tolist(), slots)
+            reference.assert_close(pool.k, prefix, atol=0, rtol=0)
+            pool.k.fill_(.25)
+            graph.replay()
+            runner.arena.buf.zero_()
+            self.assertEqual(drafts[0].tolist(), req.drafts)
+            self.assertEqual(confidence[0].tolist(), spec.confidence[req])
+            self.assertEqual(seen.tolist(), list(range(cached + delta, cached + delta + block)))
+            reference.assert_close(pool.k, expected, atol=0, rtol=0)
+        self.assertFalse(runner.arena.planner.missed)
+        self.assertIsNone(runner.arena.planner.active)
 
     def test_failed_probe_construction_preserves_the_prototype(self):
         walker, cache = object(), object()

@@ -59,7 +59,7 @@ class StateOverheadTests(unittest.TestCase):
         model.layers = nn.ModuleList(layers)
         model.mtp = nn.Module()
         model.mtp.attention = sparse()
-        r = SimpleNamespace(runtime=GlmRuntime())
+        r = SimpleNamespace(runtime=GlmRuntime(), plan_activations=True)
         r.model, r.max_num_seqs, r.slots_per_request, r.num_spec = model, 2, 3, 2
         r.dummy_slot, r.block_size, r.max_blocks_per_seq = 0, 16, 8
         resources = GlmResources(r)

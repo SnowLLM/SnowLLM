@@ -328,7 +328,9 @@ class ContextRuntimeTests(unittest.TestCase):
                     runner.n_eager_forwards += 1
                     runner.n_draft_eager += 1
                 def cases(shape):
-                    yield SimpleNamespace(key=1, label="mock graph", run=walk, inputs=SimpleNamespace(tensors={}), draft=True)
+                    for draft in (False, True):
+                        yield SimpleNamespace(key=(shape, draft), label="mock graph", run=walk,
+                                              inputs=SimpleNamespace(tensors={}), draft=draft)
                 runner._graph_cases = cases
                 runner._try_capture = lambda label, run: (None, run())
                 runner._report = lambda: None
@@ -336,6 +338,7 @@ class ContextRuntimeTests(unittest.TestCase):
                     runner.n_eager_forwards, runner.n_graph_replays, runner.n_draft_eager, runner.n_draft_replays = counts
                     engine.invalidate_graphs()
                     engine.capture_graphs()
+                    self.assertEqual(len(runner.graphs), 2)
                     self.assertEqual((runner.n_eager_forwards, runner.n_graph_replays,
                                       runner.n_draft_eager, runner.n_draft_replays), counts)
 

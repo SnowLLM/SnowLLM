@@ -28,7 +28,7 @@ runner retains its original filename and suite behavior. On Windows use
 | Tag | Meaning |
 | --- | --- |
 | `cpu` | Runs without ROCm. Check additional requirements below. |
-| `hip_shim` | Linux CPU with ROCm PyTorch and the isolated HIP shim. |
+| `hip_shim` | Linux CPU with the ROCm SDK, kernel wheel and isolated HIP shim. |
 | `gpu` | Run on a real GPU with the native library. |
 | `unit`, `e2e` | Unit or end-to-end test. |
 | `planner` | Planning, capacity or workspace regression. Can span all three environments. |
@@ -67,9 +67,10 @@ once for the selected shim group.
 Run `python tests/hip_shim/run.py` on Linux x86-64 with bubblewrap, unprivileged
 user namespaces, g++, binutils and the packages from the `hip-shim` job in
 [`checks.yml`](../.github/workflows/checks.yml). Use the shared machine's
-`withgpu` wrapper there too. The runner builds a temporary HIP library and
-mounts it inside a private namespace with GPU devices hidden. ROCm PyTorch
-provides the device tensor backend. No GPU or model checkpoint is required.
+`withgpu` wrapper there too. The runner builds a temporary HIP mock from
+[`runtime.cpp`](hip_shim/runtime.cpp) and mounts it inside a private namespace
+with GPU devices hidden. Only this test fixture needs compilation. The suite
+runs against the installed kernel wheel without a GPU or model checkpoint.
 
 The suite uses the kernel wheel's host dispatch and planning functions. The
 shim reports gfx1151, 20 WGPs and 2 MiB L2. Device allocations reserve
@@ -93,7 +94,7 @@ Each preset serves an in-process HTTP completion and a longer streaming
 completion with prefix reuse. Qwen4 also serves a chat request. Vision
 weights and processors load at startup. Requests contain text only.
 
-Model mode accepts launches from SnowLLM and ROCm PyTorch, runs callbacks
+Model mode accepts launches from SnowLLM, runs callbacks
 synchronously and tracks graph capture and replay calls. GPU tests remain
 necessary for numerical output, stream ordering, graph execution, memory
 usage and performance. Ignore loader throughput and memory logs from the shim.

@@ -3,6 +3,8 @@ import contextlib
 import ctypes as ct
 from dataclasses import dataclass
 from functools import cache
+import operator
+import os
 import sys
 import threading
 import weakref
@@ -23,7 +25,8 @@ PP, PI, PN = ct.POINTER(P), ct.POINTER(I), ct.POINTER(N)
 _NOT_READY = 600
 _local = threading.local()
 _initialized = False
-_warmup_lock = threading.Lock()
+_warmup_lock = threading.RLock()
+_wait_configured = set()
 _warmed_devices = set()
 _graph_bytes = {}
 
@@ -169,6 +172,46 @@ def mem_get_info(device=None):
         return free.value, total.value
 
 
+def hip_wait_policy():
+    if graph_backend() != 'hip' or not gpu_scheduler_enabled():
+        return 'default'
+    policy = os.getenv('SNOWLLM_HIP_WAIT', 'low_cpu')
+    if policy == 'spin':
+        return 'spin'
+    if policy != 'low_cpu':
+        raise AcceleratorError('Level 0 uses low_cpu by default. Remove SNOWLLM_HIP_WAIT or use spin for debugging.')
+    return 'event+blocking' if _platform.WINDOWS else 'blocking'
+
+
+def _configure_hip_wait():
+    policy = hip_wait_policy()
+    if policy not in ('spin', 'blocking', 'event+blocking'):
+        return
+    hip = _hip()
+    if not hasattr(hip, 'hipGetDeviceFlags') or not hasattr(hip, 'hipSetDeviceFlags'):
+        raise AcceleratorError(f'{policy} wait requires HIP device flag APIs')
+    hip.hipGetDeviceFlags.argtypes = [ct.POINTER(U)]
+    hip.hipSetDeviceFlags.argtypes = [U]
+    flags = U()
+    _check(hip.hipGetDeviceFlags(ct.byref(flags)), 'hipGetDeviceFlags')
+    schedule_mask, spin, blocking_sync = 0x7, 0x1, 0x4
+    wanted = (flags.value & ~schedule_mask) | (spin if policy == 'spin' else blocking_sync)
+    if flags.value != wanted:
+        _check(hip.hipSetDeviceFlags(wanted), 'hipSetDeviceFlags')
+        _check(hip.hipGetDeviceFlags(ct.byref(flags)), 'hipGetDeviceFlags')
+        if flags.value != wanted:
+            raise AcceleratorError(f'HIP device flags were {flags.value:#x}, expected {wanted:#x}')
+
+
+def _ensure_hip_wait(index):
+    # Changing HIP wait flags after queues are active can stall a later hipFree.
+    if index not in _wait_configured:
+        with _warmup_lock:
+            if index not in _wait_configured:
+                _configure_hip_wait()
+                _wait_configured.add(index)
+
+
 def warmup_device(*, graphs=False):
     from .core import observer
     if observer() is not None or getattr(_local, 'capture', None) is not None:
@@ -227,6 +270,7 @@ def _destroy(function, handle, operation):
 class Stream:
     def __init__(self, device=None, priority=0):
         with _on(device) as self.device_index:
+            _ensure_hip_wait(self.device_index)
             handle = P()
             _check(_hip().hipStreamCreateWithPriority(handle, 1, priority), 'hipStreamCreateWithPriority')
             self._handle = handle.value
@@ -463,6 +507,7 @@ def malloc(nbytes, device=None, *, pinned=False):
         return 0
     capture = getattr(_local, 'capture', None)
     with _on(device) as index:
+        _ensure_hip_wait(index)
         if capture is not None:
             mode = I(2)  # Permit a fixed-address hipMalloc outside the recorded command list.
             _check(_hip().hipThreadExchangeStreamCaptureMode(mode), 'hipThreadExchangeStreamCaptureMode')
@@ -520,8 +565,15 @@ def free(ptr, nbytes, device=None, *, pinned=False):
     _release(ptr, block)
 
 
+def check_graph(error):
+    if error:
+        raise AcceleratorError(f'Graph execution failed: {error.decode(errors="replace")}')
+
+
 def _drop_graph(handle, blocks):
-    if handle:
+    if handle and not isinstance(handle, int):
+        handle.destroy()
+    elif handle:
         _check(_hip().hipGraphExecDestroy(handle), 'hipGraphExecDestroy')
     for ptr in blocks:
         with _lock:
@@ -538,11 +590,34 @@ def graph_pool_handle():
     return object()
 
 
+GRAPH_BACKENDS = ('hip', 'snowrt_host', 'snowrt_device')
+
+
+def graph_backend(backend=None):
+    if backend is None:
+        backend = os.getenv('SNOWLLM_GRAPH_BACKEND', '0')
+        if backend == 'off':
+            return 'hip'
+    if backend in ('0', '1', '2'):
+        return GRAPH_BACKENDS[int(backend)]
+    if backend == 'hip_hybrid':
+        return 'hip'
+    if backend not in GRAPH_BACKENDS:
+        raise ValueError(f'unknown graph backend {backend!r}, expected hip, snowrt_host or snowrt_device')
+    return backend
+
+
+def gpu_scheduler_enabled():
+    return os.getenv('SNOWLLM_GRAPH_BACKEND') != 'off'
+
+
 class CUDAGraph:
-    def __init__(self):
+    def __init__(self, *, backend=None):
+        self.backend = graph_backend(backend)
         self._blocks = []
         self._exec = None
         self._stream = None
+        self._in_dispatch = False
 
     def capture_begin(self, pool=None, capture_error_mode='global'):
         if self._exec or self._stream or getattr(_local, 'capture', None):
@@ -561,8 +636,13 @@ class CUDAGraph:
         graph, executable = P(), P()
         try:
             _check(_hip().hipStreamEndCapture(self._stream.cuda_stream, graph), 'hipStreamEndCapture')
-            _check(_hip().hipGraphInstantiate(executable, graph, None, None, 0), 'hipGraphInstantiate')
-            self._exec = executable.value
+            if self.backend != 'hip':
+                from ._snowrt import Executable
+                self._exec = Executable(graph, self._stream.cuda_stream, host=self.backend == 'snowrt_host')
+            else:
+                _check(_hip().hipGraphInstantiate(executable, graph, None, None, 0), 'hipGraphInstantiate')
+                self._exec = executable.value
+            self._device = self._stream.device_index
             self._cleanup = _cleanup(self, _drop_graph, self._exec, self._blocks)
         finally:
             _local.capture = self._stream = None
@@ -572,15 +652,137 @@ class CUDAGraph:
                 _drop_graph(None, self._blocks)
 
     def replay(self):
+        if self._in_dispatch:
+            raise RuntimeError('graph belongs to a dispatch plan')
+        self._replay()
+
+    def _replay(self):
         if not self._exec or not self._cleanup.alive:
             raise RuntimeError('graph has not been captured')
-        _check(_hip().hipGraphLaunch(self._exec, current_stream().cuda_stream), 'hipGraphLaunch')
+        if self.backend != 'hip':
+            self._exec.replay(current_stream().cuda_stream)
+        else:
+            _check(_hip().hipGraphLaunch(self._exec, current_stream().cuda_stream), 'hipGraphLaunch')
+
+    def wait_for_host(self):
+        # SnowRT replay already waits for a system release. HIP replay only enqueues.
+        if self.backend == 'hip':
+            current_stream().synchronize()
+
+    @property
+    def snowrt_info(self):
+        return self._exec.info if self.backend != 'hip' and self._exec else None
 
     def reset(self):
+        if self._in_dispatch:
+            raise RuntimeError('graph belongs to a dispatch plan')
         if self._exec:
             handle, self._exec = self._exec, None
             if self._cleanup.detach() is not None:
                 _drop_graph(handle, self._blocks)
+
+
+def _drop_dispatch(plan, graphs, _selector):
+    if plan is not None:
+        plan.destroy()
+    for graph in graphs:
+        graph._in_dispatch = False
+
+
+class GraphDispatch:
+    def __init__(self, graphs, selector):
+        from .core import Tensor
+        if getattr(_local, 'capture', None):
+            raise RuntimeError('cannot prepare a dispatch plan during graph capture')
+        graphs = tuple(graphs)
+        if not 1 <= len(graphs) <= 0xffffffff or len(set(graphs)) != len(graphs):
+            raise ValueError('expected one or more distinct graphs')
+        if not all(isinstance(g, CUDAGraph) and g._exec and not g._in_dispatch for g in graphs):
+            raise RuntimeError('expected captured graphs outside a dispatch plan')
+        self.backend = graphs[0].backend
+        host = self.backend == 'snowrt_host'
+        self.wait_policy = 'rocr_blocking' if host else None
+        if (not isinstance(selector, Tensor) or selector.numel() != 1
+                or selector.dtype.str not in ('<i4', '<u4') or selector.data_ptr() % 4):
+            raise ValueError('selector must be a single aligned int32 or uint32 value')
+        if host:
+            if selector.device.type != 'cpu' or not selector.is_pinned():
+                raise ValueError('snowrt_host requires a pinned CPU selector')
+        elif not selector.is_cuda:
+            raise ValueError('expected a GPU selector')
+        self._device = current_device()
+        if (not host and selector.device.index != self._device) or any(
+                g._device != self._device or g.backend != self.backend for g in graphs):
+            raise ValueError('expected a single graph backend on the current device')
+        self._graphs = graphs
+        self._selector = selector
+        self._lock = threading.Lock()
+        self._plan = None
+        if self.backend != 'hip':
+            from ._snowrt import Dispatch
+            self._plan = Dispatch([g._exec for g in graphs], selector.data_ptr(), host=host)
+        # The native plan borrows the selector and every executable until destruction.
+        self._cleanup = _cleanup(self, _drop_dispatch, self._plan, graphs, selector)
+        for graph in graphs:
+            graph._in_dispatch = True
+
+    @property
+    def launches(self):
+        return self._plan.launches if self._plan else 0
+
+    @property
+    def failed(self):
+        return self._plan is not None and self._plan.failed
+
+    @staticmethod
+    def _steps(max_steps):
+        steps = operator.index(max_steps)
+        if not 1 <= steps <= 0xffffffff:
+            raise ValueError('max_steps must fit a positive uint32')
+        return steps
+
+    def _check(self, *, streaming=False):
+        if not self._cleanup.alive:
+            raise RuntimeError('dispatch plan has been reset')
+        if streaming and self._plan is None:
+            raise RuntimeError('streaming dispatch requires SnowRT')
+        if self._device != current_device() or getattr(_local, 'capture', None):
+            raise RuntimeError('dispatch requires the original device outside graph capture')
+
+    def replay(self, max_steps):
+        steps = self._steps(max_steps)
+        with self._lock:
+            self._check()
+            if self._plan is not None:
+                self._plan.replay(current_stream().cuda_stream, steps)
+                return
+            for _ in range(steps):
+                index = self._selector.item()
+                if not 0 <= index < len(self._graphs):
+                    break
+                self._graphs[index]._replay()
+            current_stream().synchronize()
+
+    def start(self, max_steps: int) -> None:
+        steps = self._steps(max_steps)
+        with self._lock:
+            self._check(streaming=True)
+            self._plan.start(current_stream().cuda_stream, steps)
+
+    def wait_progress(self, after: int) -> tuple[int, bool]:
+        after = operator.index(after)
+        if not 0 <= after <= 0xffffffff:
+            raise ValueError('after must fit a uint32')
+        with self._lock:
+            self._check(streaming=True)
+            return self._plan.wait_progress(after)
+
+    def reset(self):
+        with self._lock:
+            if self._cleanup.alive:
+                _drop_dispatch(self._plan, self._graphs, self._selector)
+                self._cleanup.detach()
+                self._graphs = self._selector = self._plan = None
 
 
 @contextlib.contextmanager

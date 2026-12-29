@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from contextlib import nullcontext
+import ctypes
+import os
 import sys
 import threading
 import unittest
@@ -15,6 +17,11 @@ TEST_TAGS = ('cpu', 'unit', 'planner')
 
 class HipStartupTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, SNOWLLM_GRAPH_BACKEND='2')
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('SNOWLLM_HIP_WAIT', None)
+
         def allocate(ptr, size):
             ptr.value = 1234
             return 0
@@ -25,11 +32,133 @@ class HipStartupTests(unittest.TestCase):
         self.hip.hipFree.return_value = self.hip.hipMemGetInfo.return_value = 0
         self.device = Mock(return_value=1)
         for p in (patch.multiple(cuda, _hip=Mock(return_value=self.hip), current_device=self.device,
-                                 _warmed_devices=set(), _graph_bytes={}, _blocks={}, _live={}, _counts={}, _local=threading.local()),
+                                 _wait_configured=set(), _warmed_devices=set(), _graph_bytes={},
+                                 _blocks={}, _live={}, _counts={}, _local=threading.local()),
                   patch.object(host_alloc, '_enabled', False), patch.object(device_alloc, '_guard', None),
                   patch.object(_platform, 'WINDOWS', False)):
             p.start()
             self.addCleanup(p.stop)
+
+    def test_default_level_zero_uses_low_cpu_wait(self):
+        os.environ.pop('SNOWLLM_GRAPH_BACKEND')
+        self.assertTrue(cuda.gpu_scheduler_enabled())
+        self.assertEqual(cuda.graph_backend(), 'hip')
+        for windows in (True, False):
+            with patch.object(_platform, 'WINDOWS', windows):
+                self.assertEqual(cuda.hip_wait_policy(), 'event+blocking' if windows else 'blocking')
+
+    def test_scheduler_off_keeps_runtime_defaults(self):
+        os.environ['SNOWLLM_GRAPH_BACKEND'] = 'off'
+        for windows in (True, False):
+            with patch.object(_platform, 'WINDOWS', windows):
+                self.assertEqual(cuda.hip_wait_policy(), 'default')
+                cuda._configure_hip_wait()
+        self.assertFalse(self.hip.method_calls)
+
+    def test_low_cpu_only_selects_device_blocking_on_level_zero(self):
+        def read(ptr):
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint))[0] = 4
+            return 0
+
+        self.hip.hipGetDeviceFlags.side_effect = read
+        for backend in ('0', '2', '1'):
+            os.environ['SNOWLLM_GRAPH_BACKEND'] = backend
+            for windows in (True, False):
+                with self.subTest(backend=backend, windows=windows), patch.object(_platform, 'WINDOWS', windows):
+                    self.hip.reset_mock()
+                    if backend == '0':
+                        self.assertEqual(cuda.hip_wait_policy(), 'event+blocking' if windows else 'blocking')
+                        cuda._configure_hip_wait()
+                        self.hip.hipGetDeviceFlags.assert_called_once()
+                    else:
+                        self.assertEqual(cuda.hip_wait_policy(), 'default')
+                        cuda._configure_hip_wait()
+                        self.assertFalse(self.hip.method_calls)
+
+    def test_hip_names_default_to_low_cpu(self):
+        for name in ('hip', 'hip_hybrid', '0'):
+            with patch.dict(os.environ, SNOWLLM_GRAPH_BACKEND=name):
+                self.assertEqual(cuda.hip_wait_policy(), 'blocking')
+                with patch.dict(os.environ, SNOWLLM_HIP_WAIT='low_cpu'):
+                    self.assertEqual(cuda.hip_wait_policy(), 'blocking')
+
+    def test_spin_only_changes_level_zero_and_preserves_other_flags(self):
+        def read(ptr):
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint))[0] = next(values)
+            return 0
+
+        self.hip.hipGetDeviceFlags.side_effect = read
+        self.hip.hipSetDeviceFlags.return_value = 0
+        for windows in (True, False):
+            with self.subTest(windows=windows), patch.object(_platform, 'WINDOWS', windows):
+                self.hip.reset_mock()
+                for backend in ('1', '2'):
+                    with patch.dict(os.environ, SNOWLLM_GRAPH_BACKEND=backend, SNOWLLM_HIP_WAIT='spin'):
+                        cuda._configure_hip_wait()
+                self.assertFalse(self.hip.method_calls)
+                values = iter((0x1c, 0x19, 0x19, 0x1c, 0x1c))
+                with patch.dict(os.environ, SNOWLLM_GRAPH_BACKEND='0', SNOWLLM_HIP_WAIT='spin'):
+                    self.assertEqual(cuda.hip_wait_policy(), 'spin')
+                    cuda._configure_hip_wait()
+                    cuda._configure_hip_wait()
+                    self.hip.hipSetDeviceFlags.assert_called_once_with(0x19)
+                    with self.assertRaisesRegex(cuda.AcceleratorError, 'expected 0x19'):
+                        cuda._configure_hip_wait()
+
+    def test_bad_wait_choice_fails_before_hip_calls(self):
+        os.environ['SNOWLLM_GRAPH_BACKEND'] = '0'
+        for setting in ('unknown', 'event', 'slots', 'blocking', 'default'):
+            with patch.dict(os.environ, SNOWLLM_HIP_WAIT=setting):
+                with self.assertRaisesRegex(cuda.AcceleratorError, 'SNOWLLM_HIP_WAIT'):
+                    cuda._configure_hip_wait()
+        self.assertFalse(self.hip.method_calls)
+
+    def test_blocking_wait_preserves_other_flags_and_checks_result(self):
+        os.environ['SNOWLLM_GRAPH_BACKEND'] = '0'
+        values = iter((0x19, 0x1c, 0x1c, 0x19, 0x19))
+
+        def read(ptr):
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint))[0] = next(values)
+            return 0
+
+        self.hip.hipGetDeviceFlags.side_effect = read
+        self.hip.hipSetDeviceFlags.return_value = 0
+        with patch.object(_platform, 'WINDOWS', True):
+            cuda._configure_hip_wait()
+            cuda._configure_hip_wait()
+            self.hip.hipSetDeviceFlags.assert_called_once_with(0x1c)
+            with self.assertRaisesRegex(cuda.AcceleratorError, 'expected 0x1c'):
+                cuda._configure_hip_wait()
+
+    def test_device_wait_configured_once_before_first_allocation(self):
+        with patch.object(cuda, '_configure_hip_wait') as configure:
+            self.hip.attach_mock(configure, 'configure')
+            cuda.warmup_device()
+            cuda.warmup_device()
+            configure.assert_called_once_with()
+            self.assertEqual(self.hip.method_calls[:2], [call.configure(), call.hipMalloc(ANY, 4096)])
+
+    def test_wait_configured_before_stream_created_ahead_of_warmup(self):
+        self.hip.hipStreamCreateWithPriority.return_value = 0
+        self.hip.hipStreamDestroy.return_value = 0
+        with patch.object(cuda, '_configure_hip_wait') as configure:
+            self.hip.attach_mock(configure, 'configure')
+            stream = cuda.Stream()
+            cuda.warmup_device()
+            configure.assert_called_once_with()
+            self.assertEqual(self.hip.method_calls[:2], [call.configure(), call.hipStreamCreateWithPriority(ANY, 1, 0)])
+            stream._release()
+
+    def test_rejected_wait_policy_stops_before_dispatch(self):
+        os.environ['SNOWLLM_GRAPH_BACKEND'] = '0'
+        self.hip.hipGetDeviceFlags.return_value = 0
+        self.hip.hipSetDeviceFlags.return_value = 1
+        self.hip.hipGetErrorName.return_value = b'hipErrorInvalidValue'
+        with patch.object(_platform, 'WINDOWS', True):
+            with self.assertRaisesRegex(cuda.AcceleratorError, 'hipSetDeviceFlags'):
+                cuda.warmup_device()
+        self.hip.hipMalloc.assert_not_called()
+        self.assertNotIn(1, cuda._warmed_devices)
 
     def test_first_budget_includes_dispatch_cost_without_probe_storage(self):
         _platform.device_mem_info()

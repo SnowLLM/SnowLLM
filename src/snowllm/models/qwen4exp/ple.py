@@ -64,6 +64,7 @@ def _hash_ngram_context(ctx: np.ndarray, geo: Qwen4ExpGeometry, *,
 
 
 class PleTable:
+    byte_ranges: tuple = ()
     _row_ids: st.Tensor | None = None
     _pending: PendingRows | None = None
     scale: float = 1.0
@@ -73,6 +74,7 @@ class PleTable:
         t = gguf[PLE_TABLE]
         if t.shape[1] != geo.ple_head_dim:
             raise ValueError(f"{PLE_TABLE} rows are {t.shape[1]} wide, not {geo.ple_head_dim}")
+        self.byte_ranges = tuple(gguf.ranges(PLE_TABLE))
         self._init_rows(geo, t.rows, t.nbytes // t.rows, t.quant.name,
                         open_embedding_rows(gguf, PLE_TABLE, t.rows, t.nbytes // t.rows))
 
@@ -160,6 +162,29 @@ class PleTable:
             return None
         return np.frombuffer(data, dtype=np.uint8).reshape(len(rows), -1)
 
+    def _stage_rows(self, flat, raw=None, *, fixed=False):
+        n = flat.size * self.row_bytes
+        if self._staging is None or (fixed and n > self._staging.capacity):
+            raise SnowLLMError('PLE verification exceeds the planned staging buffer')
+        self._copied.synchronize()
+        self._staging.reserve(n, exact=True)
+        host, mapped = self._staging.host, self._staging.device
+        if host is None or mapped is None:
+            raise SnowLLMError('PLE staging buffer is not mapped')
+        target = host[:n].numpy()
+        if raw is None:
+            self.reader.read(flat, target)
+        else:
+            np.copyto(target, raw.reshape(-1))
+        return host, mapped
+
+    def stage_decode(self, rows: np.ndarray) -> st.Tensor:
+        flat = rows.reshape(-1)
+        if flat.min() < 0 or flat.max() >= self.rows:
+            raise ValueError('PLE row outside table')
+        # Synchronous replay finishes reading the mapped bytes before the next staging call.
+        return self._stage_rows(flat, fixed=True)[1]
+
     def gather(self, rows: np.ndarray, device: str = "cuda", dtype: st.dtype = st.bfloat16,
                *, out: st.Tensor | None = None, packed_out: st.Tensor | None = None,
                raw: np.ndarray | st.Tensor | None = None) -> st.Tensor:
@@ -181,16 +206,7 @@ class PleTable:
             q = raw.reshape(-1)
         else:
             n = flat.size * self.row_bytes
-            self._copied.synchronize()
-            self._staging.reserve(n, exact=True)
-            host, mapped = self._staging.host, self._staging.device
-            if host is None or mapped is None:
-                raise SnowLLMError('PLE staging buffer is not mapped')
-            target = host[:n].numpy()
-            if raw is None:
-                self.reader.read(flat, target)
-            else:
-                np.copyto(target, raw.reshape(-1))
+            host, mapped = self._stage_rows(flat, raw)
             target_device = out.device if out is not None else st.device(device)
             if target_device.type == 'cuda' and target_device.index in (None, mapped.device.index):
                 q = mapped[:n]

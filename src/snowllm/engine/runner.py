@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from ..models.qwen3_5.layers import GatedDeltaNet
     from ..models.qwen4exp.layers import Ple
     from ..models.qwen4exp.ple import PleTable
+    from ..models.qwen4exp.device_ple import DevicePle
     from .block_manager import BlockAllocator
     from .cache import CacheStorage
     from .forward_context import Dsv4Walker
@@ -100,6 +101,7 @@ class Runner:
     decode_plan: st.Tensor | None
     checkpoint_buffer: st.Tensor | None
     ple_table: "PleTable | None"
+    device_ple: "DevicePle | None" = None
     _graph_inputs: HostArena | None
     _prefix_batches: dict[DecodeShape, Batch]
     d_seq: st.Tensor
@@ -136,7 +138,7 @@ class Runner:
                  reserve_bytes=0, tap_layers=(), draft_geo=None, prefix_memory_ratio=0.,
                  plan_activations=True, load_peak_bytes=0, draft_workspace: DraftWorkspace | None = None,
                  context_capacity=None, mtp_window=0, mtp_sinks=64, kv_cache_dtype=None, batch_prefill=False,
-                 draft_scratch_bytes=0, draft_options=None):
+                 draft_scratch_bytes=0, draft_options=None, allow_device_decode=True):
         self._check_seqs(max_num_seqs)
         if num_spec < 0:
             raise SnowLLMError('num_spec must be nonnegative')
@@ -159,6 +161,7 @@ class Runner:
         if context_capacity is not None:
             self.auto_yarn = self.tunable_rope and context_capacity.auto_yarn
         self.num_spec = num_spec
+        self.allow_device_decode = allow_device_decode
         self.kv_cache_dtype = kv_cache_dtype or ("int8" if kv_int8 else "bf16")
         if self.kv_cache_dtype == "auto":
             self.kv_cache_dtype = "bf16"
@@ -760,6 +763,13 @@ class Runner:
             if self.budget.full:
                 break
             self._capture_shape(shape, drafts_only=True)
+        # Optional joint captures must not displace ordinary proposal graphs.
+        proposer = self.mtp_proposer
+        if proposer is not None:
+            for shape in proposer.greedy_shapes(drafts):
+                if self.budget.full:
+                    break
+                self._capture_shape(shape, cases=proposer.greedy_cases(shape))
         self._report()
         return sorted(got)
 
@@ -801,12 +811,12 @@ class Runner:
         if proposer is not None:
             yield from proposer.graph_cases(shape)
 
-    def _capture_shape(self, shape, *, defer_drafts=None, drafts_only=False):
+    def _capture_shape(self, shape, *, defer_drafts=None, drafts_only=False, cases=None):
         eager, draft = self.n_eager_forwards, self.n_draft_eager
         captured = False
         try:
-            with contextlib.closing(self._graph_cases(shape)) as cases:
-                for case in cases:
+            with contextlib.closing(self._graph_cases(shape) if cases is None else cases) as stream:
+                for case in stream:
                     if case.draft and defer_drafts is not None:
                         if not defer_drafts or defer_drafts[-1] != shape:
                             defer_drafts.append(shape)

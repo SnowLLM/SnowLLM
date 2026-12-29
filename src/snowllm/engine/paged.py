@@ -28,6 +28,16 @@ class PagedRuntime(ModelRuntime):
     defer_model_end = True
     GRAPH_FIELDS = (*ModelRuntime.GRAPH_FIELDS, 'q_block_map')
 
+    def supports_device_decode(self, runner):
+        # Specialized paged runtimes opt in after validating their cache layout.
+        if type(self) is not PagedRuntime:
+            return False
+        return runner.draft_options is not None if runner.draft_geo is not None else not runner.num_spec
+
+    def device_draft_target(self, runner, messages):
+        from .speculative.device_draft_model import DraftTarget
+        return DraftTarget(runner)
+
     def prefix_residue(self, runner) -> "Residue":
         from .prefix_cache import LinearResidue, NoResidue
         if not runner.linear_mods and not runner.conv_mods:
@@ -309,7 +319,7 @@ class PagedRuntime(ModelRuntime):
                   'state_indices', 'num_accepted')
         inputs = GraphInputs(GraphInputs.batch_values(b, fields), runner._graph_inputs)
         yield GraphCase((B,T), f'decode graph B={B:2d} T={T} M={M:3d}',
-                        lambda: runner._forward_eager(b), inputs)
+                        lambda: runner._forward_eager(b), inputs, linear_table=b.linear_table)
 
     def _reserve_cu(self, runner, T):
         if T > 1 and T not in runner.d_cu:
