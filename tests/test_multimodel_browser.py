@@ -55,6 +55,8 @@ async def main():
     async def daemon(path: str, request: Request):
         if path == 'status':
             return manager.status()
+        if path == 'config' and request.method == 'PUT':
+            return manager.configure(**await request.json())
         if path == 'recipes':
             return {'recipes': [dict(id='example', model='Example', servable=True, loadable=True)]}
         if path == 'local-models':
@@ -150,10 +152,26 @@ async def main():
             assert not await page.locator('#load-advice').is_visible()
             assert 'GPU' in await page.locator('.resident-model').nth(0).inner_text()
             assert 'NPU' in await page.locator('.resident-model').nth(1).inner_text()
+            await page.locator('.workspace-runtime summary').click()
             assert 'NPU' in await page.locator('#execution-queues').inner_text()
             await page.locator('nav [data-page="settings"]').click()
             await page.select_option('#language', 'zh_CN')
-            assert '模型状态' in await page.locator('.resident-panel').inner_text()
+            assert '常驻模型' in await page.locator('.resident-panel').text_content()
+            await page.locator('#experimental-settings summary').click()
+            levels = page.locator('#graph-backend')
+            assert await levels.input_value() == '0'
+            for index in (1, 2):
+                option = levels.locator(f'option[value="{index}"]')
+                assert '(Linux Only)' in await option.text_content()
+                assert await option.is_enabled() == manager.native_linux
+            if manager.native_linux:
+                for level in ('1', '2', '0'):
+                    await levels.select_option(level)
+                    async with page.expect_response('**/daemon/config') as saved:
+                        await page.locator('#graph-settings-form button').click()
+                    assert (await saved.value).ok
+                    await page.locator('#graph-settings-form button:enabled').wait_for()
+                    assert manager.config.get('graph_backend', 0) == int(level)
             await page.select_option('#language', 'en')
             await page.locator('nav [data-page="workspace"]').click()
             cards = page.locator('.load-model-card')
@@ -168,10 +186,11 @@ async def main():
             await page.wait_for_timeout(2200)
             assert await runtime.nth(0).locator('details').get_attribute('open') is not None
             assert await runtime.nth(1).locator('details').get_attribute('open') is not None
+            await page.locator('#open-load-dialog').click()
             first = cards.nth(0)
             await first.locator('[data-source="path"]').click()
             await first.locator('[data-field="load-path"]').fill('/models/third')
-            await first.locator('.advanced summary').click()
+            await first.locator('.advanced:has([data-field="load-id"]) summary').click()
             await first.locator('[data-field="load-id"]').fill('third')
             assert await first.locator('[data-field="load-target"]').input_value() == 'gpu'
             await first.locator('[data-field="load-target"]').select_option('npu')
@@ -180,6 +199,7 @@ async def main():
             await page.locator('#load-button').click()
             await page.wait_for_function("document.querySelectorAll('.resident-model').length === 3")
             assert sent[0]['models'][0] == dict(id='third', model='/models/third', target='npu', options=[])
+            await page.locator('#open-load-dialog').click()
             await first.locator('[data-field="load-target"]').select_option('gpu')
             await first.locator('[data-field="load-path"]').dispatch_event('change')
             assert await first.locator('[data-field="load-target"]').input_value() == 'npu'
@@ -199,28 +219,31 @@ async def main():
             second = cards.nth(1)
             await page.locator('#load-button').click()
             assert len(sent) == 1
-            assert 'Model 2:' in await page.locator('#toast').inner_text()
+            assert 'Model 2:' in await page.locator('#load-feedback').inner_text()
             await second.locator('[data-source="path"]').click()
             await second.locator('[data-field="browse-model"]').click()
             await page.locator('#select-directory').click()
             assert await second.locator('[data-field="load-path"]').input_value() == temp.name
             assert await first.locator('[data-field="load-path"]').input_value() == '/models/fourth'
             await second.locator('[data-field="load-path"]').fill('/models/fifth')
-            await second.locator('.advanced summary').click()
+            await second.locator('.advanced:has([data-field="load-id"]) summary').click()
             await second.locator('[data-field="load-id"]').fill('fifth')
             await second.locator('[data-field="load-target"]').select_option('npu')
             third = cards.nth(2)
+            await third.locator('[data-field="load-model"]').select_option('Example')
             await third.locator('[data-field="load-recipe"]').select_option('example')
-            await third.locator('.advanced summary').click()
+            await third.locator('.advanced:has([data-field="load-id"]) summary').click()
             await third.locator('[data-field="load-id"]').fill('sixth')
             await second.locator('[data-field="load-id"]').fill('fourth')
             await page.locator('#load-button').click()
             assert len(sent) == 1
-            assert 'unique model ID' in await page.locator('#toast').inner_text()
+            assert 'unique model ID' in await page.locator('#load-feedback').inner_text()
             await second.locator('[data-field="load-id"]').fill('fifth')
+            await page.locator('#close-load-dialog').click()
             await page.locator('nav [data-page="settings"]').click()
             await page.select_option('#language', 'zh_CN')
             await page.locator('nav [data-page="workspace"]').click()
+            await page.locator('#open-load-dialog').click()
             assert await page.locator('#add-load-model').inner_text() == '+ 添加模型'
             assert await page.locator('#load-button').inner_text() == '加载全部模型'
             assert await cards.nth(2).locator('[data-role="load-title"]').inner_text() == '模型 3'
@@ -242,6 +265,7 @@ async def main():
             await page.locator('nav [data-page="settings"]').click()
             await page.select_option('#language', 'en')
             await page.locator('nav [data-page="workspace"]').click()
+            await page.locator('#open-load-dialog').click()
             await cards.nth(0).locator('[data-field="remove-model"]').click()
             assert await cards.count() == 2
             assert await cards.nth(0).locator('[data-field="load-id"]').input_value() == 'fifth'
@@ -250,12 +274,13 @@ async def main():
             assert await cards.nth(0).locator('[data-field="load-id"]').input_value() == 'sixth'
             assert not await cards.nth(0).locator('[data-field="remove-model"]').is_visible()
             assert await page.locator('#load-button').inner_text() == 'Load model'
+            await page.locator('#close-load-dialog').click()
             await page.locator('nav [data-page="chat"]').click()
             await page.select_option('#chat-model', 'a')
             await page.locator('#chat-input').fill('first')
             await page.locator('#send-chat').click()
             await page.locator('.assistant .message-content').filter(has_text='hello-a').wait_for()
-            first = await page.locator('#chat-session').input_value()
+            first = await page.locator('#chat-session [aria-current]').get_attribute('data-session-id')
             await page.locator('#new-chat').click()
             await page.select_option('#chat-model', 'b')
             await page.locator('#chat-input').fill('second')
@@ -263,7 +288,7 @@ async def main():
             await page.locator('.assistant .message-content').filter(has_text='hello-b').wait_for()
             await page.locator('#stop-chat').click()
             await page.wait_for_function("!document.getElementById('send-chat').hidden")
-            await page.select_option('#chat-session', first)
+            await page.locator(f'#chat-session [data-session-id="{first}"]').click()
             assert await page.locator('#stop-chat').is_visible()
             assert await page.locator('#chat-model').input_value() == 'a'
             done.set()

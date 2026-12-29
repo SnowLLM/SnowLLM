@@ -19,6 +19,7 @@ from .._rocm import profiler_requested
 from .._platform import worker_startupinfo
 from ..auth import ADMIN_KEY_ENV, API_KEY_ENV
 from ..updates import Update
+from ..usage import operating_system
 from ..errors import NPU_UNAVAILABLE, is_capacity_error
 from ..defaults import DEFAULT_PROFILER_DIR
 from ..telemetry import Telemetry, enabled as telemetry_enabled, announce_opt_out
@@ -35,6 +36,7 @@ class DaemonManager:
                  models_dir: str | list[str] | None = None):
         self.config_path = config.expanduser().resolve()
         self.config = read_config(self.config_path)
+        self.native_linux = operating_system() == 'linux'
         initialize_config(self.config_path, self.config)
         self.load_timeout = load_timeout
         self.inference_url = "http://127.0.0.1:8000"
@@ -158,6 +160,9 @@ class DaemonManager:
                     moe_cache_dirs_override=os.environ.get('SNOWLLM_MOE_CACHE_DIRS') or None,
                     library_path=library or bundled_library_path(), library_path_source=lib_source,
                     saved_library_path=self.config.get("library_path"),
+                    native_linux=self.native_linux,
+                    graph_backend=self.config.get("graph_backend", 0) if self.native_linux else 0,
+                    graph_backend_override=os.getenv("SNOWLLM_GRAPH_BACKEND"),
                     enable_profiler=self.config.get("enable_profiler", False),
                     profiler_dir_override=os.environ.get("SNOWLLM_TORCH_PROFILER_DIR") or None,
                     pid=self.process.pid if self.process else None,
@@ -172,6 +177,14 @@ class DaemonManager:
             raise ValueError("wait for model deletion to finish before changing model directories")
         credentials = configure_storage(updated, self.config_path, directory, settings)
         for key, value in settings.items():
+            if key == "graph_backend":
+                if value and not self.native_linux:
+                    raise ValueError("Levels 1 and 2 require native Linux")
+                if value:
+                    updated[key] = value
+                else:
+                    updated.pop(key, None)
+                continue
             if key in ("enable_profiler", "record_resource_history"):
                 if not isinstance(value, bool):
                     raise ValueError(f"{key} must be a boolean")
@@ -274,6 +287,8 @@ class DaemonManager:
             env.pop("SNOWLLM_DOWNLOAD_PROGRESS", None)
         command = [sys.executable, "-m", "snowllm.cli", *args]
         if args and args[0] != 'pull':
+            if self.native_linux and self.config.get("graph_backend"):
+                env.setdefault("SNOWLLM_GRAPH_BACKEND", str(self.config["graph_backend"]))
             if self.config.get("moe_cache_dirs") and not env.get("SNOWLLM_MOE_CACHE_DIRS"):
                 env["SNOWLLM_MOE_CACHE_DIRS"] = self.config["moe_cache_dirs"]
             if self.config.get("enable_profiler"):

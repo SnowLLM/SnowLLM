@@ -139,6 +139,22 @@ Changes apply to future loads and downloads. Files are not moved; a library chan
 | `SNOWLLM_BIN_DIR` | Installer command directory; defaults to `$XDG_BIN_HOME` or `~/.local/bin`. |
 | `SNOWLLM_PYTHON` | Interpreter used by the installer. |
 
+## Decode scheduling {#decode-scheduling}
+
+Level 0 is the default. For eligible single requests, the GPU selects the next graph and decides when to stop. Concurrent requests, complex constraints and unsupported models use host scheduling.
+
+| Level | Platform | Graph submission |
+| --- | --- | --- |
+| `0` / `hip` | Windows, Linux | CPU via HIP |
+| `1` / `snowrt_host` | Native Linux | CPU via SnowRT |
+| `2` / `snowrt_device` | Native Linux | GPU via SnowRT across decode steps |
+
+Choose a level in **Settings → Experimental settings → Decode scheduling** in the Web UI. Save, unload all models and reload them. Setting `SNOWLLM_GRAPH_BACKEND` before startup overrides the Web UI. Use `off` to restore host scheduling.
+
+Linux x86-64 installations include [SnowRT](https://pypi.org/project/snowrt/). Experimental Levels 1 and 2 require HSA interrupts, enabled by default. Level 2 also requires GPU access to the queue doorbell. For a custom SnowRT build, set `SNOWLLM_SNOWRT_LIB` to the absolute path of `libsnowrt.so`.
+
+Check whether `models[].engine.accounting.device_decode_starts` in `GET /health` increases after a single request to confirm that the GPU scheduled successive steps.
+
 ## Update checks
 
 Services check for updates once in the background after startup. Set `SNOWLLM_NO_UPDATE_CHECK=1` to disable startup checks.

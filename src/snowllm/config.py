@@ -10,6 +10,10 @@ from .settings import (DEFAULT_RECIPES_URL, configured_value, default_config_pat
 def read_config(path: Path | None = None) -> dict:
     path = (path or default_config_path()).expanduser().resolve()
     values = settings.read_config(path)
+    if "graph_backend" in values:
+        level = values["graph_backend"]
+        if type(level) is not int or level not in (0, 1, 2):
+            raise ValueError(f"graph_backend in {path} must be 0, 1 or 2")
     for key in ("enable_profiler", "record_resource_history"):
         if key in values and not isinstance(values[key], bool):
             raise ValueError(f"{key} in {path} must be a boolean")

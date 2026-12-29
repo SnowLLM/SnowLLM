@@ -10,6 +10,7 @@
 .client-config-header p { margin: 0; }
 .client-config-preview { max-height: 320px; margin: 8px 0 0; padding: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); font: 12px/1.6 ui-monospace, monospace; }
 #hf-settings-form .settings-footer,
+#graph-settings-form .settings-footer,
 #library-settings-form .settings-footer,
 #profiling-settings-form .settings-footer { margin-top: 24px; }
 #hf-settings-form .resource-switch { margin-top: 16px; }

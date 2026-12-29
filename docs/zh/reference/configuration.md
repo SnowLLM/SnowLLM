@@ -126,6 +126,22 @@ snowllm webui config --library-path ""
 | `SNOWLLM_BIN_DIR` | 安装命令目录，默认为 `$XDG_BIN_HOME` 或 `~/.local/bin`。 |
 | `SNOWLLM_PYTHON` | 安装脚本使用的 Python 解释器。 |
 
+## 解码调度 {#decode-scheduling}
+
+默认使用 Level 0。对于支持的单请求，GPU 判断何时停止并选择下一张图。多请求、复杂约束或模型不支持时自动回退到主机调度。
+
+| 档位 | 平台 | 图提交方式 |
+| --- | --- | --- |
+| `0` / `hip` | Windows、Linux | CPU 通过 HIP 提交 |
+| `1` / `snowrt_host` | 原生 Linux | CPU 通过 SnowRT 提交 |
+| `2` / `snowrt_device` | 原生 Linux | GPU 通过 SnowRT 连续提交 |
+
+在 Web UI 的「设置 → 实验性设置 → 解码调度」中选择档位。保存后，卸载所有模型再重新加载。启动前设置的 `SNOWLLM_GRAPH_BACKEND` 优先于 Web UI。设为 `off` 可恢复原有主机调度。
+
+Linux x86-64 安装包会自动安装 [SnowRT](https://pypi.org/project/snowrt/)。Level 1 和 2 属于实验功能，需启用 HSA 中断（默认开启）。Level 2 还要求 GPU 能访问队列门铃。使用自编译的 SnowRT 时，可用 `SNOWLLM_SNOWRT_LIB` 指定 `libsnowrt.so` 的绝对路径。
+
+单独发送请求前后，检查 `GET /health` 中的 `models[].engine.accounting.device_decode_starts` 是否增加，即可确认请求是否进入跨轮调度。
+
 ## 更新检查 {#update-checks}
 
 服务启动后会在后台检查一次更新。设置 `SNOWLLM_NO_UPDATE_CHECK=1` 可关闭启动时的检查。

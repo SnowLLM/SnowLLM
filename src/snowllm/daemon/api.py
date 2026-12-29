@@ -52,6 +52,7 @@ class Directory(BaseModel):
     hf_send_token: bool = Field(default=False, strict=True)
     recipe_sources: list[str | dict[str, str]] | None = None
     library_path: str | None = None
+    graph_backend: int = Field(default=0, strict=True, ge=0, le=2)
     enable_profiler: bool = Field(default=False, strict=True)
     record_resource_history: bool = Field(default=False, strict=True)
 

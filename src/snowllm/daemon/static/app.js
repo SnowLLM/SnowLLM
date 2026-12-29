@@ -16,7 +16,7 @@ import { renderMarkdown } from './markdown.js?v=2';
 const $ = (id) => document.getElementById(id);
 const samplingFields = document.querySelectorAll('.chat-sampling-fields input[name]');
 const stateLabels = () => ({ queued: t("Queued"), skipped: t("Not attempted"), unloading: t("Unloading"), idle: t("Idle"), draining: t("Finishing requests"), loading: t("Loading"), ready: t("Ready"), failed: t("Failed") });
-let recipeSourceKey, savedHfEndpoint, savedHfGrant, savedLibraryPath, savedProfilerEnabled;
+let recipeSourceKey, savedHfEndpoint, savedHfGrant, savedLibraryPath, savedProfilerEnabled, savedGraphBackend;
 let benchmarkUI = null;
 let taskUI = null;
 let status = null, recipes = [], recipeTypes = {}, localModels = [], page = 'workspace';
@@ -852,6 +852,11 @@ function renderStatus(next) {
   $('hf-token-clear').hidden = !next.hf_token_saved;
   updateHfMirror();
   const savedLib = next.saved_library_path || '';
+  const graph = $('graph-backend');
+  for (const option of graph.options) option.disabled = option.value !== '0' && !next.native_linux;
+  const level = next.graph_backend ?? 0;
+  if (savedGraphBackend !== level) graph.value = String(level);
+  savedGraphBackend = level;
   const profilerEnabled = Boolean(next.enable_profiler);
   if (document.activeElement !== $('library-path') && savedLibraryPath !== savedLib) $('library-path').value = savedLib;
   if (savedProfilerEnabled !== profilerEnabled) $('enable-profiler').checked = profilerEnabled;
@@ -864,6 +869,7 @@ function renderStatus(next) {
     ['recipes-override', recipeOverride, next.recipes_url_source === 'command-line' ? '--catalogue' : 'SNOWLLM_RECIPES_URL', next.recipes_url],
     ['hf-override', next.hf_endpoint_source === 'environment', 'HF_ENDPOINT', next.hf_endpoint],
     ['library-override', libraryOverride, 'SNOWLLM_LIB', next.library_path],
+    ['graph-override', next.graph_backend_override != null, 'SNOWLLM_GRAPH_BACKEND', next.graph_backend_override],
     ['moe-cache-override', Boolean(next.moe_cache_dirs_override), 'SNOWLLM_MOE_CACHE_DIRS', next.moe_cache_dirs_override],
     ['profiling-override', Boolean(next.profiler_dir_override), 'SNOWLLM_TORCH_PROFILER_DIR', next.profiler_dir_override],
   ]) {
@@ -2333,6 +2339,14 @@ $('recipes-settings-form').addEventListener('submit', (event) => {
   });
 });
 $('library-settings-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => { renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify({ library_path: $('library-path').value.trim() || null }) })); toast(status.library_path_source === 'environment' ? t("Library saved. SNOWLLM_LIB still overrides it.") : t("Library saved for the next model load")); }); });
+$('graph-settings-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  action(event.submitter, async () => {
+    const settings = { graph_backend: Number($('graph-backend').value) };
+    renderStatus(await api('/daemon/config', { method: 'PUT', body: JSON.stringify(settings) }));
+    toast(t('Decode scheduling saved'));
+  });
+});
 bindHelpTip($('profiling-caption'), $('profiling-help'), $('profiling-tooltip'));
 $('profiling-settings-form').addEventListener('submit', (event) => {
   event.preventDefault();

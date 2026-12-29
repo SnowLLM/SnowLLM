@@ -774,6 +774,38 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual('--enable-profiler' in spawn.call_args.args[0], enabled)
                 self.assertIsNone(self.manager.process)
 
+    async def test_scheduling_level_is_applied_to_new_linux_workers(self):
+        transport = httpx.ASGITransport(app=create_app(self.manager))
+        async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
+            with patch.dict(os.environ), patch('subprocess.Popen') as popen:
+                os.environ.pop('SNOWLLM_GRAPH_BACKEND', None)
+                self.manager.native_linux = True
+                for level in (True, -1, 3, '1', None):
+                    response = await client.put('/daemon/config', json={'graph_backend': level})
+                    self.assertEqual(response.status_code, 422)
+                for level in (1, 2):
+                    response = await client.put('/daemon/config', json={'graph_backend': level})
+                    self.assertEqual(response.json()['graph_backend'], level)
+                    self.assertEqual(json.loads(self.manager.config_path.read_text())['graph_backend'], level)
+                    self.manager.spawn(['serve'], self.manager.log_path)
+                    self.assertEqual(popen.call_args.kwargs['env']['SNOWLLM_GRAPH_BACKEND'], str(level))
+                self.manager.spawn(['pull', 'recipe'], self.manager.log_path)
+                self.assertNotIn('SNOWLLM_GRAPH_BACKEND', popen.call_args.kwargs['env'])
+                with patch.dict(os.environ, SNOWLLM_GRAPH_BACKEND='off'):
+                    self.assertEqual(self.manager.status()['graph_backend_override'], 'off')
+                    self.manager.spawn(['serve'], self.manager.log_path)
+                    self.assertEqual(popen.call_args.kwargs['env']['SNOWLLM_GRAPH_BACKEND'], 'off')
+                self.manager.native_linux = False
+                self.assertEqual(self.manager.status()['graph_backend'], 0)
+                self.manager.spawn(['serve'], self.manager.log_path)
+                self.assertNotIn('SNOWLLM_GRAPH_BACKEND', popen.call_args.kwargs['env'])
+                for level in (1, 2):
+                    response = await client.put('/daemon/config', json={'graph_backend': level})
+                    self.assertEqual(response.status_code, 400)
+                response = await client.put('/daemon/config', json={'graph_backend': 0})
+                self.assertEqual(response.json()['graph_backend'], 0)
+                self.assertNotIn('graph_backend', json.loads(self.manager.config_path.read_text()))
+
     async def test_saved_profiling_setting_only_configures_new_model_workers(self):
         transport = httpx.ASGITransport(app=create_app(self.manager))
         async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:

@@ -6,8 +6,8 @@
   <title>SnowLLM</title>
   <link rel="icon" href="/ui/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/ui/syntax.css">
-  <link rel="stylesheet" href="/ui/style.css?v=21">
-  <script type="module" src="/ui/app.js?v=38"></script>
+  <link rel="stylesheet" href="/ui/style.css?v=22">
+  <script type="module" src="/ui/app.js?v=39"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -382,6 +382,22 @@
           <div id="offload-override" class="banner" hidden></div>
           <div class="settings-footer"><button type="submit" class="button primary" data-i18n="Save">Save</button></div>
         </form>
+      </article>
+      <article class="panel settings-panel">
+        <details id="experimental-settings">
+          <summary data-i18n="Experimental settings">Experimental settings</summary>
+          <form id="graph-settings-form">
+            <label for="graph-backend" data-i18n="Decode scheduling">Decode scheduling</label>
+            <select id="graph-backend" aria-describedby="graph-hint">
+              <option value="0" data-i18n="Level 0 · HIP (default)">Level 0 · HIP (default)</option>
+              <option value="1" disabled data-i18n="Level 1 · SnowRT host dispatch (Linux Only)">Level 1 · SnowRT host dispatch (Linux Only)</option>
+              <option value="2" disabled data-i18n="Level 2 · SnowRT device dispatch (Linux Only)">Level 2 · SnowRT device dispatch (Linux Only)</option>
+            </select>
+            <p id="graph-hint" class="field-hint" data-i18n="Applies to new model workers. Unload all models and load them again to apply changes.">Applies to new model workers. Unload all models and load them again to apply changes.</p>
+            <div id="graph-override" class="banner" hidden></div>
+            <div class="settings-footer"><button class="button primary" type="submit" data-i18n="Save">Save</button></div>
+          </form>
+        </details>
       </article>
       <article class="panel settings-panel">
         <details>
