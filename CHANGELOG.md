@@ -1,6 +1,18 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.5.1 — Unreleased / 待发布
+
+This update reduces CPU use and improves decoding performance. If you notice a regression or any other problem, please [open a GitHub issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
+本次更新大幅降低了推理时的 CPU 占用，提升了解码性能。如遇性能回退或其他问题，请[在 GitHub 提交 Issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose)。
+
+1. Level 0 is now the default. In single-request tests, CPU use dropped from about 100% to 10% on Windows and from 200% to 105% on Linux. 100% represents one logical core.
+   默认启用 Level 0 解码调度。单请求实测，Windows 的 CPU 占用从约 100% 降至 10%，Linux 从约 200% 降至 105%（100% 代表一个逻辑核）。
+2. On native Linux, try [SnowRT](https://snowllm.dev/docs/reference/configuration#decode-scheduling) in **Settings → Experimental settings**. Level 2 (`SNOWLLM_GRAPH_BACKEND=2`) lets the GPU decide whether to continue and launch the next decode step. In our Qwen4 test, CPU use fell to 18% for the whole request and 2% during decoding.
+   原生 Linux 可在 Web UI 的「设置 → 实验性设置」中选用 [SnowRT](https://snowllm.dev/docs/zh/reference/configuration#decode-scheduling)。启用 Level 2（`SNOWLLM_GRAPH_BACKEND=2`）后，由 GPU 判断是否继续并提交下一轮解码。Qwen4 实测，整个请求的 CPU 占用降至 18%，解码阶段仅约 2%。
+3. Further improved prefill performance for Qwen4 MoE and Qwen3.8-Flash-Next. On Windows, SnowLLM warns at startup if the configured GPU memory limit plus current usage exceeds dedicated GPU memory.
+   进一步优化了 Qwen4 MoE 和 Qwen3.8-Flash-Next 的预填充性能。Windows 启动时，若当前显存占用与 SnowLLM 显存上限之和超过专用显存容量，会显示警告。
+
 ## 0.5.0 — 2026-12-29
 
 This major update improves inference performance. If you notice a regression or run into any other issue, please [report it on GitHub](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
