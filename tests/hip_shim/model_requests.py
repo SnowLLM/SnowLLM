@@ -12,7 +12,7 @@ from unittest.mock import patch
 import httpx
 import numpy as np
 from suite import hip, ops, st, _capi
-from checkpoint import checkpoint
+from checkpoint import checkpoint, safetensors
 from snowllm import cli, _platform
 from snowllm.checkpoint import vision_cache
 from snowllm.checkpoint.gguf.sequential import DirectFiles
@@ -72,13 +72,27 @@ def read_weight(reader, path, offset, size, ptr, stream):
     return 0
 
 
+@contextlib.contextmanager
+def model_io():
+    with (patch.object(_platform, 'host_total', lambda: 32 << 30),
+          patch.object(_capi.lib, 'snowllm_file_reader_prepare_rows', lambda *a: 0),
+          patch.object(DirectFiles, 'read', read_window),
+          patch.object(vision_cache, 'write_cache', write_cache),
+          patch.object(_capi.lib, 'snowllm_file_reader_create', lambda *a: 1),
+          patch.object(_capi.lib, 'snowllm_file_reader_destroy', lambda r: None),
+          patch.object(_capi.lib, 'snowllm_file_reader_readv', read_weights),
+          patch.object(_capi.lib, 'snowllm_file_reader_create_host', lambda *a: 1),
+          patch.object(_capi.lib, 'snowllm_file_reader_read_rows_host', read_rows)):
+        yield
+
+
 def install(directory, model, preset):
     path = Path(__file__).resolve().parents[2] / 'recipes-v3' / f'{model}.json'
     raw = next(r for r in model_recipes.expand(json.loads(path.read_text())) if r.get('preset') == preset)
     recipe = recipes.Recipe(raw)
     root = directory / recipe.dir
     filename = raw['include'][0].replace('*', recipe.dir)
-    hidden = checkpoint(root / filename, raw['variant'])
+    hidden = checkpoint(root / filename, model + '_' + raw['variant'])
     checkpoint(root / raw['vision_file'], 'mmproj', hidden)
     processor = 'Qwen4VLProcessor' if model == 'qwen4-35b-a3b' else 'Qwen3VLProcessor'
     settings = dict(processor_class=processor, patch_size=16, temporal_patch_size=2, merge_size=2)
@@ -90,6 +104,8 @@ def install(directory, model, preset):
         for name in source.include:
             if name.startswith('MTP/'):
                 checkpoint(root / name, 'flash-mtp')
+            elif source.subdir == 'dflash2' and name == 'model.safetensors':
+                safetensors(root / 'dflash2', 'flash-dflash2')
     (root / recipes.MANIFEST).write_text(json.dumps(raw))
     return root, recipe.id
 
@@ -118,21 +134,16 @@ class ModelRequests(unittest.TestCase):
         self.assertEqual(text.count(_platform.WINDOWS_PAGEFILE_GUIDE), 1)
         self.assertLess(text.index(_platform.WINDOWS_PAGEFILE_GUIDE), text.index('tracing weight storages'))
 
+    def test_flash_q3_dflash2(self):
+        self.run_model('qwen3.8-flash-next', 'ud-q3-k-xl-ud3.1:dflash2', 7)
+
     def test_dense(self):
         self.run_model('qwen3.8-27b', 'ud-q4-k-xl-mtp', 2)
 
     # Synthetic readbacks require host scheduling because the shim never executes graphs.
     @patch.dict('os.environ', SNOWLLM_GRAPH_BACKEND='off')
     def run_model(self, model, preset, spec, extra=()):
-        with (tempfile.TemporaryDirectory() as tmp,
-              patch.object(_platform, 'host_total', lambda: 32 << 30),
-              patch.object(DirectFiles, 'read', read_window),
-              patch.object(vision_cache, 'write_cache', write_cache),
-              patch.object(_capi.lib, 'snowllm_file_reader_create', lambda *a: 1),
-              patch.object(_capi.lib, 'snowllm_file_reader_destroy', lambda r: None),
-              patch.object(_capi.lib, 'snowllm_file_reader_readv', read_weights),
-              patch.object(_capi.lib, 'snowllm_file_reader_create_host', lambda *a: 1),
-              patch.object(_capi.lib, 'snowllm_file_reader_read_rows_host', read_rows)):
+        with tempfile.TemporaryDirectory() as tmp, model_io():
             root, name = install(Path(tmp), model, preset)
             parser, args, path, recipe = cli.prepare([name, '--dir', str(root), *extra])
             self.assertIs(cli.inference_app(parser), api.app)
@@ -142,7 +153,12 @@ class ModelRequests(unittest.TestCase):
                 self.assertIsNotNone(server.model.visual)
                 engine = server.engine.engine
                 self.assertEqual(engine.num_spec, spec)
-                self.assertEqual(engine.mtp_adaptive, bool(spec))
+                dflash = preset.endswith(':dflash2')
+                self.assertEqual(engine.dflash is not None, dflash)
+                self.assertEqual(engine.mtp_adaptive, bool(spec) and not dflash)
+                if dflash:
+                    self.assertTrue(engine.dflash.geo.dflash2)
+                    self.assertTrue(engine.dflash.adaptive_verification)
                 self.assertEqual(engine.prefill_chunk, 8192)
                 self.assertEqual(engine.max_model_len, args.max_model_len)
                 self.assertEqual(engine.max_num_seqs, args.max_num_seqs)
@@ -173,7 +189,12 @@ class ModelRequests(unittest.TestCase):
         planner = engine.runner.arena.planner
         buf, served = planner.buf, planner.served
         launches, replays = hip.shim_model_launches(), hip.shim_replays()
-        if engine.spec:
+        if engine.dflash:
+            # Emit two tokens per round so the second round replays the draft graph.
+            readback(engine.dflash.sampling.accepted, 2)
+            readback(engine.dflash.d_draft, 18)
+            readback(engine.dflash.sampling.tokens, 18)
+        elif engine.spec:
             # The first target disagrees with the draft. Commit the correction and propose again.
             readback(engine.spec.d_tokens, 18)
             readback(engine.spec.d_accept, 1)
@@ -198,16 +219,19 @@ class ModelRequests(unittest.TestCase):
                   patch.object(planner, 'begin', wraps=planner.begin) as begin,
                   patch.object(ops, 'mtp_norm_project', wraps=ops.mtp_norm_project) as project):
                 prompt = 'a' * 7216
-                params = dict(model=server.model_name, temperature=0, max_tokens=3)
+                expected = '23333' if engine.dflash else '233' if engine.spec else '222'
+                params = dict(model=server.model_name, temperature=0, max_tokens=len(expected))
                 result = await client.post('/v1/completions', json=dict(params, prompt=prompt))
                 self.assertEqual(result.status_code, 200, result.text)
                 body = result.json()
                 self.assertEqual(body['usage']['prompt_tokens'], len(prompt))
-                self.assertEqual(body['usage']['completion_tokens'], 3)
-                self.assertEqual(body['choices'][0]['text'], '233' if engine.spec else '222')
+                self.assertEqual(body['usage']['completion_tokens'], params['max_tokens'])
+                self.assertEqual(body['choices'][0]['text'], expected)
                 self.assertEqual(body['choices'][0]['finish_reason'], 'length')
                 begin.assert_any_call(PLAN_MAIN)
-                if engine.spec:
+                if engine.dflash:
+                    self.assertGreater(engine.runner.n_draft_replays, 0)
+                elif engine.spec:
                     begin.assert_any_call(PLAN_MTP)
                     if model == 'qwen4-35b-a3b':
                         self.assertEqual([(c.args[0].shape[0], c.kwargs.get('n_hc', 1)) for c in project.call_args_list
@@ -239,7 +263,7 @@ class ModelRequests(unittest.TestCase):
         self.assertEqual(events[-2]['choices'][0]['finish_reason'], 'length')
         usage = events[-1]['usage']
         self.assertEqual(usage['prompt_tokens'], len(prompt))
-        self.assertEqual(usage['completion_tokens'], 3)
+        self.assertEqual(usage['completion_tokens'], params['max_tokens'])
         self.assertGreater(usage['prompt_tokens_details']['cached_tokens'], 0)
 
 

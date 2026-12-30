@@ -1,0 +1,13 @@
+{
+  "config": {},
+  "tensors": [
+    ["layers.{}.engram.embed.scale", "F8_E8M0", [384006168, 8], [1]],
+    ["layers.{}.engram.embed.scale", "F8_E8M0", [384016682, 8], [14]],
+    ["layers.{}.engram.embed.weight", "F8_E4M3", [384006168, 256], [1]],
+    ["layers.{}.engram.embed.weight", "F8_E4M3", [384016682, 256], [14]],
+    ["layers.{}.engram.k_weight", "BF16", [4, 5120], [1, 14]],
+    ["layers.{}.engram.q_weight", "BF16", [4, 5120], [1, 14]],
+    ["layers.{}.engram.wkv.scale", "F8_E8M0", [800, 192], [1, 14]],
+    ["layers.{}.engram.wkv.weight", "F8_E4M3", [25600, 6144], [1, 14]]
+  ]
+}

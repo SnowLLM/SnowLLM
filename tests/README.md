@@ -16,6 +16,7 @@ scripts/run-tests.sh --untagged
 scripts/run-tests.sh --list --tag planner
 scripts/run-tests.sh --tag cpu --exclude checkpoint --exclude sandbox --exclude browser
 scripts/run-tests.sh --tag hip_shim
+scripts/run-tests.sh --tag hip_shim --tag recipe
 scripts/run-tests.sh --tag hip_shim --tag e2e test_issue17
 "$HOME/withgpu/withgpu" scripts/run-tests.sh --tag gpu --exclude checkpoint
 ```
@@ -32,6 +33,7 @@ runner retains its original filename and suite behavior. On Windows use
 | `gpu` | Run on a real GPU with the native library. |
 | `unit`, `e2e` | Unit or end-to-end test. |
 | `planner` | Planning, capacity or workspace regression. Can span all three environments. |
+| `recipe` | Startup of every bundled recipe using sparse checkpoints under the HIP shim. |
 | `checkpoint`, `browser`, `sandbox` | Requires a local model, browser setup or the sandbox job, respectively. |
 | `numerical`, `slow` | Numerical comparisons or long-running cases. |
 
@@ -78,6 +80,21 @@ inaccessible virtual addresses. Unsupported HIP calls abort the process.
 
 - `suite.py` uses a 64 MiB device budget and checks each expected kernel
   submission. Its synthetic runner exercises batching, chunking and retirement.
+- `recipe_startup.py` expands every model in `recipes-v3`, including named
+  presets, other supported variant and draft combinations, and legacy IDs.
+  Each entry runs in a fresh child process. The test reads a local receipt,
+  applies CLI defaults, plans and loads the target and draft, captures graphs,
+  checks speculative and vision selection, then closes the engine and checks
+  that device allocations return to baseline. From target reader close through
+  runtime startup, the test compares peak host and mapped bytes with the plan
+  and rejects extra device tensor allocations, including temporary ones during
+  graph warmup. Even a `PlanMismatch` recovered by an internal retry fails the test.
+  The simulated GPU has 256 GiB to accommodate the largest layouts without
+  writing expert caches to disk. The test substitutes tokenizer and processor
+  objects and MinerU ONNX sessions. It runs each adaptive DSpark profiling
+  step once with synthetic proposal readbacks and fixed timing.
+  It checks startup with the host scheduler. It cannot establish whether a
+  recipe fits a physical device or runs correctly under memory pressure.
 - `model_requests.py` runs in a separate process with 96 GiB of virtual device
   memory and a reported host total of 32 GiB. It expands the checked-in
   `recipes-v3` presets, creates local installation receipts and starts the
@@ -86,8 +103,10 @@ inaccessible virtual addresses. Unsupported HIP calls abort the process.
   vocabulary and sparse payloads. The tests skip weight I/O and device math.
   They inject greedy tokens and verification results at the HIP boundary.
 
-The model cases cover Qwen3.8 Flash Next IQ4 and Q3 with a separate MTP head,
-Qwen3.8 27B with integrated MTP, and Qwen4 35B A3B with and without MTP.
+The HTTP cases cover Qwen3.8 Flash Next IQ4 and Q3 with a separate MTP head,
+Flash Next Q3 with adaptive DFlash2, Qwen3.8 27B with integrated MTP, and
+Qwen4 35B A3B with and without MTP. The DFlash2 case uses a sparse BF16
+safetensors draft to check that loading its mapped weights fits the dry plan.
 The NVFP4 case applies the CLI options from [issue #17](https://github.com/SnowLLM/SnowLLM/issues/17)
 and checks both 7216-row MTP projections against the 8192-row plan.
 Each preset serves an in-process HTTP completion and a longer streaming
@@ -102,13 +121,25 @@ usage and performance. Ignore loader throughput and memory logs from the shim.
 Run individual cases with
 `python tests/hip_shim/run.py __main__.ControlFlow.test_chunked_request` or
 `python tests/hip_shim/run.py --models ModelRequests.test_issue17`.
-Use `--models` alone for all recipe cases.
+Use `--models` alone for all HTTP cases.
 
-To refresh a layout, run
-`PYTHONPATH=src python tests/hip_shim/checkpoint.py FIRST_SHARD.gguf`
-and save the JSON to the corresponding variant file in this directory.
-Use the separate Flash Next MTP file for `flash-mtp.json` and the Qwen4
-BF16 projector for `mmproj.json`. The other projectors share its layout
+The startup suite defaults to four workers. CI runs two independent shards
+alongside the other HIP shim tests. The shards take alternating entries from
+the same sorted catalogue. The default local run covers both shards.
+Use `SNOWLLM_RECIPE_FILTER` to select IDs by substring, for example
+
+```sh
+SNOWLLM_RECIPE_FILTER='qwen3.8-flash-next:ud-q3-k-xl-ud3.1:dflash2' scripts/run-tests.sh --tag hip_shim --tag recipe
+SNOWLLM_RECIPE_JOBS=4 SNOWLLM_RECIPE_SHARD=1/2 scripts/run-tests.sh --tag hip_shim --tag recipe
+```
+
+To refresh a layout, run `PYTHONPATH=src python tests/hip_shim/checkpoint.py PATH`
+with the first GGUF shard or a directory of safetensors shards. Review the JSON
+and save it under [hip_shim/fixtures](hip_shim/fixtures). Files contain shapes,
+quantization and configuration. The test merges shards into sparse files
+and generates synthetic tokens and small metadata tables. Target filenames
+use `MODEL_VARIANT.json`. The Flash Next MTP head uses `flash-mtp.json`.
+The HTTP cases reuse the Qwen4 BF16 projector layout in `mmproj.json`
 with the output width set to the target model's hidden size.
 
 ### GPU and checkpoint tests

@@ -207,6 +207,8 @@ class RecipeCompatibilityTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertIs(recipes.find(model, book), recipes.find(f'{model}:ud-iq1-m-dspark-adaptive', book))
         for size, total in [('m', 258910637373), ('s', 241485894877)]:
+            plain = recipes.find(f'{model}:ud-iq1-{size}:none', book)
+            self.assertEqual(plain.defaults['max_num_seqs'], 1)
             preset = recipes.find(f'{model}:ud-iq1-{size}-dspark-adaptive', book)
             self.assertEqual(preset.dir, f'DeepSeek-V4.1-Flash-1214-UD-IQ1_{size.upper()}')
             self.assertEqual(preset.defaults, {

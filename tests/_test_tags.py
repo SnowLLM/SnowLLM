@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ENVIRONMENTS = {'cpu', 'hip_shim', 'gpu'}
 KINDS = {'unit', 'e2e'}
-TAGS = ENVIRONMENTS | KINDS | {'checkpoint', 'numerical', 'slow', 'planner', 'sandbox', 'browser'}
+TAGS = ENVIRONMENTS | KINDS | {'checkpoint', 'numerical', 'slow', 'planner', 'recipe', 'sandbox', 'browser'}
 
 
 def tags(*names):
@@ -80,7 +80,7 @@ def read_cases(path, module):
 
 def discover(directory=HERE):
     paths = sorted(directory.glob('test_*.py'))
-    paths.extend(directory / 'hip_shim' / name for name in ('suite.py', 'model_requests.py'))
+    paths.extend(directory / 'hip_shim' / name for name in ('suite.py', 'model_requests.py', 'recipe_startup.py'))
     return [case for path in paths
             for case in read_cases(path, '.'.join(path.relative_to(directory).with_suffix('').parts))]
 

@@ -21,7 +21,7 @@ class TagSelectionTests(unittest.TestCase):
         source = Path(__file__).resolve().parent
         shutil.copy(source / '_test_tags.py', self.tests)
         shutil.copy(source.parent / 'scripts/run-job.py', self.root / 'scripts')
-        for file, kind in [('suite', 'unit'), ('model_requests', 'e2e')]:
+        for file, kind in [('suite', 'unit'), ('model_requests', 'e2e'), ('recipe_startup', 'e2e')]:
             (shim / f'{file}.py').write_text(f"TEST_TAGS = ('hip_shim', '{kind}')\n")
         self.sample = self.tests / 'test_sample.py'
 

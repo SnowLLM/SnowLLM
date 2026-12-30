@@ -101,7 +101,10 @@
   },
   "specs": {
     "none": {
-      "defaults": {}
+      "note": "Without DSpark, use one concurrent request instead of the engine default of four. DeepSeek V4.1 currently supports only one request at a time.",
+      "defaults": {
+        "max_num_seqs": 1
+      }
     },
     "dspark": {
       "include": [

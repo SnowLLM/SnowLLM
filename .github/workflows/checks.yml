@@ -41,8 +41,19 @@ jobs:
         run: node --test tests/test_webui.mjs tests/test_install_ui.mjs
 
   hip-shim:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-22.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hip-shim
+            shard: ''
+          - name: Recipe startup (1/2)
+            shard: '1/2'
+          - name: Recipe startup (2/2)
+            shard: '2/2'
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -65,7 +76,16 @@ jobs:
       - name: Check the inference dependencies
         run: python -c "from importlib.util import find_spec; assert find_spec('torch') is None and find_spec('triton') is None"
       - name: Native planning and request lifecycle without a GPU
-        run: scripts/run-tests.sh --tag hip_shim
+        if: matrix.shard == ''
+        run: scripts/run-tests.sh --tag hip_shim --exclude recipe
+      - name: Check bundled recipe startup without a GPU
+        if: matrix.shard != ''
+        env:
+          SNOWLLM_RECIPE_SHARD: ${{ matrix.shard }}
+          SNOWLLM_RECIPE_JOBS: '4'
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: scripts/run-tests.sh --tag hip_shim --tag recipe
 
   sandbox:
     runs-on: ${{ matrix.os }}

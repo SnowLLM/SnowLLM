@@ -85,6 +85,8 @@ static auto &allocations() {
 }
 static std::mutex guard;
 
+static bool contains(const void *p, size_t bytes);
+
 static bool device_range(const void *p, size_t bytes) {
     std::lock_guard<std::mutex> lock(guard);
     auto it = allocations().upper_bound(const_cast<void *>(p));
@@ -153,6 +155,13 @@ hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, hipMemcpyKind
         bool from = device_range(src, size), to = device_range(dst, size);
         kind = to ? (from ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice)
                   : (from ? hipMemcpyDeviceToHost : hipMemcpyHostToHost);
+    }
+    if (model_mode && kind == hipMemcpyHostToHost) {
+        std::lock_guard<std::mutex> lock(guard);
+        if (contains(src, size)) {
+            std::memmove(dst, src, size);
+            return hipSuccess;
+        }
     }
     if (model_mode && !stream && kind == hipMemcpyDeviceToHost) {
         auto it = readbacks.find(src);
@@ -434,6 +443,7 @@ void shim_model(const void *symbol) {
     model_mode = launch.library;
     limit = 96UL << 30;
 }
+void shim_model_capacity(size_t bytes) { limit = bytes; }
 unsigned shim_model_launches() { return model_launches; }
 hipError_t __hipPushCallConfiguration(dim3 g, dim3 b, size_t shared, hipStream_t stream) {
     if ((!model_mode && !launch.remaining) || launch.pending || (stream && !model_mode)) {

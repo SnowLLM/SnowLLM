@@ -70,7 +70,7 @@ def batches(args):
         elif case.method:
             units.append(case.name)
         else:
-            scripts.append(ROOT / 'tests' / (case.module + '.py'))
+            scripts.append(ROOT / 'tests' / (case.module.replace('.', '/') + '.py'))
     if selected or not (units or models or scripts):
         raise SystemExit(f'invalid HIP shim selection: {sorted(selected)}')
     if units:
