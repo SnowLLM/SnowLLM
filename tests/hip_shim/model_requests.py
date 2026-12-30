@@ -123,6 +123,9 @@ class ModelRequests(unittest.TestCase):
             '--max-gpu-mem', '60GiB', '--max-host-mem', '24GiB', '--num-spec', '8',
             '--mtp-adaptive', '--mtp-prompt-lookup', '--spec-tool-draft', '--kv-cache-dtype', 'nvfp4'])
 
+    def test_flash_iq2(self):
+        self.run_model('qwen3.8-flash-next', 'iq2-mtp-adaptive', 7)
+
     def test_flash_iq4(self):
         self.run_model('qwen3.8-flash-next', 'iq4-mtp-adaptive', 7)
 

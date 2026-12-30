@@ -18,6 +18,10 @@ snowllm qwen3.6-35b-a3b-fp8 --max-model-len 32k --num-spec 2
 
 在 v3 模型配方中，如果草稿有独立的 checkpoint 来源，且无需从主权重包读取额外文件，各量化变体会自动继承该方法。模型定义了 `none` 时，各变体也可关闭投机解码。变体的 `specs` 列出原生 MTP 等依赖权重包的方法，`exclude_specs` 可排除不兼容的方法。spec 的 `checkpoint` 字段引用模型 `sources` 中的条目，由该条目指定仓库、revision、文件和安装子目录。用 `spec_label` 设置 `DFlash2@san-digital` 这样的名称，即可在 CLI 和 WebUI 中选择对应的 checkpoint。
 
+Qwen3.8 Flash Next 的 Unsloth Dynamic v3.1 UD-IQ2_XS 预设为 `b/qwen3.8-flash-next:iq2-mtp-adaptive`。下载量约 79.53 GB，包含 BF16 视觉投影和共享 Q8_0 MTP 头。使用 `b/qwen3.8-flash-next:ud-iq2-xs-ud3.1:none` 可跳过 MTP 头下载并关闭投机解码。两种配置的上下文长度、并发数和 prefill 分块大小均继承引擎默认值。
+
+在预留 64 GiB 显存的 Radeon 8060S 上，自适应 MTP 按引擎默认的 409600 token 上下文、并发 4 规划需要 68.52 GiB。启动时加上 `--max-model-len 32768 --max-num-seqs 2`，保持 prefill 分块为 8192，显存规划降至 56.69 GiB，两个请求共享 32768 token 的 KV 缓存。
+
 Qwen3.8 Flash Next 提供 `DFlash2@incoai`（原版，默认上限 8）和 `DFlash2@san-digital`（续训版，默认上限 16），两者默认开启自适应起草。可用 `--dflash-block` 或 WebUI 的「草稿块大小」输入从 1 到该 checkpoint 上限的任意整数。块长包含锚点，例如填 12 时每轮最多起草 11 个候选 token。显式填 0 使用引擎默认值 8。
 
 ```sh

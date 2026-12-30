@@ -38,6 +38,24 @@ class BundledRecipeTests(unittest.TestCase):
                 else:
                     self.assertEqual(recipes.source_digest(entry), recipes.source_digest(plain))
 
+    def test_flash_next_iq2_uses_shared_mtp_and_engine_capacity(self):
+        book = recipes.catalogue(bundle=True)
+        base = 'b/qwen3.8-flash-next:ud-iq2-xs-ud3.1'
+        adaptive = recipes.find('b/qwen3.8-flash-next:iq2-mtp-adaptive', book)
+        self.assertEqual(adaptive.raw['variant'], 'ud-iq2-xs-ud3.1')
+        plain = recipes.find(base + ':none', book)
+        self.assertEqual(plain.dir, adaptive.dir)
+        self.assertEqual(plain.raw['include'], ['UD-IQ2_XS/*.gguf', 'mmproj-BF16.gguf'])
+        self.assertEqual(adaptive.raw['include'], plain.raw['include'] + [
+            'MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf'])
+        self.assertEqual((plain.bytes, adaptive.bytes), (76739637057, 79526205313))
+        self.assertEqual(plain.defaults['num_spec'], 0)
+        self.assertEqual(adaptive.defaults['num_spec'], 7)
+        self.assertTrue(adaptive.defaults['mtp_adaptive'])
+        for entry in (plain, adaptive):
+            self.assertEqual(entry.raw['vision_file'], 'mmproj-BF16.gguf')
+            self.assertTrue({'max_model_len', 'max_num_seqs', 'max_num_batched_tokens'}.isdisjoint(entry.defaults))
+
     def test_qwen4_fp8_draft_modes_share_official_weights_and_vision(self):
         book = recipes.catalogue(bundle=True)
         presets = {r.raw["preset"] for r in book if r.raw.get("variant") == "fp8"

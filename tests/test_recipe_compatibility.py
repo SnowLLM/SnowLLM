@@ -228,7 +228,7 @@ class RecipeCompatibilityTests(unittest.TestCase):
             self.assertEqual(recipes.with_vision(preset, 'none').bytes, total)
             for option in ('dspark_adaptive', 'mtp_tool_draft', 'mtp_prompt_lookup'):
                 self.assertEqual(preset.raw['parameters'][option]['values'], [False, True])
-        self.assertEqual(len(presets), 38)
+        self.assertEqual(len(presets), 39)
         for variant in ('ud-iq4-xs-ud3.1', 'ud-q3-k-xl-ud3.1'):
             for draft, author in [('dflash2', 'incoai'), ('dflash2-san-digital', 'san-digital')]:
                 name = f'{variant}:{draft}'

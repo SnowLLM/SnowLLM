@@ -18,6 +18,10 @@ Defaults come from the CLI parser; recipes or model architectures may adjust the
 
 In a v3 model recipe, a draft with its own checkpoint sources and no files required from the target weights is shared by all weight variants. The `none` method is also shared when defined. A variant lists native or package-specific methods in `specs` and can opt out of a method in `exclude_specs`. A spec can set `checkpoint` to a key in the model's `sources`. The source supplies the repository, revision, files and install subdirectory. Set `spec_label` to a qualified name such as `DFlash2@san-digital` to expose the checkpoint in the CLI and WebUI.
 
+For Qwen3.8 Flash Next with Unsloth Dynamic v3.1 UD-IQ2_XS, use `b/qwen3.8-flash-next:iq2-mtp-adaptive`. The 79.53 GB download includes the BF16 vision projector and shared Q8_0 MTP head. Use `b/qwen3.8-flash-next:ud-iq2-xs-ud3.1:none` to skip the MTP head and disable speculative decoding. Both use the engine defaults for context length, concurrency and prefill chunk size.
+
+On a Radeon 8060S with 64 GiB of reserved VRAM, the adaptive MTP preset needed 68.52 GiB in the memory planner at the engine defaults of 409600 tokens and four concurrent requests. With `--max-model-len 32768 --max-num-seqs 2`, the plan fit in 56.69 GiB at the same 8192-token prefill chunk size. Both requests share the 32768-token KV cache.
+
 Qwen3.8 Flash Next offers `DFlash2@incoai` (original, default cap 8) and `DFlash2@san-digital` (continued training, default cap 16). Both enable adaptive drafting. Use `--dflash-block` or the WebUI draft block size field to set any integer cap from 1 up to the selected checkpoint's limit. The cap includes the anchor, so a cap of 12 allows up to 11 draft candidates. An explicit 0 selects the engine default of 8.
 
 ```sh
