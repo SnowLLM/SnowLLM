@@ -12,6 +12,7 @@ from snowllm.models.gemma4.vision import Gemma4Vision
 from snowllm.models.glm5_next.vision import Glm5NextVision
 
 import _tensor_reference as reference
+from _test_tags import tags
 
 
 TEST_TAGS = ('gpu', 'unit', 'numerical')
@@ -96,16 +97,31 @@ class VisionBudgetTest(unittest.TestCase):
             tower._encode_request(images, grids, output)
         self.assertEqual(before, capacity._host_reserved)
 
+    def workspace_tower(self, cls):
+        tower = object.__new__(cls)
+        tower.max_images, tower.min_tokens, tower.max_tokens = 2, 1, 12
+        tower.patch_size, tower.out_hidden, tower.theta = 14, 64, 10000.
+        tower._budgets, tower.streamed = {}, True
+        tower.encode = lambda *args, **kwargs: 4096
+        return tower
+
+    @tags('hip_shim', 'planner')
+    def test_workspace_host_buffers_do_not_enter_device_plan(self):
+        from snowllm import ops
+        for cls in (DeepSeekV41Vision, Glm5NextVision, Gemma4Vision):
+            tower = self.workspace_tower(cls)
+            with ops.dry_load() as dry:
+                plan = tower.plan_workspace(32, 1)
+                self.assertEqual(dry.device_sizes(), ())
+            self.assertEqual(plan.host_bytes, tower.workspace_host_bytes(32, 1))
+            self.assertEqual(sum(plan.device_sizes), tower.request_bytes(32, 1))
+
     def test_workspace_reserves_reader_and_keeps_output_views_live(self):
         import gc
         gc.collect()
         from snowllm import capacity, ops
         for cls in (DeepSeekV41Vision, Glm5NextVision, Gemma4Vision):
-            tower = object.__new__(cls)
-            tower.max_images, tower.min_tokens, tower.max_tokens = 2, 1, 12
-            tower.patch_size, tower.out_hidden, tower.theta = 14, 64, 10000.
-            tower._budgets, tower.streamed = {}, True
-            tower.encode = Mock(return_value=4096)
+            tower = self.workspace_tower(cls)
             before = capacity._host_reserved
             amount = tower.workspace_host_bytes(32, 1)
             plan = tower.plan_workspace(32, 1)

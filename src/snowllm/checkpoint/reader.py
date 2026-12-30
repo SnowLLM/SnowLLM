@@ -314,13 +314,15 @@ class RowTable(RowReader):
         with self.lock:
             if not self._close.alive:
                 raise SnowLLMError('row table is closed')
-            if self.reader is not None and self.reader._row_capacity and (
-                    destination is None or not isinstance(ids, memoryview) or ids.readonly):
-                raise SnowLLMError('prepared row reads require writable IDs and a destination')
+            prepared = self.reader is not None and self.reader._row_capacity
             try:
                 source = memoryview(ids)
             except TypeError:
+                if prepared:
+                    raise SnowLLMError('prepared row reads require writable IDs and a destination') from None
                 source = _host_allocation(len(ids) * 8, lambda: array.array('q', ids))
+            if prepared and (destination is None or source.readonly):
+                raise SnowLLMError('prepared row reads require writable IDs and a destination')
             if not source.c_contiguous or source.itemsize != 8 or source.format not in ('q', 'l'):
                 raise SnowLLMError('row IDs must be contiguous native int64 values')
             count = source.nbytes // 8

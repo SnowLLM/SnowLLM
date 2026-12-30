@@ -210,7 +210,7 @@ class Gemma4Vision(GatedVisionTower):
         if workspace is not None:
             coords, tables = workspace.rope(self, h, w, xy=True)
         else:
-            device = 'meta' if estimate else 'cpu'
+            device = 'meta_cpu' if estimate else 'cpu'
             y, x = st.meshgrid(snow.arange(h, device=device), snow.arange(w, device=device), indexing="ij")
             coords = snow.stack((x.flatten(), y.flatten()), dim=1)
             inv = ops.direct_inv_freq(self.theta, self.rope_dim // 2, device=device)

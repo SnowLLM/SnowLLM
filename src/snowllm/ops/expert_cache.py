@@ -226,8 +226,8 @@ class ExpertStore:
         self.host_map_array = (ctypes.c_int32 * self.host_map.numel()).from_address(self.host_map.data_ptr())
         self.host_packed = None
         if host_packed:
-            dry = drying()
-            self.host_packed = (dry.meta((host_packed,), st.uint8, host=True) if dry is not None
+            # The packed record is already included in host_staging_bytes.
+            self.host_packed = (st.empty(host_packed, dtype=st.uint8, device='meta_cpu') if drying() is not None
                                 else snow.empty(host_packed, dtype=st.uint8, pin_memory=True))
         if drying() is None:
             self.io_stream = st.cuda.Stream()

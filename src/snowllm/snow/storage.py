@@ -99,15 +99,7 @@ def zeros(*size, **options):
 
 def to_device(x: st.Tensor, device: st.device | str = "cuda", *, dtype: st.dtype | None = None,
               non_blocking: bool = False) -> st.Tensor:
-    target = st.device(device)
-    if target.type != "cuda" or (drying() and active_arena() is None):
-        return x.to(device=target, dtype=dtype, non_blocking=non_blocking)
-    dtype = dtype or x.dtype
-    if (x.is_cuda and x.dtype == dtype and
-            x.device.index == (st.cuda.current_device() if target.index is None else target.index)):
-        return x
-    out = empty(x.shape, dtype=dtype, device=target)
-    return out.copy_(x, non_blocking=non_blocking)
+    return x.to(device=device, dtype=dtype, non_blocking=non_blocking)
 
 
 def zeros_like(input, **options):
@@ -124,7 +116,7 @@ def ones_like(input, **options):
 
 def full(size, fill_value, *, dtype=None, device=None, **options):
     if dtype is None:
-        dtype = st.full((), fill_value, device="meta").dtype
+        dtype = st.full((), fill_value, device="meta_cpu").dtype
     return empty(size, dtype=dtype, device=device, **options).fill_(fill_value)
 
 
@@ -146,7 +138,7 @@ def arange(*args, dtype=None, device=None, **options):
     if (not _on_device(device) or options
             or not all(isinstance(v, (int, float)) for v in args)):
         return st.arange(*args, dtype=dtype, device=device, **options)
-    meta = st.arange(*args, dtype=dtype, device="meta")
+    meta = st.arange(*args, dtype=dtype, device="meta_cpu")
     out = empty(meta.shape, dtype=meta.dtype, device=device)
     return out if out.is_meta else st.arange(*args, out=out)
 

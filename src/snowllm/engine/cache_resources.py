@@ -77,7 +77,8 @@ class PagedResources(ResourceSet):
                         'trunk_streams', 'mtp_streams'))]
         if table is not None:
             outputs.append((r, ('device_ple',)))
-            outputs.append((table, ('file_stream', '_staging', '_tile', '_row_ids', '_pending')))
+            outputs.append((table, ('file_stream', '_staging', '_tile', '_row_ids', '_pending',
+                                    '_prefetch_buffer', 'pageable_bytes')))
         self.outputs = self.add(self.allocate_outputs, outputs, dispose=lambda table: table.release_gather())
         self.statics = self.add(self.allocate_statics, [(r, ('logits', 'draft_logits', 'mtp_h',
             'd_mscale', 'decode_plan')), (r.model.lm_head, ('scratch','arena'))])

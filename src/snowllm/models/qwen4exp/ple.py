@@ -11,6 +11,7 @@ from snowllm import tensor as st
 from ... import snow
 from ...checkpoint.gguf import GGUF
 from ...checkpoint.gguf.dequant import DequantTile
+from ...checkpoint.reader import host_buffer
 from ...engine.host_io import MappedBuffer, pinned_tensor
 from ...errors import SnowLLMError
 from .. import ngram
@@ -69,6 +70,9 @@ class PleTable:
     _pending: PendingRows | None = None
     scale: float = 1.0
     file_stream: "IQ4ReadStream | None" = None
+    _prefetch_buffer: memoryview | None = None
+    _reader_capacity = 0
+    pageable_bytes = 0
 
     def __init__(self, gguf: GGUF, geo: Qwen4ExpGeometry) -> None:
         t = gguf[PLE_TABLE]
@@ -99,6 +103,17 @@ class PleTable:
 
     def reserve_gather(self, tokens: int, *, packed: bool, capacity: int | None = None) -> None:
         from ... import ops
+        if capacity is not None:
+            count = capacity * self.geo.ple_heads
+            prefetch = count * self.row_bytes if self.file_stream is None else 0
+            self.pageable_bytes = self.reader.workspace_bytes(count) + prefetch
+            if ops.drying() is None:
+                if not self._reader_capacity:
+                    self.reader.prepare_rows(count)
+                    self._reader_capacity = count
+                elif count > self._reader_capacity:
+                    raise SnowLLMError('PLE reader exceeds its planned row capacity')
+                self._prefetch_buffer = host_buffer(prefetch) if prefetch else None
         self._row_ids = pinned_tensor((2, capacity or tokens, self.geo.ple_heads), st.int64)
         rows = tokens * self.geo.ple_heads
         self._staging = MappedBuffer(st.uint8)
@@ -122,6 +137,7 @@ class PleTable:
         self._tile = None
         self._row_ids = None
         self._pending = None
+        self._prefetch_buffer = None
 
     def close(self) -> None:
         self.release_gather()
@@ -149,7 +165,10 @@ class PleTable:
         self._pending = None
         target = self._row_ids.numpy()[1, :len(tokens)] if self._row_ids is not None else None
         rows = ngram_rows(tokens, history, self.geo, out=target)
-        self._pending = PendingRows.submit(self.reader, rows)
+        destination = self._prefetch_buffer
+        if destination is not None:
+            destination = destination[:rows.size * self.row_bytes]
+        self._pending = PendingRows.submit(self.reader, rows, destination)
 
     def take_prefetched(self, rows: np.ndarray) -> np.ndarray | None:
         if self._pending is None or not self._pending.matches(rows):

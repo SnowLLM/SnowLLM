@@ -106,11 +106,10 @@ class Decoder:
         if save_positions is not None:
             i64 += ([r.num_cached for r in requests], [r.pos_delta for r in requests])
         ends = [r.num_cached + width for r in requests]
-        tokens, pos3, proposed_ids, *extra, mapping, seq, indices, cu, ones = self.stage(
-            i64, (slots, ends, states, offsets, [1] * count))
+        tokens, pos3, proposed_ids, *extra, mapping, seq, indices, ones, cu = self.stage(
+            i64, (slots, ends, states, [1] * count, offsets))
         if save_positions is not None:
-            for dest, src in zip(save_positions, extra):
-                ops.copy_rows(dest, src)
+            ops.copy_batch(save_positions, extra)
         batch = Batch(
             input_ids=tokens, positions=pos3.view(3, -1), slot_mapping=mapping,
             block_tables=self.tables([r.blocks for r in requests]), seq_lens=seq,

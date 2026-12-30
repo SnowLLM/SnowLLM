@@ -289,7 +289,8 @@ def _draft_source(path: str, dry: bool = True) -> "DraftSource | None":
     sd = {}
     for k in shard.meta:
         dtype, shape, _, _ = shard.spec(k)
-        sd[k] = snow.empty(shape, dtype=dtype, device="meta")
+        # Keep mapped CPU weights distinct from the dry load's simulated GPU.
+        sd[k] = snow.empty(shape, dtype=dtype, device="meta_cpu")
     return dflash_gguf.DictDraftSource(sd)
 
 
@@ -668,7 +669,7 @@ class Engine:
             allocated = host_alloc.allocated_bytes if host_alloc.enabled() else st.cuda.memory_allocated
             ple = getattr(self.runner, 'device_ple', None)
             before = allocated() - (ple.resident_bytes if ple is not None else 0)
-            self.graph_sizes = self.runner.capture(self._capture_shapes, require_targets=True)
+            self.graph_sizes = self.runner.capture(self._capture_shapes, require_targets=True, stage=self.stage)
             if self.dflash is not None:
                 self.dflash.capture(self.runner)
             from .graphs import GraphBlockTable

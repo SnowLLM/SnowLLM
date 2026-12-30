@@ -11,19 +11,16 @@ from snowllm import tensor as st
 
 from ... import ops, snow
 from ..._capi import SnowLLMError
-from ...engine.block_manager import slot_mapping
 from ...engine.cache import tensor
 from ...engine.forward_context import (
     Batch,
     DecodeShape,
     Dsv4Context,
     Dsv4Walker,
-    i32,
-    positions,
 )
 from ...engine.graphs import GraphCase, GraphInputs
 from ...engine.host_io import HostArena, host_view
-from ...engine.inputs import synthetic_batch
+from ...engine.inputs import warm_batch
 from ...engine.resources import (
     ActivationProbe,
     ActivationReservation,
@@ -43,8 +40,24 @@ if TYPE_CHECKING:
     from ...engine.runner import Runner
 
 
+class _DeepSeekGraphCase(GraphCase):
+    def bind_decode(self, stage):
+        b = self.decode_batch
+        assert b is not None
+        # Both verification layouts start with IDs and the first position axis, and slots at i32 offset zero.
+        rows = b.num_tokens
+        ids, pos, slots = stage(([0]*rows, [0]*rows), ([0]*rows,))
+        # Preserve the warm batch's live KV slots and positions for capture only.
+        ops.copy_batch((ids, pos, slots), (b.input_ids, b.positions, b.slot_mapping))
+        b.input_ids, b.positions, b.slot_mapping = ids, pos, slots
+        self.inputs.scheduler_fields = ("input_ids", "positions", "slot_mapping")
+        self.inputs.tensors.update(input_ids=ids, positions=pos, slot_mapping=slots)
+
+
 class DeepSeekRuntime(ModelRuntime):
     cache_in_tokens = True
+    # Compression builds the query map from the final sequence spans.
+    plan_query_tiles = False
 
     def supports_device_decode(self, runner: Runner) -> bool:
         return (runner.draft_geo is not None and not runner.geo.v41 and not runner.geo.engram_layer_ids
@@ -60,7 +73,6 @@ class DeepSeekRuntime(ModelRuntime):
 
     @contextlib.contextmanager
     def batch_scope(self, runner: Runner, batch: Batch) -> Iterator[None]:
-        # Graph capture builds independent inputs outside this scope.
         assert runner.cache is not None
         plan = runner.cache.plan
         messages = runner.history_inputs
@@ -230,8 +242,8 @@ class DeepSeekRuntime(ModelRuntime):
                 out = runner.model.lm_head(hidden, runner.logits, arena=runner.arena)
         return ForwardResult(out, hidden)
 
-    GRAPH_FIELDS = ("input_ids", "positions", "seq_of_row", "cu_seqlens", "seq_lens",
-                    "block_tables", "slot_mapping", "q_block_map", "last_row")
+    _RAW_FIELDS = ("input_ids", "positions", "block_tables", "slot_mapping", "last_row")
+    GRAPH_FIELDS = (*_RAW_FIELDS, "seq_of_row", "cu_seqlens", "seq_lens", "q_block_map")
 
     def _graph_values(self, runner: Runner, batch: Batch) -> dict[GraphInputKey, st.Tensor]:
         values = super()._graph_values(runner, batch)
@@ -244,16 +256,43 @@ class DeepSeekRuntime(ModelRuntime):
             values.update({('engram', i): row for i, row in enumerate(rows)})
         return values
 
+    def reserve_graph_inputs(self, runner: Runner, shapes) -> None:
+        if not shapes:
+            return
+        # Replays share leading rows of the same fixed-stride table across decode shapes.
+        assert runner.cache is not None and runner.cache.plan is not None
+        width = runner.cache.plan.raw_table_cap
+        batch = max(s.B for s in shapes)
+        rows = max(sum(s.lengths) if s.lengths else s.B * s.T for s in shapes)
+        messages = HostArena(fixed=True)
+        if runner.inputs is not None:
+            for name, dtype in (('input_ids', st.int64), ('positions', st.int64), ('slot_mapping', st.int32)):
+                messages.reserve(name, rows, dtype)
+            table = messages.reserve('block_tables', batch * width, st.int32)
+            assert table.device is not None
+            runner._graph_table = table.device.view(batch, width)
+        else:
+            runner._graph_table = snow.empty(batch, width, dtype=st.int32, device='cuda')
+        if runner.geo.v41 and runner.model.engram is not None:
+            for i, (count, size) in enumerate(runner.model.engram.decode_shapes(rows)):
+                messages.reserve(('engram', i), count * size, st.uint8)
+        runner._graph_inputs = messages if messages.buffers else None
+
     def _freeze_graph_inputs(self, runner: Runner, batch: Batch) -> HostArena | None:
-        messages = GraphInputs.freeze_batch(batch, self.GRAPH_FIELDS) if runner.inputs is not None else None
+        messages = runner._graph_inputs
+        if runner.inputs is not None:
+            fields = self._RAW_FIELDS
+            if runner._graph_table is not None:
+                fields = tuple(name for name in fields if name != 'block_tables')
+            messages = GraphInputs.freeze_batch(batch, fields, messages)
         if runner.geo.v41 and runner.model.engram is not None:
             # Warmups and capture reuse the same rows without advancing token history again.
             messages = messages or HostArena()
             frozen = []
             for i, row in enumerate(runner.model.engram.decode_inputs(self.context(runner, batch))):
                 buffer = messages.reserve(('engram', i), row.numel(), row.dtype)
-                buffer.host.copy_(row.flatten())
-                frozen.append(buffer.device.view_as(row))
+                buffer.host[:row.numel()].copy_(row.flatten())
+                frozen.append(buffer.device[:row.numel()].view_as(row))
             batch.engram_inputs = tuple(frozen)
         return messages
 
@@ -280,12 +319,12 @@ class DeepSeekRuntime(ModelRuntime):
         B, T = shape.B, shape.T
         cache = runner.cache
         assert cache is not None and cache.plan is not None and cache.history is not None
-        pages = min(runner.ring_blocks, cache.plan.raw_blocks // B)
+        pages = min(runner.ring_blocks, cache.plan.raw_blocks // B, runner.max_blocks_per_seq)
         c = min(runner.block_size, runner.max_prefill_tokens, pages * runner.block_size - T)
         if c < 1:
             return
         nb = ops.kv_blocks_for(c + T, runner.block_size)
-        bt = i32([[i * nb + j for j in range(nb)] for i in range(B)])
+        bt = [list(range(i * nb, (i + 1) * nb)) for i in range(B)]
         try:
             for i in range(B):
                 cache.reset(i)
@@ -294,35 +333,33 @@ class DeepSeekRuntime(ModelRuntime):
             stride = max(1, runner.max_prefill_tokens // c)
             for lo in range(0, B, stride):
                 hi = min(B, lo + stride)
-                runner.forward(self._warm_prefill(runner, lo, c, bt[lo:hi].contiguous()))
-            db, key = self._prepare_batch(runner, self._warm_decode(runner, B, T, c, bt, shape.lengths))
-            assert key is not None
-            messages = self._freeze_graph_inputs(runner, db)
-            inputs = GraphInputs(self._graph_values(runner, db), messages)
-            yield GraphCase(key, f'decode graph B={B:2d} T={T} M={db.num_tokens:3d}',
-                            lambda: runner._forward_eager(db), inputs)
+                runner.forward(self._warm_prefill(runner, lo, c, bt[lo:hi]))
+            warm = self._warm_decode(runner, B, T, c, bt, shape.lengths)
+            if runner._graph_inputs is not None:
+                runner._graph_inputs.begin()
+            if runner._graph_table is not None:
+                table = runner._graph_table[:B]
+                ops.copy_rows(table, warm.block_tables)
+                warm.block_tables = table
+            # Capture the same history, range and mask buffers that compression fills before replay.
+            with self.batch_scope(runner, warm):
+                db, key = self._prepare_batch(runner, warm)
+                assert key is not None
+                messages = self._freeze_graph_inputs(runner, db)
+                inputs = GraphInputs(self._graph_values(runner, db), messages)
+                yield _DeepSeekGraphCase(key, f'decode graph B={B:2d} T={T} M={db.num_tokens:3d}',
+                                         lambda: runner._forward_eager(db), inputs, decode_batch=db)
         finally:
             for i in range(B):
                 cache.reset(i)
             runner.n_eager_forwards = 0
 
-    def _warm_prefill(self, runner: Runner, slot: int, c: int, bt: st.Tensor) -> Batch:
-        B = bt.shape[0]
-        rows = [(i, t) for i in range(B) for t in range(c)]
-        return synthetic_batch([c]*B, bt.shape[1],
-            positions=positions([p for _, p in rows]), slot_mapping=slot_mapping(bt, rows, runner.block_size),
-            block_tables=bt, state_indices=list(range(slot, slot+B)),
-            last_row=[(i+1)*c-1 for i in range(B)], is_prefill=True, need_logits=runner.geo.v41)
+    def _warm_prefill(self, runner: Runner, slot: int, c: int, bt: list[list[int]]) -> Batch:
+        return warm_batch(runner, slot, 0, [c] * len(bt), bt, need_logits=runner.geo.v41)
 
-    def _warm_decode(self, runner: Runner, B: int, T: int, c: int, bt: st.Tensor,
+    def _warm_decode(self, runner: Runner, B: int, T: int, c: int, bt: list[list[int]],
                      lengths: Sequence[int] = ()) -> Batch:
-        lengths = list(lengths) if lengths else [T]*B
-        rows = [(i, c+t) for i in range(B) for t in range(lengths[i])]
-        return synthetic_batch(lengths, bt.shape[1],
-            positions=positions([p for _, p in rows]), slot_mapping=slot_mapping(bt, rows, runner.block_size),
-            block_tables=bt, seq_lens=[c+n for n in lengths], state_indices=list(range(B)),
-            num_accepted=[1]*B, host_seq_lens=[c+n for n in lengths],
-            total_q_blocks=ops.prefill_q_plan(lengths)[0])
+        return warm_batch(runner, 0, c, list(lengths) if lengths else [T] * B, bt, need_logits=True)
 
 
 class Dsv4Resources(ResourceSet):

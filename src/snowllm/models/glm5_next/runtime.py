@@ -68,6 +68,8 @@ class NextNState(MtpState):
 
 class GlmRuntime(ModelRuntime):
     mtp_state = NextNState
+    # The embedding kernel produces GLM's per-row query map.
+    plan_query_tiles = False
 
     def configure(self, runner: Runner) -> None:
         runner.graphs_enabled = runner.plan_activations
@@ -187,8 +189,9 @@ class GlmRuntime(ModelRuntime):
                 batch.carry_source_offset,batch.need_logits,batch.cu_seqlens is not None,batch.last_row is not None)
 
     def _static_batch(self, runner: Runner, b: int, t: int, draft: bool = False, *, accepted: bool = False,
-                      offset: int = 0, logits: bool = True) -> tuple[Batch, HostArena]:
-        messages = HostArena()
+                      offset: int = 0, logits: bool = True, messages: HostArena | None = None) -> tuple[Batch, HostArena]:
+        messages = messages or HostArena()
+        messages.begin()
         m = b*t
         accepted_rows = messages.tensor('accepted', [t]*b, st.int64) if accepted else [1]*b if not draft and t>1 else None
         batch = synthetic_batch([t]*b, runner.max_blocks_per_seq, tensor=messages.tensor,
@@ -201,8 +204,7 @@ class GlmRuntime(ModelRuntime):
             carry_source_offset=offset, need_logits=logits)
         return batch,messages
 
-    def _graph_cases(self, runner: Runner, shape: DecodeShape) -> Generator[GraphCase, None, None]:
-        b,t = shape.B,shape.T
+    def _variants(self, runner: Runner, t: int):
         variants = [(False,t,False,0,True)]
         if t>1:
             variants.append((False,1,False,0,True))
@@ -212,8 +214,29 @@ class GlmRuntime(ModelRuntime):
                 variants.append((True,1,False,-runner.max_num_seqs,True))
             if runner.num_spec>2:
                 variants.append((True,1,False,0,True))
-        for draft,width,accepted,offset,logits in variants:
-            batch,messages = self._static_batch(runner, b,width,draft,accepted=accepted,offset=offset,logits=logits)
+        return variants
+
+    def reserve_graph_inputs(self, runner: Runner, shapes) -> None:
+        runner._graph_messages = {}
+        for shape in shapes:
+            for variant in self._variants(runner, shape.T):
+                key = (shape.B, *variant)
+                if key in runner._graph_messages:
+                    continue
+                draft, width, accepted, offset, logits = variant
+                _, messages = self._static_batch(runner, shape.B, width, draft, accepted=accepted,
+                                                 offset=offset, logits=logits)
+                messages.fixed = True
+                runner._graph_messages[key] = messages
+
+    def _graph_cases(self, runner: Runner, shape: DecodeShape) -> Generator[GraphCase, None, None]:
+        b = shape.B
+        for variant in self._variants(runner, shape.T):
+            draft, width, accepted, offset, logits = variant
+            reserved = runner._graph_messages
+            messages = reserved[(b, *variant)] if reserved is not None else None
+            batch,messages = self._static_batch(runner, b,width,draft,accepted=accepted,offset=offset,
+                                                logits=logits, messages=messages)
             hidden = runner.draft_graph_input[:b*width] if draft else None
             if hidden is not None:
                 hidden.zero_()
@@ -226,7 +249,8 @@ class GlmRuntime(ModelRuntime):
             assert key is not None
             yield GraphCase(key,
                 f"GLM {'MTP' if draft else 'decode'} B={b} T={width}",
-                walk, GraphInputs(values,messages), draft)
+                walk, GraphInputs(values,messages), draft,
+                decode_batch=batch if not draft and width == 1 and not runner.num_spec else None)
 
 
 class GlmResources(ResourceSet):

@@ -256,6 +256,36 @@ class SafetensorsPlacementTests(unittest.TestCase):
         with Reader(self.root, queue_depth=1, chunk_bytes=4096, num_buffers=2) as reader:
             self.assertEqual(reader.weight_map, {'partial': single.name})
 
+    def test_draft_plan_matches_mapped_transfers_and_q8_scratch(self):
+        from snowllm import snow
+        from snowllm.checkpoint.gguf.dflash import OnLoadQ8DraftSource
+        from snowllm.checkpoint.weight_pool import plan_weights
+        from snowllm.engine import _draft_source
+
+        path = self.root / "model.safetensors"
+        norm = np.arange(2560, dtype=np.float32).astype(st.bfloat16)
+        matrix = np.ones((16, 32), st.bfloat16)
+        save_file({"norm.weight": norm, "proj.weight": matrix}, path)
+
+        def load(src):
+            weight = snow.to_device(src.dense("norm.weight"))
+            packed = OnLoadQ8DraftSource(src.sd).packed("proj.weight")
+            joined = snow.to_device(snow.cat([src.dense("proj.weight")] * 2))
+            return weight, packed, joined
+
+        src = _draft_source(str(path))
+        with ops.dry_load() as dry:
+            _, plan = plan_weights(dry, lambda: load(src))
+        self.assertIn((None, norm.nbytes), plan.slots)
+        buffer = st.empty(plan.device, device="cuda", dtype=st.uint8)
+        scratch = st.empty(plan.scratch_bytes, device="cuda", dtype=st.uint8)
+        with contextlib.closing(_draft_source(str(path), dry=False)) as src:
+            with plan.materialize(workspace=scratch, buffer=buffer):
+                weight, packed, joined = load(src)
+        np.testing.assert_array_equal(weight.cpu().numpy(), norm)
+        np.testing.assert_array_equal(joined.cpu().numpy(), np.concatenate([matrix, matrix]))
+        self.assertEqual(packed.nbytes, 16 * 34)
+
     def test_draft_mapped_weights_keep_views_alive_and_leave_file_unchanged(self):
         from snowllm import snow
         from snowllm.engine import _draft_source

@@ -18,7 +18,11 @@ from .._platform import pinned_tensor_bytes
 def _mapped_view(host):
     from .. import ops
     if ops.drying() is not None:
-        return host.view_as(host)
+        from ..tensor.core import META, Storage
+        # A mapped device alias keeps the pinned allocation alive and shares its accounting key.
+        block = Storage(0, host.nbytes, META, owner=host, mapped_host=True)
+        block._cdata = host.untyped_storage()._cdata
+        return st.Tensor(block, host.shape, host.stride(), host.dtype)
     if not host.is_pinned():
         raise SnowLLMError("a shared scheduler buffer must be pinned")
     mapped = device_pointer(host.data_ptr())
@@ -30,8 +34,8 @@ _mapped_hosts = {}
 
 def pinned_tensor(shape, dtype):
     from .. import ops
-    if (dry := ops.drying()) is not None:
-        return dry.meta(shape, dtype, host=True, host_padding=False)
+    if ops.drying() is not None:
+        return st.empty(shape, dtype=dtype, pin_memory=True)
     from ..capacity import reserve_host, release_host
     nbytes = pinned_tensor_bytes(math.prod(shape) * dtype.itemsize)
     reserve_host(nbytes, mapped=True)
@@ -47,7 +51,12 @@ def pinned_tensor(shape, dtype):
 def host_view(tensor):
     """CPU alias of one of our mapped messages, including sliced/strided views."""
     if not tensor.is_cuda:
-        return tensor
+        if tensor.is_cpu:
+            return tensor
+        storage = tensor.untyped_storage()
+        if storage.mapped_host and tensor.dtype == storage.owner.dtype:
+            return storage.owner.as_strided(tensor.shape, tensor.stride(), tensor.storage_offset())
+        return None
     base = tensor.untyped_storage().data_ptr()
     ref = _mapped_hosts.get(base)
     host = ref() if ref is not None else None
@@ -101,7 +110,7 @@ class MappedBuffer:
             raise SnowLLMError("scheduler message exceeds its planned capacity")
         self.reserve(max(n, 1))
         assert self.host is not None and self.device is not None
-        if n and self.host.device.type != 'meta':
+        if n and not self.host.is_meta:
             ctypes.memmove(self.host.data_ptr(), flat.buffer_info()[0], n*flat.itemsize)
         return self.device[:n]
 
@@ -201,7 +210,7 @@ class SchedulerInputs(HostArena):
         host = self.host
         for i, blocks in enumerate(lists):
             lo = self.length[i] if self.owner[i] is blocks else 0
-            if len(blocks) > lo and host.device.type != 'meta':
+            if len(blocks) > lo and not host.is_meta:
                 values = array.array("i", blocks[lo:])
                 ctypes.memmove(host.data_ptr()+(i*self.width+lo)*values.itemsize,
                                values.buffer_info()[0], len(values)*values.itemsize)

@@ -136,6 +136,34 @@ def synthetic_batch(lengths, table_width, *, tensor=None, **fields):
     return Batch(num_tokens=M, **fields)
 
 
+def warm_batch(runner, slot, first, lengths, blocks, *, need_logits, plan_query_tiles=False):
+    from ..ops.attention_full import prefill_q_host_map
+
+    page = runner.block_size
+    pos, mapping, cu = [], [], [0]
+    for row, n in zip(blocks, lengths, strict=True):
+        pos.extend(range(first, first + n))
+        mapping.extend(row[p // page] * page + p % page for p in range(first, first + n))
+        cu.append(cu[-1] + n)
+    size = len(lengths)
+    ends = [first + n for n in lengths]
+    ids = [0] * len(pos)
+    prefill = first == 0
+    total, queries = prefill_q_host_map(lengths) if plan_query_tiles else (0, ())
+    # A no-logits prefill only reserves one unused head row.
+    last = [end - 1 for end in cu[1:]] if need_logits or not plan_query_tiles else [len(ids) - 1]
+    inputs = runner.prefill_inputs
+    tokens, positions, last_rows, slots, lens, states, cumulative, accepted, qmap = inputs(
+        (ids, pos * 3, last if prefill else []),
+        (mapping, ends, list(range(slot, slot + size)), cu, [] if prefill else [1] * size, queries))
+    return Batch(input_ids=tokens, positions=positions.view(3, -1), slot_mapping=slots,
+                 block_tables=inputs.tables(blocks), seq_lens=lens, state_indices=states,
+                 is_prefill=prefill, num_tokens=len(ids), cu_seqlens=cumulative,
+                 last_row=last_rows if prefill else None, num_accepted=None if prefill else accepted,
+                 host_ids=ids, host_seq_lens=ends, host_cu_seqlens=cu, need_logits=need_logits,
+                 total_q_blocks=total, q_block_map=qmap if plan_query_tiles else None)
+
+
 def history_batch(tokens, positions, firsts, lengths, slots, table, mapping, *,
                   min_table_width=0, messages=None, last_row=None, is_prefill=True):
     cu = [0]

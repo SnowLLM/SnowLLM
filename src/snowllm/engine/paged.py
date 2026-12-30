@@ -283,8 +283,23 @@ class PagedRuntime(ModelRuntime):
                 ops.paged_attn_decode_plan(ctx.batch.seq_lens, ctx.decode_plan,
                                            ctx.num_slots, ctx.block_size)
 
-    def _prefix_batch(self, runner, shape):
+    def _prefix_batch(self, runner, shape, *, staged=False):
         B = shape.B
+        if staged:
+            # Uncaptured adaptive depths only need the inputs for one profiling step.
+            total, queries = prefill_q_host_map(shape.lengths)
+            cu = [0]
+            for n in shape.lengths:
+                cu.append(cu[-1] + n)
+            rows = cu[-1]
+            ids, pos, slots, lens, states, accepted, offsets, qmap = runner.prefill_inputs(
+                ([0] * rows, [0] * (3 * rows)),
+                ([0] * rows, list(shape.lengths), list(range(B)), [1] * B, cu, queries))
+            return synthetic_batch(shape.lengths, runner.max_blocks_per_seq,
+                input_ids=ids, positions=pos, slot_mapping=slots, block_tables=runner.d_bt[:B],
+                seq_lens=lens, state_indices=states, num_accepted=accepted, cu_seqlens=offsets,
+                total_q_blocks=total, q_block_map=qmap, roll_forward=True, chunk_decode=True,
+                varlen_decode=B > 1)
         total, qmap = ops.prefill_q_plan(list(shape.lengths))
         return synthetic_batch(shape.lengths, runner.max_blocks_per_seq,
             block_tables=runner.d_bt[:B], state_indices=list(range(B)), num_accepted=[1]*B,
@@ -302,7 +317,10 @@ class PagedRuntime(ModelRuntime):
     def _graph_cases(self, runner, shape: DecodeShape):
         B, T = shape.B, shape.T
         if shape.lengths:
-            b = getattr(runner, '_prefix_batches', {}).get(shape) or self._prefix_batch(runner, shape)
+            batches = getattr(runner, '_prefix_batches', None)
+            b = batches.get(shape) if batches is not None else None
+            if b is None:
+                b = self._prefix_batch(runner, shape, staged=batches is not None)
             inputs = GraphInputs(GraphInputs.batch_values(b, self.GRAPH_FIELDS))
             key = self._graph_key(runner, b)
             assert key is not None
@@ -319,7 +337,7 @@ class PagedRuntime(ModelRuntime):
                   'state_indices', 'num_accepted')
         inputs = GraphInputs(GraphInputs.batch_values(b, fields), runner._graph_inputs)
         yield GraphCase((B,T), f'decode graph B={B:2d} T={T} M={M:3d}',
-                        lambda: runner._forward_eager(b), inputs, linear_table=b.linear_table)
+                        lambda: runner._forward_eager(b), inputs, linear_table=b.linear_table, decode_batch=b)
 
     def _reserve_cu(self, runner, T):
         if T > 1 and T not in runner.d_cu:

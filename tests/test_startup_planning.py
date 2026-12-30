@@ -5,11 +5,11 @@ from unittest.mock import patch
 
 from snowllm import tensor as st
 
-from snowllm import ops
+from snowllm import ops, snow
 from snowllm._platform import pinned_tensor_bytes
 from snowllm.checkpoint import loader
-from snowllm.engine.block_manager import Staging
-from snowllm.engine.host_io import MappedBuffer, _mapped_hosts, pinned_tensor
+from snowllm.engine.block_manager import Staging, TableMirror
+from snowllm.engine.host_io import MappedBuffer, _mapped_hosts, host_view, pinned_tensor
 from snowllm.memory_report import MemoryReport
 from snowllm.models import placement
 from snowllm.ops._common import DryLoad, _host_buffer_size
@@ -18,6 +18,58 @@ TEST_TAGS = ('hip_shim', 'unit', 'planner')
 
 
 class DryLoadTests(unittest.TestCase):
+    def test_factory_inference_never_reserves_weight_scratch(self):
+        from snowllm.checkpoint.weight_pool import plan_weights
+
+        def build():
+            return (snow.arange(64, dtype=st.int32, device='cuda'),
+                    snow.full((16,), 1., device='cuda'))
+
+        with ops.dry_load() as dry:
+            snow.full((8,), 1, device='cpu')
+            self.assertEqual(dry.peak_device, 0)
+            weights, plan = plan_weights(dry, build, unified=True)
+            self.assertEqual(dry.peak_device, sum(t.nbytes for t in weights))
+            self.assertEqual(plan.scratch_bytes, 0)
+
+    def test_pinned_and_mapped_transfers_have_distinct_costs(self):
+        with ops.dry_load() as dry:
+            buf = MappedBuffer(st.int32)
+            buf.reserve(64)
+            host = host_view(buf.device[8:])
+            self.assertIs(host.untyped_storage(), buf.host.untyped_storage())
+            self.assertEqual(host.storage_offset(), 8)
+            self.assertIs(host.cpu(), host)
+            self.assertTrue(host.to('cpu', dtype=st.float32).is_meta)
+            self.assertIs(snow.to_device(buf.device), buf.device)
+            self.assertEqual(dry.peak_device, 0)
+            del buf
+            self.assertEqual(dry.host, 256)
+            uploaded = snow.to_device(host)
+            self.assertIsNot(uploaded, host)
+            self.assertEqual(dry.device, 224)
+            self.assertTrue(uploaded.cpu().is_meta)
+            self.assertIsNone(host_view(uploaded))
+            del host
+            self.assertEqual(dry.host, 0)
+
+    def test_direct_pinned_allocation_never_calls_hip_during_planning(self):
+        with ops.dry_load() as dry, patch.object(st.cuda, 'malloc', side_effect=AssertionError):
+            host = st.empty(32, dtype=st.float32, pin_memory=True)
+            self.assertTrue(host.is_pinned() and host.is_cpu and host.is_meta)
+            self.assertEqual(dry.pinned_host, pinned_tensor_bytes(128))
+            self.assertEqual(dry.peak_device, 0)
+
+    def test_strided_transfers_charge_only_the_dense_gpu_temporary(self):
+        for direction in ('upload', 'download'):
+            with self.subTest(direction=direction), ops.dry_load() as dry:
+                host = st.empty(3, 4, dtype=st.float32, device='meta_cpu')
+                gpu = st.empty(4, 3, dtype=st.bfloat16, device='cuda').T
+                dst, src = (gpu, host) if direction == 'upload' else (host, gpu)
+                dst.copy_(src)
+                self.assertEqual(dry.device, gpu.nbytes)
+                self.assertEqual(dry.peak_device, 2 * gpu.nbytes)
+
     def test_disk_load_charges_each_device_storage_once(self):
         with ops.dry_load() as dry:
             slab = ops.zero_bytes(4096)
@@ -32,6 +84,24 @@ class DryLoadTests(unittest.TestCase):
             del view
             self.assertEqual(dry.device, slab.nbytes + spill.nbytes + weight.nbytes)
             self.assertEqual(dry.host, host.nbytes)
+
+    def test_disk_packing_buffer_is_only_charged_in_staging(self):
+        from types import SimpleNamespace
+        from snowllm.ops import expert_cache
+
+        specs = {0: (('kquant', 2), ('kquant', 2), ())}
+        geo = SimpleNamespace(num_layers=1, moe_num_experts=4, moe_topk=2, moe_num_shared=1,
+                              hidden=32, moe_inter=32)
+        cache = SimpleNamespace(directories=['disk'], plan=lambda *args: 4096)
+        with (ops.dry_load() as dry, patch.object(expert_cache, '_specs', return_value=specs),
+              patch.object(expert_cache.moe, '_expert_sizes', return_value=((512, 0), 0)),
+              patch.object(expert_cache.ExpertDiskCache, 'from_env', return_value=cache)):
+            store = expert_cache.ExpertStore(None, geo, capacity=2)
+            buffers = (store.host_packed, store.host_ids, store.host_map)
+            self.assertEqual(store.host_packed.nbytes, 4096)
+            self.assertEqual(store.host_staging_bytes, (48 << 20) + sum(
+                pinned_tensor_bytes(t.nbytes) for t in buffers))
+            self.assertEqual(dry.peak_host, 0)
 
     def assert_totals(self, dry):
         self.assertEqual(dry.device, sum(n for n, h in dry._live.values() if not h))
@@ -93,23 +163,25 @@ class DryLoadTests(unittest.TestCase):
              patch('snowllm.engine.host_io.ctypes.memmove', side_effect=AssertionError('real write')), \
              patch('snowllm.tensor.cuda.Event', side_effect=AssertionError('real event')), \
              ops.dry_load() as dry:
-            # Staging events are lazy at runtime; reserve alone needs no event.
-            stage = object.__new__(Staging)
-            stage.cap = 0
-            stage.reserve(65540)
+            stage = Staging(65540)
+            ids, slots = stage(([42],), ([1],))
+            self.assertIs(host_view(ids).untyped_storage(), stage.i64.host.untyped_storage())
+            self.assertIs(host_view(slots).untyped_storage(), stage.i32.host.untyped_storage())
+            table = TableMirror(2, 16)
+            self.assertIs(host_view(table.dev).untyped_storage(), table.host.untyped_storage())
             extra = pinned_tensor((8,), st.int64)
             mapped = MappedBuffer(st.int32)
             mapped.reserve(32)
             mapped.write([1, 2, 3])
-            self.assertEqual(dry.device, 65540*12)
-            self.assertEqual(dry.host, 65540*12 + 64 + 128)
+            self.assertEqual(dry.peak_device, 0)
             # On Windows each pinned allocation is charged in whole pages.
-            allocations = (65540 * 8, 65540 * 4, 64, 128)
+            allocations = (65540 * 8, 65540 * 4, 2 * 16 * 4, 64, 128)
+            self.assertEqual(dry.host, sum(allocations))
             self.assertEqual(dry.pinned_host, sum(map(pinned_tensor_bytes, allocations)))
             self.assertEqual(mapped.device.untyped_storage()._cdata,
                              mapped.host.untyped_storage()._cdata)
             self.assertEqual(_mapped_hosts, mapped_before)
-            self.assertEqual(extra.device.type, 'meta')
+            self.assertTrue(extra.is_meta and extra.is_cpu and extra.is_pinned())
             self.assert_totals(dry)
 
 

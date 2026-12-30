@@ -223,18 +223,33 @@ class RuntimeBufferTests(unittest.TestCase):
             self.assertEqual(stage(([3, 4],), ())[0].tolist(), [3, 4])
 
     def test_staging_reuses_reserved_storage(self):
+        from snowllm.engine.host_io import host_view
         stage = Staging()
         stage.reserve(16)
-        pointers = (stage.h64.data_ptr(), stage.h32.data_ptr(),
-                    stage.d64.data_ptr(), stage.d32.data_ptr())
         before = st.cuda.allocation_count()
+        pointers = stage.i64.device.data_ptr(), stage.i32.device.data_ptr()
         for values in ([1], [3, 4, 5, 6], [7, 8]):
-            i64, i32 = stage((values,), (values,))
-            self.assertEqual(i64.cpu().tolist(), values)
-            self.assertEqual(i32.cpu().tolist(), values)
+            with patch.object(st.cuda, 'memcpy', side_effect=AssertionError('unexpected HIP copy')):
+                ids, pos, slots = stage((values, [2**36]), (values,))
+            self.assertEqual((ids.data_ptr(), slots.data_ptr()), pointers)
+            self.assertIs(host_view(ids).untyped_storage(), stage.i64.host.untyped_storage())
+            self.assertIs(host_view(slots).untyped_storage(), stage.i32.host.untyped_storage())
+            self.assertEqual(host_view(pos).tolist(), [2**36])
+            self.assertEqual(ids.cpu().tolist(), values)
+            self.assertEqual(slots.cpu().tolist(), values)
         self.assertEqual(before, st.cuda.allocation_count())
-        self.assertEqual(pointers, (stage.h64.data_ptr(), stage.h32.data_ptr(),
-                                    stage.d64.data_ptr(), stage.d32.data_ptr()))
+
+    def test_staging_waits_for_previous_stream_before_reuse(self):
+        stage = Staging(4)
+        reader = st.cuda.Stream()
+        saved = st.empty(4, dtype=st.int32, device='cuda')
+        with st.cuda.stream(reader):
+            slots, = stage((), ([4, 3, 2, 1],))
+            ops.copy_rows(saved, slots)
+        with patch.object(reader, 'synchronize', wraps=reader.synchronize) as wait:
+            stage((), ([8, 7, 6, 5],))
+            wait.assert_called_once_with()
+        self.assertEqual(saved.tolist(), [4, 3, 2, 1])
 
     def test_sampling_and_penalties_reuse_reserved_storage(self):
         from snowllm import capacity

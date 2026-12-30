@@ -44,8 +44,8 @@ def validate_config(cfg: dict) -> None:
     required = (
         "gather_embedding_packed", "gemma4_heads", "gemma4_attention", "gemma4_attention_layout",
         "gemma4_decode_plan", "prefill_q_map_for", "paged_ring_window_view", "gemma4_pack_expert_weights",
-        "gemma4_grouped_experts", "rmsnorm_f32_rows", "residual_add_scaled", "rope_cos_sin_half",
-        "moe_topk_scaled", "mlp_geglu",
+        "gemma4_cached_experts", "gemma4_expert_plan_ints", "rmsnorm_f32_rows", "residual_add_scaled", "rope_cos_sin_half",
+        "moe_topk_scaled", "mlp_geglu_rows",
     )
     missing = [name for name in required if not hasattr(lib, "snowllm_" + name)]
     if missing:

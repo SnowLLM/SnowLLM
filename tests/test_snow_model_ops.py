@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from snowllm import tensor as st
@@ -228,6 +228,7 @@ class SnowModelOpsTest(unittest.TestCase):
         self.assertEqual(len(model._plans), 2)
 
     def test_ple_reuses_buffers_for_dense_and_unaligned_packed_rows(self):
+        from snowllm import capacity
         if _capi.geometry_id() >= 0:
             self.addCleanup(_capi.select_geometry, _capi.geometry_id())
         _capi.select_geometry(_capi.GEO_QWEN38_FLASH_NEXT)
@@ -241,7 +242,8 @@ class SnowModelOpsTest(unittest.TestCase):
                     'snowllm.models.qwen4exp.runtime.IQ4ReadStream.create', return_value=None):
                 table = PleTable.__new__(PleTable)
                 table.geo, table.quant, table.rows = geo, quant, geo.ple_heads
-                table.reader = None
+                table.reader = Mock()
+                table.reader.workspace_bytes.return_value = 0
                 table._copied, table.file_stream = st.cuda.Event(), None
                 if quant == 'F8_E4M3':
                     table.scale, table.row_bytes = 0.031, geo.ple_head_dim
@@ -257,6 +259,7 @@ class SnowModelOpsTest(unittest.TestCase):
                                           n * geo.ple_embed_dim, st.float32).view(n, -1)
                 runner = object.__new__(Runner)
                 runner.runtime = Qwen4ExpRuntime()
+                runner.allow_device_decode = False
                 runner.ple_table, runner.geo = table, geo
                 runner.num_taps, runner.num_spec, runner.decode_rows = 0, 0, 1
                 runner.draft_geo, runner.roll_forward = None, False
@@ -264,8 +267,13 @@ class SnowModelOpsTest(unittest.TestCase):
                                                lm_head=SimpleNamespace())
                 resources = PagedResources(runner)
                 self.addCleanup(resources.close)
-                self.assertGreater(resources.outputs.host_bytes_for(n), 0)
+                before = capacity._host_reserved
+                planned = resources.outputs.host_bytes_for(n)
+                self.assertGreater(planned, 0)
                 resources.prepare(n)
+                table.reader.prepare_rows.assert_called_once_with(n * geo.ple_heads)
+                self.assertEqual(table.pageable_bytes, raw.nbytes)
+                self.assertEqual(capacity._host_reserved - before, planned + table.pageable_bytes)
                 size = ops.ple_prepared_bytes(n)
                 self.assertGreater(size, 0)
                 packed = st.empty(size, dtype=st.uint8, device='cuda')

@@ -101,7 +101,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
             resources=ResourceSet(), inputs=None, graphs={}, create_inputs=lambda: (SimpleNamespace(updates=None), None),
             probe_graph_bytes=lambda shapes: (0, 0), finish_pools=lambda n: 2,
             ensure_capacity=lambda: events.append('placement'),
-            capture=lambda shapes, *, require_targets: events.append('capture') or [1],
+            capture=lambda shapes, *, require_targets, stage: events.append('capture') or [1],
             _discard_pools=lambda: None)
         draft = SimpleNamespace(decode_shapes=lambda n: [DecodeShape(1, 1)], max_blocks_per_seq=2,
                                 capture=lambda r: None, cache_window=0)
@@ -164,6 +164,8 @@ class DSparkWorkspaceTests(unittest.TestCase):
         runner = decoder.runner = object.__new__(Runner)
         runner.runtime = PagedRuntime()
         runner.block_size, runner.max_num_seqs = page, 2
+        runner.max_blocks_per_seq, runner.T = 3, 5
+        runner.host_messages = False
         runner.roll_forward = True
         runner._init_stats()
         decoder._write_ctx = Mock()
@@ -194,6 +196,7 @@ class DSparkWorkspaceTests(unittest.TestCase):
                 decoder.blocks = BlockAllocator(draft_pages, page)
                 decoder.runner.num_kv_blocks = raw
                 decoder.runner.max_prefill_tokens = chunk
+                runner.create_inputs()
                 def forward(b):
                     if b.is_prefill:
                         self.assertLessEqual(b.num_tokens, chunk)

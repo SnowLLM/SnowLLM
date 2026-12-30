@@ -149,6 +149,33 @@ class PleRowIOTests(unittest.TestCase):
         finally:
             reader.close()
 
+    def test_planned_lookahead_and_gather_reuse_pageable_workspace(self):
+        from snowllm import capacity
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'table'
+            path.write_bytes(bytes(range(64)))
+            table = PleTable.__new__(PleTable)
+            geo = SimpleNamespace(ngram_size=2, ple_heads=2, ple_eos_token_id=0,
+                                  ngram_multipliers=(1, 3), ngram_vocab_sizes=(8, 8),
+                                  ngram_offsets=(0, 8))
+            reader = embedding_table.RowTable(path, 16, (0,), (4,))
+            table._init_rows(geo, 16, 4, 'F8_E4M3', reader)
+            before = capacity._host_pageable
+            try:
+                table.reserve_gather(2, packed=False, capacity=3)
+                self.assertEqual(capacity._host_pageable - before, table.pageable_bytes)
+                rows = np.array([[3, 11], [0, 8]], dtype=np.int64)
+                expected = np.arange(64, dtype=np.uint8).reshape(16, 4)[rows].tobytes()
+                with patch.object(capacity, 'reserve_host', side_effect=AssertionError('late allocation')):
+                    table.prefetch([3, 1], None)
+                    self.assertEqual(table.take_prefetched(rows).tobytes(), expected)
+                    host, _ = table._stage_rows(rows.reshape(-1), fixed=True)
+                    self.assertEqual(host.numpy().tobytes(), expected)
+            finally:
+                table.close()
+            self.assertEqual(capacity._host_pageable, before)
+
     def test_lookahead_uses_shared_row_reader(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "table"

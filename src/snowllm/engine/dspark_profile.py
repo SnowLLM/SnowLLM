@@ -9,9 +9,7 @@ from snowllm import tensor as st
 from .. import ops, term
 from ..defaults import SPEC_MAX_STEP_ROWS
 from .dspark_schedule import StepCost
-from .forward_context import i32, positions
-from .inputs import synthetic_batch
-from .block_manager import slot_mapping
+from .inputs import warm_batch
 from .request import Request, SamplingParams
 from .speculative.dflash import DFlashDecoder
 
@@ -41,14 +39,14 @@ def profile(decoder, *, warmup=False):
         for B in range(1, max_batch + 1):
             page = runner.block_size
             raw_blocks = runner.num_kv_blocks if checkpoint_draft else runner.cache.plan.raw_blocks
-            pages = min(raw_blocks, decoder.blocks.total) // B
+            pages = min(min(raw_blocks, decoder.blocks.total) // B, runner.max_blocks_per_seq)
             if not checkpoint_draft:
                 pages = min(pages, runner.ring_blocks)
             c = min(page, runner.max_prefill_tokens, pages * page - decoder.block - 1)
             if c < 1:
                 break
             nb = ops.kv_blocks_for(c+decoder.block+1, page)
-            bt = i32([[i*nb+j for j in range(nb)] for i in range(B)])
+            pages_by_slot = [list(range(i*nb, (i+1)*nb)) for i in range(B)]
             # The timed proposal follows prefill and one committed target decode.
             requests = [Request([0]*c, SamplingParams(), out=[0, 0], num_prefilled=c, slot=i)
                         for i in range(B)]
@@ -63,32 +61,23 @@ def profile(decoder, *, warmup=False):
                 for lo in range(0, B, group):
                     hi = min(B, lo+group)
                     if checkpoint_draft:
-                        table = bt[lo:hi].contiguous()
-                        rows = [(i, t) for i in range(hi-lo) for t in range(c)]
-                        total, qmap = ops.prefill_q_plan([c]*(hi-lo))
-                        # The no-logits prefill plan reserves one unused head row.
-                        warm = synthetic_batch([c]*(hi-lo), nb, block_tables=table,
-                            positions=positions([p for _, p in rows]),
-                            slot_mapping=slot_mapping(table, rows, page),
-                            state_indices=list(range(lo, hi)), last_row=[(hi-lo)*c-1],
-                            is_prefill=True, need_logits=False, total_q_blocks=total, q_block_map=qmap)
+                        warm = warm_batch(runner, lo, 0, [c] * (hi - lo), pages_by_slot[lo:hi],
+                                          need_logits=False, plan_query_tiles=True)
                     else:
-                        warm = runner.runtime._warm_prefill(runner, lo, c, bt[lo:hi].contiguous())
+                        warm = runner.runtime._warm_prefill(runner, lo, c, pages_by_slot[lo:hi])
                     runner.forward(warm)
                     decoder._write_ctx((hi-lo)*c,
                         [i for i in range(lo, hi) for _ in range(c)],
                         list(range(c))*(hi-lo), list(range(c))*(hi-lo), draft_bt)
                 # Only the last target row per request is committed when no draft is accepted.
                 if checkpoint_draft:
-                    total, qmap = ops.prefill_q_plan([1]*B)
-                    warm = synthetic_batch([1]*B, nb, block_tables=bt,
-                        positions=positions([c]*B), slot_mapping=slot_mapping(bt, [(i,c) for i in range(B)], page),
-                        seq_lens=[c+1]*B, host_seq_lens=[c+1]*B,
-                        state_indices=list(range(B)), num_accepted=[1]*B,
-                        roll_forward=runner.roll_forward, chunk_decode=True, total_q_blocks=total, q_block_map=qmap,
-                        varlen_decode=runner.roll_forward and B > 1)
+                    warm = warm_batch(runner, 0, c, [1] * B, pages_by_slot, need_logits=True,
+                                      plan_query_tiles=True)
+                    warm.roll_forward = runner.roll_forward
+                    warm.chunk_decode = True
+                    warm.varlen_decode = runner.roll_forward and B > 1
                 else:
-                    warm = runner.runtime._warm_decode(runner, B, 1, c, bt)
+                    warm = runner.runtime._warm_decode(runner, B, 1, c, pages_by_slot)
                 runner.forward(warm)
                 def draft_step():
                     decoder._write_ctx(B, list(range(B)), [c]*B, [c]*B, draft_bt)
@@ -112,6 +101,8 @@ def profile(decoder, *, warmup=False):
                             eager[rows] = elapsed(run, warmup=warmup)
                             record = runner.graphs.get(case.key)
                             if record is not None:
+                                if record.inputs.scheduler_fields:
+                                    case.bind_decode(decoder.stage)
                                 graphs[rows] = elapsed(lambda: record.replay(case.inputs.tensors), warmup=warmup)
                 if not warmup:
                     decoder.costs[B] = StepCost(eager, graphs, draft)

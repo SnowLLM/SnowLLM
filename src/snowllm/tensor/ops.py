@@ -53,12 +53,20 @@ def copy(dst, src, non_blocking=False):
         if np.broadcast_shapes(src.shape, dst.shape) != dst.shape:
             raise ValueError(f'cannot copy {src.shape} to {dst.shape}')
         src = src.expand(dst.shape)
-    if dst.is_meta or not dst.numel() or (observer() is not None and (dst.is_cuda or src.is_cuda or src.is_meta)):
+    dry = observer() is not None
+    if not dst.numel() or (dst.is_meta and not dry):
         return _notify('copy_', dst, src)
-    if src.is_meta:
+    if src.is_meta and not dry:
         raise ValueError('cannot copy data out of a meta tensor')
     if dst.untyped_storage().readonly:
         raise ValueError('cannot write to read-only storage')
+    # Cross-device copies need a dense GPU endpoint, including during the allocation walk.
+    if src.is_cpu and not dst.is_cpu and not dst.is_contiguous():
+        return copy(dst, src.to(dst.device, dtype=dst.dtype))
+    if dst.is_cpu and not src.is_cpu and not src.is_contiguous():
+        return copy(dst, src.contiguous())
+    if dry and (dst.is_meta or src.is_meta or dst.is_cuda or src.is_cuda):
+        return _notify('copy_', dst, src)
     if not dst.is_cuda and not src.is_cuda:
         np.copyto(dst.numpy(), src.numpy(), casting='unsafe')
     elif dst.dtype == src.dtype and dst.is_contiguous() and src.is_contiguous():
@@ -74,13 +82,9 @@ def copy(dst, src, non_blocking=False):
         _cuda('copy', dst, src)
     elif dst.is_cuda:
         packed = src.to(dtype=dst.dtype).contiguous()
-        if dst.is_contiguous():
-            copy(dst, packed, non_blocking and packed is src)
-        else:
-            copy(dst, packed.to(dst.device))
+        copy(dst, packed, non_blocking and packed is src)
     else:
-        packed = src.contiguous()
-        copy(dst, packed.to(CPU))
+        copy(dst, src.to(CPU))
     return dst
 
 

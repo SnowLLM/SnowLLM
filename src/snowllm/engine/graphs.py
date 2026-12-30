@@ -10,7 +10,8 @@ from .. import tensor as st
 from .. import ops, term
 from .._capi import SnowLLMError
 from .._platform import gpu_memory_snapshot, device_memory_snapshot, release_device_cache, retain_device_cache
-from .host_io import HostArena, copy_message, host_view
+from .forward_context import Batch
+from .host_io import HostArena, SchedulerInputs, copy_message, host_view
 
 
 GraphInputKey = str | tuple[int | str, str | int]
@@ -172,12 +173,12 @@ class GraphBlockTable:
             elif seen + 1 != generation:
                 # An intervening batch may have written a longer row than the current one.
                 start, end = 0, extent
-            dst, src = target[row, start:end], source[row, start:end]
-            dst_host, src_host = host_view(dst), host_view(src)
-            if dst_host is not None and src_host is not None:
-                dst_host.copy_(src_host)
-            else:
-                dst.copy_(src, non_blocking=True)
+            if end > start:
+                dst, src = target[row, start:end], source[row, start:end]
+                if dst.is_cuda and src.is_cuda and not dst.untyped_storage().mapped_host:
+                    ops.copy_tensor(dst, src)
+                else:
+                    copy_message(dst, src)
             self.seen[row] = generation
         return True
 
@@ -204,6 +205,25 @@ class GraphInputs:
         self.messages = messages
         self.batch_copies = batch_copies
         self.block_table = None
+        self.scheduler_table: st.Tensor | None = None
+        self.scheduler_fields: tuple[str, ...] = ()
+
+    def accepts_table(self, table: st.Tensor | None) -> bool:
+        return self.scheduler_table is None or self.scheduler_table is table
+
+    @staticmethod
+    def _same_view(source, target):
+        return (source.untyped_storage() is target.untyped_storage()
+                and source.storage_offset() == target.storage_offset() and source.stride() == target.stride())
+
+    def accepts_batch(self, batch: Batch) -> bool:
+        if not self.accepts_table(batch.block_tables):
+            return False
+        for name in self.scheduler_fields:
+            src, dst = getattr(batch, name), self.tensors[name]
+            if src is None or src.dtype != dst.dtype or src.shape != dst.shape or not self._same_view(src, dst):
+                return False
+        return True
 
     @staticmethod
     def batch_values(batch, fields) -> dict[GraphInputKey, st.Tensor]:
@@ -211,8 +231,8 @@ class GraphInputs:
                 if isinstance(value := getattr(batch, name, None), st.Tensor)}
 
     @staticmethod
-    def freeze_batch(batch, fields):
-        messages = HostArena()
+    def freeze_batch(batch, fields, messages=None):
+        messages = messages or HostArena()
         for name in fields:
             value = getattr(batch, name, None)
             if not isinstance(value, st.Tensor):
@@ -229,6 +249,8 @@ class GraphInputs:
 
     @contextlib.contextmanager
     def staged(self, values):
+        if not self.accepts_table(values.get('block_tables')):
+            raise SnowLLMError("decode graph requires its scheduler block table")
         copies = []
         table_copy = None
         for name, target in self.tensors.items():
@@ -243,6 +265,10 @@ class GraphInputs:
                                   f"captured {tuple(target.shape)}")
             if name == "block_tables" and self.block_table is not None:
                 table_copy = target, source
+            elif self._same_view(source, target):
+                continue
+            elif name in self.scheduler_fields:
+                raise SnowLLMError(f"decode graph requires its scheduler input {name!r}")
             else:
                 copies.append((target, source))
         scope = (self.messages.reading(reuse=True) if self.messages is not None
@@ -291,3 +317,23 @@ class GraphCase:
     inputs: GraphInputs
     draft: bool = False
     linear_table: st.Tensor | None = None
+    decode_batch: Batch | None = None
+
+    def bind_decode(self, stage):
+        b = self.decode_batch
+        assert b is not None
+        # Only host-scheduled graphs use the packed scheduler inputs. Device loops write their own.
+        n, rows = b.batch_size, b.num_tokens
+        ids, pos, slots, seq, states, ones = stage(
+            ([0] * rows, [0] * (3 * rows)),
+            ([-1] * rows, [b.tokens_per_req] * n, list(range(b.state_indices.numel())), [1] * n))
+        b.input_ids, b.positions = ids, pos.view(3, rows)
+        b.slot_mapping, b.seq_lens, b.state_indices = slots, seq, states
+        if b.num_accepted is not None:
+            b.num_accepted = ones
+        if isinstance(stage, SchedulerInputs):
+            # The scheduler owns these rows. Never stage a different table into them.
+            b.block_tables = stage.updates.view(n)
+            self.inputs.scheduler_table = b.block_tables
+            self.inputs.tensors.pop('block_tables', None)
+        self.inputs.tensors = GraphInputs.batch_values(b, self.inputs.tensors)

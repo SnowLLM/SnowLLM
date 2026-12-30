@@ -7,7 +7,7 @@ from snowllm import tensor as st
 from snowllm import ops, _capi
 from snowllm.engine.runner import Runner
 from snowllm.engine.cache import PagedHistory, PageWindow, RequestState
-from snowllm.engine.forward_context import i32
+from snowllm.engine.forward_context import DecodeShape, i32
 from snowllm.engine.inputs import synthetic_batch
 from snowllm.models.deepseek_v4.runtime import DeepSeekRuntime
 from snowllm.models.deepseek_v4.runtime import Dsv4Resources
@@ -139,7 +139,12 @@ class DeepSeek41CacheTests(unittest.TestCase):
                                    is_prefill=False, plans={}, engram_inputs=())
 
         warm = batch(0, [1, 2])
+        runner.cache = SimpleNamespace(plan=plan)
+        runner.runtime.reserve_graph_inputs(runner, [DecodeShape(1, 2), DecodeShape(1, 6)])
         messages = runner.runtime._freeze_graph_inputs(runner, warm)
+        self.assertIs(messages, runner._graph_inputs)
+        self.assertEqual(warm.engram_inputs[0].shape, (48, 1))
+        self.assertEqual(warm.engram_inputs[0].untyped_storage().nbytes(), 6*24)
         inputs = GraphInputs(runner.runtime._graph_values(runner, warm), messages)
         result = st.empty_like(warm.engram_inputs[0])
         graph = st.cuda.CUDAGraph()

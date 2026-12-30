@@ -169,7 +169,8 @@ def auxiliary_bytes(r, kv, *, sizes=None):
         inference = dry.pinned_host + int(kv.get('draft_pinned_bytes', kv.get('draft_host_weight_bytes')) or 0)
         support = getattr(r, 'support_host_bytes', 0)
         kv['aux_host_peak'] = support + max(draft_load, inference + vision_host)
-        kv['aux_mapped_peak'] = support + max(draft_load, inference + vision_mapped)
+        mapped = support - getattr(r, 'support_pageable', 0)
+        kv['aux_mapped_peak'] = mapped + max(draft_load, inference + vision_mapped)
         device = dry.device
         if sizes is not None:
             # Graph inputs can hold views into the runner's existing block tables.

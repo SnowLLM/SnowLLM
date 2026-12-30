@@ -72,7 +72,7 @@ class WeightArgs:
 
 
 def _overlaps(a: st.Tensor, b: st.Tensor) -> bool:
-    if a.device.type == "meta" or b.device.type == "meta" or not a.numel() or not b.numel():
+    if a.is_meta or b.is_meta or not a.numel() or not b.numel():
         return False
     def span(t):
         return (1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))) * t.element_size()

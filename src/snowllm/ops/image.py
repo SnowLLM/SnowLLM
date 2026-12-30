@@ -25,7 +25,7 @@ def dense(value):
 
 @operator
 def transpose_f32(out, value):
-    if drying() is None and out.device.type != "meta":
+    if drying() is None and not out.is_meta:
         check(lib.snowllm_auxiliary_transpose_f32(
             _p(value), _p(out), value.shape[0], value.shape[2], value.shape[1],
             value.stride(0), _stream(),
@@ -35,7 +35,7 @@ def transpose_f32(out, value):
 
 @operator
 def copy(out, value):
-    if drying() is None and out.device.type != "meta" and value.device.type != "meta":
+    if drying() is None and not out.is_meta and not value.is_meta:
         out.copy_(value)
     return out
 
@@ -111,7 +111,7 @@ def pointwise_64_8_f32(x, weight, bias=None):
     if not x.permute(0, 2, 3, 1).is_contiguous():
         raise ValueError("64 to 8 projection requires channels-last input")
     out = empty((x.shape[0], 8, *x.shape[2:]), dtype=x.dtype, device=x.device)
-    if drying() is None and out.device.type != "meta":
+    if drying() is None and not out.is_meta:
         check(lib.snowllm_auxiliary_pointwise_64_8_f32(
             _p(x), _p(weight), _p(bias), _p(out), x.shape[0], math.prod(x.shape[2:]),
             _stream(),

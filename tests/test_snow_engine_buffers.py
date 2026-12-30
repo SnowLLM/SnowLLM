@@ -143,6 +143,19 @@ class EngineBufferTests(unittest.TestCase):
         runner.resources.prepare(8)
         return runner
 
+    def test_glm_graph_variants_reuse_reserved_messages(self):
+        runner = object.__new__(Runner)
+        runner.runtime = GlmRuntime()
+        runner.max_num_seqs, runner.max_blocks_per_seq, runner.num_spec = 2, 32, 3
+        runner.draft_graph_input = st.empty(8, 4, dtype=st.bfloat16, device='cuda')
+        shapes = [DecodeShape(2, 4), DecodeShape(2, 1)]
+        runner.runtime.reserve_graph_inputs(runner, shapes)
+        count = self._allocations()
+        with patch('snowllm.engine.host_io.pinned_tensor', side_effect=AssertionError('late allocation')):
+            cases = [case for shape in shapes for case in runner._graph_cases(shape)]
+        self.assertEqual(len({case.key for case in cases}), len(runner._graph_messages))
+        self.assertEqual(self._allocations(), count)
+
     def test_glm_unplanned_target_and_mtp(self):
         runner = self._glm_runner(planned=False)
         budget = runner.act_bytes_for(8)

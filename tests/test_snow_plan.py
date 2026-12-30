@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
+import itertools
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -36,6 +37,56 @@ def branching(rows, logits, stage):
 
 
 class PlanTest(unittest.TestCase):
+    def test_copy_allocation_sequence_matches_dry_load(self):
+        from snowllm.checkpoint.weight_pool import plan_weights
+        from snowllm.tensor import core
+
+        def allocate(place, layout, dtype):
+            shape = {'dense': (3, 4), 'transpose': (4, 3), 'broadcast': (1, 4)}[layout]
+            tensor = st.empty(shape, dtype=dtype, device='cuda' if place == 'cuda' else 'cpu',
+                              pin_memory=place == 'pinned')
+            return tensor.T if layout == 'transpose' else tensor
+
+        def build():
+            source = allocate(src, read, st.float32).fill_(2)
+            return allocate(dst, write, dtype).copy_(source)
+
+        places = ('cpu', 'pinned', 'cuda')
+        layouts = ('dense', 'transpose')
+        for src, dst, read, write, dtype in itertools.product(
+                places, places, (*layouts, 'broadcast'), layouts, (st.float32, st.bfloat16)):
+            if 'cuda' not in (src, dst):
+                continue
+            with self.subTest(src=src, dst=dst, read=read, write=write, dtype=dtype):
+                with ops.dry_load() as dry:
+                    _, plan = plan_weights(dry, build, unified=True)
+                predicted = [n for tag, _, n, _ in plan.trace.events if n > 0 and tag not in plan.trace.host]
+                actual = []
+                with core.device_storage(lambda n, dev: actual.append(n)):
+                    out = build()
+                self.assertEqual(predicted, actual)
+                np.testing.assert_array_equal(out.cpu().numpy(), 2)
+
+    def test_strided_transfers_materialize_in_reserved_weight_workspace(self):
+        from snowllm.checkpoint.weight_pool import plan_weights
+
+        host = st.arange(12, dtype=st.float32).view(3, 4)
+
+        def build():
+            gpu = st.empty(4, 3, dtype=st.bfloat16, device='cuda').T
+            gpu.copy_(host)
+            check = st.empty_like(host).copy_(gpu)
+            return gpu, check
+
+        with ops.dry_load() as dry:
+            _, plan = plan_weights(dry, build, unified=True)
+        buf = st.empty(plan.device, dtype=st.uint8, device='cuda')
+        scratch = st.empty(plan.scratch_bytes, dtype=st.uint8, device='cuda')
+        with plan.materialize(buffer=buf, workspace=scratch):
+            gpu, check = build()
+        np.testing.assert_array_equal(check.numpy(), host.numpy())
+        np.testing.assert_array_equal(gpu.cpu().numpy(), host.numpy())
+
     def test_forward_context_covers_rewritten_branches(self):
         class Model(st.nn.Module):
             @with_forward_context
@@ -75,6 +126,25 @@ class PlanTest(unittest.TestCase):
         actual = snow.to_device(host, dtype=st.bfloat16)
         self.assertIs(snow.to_device(actual), actual)
         np.testing.assert_array_equal(actual.cpu().numpy(), host.bfloat16().numpy())
+
+    def test_device_copy_reuses_arena_and_resident_inputs(self):
+        arena = ops.Arena()
+        host = st.arange(7, dtype=st.float32)
+        resident = host.cuda()
+
+        def walk():
+            x = snow.to_device(host)
+            self.assertIs(snow.to_device(x), x)
+            self.assertIs(snow.to_device(resident), resident)
+            self.assertIs(resident.to(resident.device), resident)
+            cast = snow.to_device(x, dtype=st.bfloat16)
+            clone = resident.to(device="cuda", copy=True)
+            return cast, clone
+
+        cast, clone = arena.execute(("device_copy",), 7, walk)
+        self.assertIsNot(clone.untyped_storage(), resident.untyped_storage())
+        np.testing.assert_array_equal(cast.cpu().numpy(), host.bfloat16().numpy())
+        np.testing.assert_array_equal(clone.cpu().numpy(), host.numpy())
 
     def test_mixed_joins_and_dtype_width_in_arena(self):
         def walk():

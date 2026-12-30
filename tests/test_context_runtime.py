@@ -322,6 +322,7 @@ class ContextRuntimeTests(unittest.TestCase):
                 engine = object.__new__(Engine)
                 engine.runner, engine.dflash, engine.cache = runner, None, None
                 engine.tables = SimpleNamespace(updates=None)
+                engine.stage = None
                 engine._capture_enabled, engine._profile_after_capture = True, False
                 engine._capture_shapes = (DecodeShape(1, 2),)
                 def walk():

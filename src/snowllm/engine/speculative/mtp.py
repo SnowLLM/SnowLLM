@@ -253,11 +253,9 @@ class MtpDecoder(Decoder):
         else:
             inputs = self._verification_batch(batch, T, state_rows, save_positions=(self.d_c[:B], self.d_pd[:B]))
             b, sidx = inputs.batch, inputs.states
-            if k:
-                ops.copy_rows(self.d_drafts[:B, :k], inputs.drafts.view(B, k))
             tv = self.sampler.sample(self.runner.forward(b),
                                      [r for r in batch for _ in range(T)], out=self.d_tokens[:B*T]).view(B, T)
-            nacc = (ops.spec_accept(tv, self.d_drafts[:B, :k], out=self.d_accept[:B])
+            nacc = (ops.spec_accept(tv, inputs.drafts.view(B, k), out=self.d_accept[:B])
                     if k else self.d_accept[:B].fill_(1))
             may_finish = all(self._may_finish(r, k) for r in batch)
             if commit is not None:

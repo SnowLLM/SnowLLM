@@ -102,7 +102,9 @@ class Runner:
     checkpoint_buffer: st.Tensor | None
     ple_table: "PleTable | None"
     device_ple: "DevicePle | None" = None
-    _graph_inputs: HostArena | None
+    _graph_inputs: HostArena | None = None
+    _graph_messages: dict[tuple, HostArena] | None = None
+    _graph_table: st.Tensor | None = None
     _prefix_batches: dict[DecodeShape, Batch]
     d_seq: st.Tensor
     d_mscale: st.Tensor
@@ -212,7 +214,7 @@ class Runner:
             raise
 
     def _configure(self) -> None:
-        # Speculative batches can outlive the next write to the host staging area.
+        # Speculative readers can outlive forward, so prefill and verification use separate mapped inputs.
         self.host_messages = not (self.num_spec or self.num_taps)
         self.runtime.configure(self)
 
@@ -265,7 +267,8 @@ class Runner:
             self.shared_workspace = current_workspace()
         self.model.runtime_resources = self.resources
         self.resources.add(lambda slabs: self,
-            [(self, ('graphs', 'last_hidden', 'inputs', 'prefill_inputs', 'history_inputs', '_prefix_batches'))],
+            [(self, ('graphs', 'last_hidden', 'inputs', 'prefill_inputs', 'history_inputs', '_prefix_batches',
+                     '_graph_inputs', '_graph_messages', '_graph_table'))],
             dispose=lambda r: r.arena.release() if r.arena is not None else None).allocate()
         self.slabs = self.model.kv_slabs = self.resources
         self._allow = self._allowance()
@@ -275,12 +278,19 @@ class Runner:
             self._persistent_capacity(persistent)
         for part in self.resources.support:
             part.allocate()
-        if ops.drying() is None and self.support_host_bytes:
-            reserve = getattr(self.model, '_placement_host_reserve', 0)
-            self.model._placement_host_reserve = max(0, reserve - self.support_host_bytes)
         chunk = self.max_prefill_tokens
         self.resources.output_bytes(chunk)
         self.resources.prepare(chunk)
+        outputs = self.resources.outputs
+        self.support_pageable = 0
+        if outputs is not None and outputs.live:
+            self.support_pageable = getattr(outputs.value, 'pageable_bytes', 0)
+            self.support_host_bytes += outputs.host_bytes_for(chunk) + self.support_pageable
+        if ops.drying() is None and self.support_host_bytes:
+            reserve = getattr(self.model, '_placement_host_reserve', 0)
+            self.model._placement_host_reserve = max(0, reserve - self.support_host_bytes)
+            pageable = getattr(self.model, '_placement_pageable', 0)
+            self.model._placement_pageable = max(0, pageable - self.support_pageable)
         if self.arena is not None:
             self._reserve_activations(chunk)
         else:
@@ -685,6 +695,8 @@ class Runner:
             prepared, key = self.runtime._prepare_batch(self, batch)
             record = self.graphs.get(key) if key is not None else None
             if record is not None:
+                if not record.inputs.accepts_batch(prepared):
+                    return self._forward_eager(prepared)
                 return self._replay(prepared, record)
             if not batch.is_prefill:
                 self._miss((batch.batch_size, batch.input_ids.numel()))
@@ -743,7 +755,7 @@ class Runner:
             self.last_hidden = record.hidden
         return output
 
-    def capture(self, shapes: Sequence[DecodeShape], *, require_targets=False) -> list[int]:
+    def capture(self, shapes: Sequence[DecodeShape], *, require_targets=False, stage=None) -> list[int]:
         if not self.graphs_enabled:
             return []
         self._arm()
@@ -752,7 +764,7 @@ class Runner:
         for shape in shapes:
             if self.budget.full:
                 break
-            if self._capture_shape(shape, defer_drafts=drafts):
+            if self._capture_shape(shape, defer_drafts=drafts, stage=stage):
                 got.add(shape.B)
         if require_targets and shapes and (self.budget.full or not got):
             raise SnowLLMError(
@@ -811,7 +823,7 @@ class Runner:
         if proposer is not None:
             yield from proposer.graph_cases(shape)
 
-    def _capture_shape(self, shape, *, defer_drafts=None, drafts_only=False, cases=None):
+    def _capture_shape(self, shape, *, defer_drafts=None, drafts_only=False, cases=None, stage=None):
         eager, draft = self.n_eager_forwards, self.n_draft_eager
         captured = False
         try:
@@ -826,6 +838,8 @@ class Runner:
                     if case.key in self.graphs:
                         captured = True
                         continue
+                    if stage is not None and case.decode_batch is not None:
+                        case.bind_decode(stage)
                     result = self._try_capture(case.label, case.run)
                     if result is None:
                         break

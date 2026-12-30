@@ -1,13 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from unittest.mock import patch
 
-from snowllm import ops, tensor as st
+from snowllm import ops, snow, tensor as st
 from snowllm.ops.trace import PlanMismatch
 
 TEST_TAGS = ('hip_shim', 'unit', 'planner')
 
 
 class ArenaViewTests(unittest.TestCase):
+    def test_cpu_branches_keep_the_upload_in_the_plan(self):
+        arena = ops.Arena()
+
+        def walk():
+            host = snow.cond(flag, lambda: st.ones(7), lambda: st.zeros(7))
+            return snow.to_device(host)
+
+        for flag in (True, False):
+            with patch.object(st.cuda, 'memcpy') as transfer:
+                out = arena.execute(('cpu_join',), 1, walk)
+            transfer.assert_called_once()
+            self.assertTrue(out.is_cuda)
+            self.assertEqual(out.nbytes, 28)
+
+    def test_same_device_transfers_keep_the_next_allocation_in_sync(self):
+        arena = ops.Arena()
+        resident = st.empty(7, dtype=st.float32, device='cuda')
+
+        def walk():
+            x = arena.new(7, dtype=st.float32)
+            self.assertIs(snow.to_device(x), x)
+            self.assertIs(snow.to_device(resident), resident)
+            self.assertIs(resident.to(x), resident)
+            self.assertIs(resident.to(x.device), resident)
+            return arena.new(20, dtype=st.int32)
+
+        out = arena.execute(('transfers',), 1, walk)
+        self.assertEqual(out.shape, (20,))
+
     def test_replay_uses_the_current_workspace_slice(self):
         arena = ops.Arena()
         key = ('views',)

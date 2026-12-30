@@ -66,7 +66,7 @@ class device:
             name, sep, tail = value.partition(':')
             if sep:
                 index = int(tail)
-        if name not in ('cpu', 'meta', 'cuda') or (index is not None and index < 0):
+        if name not in ('cpu', 'meta', 'meta_cpu', 'cuda') or (index is not None and index < 0):
             raise ValueError(f'invalid device {value!r}')
         object.__setattr__(self, 'type', name)
         object.__setattr__(self, 'index', index)
@@ -77,14 +77,15 @@ class device:
 
 CPU = device()
 META = device('meta')
+META_CPU = device('meta_cpu')
 
 
-def _device(value):
+def _device(value, *, simulate=True):
     if value is None:
         return CPU
     dev = value if isinstance(value, device) else device(value)
     if dev.type == 'cuda':
-        if observer() is not None:
+        if simulate and observer() is not None:
             return META
         if dev.index is None:
             return device('cuda', cuda.current_device())
@@ -157,10 +158,10 @@ class Storage:
 def _allocate(n, dev, pinned):
     if not 0 <= n <= sys.maxsize:
         raise ValueError(f'invalid storage size {n}')
-    if pinned and dev.type not in ('cpu', 'meta'):
+    if pinned and dev.type not in ('cpu', 'meta', 'meta_cpu'):
         raise ValueError('pinned allocations must be host resident')
-    if not n or dev.type == 'meta':
-        return Storage(0, n, dev)
+    if not n or dev.type in ('meta', 'meta_cpu'):
+        return Storage(0, n, dev, pinned=pinned)
     if dev.type == 'cpu' and not pinned:
         data = np.empty(n, dtype=uint8)
         return Storage(data.ctypes.data, n, dev, data)
@@ -205,8 +206,11 @@ class Tensor:
             raise ValueError(f'view {shape} stride {strides} offset {offset} exceeds {block.size} bytes')
         self._block, self.shape, self._stride = block, shape, strides
         self._offset, self.dtype = offset, dtype
-        if self.is_meta and (hook := observer()) is not None:
-            hook.note(self)
+        if (hook := observer()) is not None:
+            if block.device.type == 'meta':
+                hook.note(self)
+            elif block.device.type == 'meta_cpu' and block.pinned:
+                hook.note(self, host=True, host_padding=False)
 
     @property
     def device(self):
@@ -214,11 +218,15 @@ class Tensor:
 
     @property
     def is_meta(self):
-        return self.device.type == 'meta'
+        return self.device.type in ('meta', 'meta_cpu')
 
     @property
     def is_cuda(self):
         return self.device.type == 'cuda'
+
+    @property
+    def is_cpu(self):
+        return self.device.type in ('cpu', 'meta_cpu')
 
     def is_pinned(self):
         return self._block.pinned
@@ -490,7 +498,13 @@ class Tensor:
             dtype, device = device, None
         if isinstance(device, Tensor):
             dtype, device = device.dtype, device.device
-        target = _device(device) if device is not None else self.device
+        # Compare resident GPU inputs on their real device before simulating any new allocation.
+        target = _device(device, simulate=not self.is_cuda) if device is not None else self.device
+        if target.type == 'cpu' and (self.device == META_CPU or
+                                     (observer() is not None and not self.is_cpu)):
+            target = META_CPU
+        elif target == META and self.is_cuda and observer() is not None:
+            target = _device('cuda', simulate=False)
         dtype = dtype or self.dtype
         if target == self.device and self.dtype == dtype and not copy:
             return self
@@ -574,6 +588,8 @@ def empty(*shape, dtype: np.dtype | None = float32, device=None, pin_memory=Fals
     if any(n < 0 for n in shape):
         raise ValueError(f'negative shape {shape}')
     dev, dtype = _device(device), dtype or float32
+    if pin_memory and dev.type == 'cpu' and observer() is not None:
+        dev = META_CPU
     block = _allocate(math.prod(shape)*dtype.itemsize, dev, pin_memory)
     return Tensor(block, shape, _dense(shape), dtype)
 

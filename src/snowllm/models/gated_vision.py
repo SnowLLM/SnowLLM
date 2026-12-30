@@ -121,7 +121,7 @@ class VisionWorkspace:
             size = n * dtype.itemsize
             self.host_bytes += size
             if measure:
-                return st.empty(n, device='meta', dtype=dtype)
+                return st.empty(n, device='meta_cpu', dtype=dtype)
             return st.frombuffer(host_buffer(size), dtype=dtype)
         self.pixels = host(rows * width, tower.pixel_dtype)
         self.coords = host(rows * 2, st.int64)
@@ -330,7 +330,7 @@ class GatedVisionTower:
         key = (tokens, context, slots)
         if key not in self._budgets:
             grid = self.maximum_grid(context)
-            inputs = snow.empty((grid.patches, self.patch_width), device='meta', dtype=self.pixel_dtype)
+            inputs = snow.empty((grid.patches, self.patch_width), device='meta_cpu', dtype=self.pixel_dtype)
             out = snow.empty((grid.tokens, self.out_hidden), device='meta', dtype=st.bfloat16)
             arena_bytes = self.encode(inputs, grid.height, grid.width, out, estimate=True)
             output_bytes = self.output_limit(context) * self.out_hidden * st.bfloat16.itemsize
@@ -355,7 +355,7 @@ class GatedVisionTower:
     def encode_images(self, images: list[tuple[st.Tensor, int, int, st.Tensor]], *,
                       estimate: bool = False) -> int | None:
         workspace = None if estimate else self.workspace
-        device = 'meta' if estimate else 'cpu'
+        device = 'meta_cpu' if estimate else 'cpu'
         inv = workspace.inv if workspace is not None else ops.direct_inv_freq(self.theta, self.rope_dim // 2, device=device)
         offsets = [0]
         tables = []

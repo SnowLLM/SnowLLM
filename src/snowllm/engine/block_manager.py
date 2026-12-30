@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SnowLLM project
 
 import array
-import ctypes
 import itertools
 
 from snowllm import tensor as st
 
 from .. import ops, snow
+from .host_io import MappedBuffer
 from .request import Request
 
 assert array.array("i").itemsize == 4
@@ -55,12 +55,34 @@ class BlockTableUpdates:
         self.rows[row] = (generation + 1, start, end, max(extent, end))
 
 
-class TableMirror:
+class _MappedInputs:
+    _reader = None
+
+    def _wait(self):
+        # Speculative readers can be submitted after forward, up to the next CPU rewrite.
+        if self._reader is not None:
+            self._reader.synchronize()
+            self._reader = None
+
+    def _share(self):
+        if ops.drying() is None:
+            stream = st.cuda.current_stream()
+            if stream is not self._reader:
+                self._wait()
+                self._reader = stream
+
+    def __del__(self):
+        self._wait()
+
+
+class TableMirror(_MappedInputs):
     def __init__(self, rows: int, width: int, *, allow_holes: bool = False) -> None:
-        from .host_io import pinned_tensor
-        self.host = pinned_tensor((rows,width),st.int32).zero_()
-        self.dev = snow.zeros(rows, width, dtype=st.int32, device="cuda")
-        self.done = st.cuda.Event()
+        table = MappedBuffer(st.int32)
+        table.reserve(rows * width)
+        assert table.host is not None and table.device is not None
+        self.host = table.host.view(rows, width).zero_()
+        self._pages = None if self.host.is_meta else self.host.numpy()
+        self.dev = table.device.view(rows, width)
         self.updates = BlockTableUpdates(self.dev)
         self.allow_holes = allow_holes
         self.owner: list[list[int] | None] = [None] * self.dev.shape[0]
@@ -72,66 +94,60 @@ class TableMirror:
             self.updates.changed(row, 0, self.dev.shape[1])
 
     def __call__(self, lists: list[list[int]]) -> st.Tensor:
-        synced = False
+        if len(lists) > self.host.shape[0]:
+            raise ops.SnowLLMError("too many block table rows")
         for i, x in enumerate(lists):
+            if len(x) > self.host.shape[1]:
+                raise ops.SnowLLMError("block table exceeds its planned width")
             lo = self.n[i] if self.owner[i] is x else 0
             if len(x) > lo:
-                if not synced:
-                    self.done.synchronize()
-                    synced = True
+                self._wait()
                 # Masked attention still needs an addressable page for holes.
                 pages = x[lo:]
-                self.host[i, lo:len(x)] = i32_row([b if b >= 0 else 0 for b in pages] if self.allow_holes else pages)
-                self.dev[i, lo:len(x)].copy_(self.host[i, lo:len(x)], non_blocking=True)
+                if self._pages is not None:
+                    self._pages[i, lo:len(x)] = [max(b, 0) for b in pages] if self.allow_holes else pages
                 self.updates.changed(i, lo, len(x))
             self.owner[i], self.n[i] = x, len(x)
-        if synced:
-            self.done.record()
+        self._share()
         return self.updates.view(len(lists))
 
 
-class Staging:
+class Staging(_MappedInputs):
     tables: TableMirror
 
     def __init__(self, capacity=0) -> None:
-        self.cap = 0
-        self.done = st.cuda.Event()
         self.fixed = bool(capacity)
+        self.cap = 0
+        self.i64 = MappedBuffer(st.int64)
+        self.i32 = MappedBuffer(st.int32)
         self.reserve(capacity)
 
     def reserve(self, n):
         if n <= self.cap:
             return
-        if self.cap and self.fixed:
+        if self.fixed and self.cap:
             raise ops.SnowLLMError("scheduler batch exceeds its planned capacity")
-        from .host_io import pinned_tensor
+        self._wait()
         size = max(n, 2*self.cap)
-        h64 = pinned_tensor((size,), st.int64)
-        h32 = pinned_tensor((size,), st.int32)
-        d64 = snow.empty(size, dtype=st.int64, device='cuda')
-        d32 = snow.empty(size, dtype=st.int32, device='cuda')
-        self.cap, self.h64, self.h32, self.d64, self.d32 = size, h64, h32, d64, d32
+        self.i64.reserve(size, exact=True)
+        self.i32.reserve(size, exact=True)
+        self.cap = size
 
     def __call__(self, i64s: tuple[list[int], ...],
                  i32s: tuple[list[int], ...]) -> list[st.Tensor]:
         n = max(sum(map(len, i64s)), sum(map(len, i32s)))
-        self.done.synchronize()
-        self.reserve(n)
+        self.reserve(max(n, 1))
+        self._wait()
         out = []
-        for h, d, parts, code in ((self.h64, self.d64, i64s, "q"),
-                                  (self.h32, self.d32, i32s, "i")):
-            flat = array.array(code, itertools.chain.from_iterable(parts))
-            if flat:
-                if len(flat) > self.cap:
-                    raise ops.SnowLLMError("scheduler batch exceeds its planned capacity")
-                if not h.is_meta:
-                    ctypes.memmove(h.data_ptr(), flat.buffer_info()[0], len(flat) * flat.itemsize)
-                d[:len(flat)].copy_(h[:len(flat)], non_blocking=True)
+        for buf, parts in ((self.i64, i64s), (self.i32, i32s)):
+            if not parts:
+                continue
+            data = buf.write(itertools.chain.from_iterable(parts), fixed=True)
             at = 0
-            for x in parts:
-                out.append(d[at:at + len(x)])
-                at += len(x)
-        self.done.record()
+            for values in parts:
+                out.append(data[at:at+len(values)])
+                at += len(values)
+        self._share()
         return out
 
 

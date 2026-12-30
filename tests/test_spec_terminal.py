@@ -407,10 +407,12 @@ class SpecTerminalTests(unittest.TestCase):
                                   out=[1], blocks=[0], drafts=drafts.copy())
                     if closing is not None:
                         req.tool_draft = Mock(closing=closing)
-                    with (patch.object(ops, 'copy_rows', lambda dest, src: dest.copy_(src)),
+                    with (patch.object(ops, 'copy_batch') as positions,
                           patch.object(ops, 'linear_commit') as commit,
                           patch.object(ops, 'spec_accept', side_effect=lambda *a, out: out.fill_(accepted))):
                         decoder._verify_step([req], 3, limit)
+                    positions.assert_called_once()
+                    self.assertEqual([part.tolist() for part in positions.call_args.args[1]], [[1], [0]])
                     if linear:
                         commit.assert_called_once()
                         table, slots, kept, width = commit.call_args.args

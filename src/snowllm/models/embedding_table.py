@@ -25,6 +25,12 @@ RowIds = np.ndarray | memoryview | list[int]
 
 
 class MappedRows(RowReader):
+    def workspace_bytes(self, count: int) -> int:
+        return 0
+
+    def prepare_rows(self, count: int) -> None:
+        pass
+
     def __init__(self, path: str | Path, offset: int, rows: int, width: int) -> None:
         super().__init__()
         self.path = str(path)
@@ -44,6 +50,7 @@ class MappedRows(RowReader):
         self.mapping.close()
 
     def read(self, ids: np.ndarray, destination: RowBuffer | None = None) -> RowBuffer:
+        ids = np.asarray(ids, dtype=np.int64)
         table = self.table
         if table is None:
             raise SnowLLMError("mapped row table is closed")

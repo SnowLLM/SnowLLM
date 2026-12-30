@@ -105,9 +105,11 @@ class Capture:
         if isinstance(x, st.Tensor) and isinstance(y, st.Tensor):
             if x.dtype != y.dtype or x.ndim != y.ndim:
                 raise PlanError("branch tensors need matching ranks and dtypes")
+            if x.is_cpu != y.is_cpu:
+                raise PlanError("branch tensors need matching devices")
             shape = tuple(max(a, b) for a, b in zip(x.shape, y.shape))
             # Both input storages must survive until the last use of this joined view.
-            out = st.empty(shape, dtype=x.dtype, device="meta")
+            out = st.empty(shape, dtype=x.dtype, device="meta_cpu" if x.is_cpu else "meta")
             self.trace.join(out, x, y)
             return out
         if isinstance(x, tuple) and isinstance(y, tuple) and len(x) == len(y):

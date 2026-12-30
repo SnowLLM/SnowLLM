@@ -107,7 +107,8 @@ class DSparkDecoder(DSparkScheduling["DSparkDraft"]):
     def draft_inputs(self) -> dict[str, st.Tensor]:
         # The context writer shares this staging area and must finish before filling draft inputs.
         n = self.block
-        ids, index = self.context_stage.d64, self.context_stage.d32
+        ids, index = self.context_stage.i64.device, self.context_stage.i32.device
+        assert ids is not None and index is not None
         return dict(input_ids=ids[:n], positions=ids[n:2*n], anchor=ids[2*n:2*n+1],
                     seq_of_row=index[:n], cache_positions=index[n:2*n], seq_lens=index[2*n:2*n+1],
                     block_tables=self.draft_tables.updates.view(1))

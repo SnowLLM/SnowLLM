@@ -118,7 +118,7 @@ class MiniCPMVision:
         mode = mode or self.downsample_mode
         grids = self._grids(target_sizes,mode)
         m = sum(y*x for y,x in grids)
-        patches = snow.empty(m, self.patch.k, dtype=st.bfloat16, device="meta")
+        patches = snow.empty(m, self.patch.k, dtype=st.bfloat16, device="meta_cpu")
         arena = ops.Arena()
         with ops.dry_load():
             out = snow.empty(m//(16 if mode=='16x' else 4),self.out_hidden,

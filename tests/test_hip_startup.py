@@ -39,6 +39,21 @@ class HipStartupTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_planning_charges_only_the_first_host_to_device_copy(self):
+        from snowllm import snow
+
+        source = tensor.empty(2560, dtype=tensor.bfloat16, device='meta_cpu')
+        trace = Mock()
+        with tensor.observe(trace):
+            view = source.view(-1)
+            trace.note.assert_not_called()
+            weight = snow.to_device(view)
+            self.assertIsNot(weight.untyped_storage(), source.untyped_storage())
+            self.assertEqual(weight.nbytes, 5120)
+            self.assertIs(snow.to_device(weight), weight)
+            trace.note.assert_called_once_with(weight)
+        self.assertFalse(self.hip.method_calls)
+
     def test_default_level_zero_uses_low_cpu_wait(self):
         os.environ.pop('SNOWLLM_GRAPH_BACKEND')
         self.assertTrue(cuda.gpu_scheduler_enabled())

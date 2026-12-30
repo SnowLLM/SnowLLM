@@ -238,12 +238,15 @@ class Tables:
             ahead = None
         return EngramRows(self.tables, hashes, runs, order, ahead, self.workspace)
 
+    def decode_shapes(self, tokens: int):
+        return tuple((tokens * 24, table.row_bytes) for table in self.tables)
+
     def decode_inputs(self, ctx: Dsv4Context) -> tuple[st.Tensor, ...]:
         rows = self.prepare(ctx)
         if rows is None:
             raise SnowLLMError("Engram decode inputs need a live batch")
-        return tuple(st.frombuffer(rows._read(i), dtype=st.uint8).view(ctx.M * 24, table.row_bytes)
-                     for i, table in enumerate(self.tables))
+        return tuple(st.frombuffer(rows._read(i), dtype=st.uint8).view(shape)
+                     for i, shape in enumerate(self.decode_shapes(ctx.M)))
 
     def prefetch_next(self, ctx: Dsv4Context) -> None:
         assert ctx.batch.ple_lookahead is not None and ctx.cache is not None and ctx.cache.plan is not None
