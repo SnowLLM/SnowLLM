@@ -1,6 +1,25 @@
 <!-- snowllm-changelog:start -->
 # Changelog / 更新日志
 
+## 0.5.2 — 2026-12-30
+
+Starting with 0.5.0, SnowLLM no longer requires PyTorch for inference. This release significantly reduces CPU usage and improves decoding performance. If you encounter any regressions or other issues, please [open a GitHub issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose).
+
+从 0.5.0 起，SnowLLM 推理不再依赖 PyTorch。本次更新大幅降低了推理时的 CPU 占用，提升了解码性能。如遇性能回退或其他问题，请[在 GitHub 提交 Issue](https://github.com/SnowLLM/SnowLLM/issues/new/choose)。
+
+1. Level 0 is now the default. In single-request tests, CPU use dropped from about 100% to 10% on Windows and from 200% to 105% on Linux. 100% represents one logical core.
+   默认启用 Level 0 解码调度。单请求实测，Windows 的 CPU 占用从约 100% 降至 10%，Linux 从约 200% 降至 105%（100% 代表一个逻辑核）。
+2. On native Linux, try [SnowRT](https://snowllm.dev/docs/reference/configuration#decode-scheduling) in **Settings → Experimental settings**. Level 2 (`SNOWLLM_GRAPH_BACKEND=2`) lets the GPU decide whether to continue and launch the next decode step. In our Qwen4 test, CPU use fell to 18% for the whole request and 2% during decoding.
+   原生 Linux 可在 Web UI 的「设置 → 实验性设置」中选用 [SnowRT](https://snowllm.dev/docs/zh/reference/configuration#decode-scheduling)。启用 Level 2（`SNOWLLM_GRAPH_BACKEND=2`）后，由 GPU 判断是否继续并提交下一轮解码。Qwen4 实测，整个请求的 CPU 占用降至 18%，解码阶段仅约 2%。
+3. Further improved prefill performance for Qwen4 MoE and Qwen3.8-Flash-Next. On Windows, SnowLLM warns at startup if the configured GPU memory limit plus current usage exceeds dedicated GPU memory.
+   进一步优化了 Qwen4 MoE 和 Qwen3.8-Flash-Next 的预填充性能。Windows 启动时，若当前显存占用与 SnowLLM 显存上限之和超过专用显存容量，会显示警告。
+4. Added the `b/qwen3.8-flash-next:iq2-mtp-adaptive` preset for Qwen3.8-Flash-Next UD-IQ2_XS with vision and adaptive MTP. The main model and MTP can now reuse prefill metadata.
+   新增 Qwen3.8-Flash-Next UD-IQ2_XS 预设 `b/qwen3.8-flash-next:iq2-mtp-adaptive`，支持视觉输入和自适应 MTP。主模型和 MTP 现可复用预填充元数据。
+5. Fixed differences between planned and actual memory use during draft model loading, graph capture and warmup. Startup tests now cover every bundled recipe.
+   修复草稿模型加载、计算图捕获和预热时实际内存分配与规划不一致的问题。启动测试现已覆盖全部内置配方。
+6. DeepSeek V4.1 Flash 1214 recipes without DSpark now default to one concurrent request, matching the model's current limit.
+   DeepSeek V4.1 Flash 1214 关闭 DSpark 时默认并发数调整为 1，与当前模型支持的上限一致。
+
 ## 0.5.2.dev1 — 2026-12-29
 
 This development build contains the same code as 0.5.1. We are investigating a possible issue on Windows. Use this build only for testing.
