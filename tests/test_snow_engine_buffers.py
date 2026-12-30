@@ -12,8 +12,9 @@ from snowllm.engine.cache import CheckpointLayout, PageWindow
 from snowllm.engine.cache_resources import allocate_messages
 from snowllm.models.glm5_next.runtime import GlmRuntime
 from snowllm.models.gemma4.runtime import GemmaRuntime
-from snowllm.engine.forward_context import DecodeShape
+from snowllm.engine.forward_context import DecodeShape, with_forward_context
 from snowllm.engine.graphs import CapturedGraph, capture_graph
+from snowllm.engine.host_io import host_view
 from snowllm.engine.inputs import synthetic_batch
 from snowllm.models.qwen4exp.runtime import Qwen4ExpRuntime
 from snowllm.engine.paged import PagedRuntime
@@ -39,21 +40,34 @@ class EngineBufferTests(unittest.TestCase):
     def _allocations():
         return st.cuda.allocation_count()
 
-    def test_qsa_jobs_and_decode_share_reserved_storage(self):
+    def test_qsa_prefill_reuses_mapped_jobs_across_decode_replay(self):
         runner = object.__new__(Runner)
         runner.runtime = Qwen4ExpRuntime()
         runner.geo = SimpleNamespace(index_topk=512)
-        runner.full_mods = [object()]
-        runner.max_num_seqs, runner.decode_rows = 4, 20
-        runner._qsa_metadata = runner.runtime._allocate_qsa_metadata(runner, 8192)
-        base = runner._qsa_metadata.untyped_storage().data_ptr()
+        attention = SimpleNamespace(cache_role='kv', indexer=object())
+        runner.model = SimpleNamespace(layers=(), modules=lambda: (attention,), lm_head=SimpleNamespace())
+        runner.max_num_seqs, runner.decode_rows, runner.max_prefill_tokens = 4, 20, 8192
+        runner.T, runner.roll_forward, runner._variable_decode = 5, False, False
+        runner.runtime.setup_resources(runner)
+        self.addCleanup(runner.resources.close)
+        resource = runner.resources.support[-1]
+        resource.allocate()
+        metadata = runner._qsa_metadata
+        self.assertEqual(resource.bytes_for(), metadata.decode.nbytes)
+        self.assertGreaterEqual(resource.host_bytes_for(), metadata.prefill.host.nbytes)
+        base = metadata.prefill.device.data_ptr()
+        self.assertEqual(host_view(metadata.prefill.device).data_ptr(), metadata.prefill.host.data_ptr())
+        self.assertEqual(metadata.decode.numel(), 25)
+        self.assertIsNone(host_view(metadata.decode))
         tokens = st.empty(20, dtype=st.int64, device='cuda')
         before = self._allocations()
         for lengths in ([8192], [1, 1, 1, 8189], [129, 200, 1, 63]):
             cu = list(accumulate(lengths, initial=0))
             seq = [n + 4096 * i for i, n in enumerate(lengths)]
             batch = SimpleNamespace(is_prefill=True, host_cu_seqlens=cu, host_seq_lens=seq)
-            jobs = runner.runtime._qsa_jobs(runner, batch)
+            with patch.object(ops, 'copy_from_host', side_effect=AssertionError('QSA upload')), \
+                 patch.object(st.cuda, 'memcpy', side_effect=AssertionError('QSA memcpy')):
+                jobs = runner.runtime._qsa_jobs(runner, batch)
             self.assertEqual(sum(job[1] for job in jobs), sum(lengths))
             for at, n, req, first, offsets, end, count, qmap in jobs:
                 self.assertEqual(first, at - cu[req] + seq[req] - lengths[req])
@@ -66,15 +80,53 @@ class EngineBufferTests(unittest.TestCase):
                 rows, offsets = runner.runtime._qsa_shape(runner, SimpleNamespace(batch_size=b, input_ids=tokens[:b*t]))
                 self.assertEqual(rows.tolist(), [i for i in range(b) for _ in range(t)])
                 self.assertEqual(offsets.tolist(), [i*t for i in range(b+1)])
-                self.assertEqual(rows.data_ptr(), base)
+                self.assertEqual(rows.data_ptr(), metadata.decode.data_ptr())
         self.assertEqual(self._allocations(), before)
         graph = st.cuda.CUDAGraph()
         with capture_graph(graph, pool=st.cuda.graph_pool_handle()):
             rows, offsets = runner.runtime._qsa_shape(runner, SimpleNamespace(batch_size=4, input_ids=tokens))
-        runner.runtime._qsa_jobs(runner, batch)
+        expected = [job[-1].tolist() for job in jobs]
         graph.replay()
         self.assertEqual(rows.tolist(), [i for i in range(4) for _ in range(5)])
         self.assertEqual(offsets.tolist(), [0, 5, 10, 15, 20])
+        with patch.object(ops, 'qsa_job_plan', side_effect=AssertionError('duplicate plan')):
+            self.assertIs(runner.runtime._qsa_jobs(runner, batch), jobs)
+        self.assertEqual([job[-1].tolist() for job in jobs], expected)
+
+    def test_qsa_prefill_fences_changes_to_offsets_and_history(self):
+        rt = Qwen4ExpRuntime()
+        model = SimpleNamespace(eps=1e-5, model=SimpleNamespace(inv_freq=None))
+        runner = SimpleNamespace(
+            geo=SimpleNamespace(index_topk=512, index_ratio=4), full_mods=[object()], model=model,
+            max_num_seqs=2, decode_rows=4, ctx_cap=8192, ple_emb=st.empty(256, 0),
+            ple_fresh=st.empty(2), arena=ops.Arena(), block_size=16, d_mscale=None,
+            decode_plan=None, kv_int8=False, qsa_format=0, tap_at=None, taps=None)
+        metadata = runner._qsa_metadata = rt._allocate_qsa_metadata(runner, 256)
+        batch = synthetic_batch([128, 128], 16, is_prefill=True, host_seq_lens=[128, 256])
+        with patch.object(rt, '_ple_layout', return_value=(False, 0, 0)):
+            ctx = rt.context(runner, batch)
+        first = ctx.qsa_lens
+
+        @with_forward_context
+        def fail(model, ctx):
+            raise RuntimeError('injected failure')
+
+        with patch.object(metadata.inputs.done, 'synchronize', wraps=metadata.inputs.done.synchronize) as wait:
+            with patch.object(ctx, 'open'), self.assertRaisesRegex(RuntimeError, 'injected failure'):
+                fail(None, ctx)
+            self.assertTrue(metadata.inputs.pending)
+            self.assertIs(rt._qsa_jobs(runner, batch), first)
+            wait.assert_not_called()
+            ctx.close()
+            batch.host_seq_lens[1] += 32
+            second = rt._qsa_jobs(runner, batch)
+            self.assertEqual(second[-1][3], 160)
+            wait.assert_called_once()
+            ctx.close()
+            batch.host_cu_seqlens[1] = 64
+            third = rt._qsa_jobs(runner, batch)
+            self.assertEqual(third[-1][3], 96)
+            self.assertEqual(wait.call_count, 2)
 
     def test_checkpoint_window_shares_indices_across_layers(self):
         slabs = ops.Slabs()

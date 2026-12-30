@@ -22,6 +22,7 @@ from ...engine.forward_context import (
     Qwen4ExpContext,
     i64,
 )
+from ...engine.host_io import HostArena
 from ...engine.inputs import i32, synthetic_batch
 from ...engine.paged import PagedRuntime
 from ...engine.prefix_cache import Qwen4ExpResidue
@@ -42,6 +43,15 @@ if TYPE_CHECKING:
     QsaJob = tuple[int, int, int, int, st.Tensor, st.Tensor, int, st.Tensor]
 
 GATHER_CHUNK = 4096
+
+
+class QsaMetadata:
+    def __init__(self, prefill: int, decode: int) -> None:
+        self.decode = snow.empty(decode, dtype=st.int32, device="cuda")
+        self.inputs = HostArena(fixed=True)
+        self.prefill = self.inputs.reserve('qsa', prefill, st.int32)
+        self.key: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self.jobs: list[QsaJob] = []
 
 
 class StreamState(MtpState):
@@ -118,8 +128,18 @@ class Qwen4ExpRuntime(PagedRuntime):
             runner.roll_forward = False
             runner.slots_per_request = runner.num_spec + 1
 
+    def setup_resources(self, runner: Runner) -> None:
+        super().setup_resources(runner)
+        if not self._qsa(runner):
+            return
+
+        def allocate(slabs):
+            runner._qsa_metadata = self._allocate_qsa_metadata(runner, runner.max_prefill_tokens)
+
+        resources = runner.resources
+        resources.support += (resources.add(allocate, [(runner, ('_qsa_metadata',))]),)
+
     def _alloc_hidden(self, runner: Runner, rows: int) -> None:
-        runner._qsa_metadata = self._allocate_qsa_metadata(runner, rows) if self._qsa(runner) else None
         _, prefill_bytes, _ = self._ple_layout(runner, rows, True, reserve=True)
         _, decode_bytes, _ = self._ple_layout(runner, min(rows, runner.decode_rows), False, reserve=True)
         ple_rows = max(rows, max(prefill_bytes, decode_bytes) // (2 * runner.geo.ple_embed_dim))
@@ -163,14 +183,14 @@ class Qwen4ExpRuntime(PagedRuntime):
     def _qsa(self, runner: Runner) -> bool:
         return bool(runner.geo.index_topk) and bool(runner.full_mods)
 
-    def _allocate_qsa_metadata(self, runner: Runner, rows: int) -> st.Tensor:
+    def _allocate_qsa_metadata(self, runner: Runner, rows: int) -> QsaMetadata:
         # Native groups span at least a QSA tile. Each request/job boundary can split one tile.
         tile = ops.qwen4exp_qsa_q_tile()
         jobs = min(rows, (rows + tile - 1) // tile + runner.max_num_seqs - 1)
         blocks = min(rows, prefill_q_host_map([rows])[0] + jobs - 1)
         prefill = 3 * jobs + 2 * blocks
         decode = runner.decode_rows + runner.max_num_seqs + 1
-        return snow.empty(max(prefill, decode), dtype=st.int32, device="cuda")
+        return QsaMetadata(prefill, decode)
 
     def _qsa_jobs(self, runner: Runner, b: Batch) -> list[QsaJob] | None:
         if not b.is_prefill or not self._qsa(runner):
@@ -179,28 +199,36 @@ class Qwen4ExpRuntime(PagedRuntime):
         if cu is None:
             cu = b.cu_seqlens.tolist() if b.cu_seqlens is not None else [0,b.input_ids.numel()]
         seq = b.host_seq_lens if b.host_seq_lens is not None else b.seq_lens.tolist()
-        jobs, payload = [], array.array("i")
-        storage = runner._qsa_metadata
+        metadata = runner._qsa_metadata
+        assert metadata is not None
+        key = tuple(cu), tuple(seq)
+        if metadata.key == key:
+            return metadata.jobs
+        storage = metadata.prefill.device
         assert storage is not None
+        jobs, payload = [], array.array("i")
         for at, n, r, first, total in ops.qsa_job_plan(cu, seq):
             count, qmap = prefill_q_host_map([n])
             start = len(payload)
             payload.extend((0, n, first + n))
-            payload.extend(qmap)
+            payload.frombytes(memoryview(qmap).cast("B"))
             if count != total or len(payload) > storage.numel():
                 raise ops.SnowLLMError("QSA job metadata exceeds the planned layout")
             job = storage[start:len(payload)]
             jobs.append((at, n, r, first, job[:2], job[2:3], total, job[3:]))
-        if payload and ops.drying() is None:
-            ops.copy_from_host(storage[:len(payload)], payload)
+        if ops.drying() is None:
+            # The trunk and MTP can share immutable job views until the next layout change.
+            metadata.inputs.begin()
+            metadata.prefill.write(payload, fixed=True)
+            metadata.key, metadata.jobs = key, jobs
         return jobs
 
     def _qsa_shape(self, runner: Runner, b: Batch) -> tuple[st.Tensor, st.Tensor] | tuple[None, None]:
         if not self._qsa(runner):
             return None, None
         B, T = b.batch_size, b.input_ids.numel() // b.batch_size
-        storage = runner._qsa_metadata
-        assert storage is not None
+        assert runner._qsa_metadata is not None
+        storage = runner._qsa_metadata.decode
         # Rebuild both views inside each graph so replays can safely share the metadata.
         rows, cu = ops.metadata_ranges([
             (st.int32, [(i, 0, T) for i in range(B)]),
@@ -264,6 +292,7 @@ class Qwen4ExpRuntime(PagedRuntime):
         # Prefill already carries its ragged offsets in Batch. Equal-width row
         # maps are decode metadata; M // B is not a prefill sequence length.
         rows_of, cu = (None, None) if batch.is_prefill else self._qsa_shape(runner, batch)
+        jobs = self._qsa_jobs(runner, batch)
         ple_fused, ple_bytes, _ = self._ple_layout(runner, M, batch.is_prefill)
         assert runner.arena is not None
         return Qwen4ExpContext(
@@ -280,7 +309,8 @@ class Qwen4ExpRuntime(PagedRuntime):
             ple_has_state=self._has_state(runner, batch),
             inv_freq=runner.model.model.inv_freq,
             qsa_max_blocks=runner.ctx_cap // runner.geo.index_ratio if self._qsa(runner) else 0,
-            qsa_seq_of_row=rows_of, qsa_cu_seqlens=cu, qsa_lens=self._qsa_jobs(runner, batch),
+            qsa_seq_of_row=rows_of, qsa_cu_seqlens=cu, qsa_lens=jobs,
+            qsa_inputs=runner._qsa_metadata.inputs if jobs and runner._qsa_metadata is not None else None,
         )
 
     def _has_state(self, runner: Runner, b: Batch) -> st.Tensor:

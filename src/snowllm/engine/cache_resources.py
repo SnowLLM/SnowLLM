@@ -73,7 +73,7 @@ class PagedResources(ResourceSet):
         self.checkpoints = self.add(self.allocate_checkpoints,
             [(a, ('ckpt',)) for _, a in r.linear_mods + r.conv_mods] + [(a, ('ckpt',)) for a in r.ple_mods])
         table = getattr(r.model, 'ple_table', None)
-        outputs: list[tuple[object, tuple[str, ...]]] = [(r, ('x', '_qsa_metadata', 'taps', 'draft_taps', 'ple_emb', 'ple_gather_buffer',
+        outputs: list[tuple[object, tuple[str, ...]]] = [(r, ('x', 'taps', 'draft_taps', 'ple_emb', 'ple_gather_buffer',
                         'trunk_streams', 'mtp_streams'))]
         if table is not None:
             outputs.append((r, ('device_ple',)))

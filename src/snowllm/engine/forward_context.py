@@ -17,6 +17,7 @@ from ..ops.deepseek41 import attention_scratch_bytes, output_projection_plan
 if TYPE_CHECKING:
     from ..models.geometry import DeepSeekV4Geometry, Qwen4ExpGeometry
     from .cache import CacheStorage
+    from .host_io import HostArena
 
 PLAN_MAIN = ("main",)
 PLAN_MTP = ("mtp",)
@@ -212,6 +213,7 @@ class Qwen4ExpContext(ForwardContext):
     qsa_seq_of_row: st.Tensor | None = None
     qsa_cu_seqlens: st.Tensor | None = None
     qsa_lens: list | None = None
+    qsa_inputs: "HostArena | None" = None
     qsa_jobs: object = None
     qsa_job_row: st.Tensor | None = None
     qsa: QsaStep | None = None
@@ -226,6 +228,11 @@ class Qwen4ExpContext(ForwardContext):
         self.qsa = QsaStep(*ops.qsa_metadata(b.state_indices,b.positions,b.seq_lens,M,
             g.index_ratio,g.index_n_heads,1.0/math.sqrt(float(g.index_head_dim)),b.is_prefill,a,
             max_prefill_seqs=self.max_prefill_seqs,cu=b.cu_seqlens,job_row=self.qsa_job_row))
+
+    def close(self) -> None:
+        if self.qsa_inputs is not None and ops.drying() is None:
+            self.qsa_inputs.used()
+        super().close()
 
 
 @dataclass

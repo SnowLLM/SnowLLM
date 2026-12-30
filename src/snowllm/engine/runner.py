@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from ..models.qwen3_5.layers import GatedDeltaNet
     from ..models.qwen4exp.layers import Ple
     from ..models.qwen4exp.ple import PleTable
+    from ..models.qwen4exp.runtime import QsaMetadata
     from ..models.qwen4exp.device_ple import DevicePle
     from .block_manager import BlockAllocator
     from .cache import CacheStorage
@@ -116,7 +117,7 @@ class Runner:
     host_messages = True
     prefetch_engram = False
     full_mods: list[tuple[int, "PagedAttention"]]
-    _qsa_metadata: st.Tensor | None
+    _qsa_metadata: "QsaMetadata | None"
     ple_mods: Sequence["Ple"] = ()
     ple_emb: st.Tensor
     ple_gather_buffer: st.Tensor | None
